@@ -6,6 +6,7 @@ the same family as mdview and mdedit.
 
 **Status: planning.** No code yet.
 
+- [CLAUDE.md](CLAUDE.md): status, next step and working rules for agents
 - [docs/BRIEF.md](docs/BRIEF.md): the owner's decisions
 - [docs/PLAN.md](docs/PLAN.md): the plan the build starts from (spikes, milestones, architecture)
 - [docs/research/](docs/research/): two independent research reports and their comparison
