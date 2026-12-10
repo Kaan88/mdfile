@@ -1,0 +1,459 @@
+diff --git a/.github/unsafe-allowed.txt b/.github/unsafe-allowed.txt
+index ed85b064..8b4cff4f 100644
+--- a/.github/unsafe-allowed.txt
++++ b/.github/unsafe-allowed.txt
+@@ -36,6 +36,7 @@ crates/mdshared-ui/examples/webview_child_appkit/platform.rs
+ crates/mdshared-ui/src/blur/wl.rs
+ crates/mdshared-ui/src/corners.rs
+ crates/mdshared-ui/src/handover.rs
++crates/mdshared-ui/src/host/modal.rs
+ crates/mdshared-ui/src/host/native_menu/appkit.rs
+ crates/mdshared-ui/src/media_session/smtc.rs
+ crates/mdshared-ui/src/menu_bar.rs
+diff --git a/crates/mdshared-ui/src/host.rs b/crates/mdshared-ui/src/host.rs
+index eae43fc0..a1031632 100644
+--- a/crates/mdshared-ui/src/host.rs
++++ b/crates/mdshared-ui/src/host.rs
+@@ -220,6 +220,7 @@ mod input;
+ #[cfg(feature = "layers")]
+ pub mod layers;
+ mod margin;
++mod modal;
+ mod native_menu;
+ mod presents;
+ mod resize;
+@@ -560,6 +561,7 @@ pub struct Config {
+     release_when_hidden: bool,
+     background: bool,
+     file_drop_points: bool,
++    os_drag_and_drop: bool,
+     #[cfg(feature = "layers")]
+     layers: bool,
+     #[cfg(feature = "layers")]
+@@ -587,6 +589,7 @@ impl Config {
+             release_when_hidden: false,
+             background: false,
+             file_drop_points: false,
++            os_drag_and_drop: true,
+             #[cfg(feature = "layers")]
+             layers: false,
+             #[cfg(feature = "layers")]
+@@ -732,6 +735,16 @@ impl Config {
+         self
+     }
+ 
++    /// Whether winit registers its own drop target on the window (Windows). On by default:
++    /// [`Event::FileDropped`] and [`Config::file_drop_points`] come from it. Off, winit calls
++    /// neither `OleInitialize` nor `RegisterDragDrop`, so the application can register its own
++    /// `IDropTarget`, with the pointer's position and its own drop effect. Off Windows it
++    /// changes nothing.
++    pub fn os_drag_and_drop(mut self, on: bool) -> Config {
++        self.os_drag_and_drop = on;
++        self
++    }
++
+     /// Lets the window have composition layers ([`layers`](crate::host::layers), feature
+     /// `layers`): [`Cx::create_layer`] then works. Off by default, and off the window has no
+     /// layer state: every layer call answers [`LayerError::Disabled`], nothing is made, and
+@@ -814,6 +827,8 @@ enum Wake<M> {
+     /// hands over the events it kept back while a frame was drawn (see `run.rs`, the redraw).
+     #[cfg(windows)]
+     Turn,
++    /// Work from [`Cx::run_modal`] returned: the presses it took are told lost.
++    ModalEnded,
+     /// The system's wish for less motion changed while the window had the keyboard (Windows'
+     /// "Animation effects", Linux's portal).
+     Motion,
+diff --git a/crates/mdshared-ui/src/host/cx.rs b/crates/mdshared-ui/src/host/cx.rs
+index a5b26ad4..e3fc3602 100644
+--- a/crates/mdshared-ui/src/host/cx.rs
++++ b/crates/mdshared-ui/src/host/cx.rs
+@@ -91,6 +91,8 @@ pub(super) struct Shared {
+     /// tracking loop may have consumed releases for presses held by the host.
+     #[cfg(target_os = "macos")]
+     pub(super) menu_closed: bool,
++    /// Work [`Cx::run_modal`] asked for, handed to the pump when the call returns.
++    pub(super) modal: Option<super::modal::Work>,
+ }
+ 
+ /// The host's side of the loop that an [`App`](super::App) may touch during a call: what it asks
+diff --git a/crates/mdshared-ui/src/host/modal.rs b/crates/mdshared-ui/src/host/modal.rs
+new file mode 100644
+index 00000000..a2407fc9
+--- /dev/null
++++ b/crates/mdshared-ui/src/host/modal.rs
+@@ -0,0 +1,280 @@
++//! Runs a system loop, such as `DoDragDrop`, from the message pump rather than from inside one
++//! of the host's callbacks: [`Cx::run_modal`].
++//!
++//! Why: on Windows, winit 0.30 takes the event handler out of its runner while it calls it
++//! (`event_loop/runner.rs`, `call_event_handler`). A system loop started inside a callback runs
++//! while the handler is out. So every event winit receives meanwhile is buffered, and a
++//! `WM_PAINT` is not turned into `RedrawRequested` (`event_loop.rs`, the `WM_PAINT` arm checks
++//! `should_buffer`). The window freezes until the loop returns. Started from the pump, the same
++//! loop dispatches the window's messages while the handler is in place, so winit hands them to
++//! the host as they come: input, `RedrawRequested`, the proxy's messages. This is how the
++//! system's own size and move loops already run. winit's `drag_window` starts the move loop
++//! the same way, by posting `WM_NCLBUTTONDOWN` (`window.rs`).
++//!
++//! How (Windows): the window procedure is chained once, on first use, as `crate::handover`
++//! does. The work is kept in a thread-local and a private message is posted to the window.
++//! Whichever loop dispatches that message (winit's pump, or a system size or move loop) runs
++//! the work, but only when no host callback is running. The host counts its own callbacks with
++//! [`Busy`]. If the message arrives during one (a loop started inside a callback dispatched
++//! it), it is posted again. winit's `with_msg_hook` is not used: it sees only the messages
++//! winit's own pump takes, and a thread message that some other loop dispatches is lost.
++//!
++//! Elsewhere the work runs at the end of the call that asked for it. On those systems a nested
++//! loop does not stop winit's events in the same way, and nothing uses this there yet.
++
++use std::cell::{Cell, RefCell};
++
++use super::Cx;
++
++/// One piece of work for [`Cx::run_modal`], with its result already bound to the proxy.
++pub(super) type Work = Box<dyn FnOnce()>;
++
++thread_local! {
++    /// How many of the host's callbacks are running on this thread (nested ones count).
++    static BUSY: Cell<u32> = const { Cell::new(0) };
++    /// A piece of work is running now: the host asks for its own frames (see `Host::after`).
++    static RUNNING: Cell<bool> = const { Cell::new(false) };
++    /// The work waiting for its message. One at a time.
++    static WAITING: RefCell<Option<Work>> = const { RefCell::new(None) };
++}
++
++/// Marks a host callback as running for as long as it lives. Every `ApplicationHandler` method
++/// of the host takes one first.
++pub(super) struct Busy(());
++
++impl Busy {
++    pub(super) fn enter() -> Busy {
++        BUSY.with(|b| b.set(b.get() + 1));
++        Busy(())
++    }
++}
++
++impl Drop for Busy {
++    fn drop(&mut self) {
++        BUSY.with(|b| b.set(b.get().saturating_sub(1)));
++    }
++}
++
++/// Whether work from [`Cx::run_modal`] is running now, its system loop with it.
++pub(super) fn running() -> bool {
++    RUNNING.with(Cell::get)
++}
++
++#[cfg(any(windows, test))]
++fn busy() -> bool {
++    BUSY.with(Cell::get) > 0
++}
++
++/// Runs `work`, marked as running, and clears the mark however it ends.
++fn run(work: Work) {
++    struct Clear;
++    impl Drop for Clear {
++        fn drop(&mut self) {
++            RUNNING.with(|r| r.set(false));
++        }
++    }
++    RUNNING.with(|r| r.set(true));
++    let _clear = Clear;
++    work();
++}
++
++impl<M: 'static> Cx<'_, M> {
++    /// Runs `f` on the UI thread once the current callback has returned, outside all of the
++    /// host's callbacks, and hands what it returns to [`App::message`](super::App::message).
++    /// Use it for a call that runs the system's own loop until the user is done:
++    /// `DoDragDrop`, and later a native menu or a dialog.
++    ///
++    /// Called from a callback, such a loop freezes the window until it ends (winit holds back
++    /// every event, and draws nothing). Run through this, the host keeps going while the loop
++    /// runs. Messages from [`Proxy`](super::Proxy) arrive, the window redraws, and a change the
++    /// application asks for is drawn at once. Timers and animations do not fire until it ends.
++    ///
++    /// `f` cannot reach the application: it runs while the application is not borrowed by
++    /// anyone, but outside it. What the loop's callbacks need (a drop target's state) they share
++    /// with the application through an `Rc<RefCell<_>>` or the proxy. Once `f` returns, the host
++    /// does what it does after a lost focus: [`PressLost`](super::Event::PressLost) for each
++    /// press it told of (the loop took the release), and the whole window is drawn again.
++    ///
++    /// One at a time: false, and `f` dropped unrun, while another is waiting or running, or when
++    /// the window has gone.
++    pub fn run_modal(&mut self, f: impl FnOnce() -> M + 'static) -> bool {
++        if self.st.modal.is_some() || running() {
++            return false;
++        }
++        let proxy = self.proxy.clone();
++        self.st.modal = Some(Box::new(move || {
++            let message = f();
++            // `Ended` first: presses are told lost before the application hears the result.
++            let _ = proxy.0.send_event(super::Wake::ModalEnded);
++            let _ = proxy.send(message);
++        }));
++        true
++    }
++}
++
++/// Hands the work an application asked for to the pump. Called by the host at the end of each
++/// call into the application.
++#[cfg(windows)]
++pub(super) fn start(hwnd: isize, work: Work) -> bool {
++    imp::start(hwnd, work)
++}
++
++/// Elsewhere: runs it now, after the application's call returned.
++#[cfg(not(windows))]
++pub(super) fn start(_hwnd: isize, work: Work) -> bool {
++    run(work);
++    true
++}
++
++#[cfg(windows)]
++mod imp {
++    use std::cell::Cell;
++
++    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
++    use windows_sys::Win32::UI::WindowsAndMessaging::{
++        CallWindowProcW, GWLP_WNDPROC, GetWindowLongPtrW, PostMessageW, RegisterWindowMessageW,
++        SetWindowLongPtrW, WM_NCDESTROY, WNDPROC,
++    };
++
++    use super::{WAITING, Work, busy, run};
++
++    thread_local! {
++        /// The window whose procedure is chained, and the procedure that was in place.
++        static CHAINED: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
++        /// The private message, registered once per thread (0: not yet).
++        static MESSAGE: Cell<u32> = const { Cell::new(0) };
++    }
++
++    fn message() -> u32 {
++        MESSAGE.with(|m| {
++            if m.get() == 0 {
++                let name: Vec<u16> = "mdshared.host.run_modal\0".encode_utf16().collect();
++                // SAFETY: a NUL-terminated UTF-16 string that outlives the call.
++                m.set(unsafe { RegisterWindowMessageW(name.as_ptr()) });
++            }
++            m.get()
++        })
++    }
++
++    fn post(hwnd: isize) -> bool {
++        let msg = message();
++        // SAFETY: a plain post to a window of this thread; no pointers are passed.
++        msg != 0 && unsafe { PostMessageW(hwnd as HWND, msg, 0, 0) } != 0
++    }
++
++    fn chain(hwnd: isize) -> bool {
++        if let Some((chained, _)) = CHAINED.with(Cell::get) {
++            return chained == hwnd;
++        }
++        // SAFETY: reads the window procedure of a window of this thread.
++        let prev = unsafe { GetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC) };
++        if prev == 0 {
++            return false;
++        }
++        // In place before the procedure that reads it.
++        CHAINED.with(|c| c.set(Some((hwnd, prev))));
++        // SAFETY: `modal_proc` has a window procedure's signature and passes everything it does
++        // not handle to `prev`; the window belongs to this thread.
++        let replaced = unsafe {
++            SetWindowLongPtrW(
++                hwnd as HWND,
++                GWLP_WNDPROC,
++                modal_proc as *const () as usize as isize,
++            )
++        };
++        if replaced == 0 {
++            CHAINED.with(|c| c.set(None));
++            return false;
++        }
++        true
++    }
++
++    pub(super) fn start(hwnd: isize, work: Work) -> bool {
++        if !chain(hwnd) {
++            return false;
++        }
++        WAITING.with(|w| *w.borrow_mut() = Some(work));
++        if post(hwnd) {
++            true
++        } else {
++            WAITING.with(|w| w.borrow_mut().take());
++            false
++        }
++    }
++
++    /// # Safety
++    /// Called by Windows as the window procedure of the chained window.
++    unsafe extern "system" fn modal_proc(
++        hwnd: HWND,
++        msg: u32,
++        wparam: WPARAM,
++        lparam: LPARAM,
++    ) -> LRESULT {
++        let Some((_, prev)) = CHAINED.with(Cell::get) else {
++            // Cannot happen: set before this procedure is.
++            // SAFETY: the default handling of the message received.
++            return unsafe {
++                windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(
++                    hwnd, msg, wparam, lparam,
++                )
++            };
++        };
++        if msg != 0 && msg == MESSAGE.with(Cell::get) {
++            if busy() {
++                // A loop started inside a callback of the host dispatched it: running the work
++                // here would freeze the window as before. Again, for the pump.
++                post(hwnd as isize);
++            } else if let Some(work) = WAITING.with(|w| w.borrow_mut().take()) {
++                run(work);
++            }
++            return 0;
++        }
++        // SAFETY: `prev` came from `GetWindowLongPtrW(GWLP_WNDPROC)` of this window; the
++        // message is passed on as it came.
++        let result = unsafe {
++            CallWindowProcW(
++                std::mem::transmute::<isize, WNDPROC>(prev),
++                hwnd,
++                msg,
++                wparam,
++                lparam,
++            )
++        };
++        if msg == WM_NCDESTROY {
++            CHAINED.with(|c| c.set(None));
++            // Work that never ran goes with the window, unrun.
++            WAITING.with(|w| w.borrow_mut().take());
++        }
++        result
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn busy_counts_nested_callbacks() {
++        assert!(!busy());
++        let a = Busy::enter();
++        let b = Busy::enter();
++        assert!(busy());
++        drop(b);
++        assert!(busy());
++        drop(a);
++        assert!(!busy());
++    }
++
++    #[test]
++    fn running_is_set_only_while_the_work_runs() {
++        assert!(!running());
++        run(Box::new(|| assert!(running())));
++        assert!(!running());
++    }
++
++    #[test]
++    fn running_is_cleared_when_the_work_panics() {
++        let _ = std::panic::catch_unwind(|| run(Box::new(|| panic!("in the loop"))));
++        assert!(!running());
++    }
++}
+diff --git a/crates/mdshared-ui/src/host/run.rs b/crates/mdshared-ui/src/host/run.rs
+index ca31e204..3f3e9c89 100644
+--- a/crates/mdshared-ui/src/host/run.rs
++++ b/crates/mdshared-ui/src/host/run.rs
+@@ -237,6 +237,7 @@ fn make_host<A: App>(
+         layers_reset: false,
+         #[cfg(target_os = "macos")]
+         menu_closed: false,
++        modal: None,
+     };
+     // With `Config::fonts` the window's text is drawn with those files only (TK-1).
+     let gfx = super::gfx_for(&config);
+@@ -542,6 +543,25 @@ impl<A: App> Host<A> {
+             self.refresh_tree(false);
+         }
+         self.release_unseen();
++        // While a system loop from `Cx::run_modal` runs, `about_to_wait` does not, and it is
++        // what turns damage into a redraw: asked for here instead. As the loop's own request,
++        // so the frame draws the damage only and is not taken for an expose.
++        if frame_coming
++            && super::modal::running()
++            && !self.requested
++            && let Some(win) = self.win.as_ref()
++        {
++            self.requested = true;
++            win.window.request_redraw();
++        }
++        if let Some(work) = self.st.modal.take() {
++            #[cfg(windows)]
++            let hwnd = self.win.as_ref().and_then(|w| hwnd(&w.window)).unwrap_or(0);
++            #[cfg(not(windows))]
++            let hwnd = 0;
++            // Not started (no window): the work is dropped unrun, its message never sent.
++            let _ = super::modal::start(hwnd, work);
++        }
+     }
+ 
+     /// With [`Config::release_when_hidden`], once the window is minimized or hidden by the
+@@ -1428,6 +1448,7 @@ pub(super) fn file_event(event: WindowEvent) -> Option<Event> {
+ 
+ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
+     fn resumed(&mut self, el: &ActiveEventLoop) {
++        let _busy = super::modal::Busy::enter();
+         if self.win.is_some() {
+             return;
+         }
+@@ -1451,7 +1472,9 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
+         #[cfg(windows)]
+         {
+             use winit::platform::windows::WindowAttributesExtWindows;
+-            attrs = attrs.with_undecorated_shadow(true);
++            attrs = attrs
++                .with_undecorated_shadow(true)
++                .with_drag_and_drop(c.os_drag_and_drop);
+         }
+         let attrs = window::identify(attrs, &c.app_id, c.icon_png);
+         // Linux with `host-shadow`: transparent and grown by the margin on the client route.
+@@ -1575,6 +1598,7 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
+     }
+ 
+     fn user_event(&mut self, el: &ActiveEventLoop, wake: Wake<A::Message>) {
++        let _busy = super::modal::Busy::enter();
+         #[cfg(all(target_os = "linux", feature = "host-gtk"))]
+         {
+             self.gtk_pump_work = true;
+@@ -1592,6 +1616,12 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
+             // Sent to turn the loop (the redraw's note); the turn is all it is for.
+             #[cfg(windows)]
+             Wake::Turn => {}
++            Wake::ModalEnded => {
++                // The loop took the releases, and the pointer's moves, for the presses the
++                // application was told of; and what was drawn meanwhile may be behind.
++                self.tell_lost(now);
++                self.st.damage.all();
++            }
+             Wake::Motion => {
+                 self.anim.set_system_reduced(platform::motion_reduced());
+                 // What moves now snaps, or what was still starts: the frame says which.
+@@ -1624,6 +1654,7 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
+     }
+ 
+     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
++        let _busy = super::modal::Busy::enter();
+         #[cfg(all(target_os = "linux", feature = "host-gtk"))]
+         {
+             self.gtk_pump_work = true;
+@@ -1683,6 +1714,7 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
+     }
+ 
+     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
++        let _busy = super::modal::Busy::enter();
+         let now = Instant::now();
+         // Winit does not send another Focused(false) when the main window deactivates
+         // while a child owns the keyboard. Reconcile on loop turns, with no polling timer.
