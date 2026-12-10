@@ -1,0 +1,26 @@
+# S4 samples: one path per line (# starts a comment). Copy to samples.txt and put in real files
+# from this PC, one per type. Any real file of the type will do: the driver's `tree` command only
+# reads menus, it never runs an entry.
+C:\Users\YOU\Documents\notes.txt
+C:\Users\YOU\Documents\readme.md
+C:\Users\YOU\Downloads\something.zip
+C:\Users\YOU\Downloads\something.7z
+C:\Users\YOU\Downloads\setup.exe
+C:\Users\YOU\Downloads\installer.msi
+C:\Users\YOU\Desktop\Some program.lnk
+C:\Users\YOU\Pictures\photo.jpg
+C:\Users\YOU\Pictures\screenshot.png
+C:\Users\YOU\Documents\paper.pdf
+C:\Users\YOU\Documents\letter.docx
+C:\Users\YOU\Documents\sheet.xlsx
+C:\Users\YOU\Videos\clip.mp4
+C:\Users\YOU\Music\song.mp3
+C:\Users\YOU\Documents\script.ps1
+C:\Users\YOU\Downloads\image.iso
+C:\Users\YOU\Documents\page.html
+C:\Users\YOU\Desktop\mdfile\src\main.rs
+C:\Users\YOU\Documents
+C:\
+# optional extras, if present on this PC:
+# \\nas\share
+# Z:\

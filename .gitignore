@@ -1,3 +1,5 @@
 # read-only reference clones of other repos
 /ref/
 /target/
+# spikes: each its own cargo project
+spikes/*/target/
