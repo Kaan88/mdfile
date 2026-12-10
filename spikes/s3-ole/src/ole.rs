@@ -66,7 +66,9 @@ fn format(cf: u16) -> FORMATETC {
 // The drop target
 // ---------------------------------------------------------------------------------------------
 
-#[implement(IDropTarget)]
+// Not agile: the target holds UI-thread-only `Rc` state, so COM must not hand it to another
+// thread (the macro's default is agile).
+#[implement(IDropTarget, Agile = false)]
 struct Target {
     hwnd: HWND,
     view: SharedView,
@@ -169,17 +171,18 @@ impl IDropTarget_Impl for Target_Impl {
             v.drop
                 .finish(&list, at, Keys::from_mk(grfkeystate.0), allowed, self.default)
         };
-        let mut done = effect::NONE;
         if let Some(d) = dropped {
             // The paths are copied out of the data object here, before this call returns and the
             // source may let it go (PLAN §3.8, L8).
             if let Some(paths) = pdataobj.as_ref().and_then(|o| read_paths(o).ok()) {
-                done = d.effect;
                 (self.hooks.dropped)(paths, d);
             }
         }
+        // The spike only logs a drop; it copies and moves nothing. So it answers "nothing done"
+        // whatever the keys said: a source told MOVE may delete its originals (IDropTarget::Drop
+        // docs). The effect the keys chose is still shown on the row and in the log.
         // SAFETY: as above.
-        unsafe { *pdweffect = DROPEFFECT(done) };
+        unsafe { *pdweffect = DROPEFFECT(effect::NONE) };
         self.tell(dirty);
         Ok(())
     }
@@ -320,7 +323,8 @@ impl IDataObject_Impl for Files_Impl {
     }
 }
 
-#[implement(IDropSource)]
+// Not agile, as the target above: it holds an `Rc`.
+#[implement(IDropSource, Agile = false)]
 struct Source {
     hooks: Rc<Hooks>,
 }

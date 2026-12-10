@@ -2173,6 +2173,7 @@ dependencies = [
  "mdshared-ui",
  "raw-window-handle",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
