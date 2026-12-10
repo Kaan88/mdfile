@@ -2,8 +2,8 @@
 //!
 //! What a W1b host would do, in small: one `ApplicationHandler`, a map from winit's `WindowId`
 //! to each window's own state (window, softbuffer surface, bitmap, `Animator`, damage, timer),
-//! one `Gfx` shared by every window (fonts and glyph caches loaded once), events routed by the
-//! window id, a window opened at run time from a message sent through the loop's proxy (as
+//! one `Gfx` shared by every window (its caches kept once; the toolkit enumerates fonts once per
+//! thread either way), events routed by the window id, a window opened at run time from a message sent through the loop's proxy (as
 //! "Win+E: new window" would arrive from the single-instance pipe), a window closed while the
 //! others keep running, the loop's one wake-up the earliest of every window's deadlines, and
 //! the process ending when the last window closes.
@@ -66,6 +66,9 @@ struct Loop {
     opened: u32,
     started: Instant,
     pending: Vec<&'static str>,
+    /// Things that went wrong (a buffer or present error, a window that never drew): the
+    /// process exits with 1 when any happened, so `run.sh` sees it.
+    errors: u32,
 }
 
 fn rss_kib() -> u64 {
@@ -129,6 +132,10 @@ impl Loop {
 
     fn close(&mut self, el: &ActiveEventLoop, id: WindowId, why: &str) {
         if let Some(w) = self.wins.remove(&id) {
+            if w.frames == 0 {
+                self.errors += 1;
+                eprintln!("error: window {} closed without drawing a frame", w.name);
+            }
             self.log(&format!(
                 "closed window {} ({why}); it drew {} frames and had {} events",
                 w.name, w.frames, w.events
@@ -195,9 +202,11 @@ impl Loop {
             p.rbox(Rect::new(x, track.y, knob_w, track.h), 6.0, rgb(w.colour));
         }
         w.anim_at = w.anim.end_frame();
+        let errors = &mut self.errors;
         let mut buf = match w.surface.buffer_mut() {
             Ok(b) => b,
             Err(e) => {
+                *errors += 1;
                 eprintln!("buffer: {e}");
                 return;
             }
@@ -206,6 +215,7 @@ impl Loop {
             *dst = u32::from(px[0]) | u32::from(px[1]) << 8 | u32::from(px[2]) << 16;
         }
         if let Err(e) = buf.present() {
+            *errors += 1;
             eprintln!("present: {e}");
         }
         w.frames += 1;
@@ -333,7 +343,17 @@ fn main() {
         opened: 0,
         started,
         pending: vec!["A", "B"],
+        errors: 0,
     };
     event_loop.run_app(&mut app).expect("run");
     eprintln!("s6 windows: the loop returned after {:?}", started.elapsed());
+    // A, B and C must all have opened and drawn, with no drawing errors.
+    if app.opened != 3 || app.errors > 0 {
+        eprintln!(
+            "s6 windows: FAIL ({} windows opened of 3, {} errors)",
+            app.opened, app.errors
+        );
+        std::process::exit(1);
+    }
+    eprintln!("s6 windows: PASS");
 }

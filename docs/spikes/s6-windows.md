@@ -6,15 +6,27 @@ at the pinned commit `745a073`. Date: 2026-12-10.
 **Result.** A second `host` window cannot be had from outside the toolkit: `host::run` makes
 winit's event loop, and winit allows one per process. But the same loop can run several windows
 with the toolkit's pure pieces, and that was shown on Linux. W1b is a refactor of `host/run.rs`
-plus a small API, not new technology. Sized below: toolkit **L** (M + 2×S), mdfile **M** (4×S).
+plus a small API, not new technology. Sized below: toolkit **L** (M + 2×S), mdfile **M** (3×S,
+tasks 5–7) once task 4 is done in M1–M5; counted with task 4 it would be L.
 
 ## What was run, and what was not
 
-Run (Linux container, Xvfb 1180×280, release build, `sh spikes/s6-windows/run.sh`):
+Run (Linux container, Xvfb 1180×280, release build, `sh spikes/s6-windows/run.sh`). The script
+unsets `WAYLAND_DISPLAY` and `WAYLAND_SOCKET` (winit prefers Wayland when they are set, so the
+windows could open on a real desktop instead of Xvfb), checks every step's exit status and exits
+1 naming the failed steps. Each binary checks its own result and exits 1 when it is not the
+expected one. Checked by simulating each failure (no `xvfb-run`, each of the four steps failing):
+the script exits 1 every time.
 
 - `twice`: `host::run` called a second time after the first window exited returns
   `Err(RecreationAttempt)`. Called from a second thread while the first window is open: the
-  same error. Measured, both modes.
+  same error. Measured, both modes. Each mode asserts that the first window really started
+  (its `App::start` ran) and its `host::run` returned `Ok`, and that the second call gave
+  `RecreationAttempt` without starting a window. In the thread mode the second thread waits for
+  a signal from the first window's `start`, not a fixed delay: winit marks the loop as created
+  before the platform part succeeds, so a first run that failed to initialize would also make
+  the second call give `RecreationAttempt`. (This happened once here: with `libxkbcommon-x11`
+  missing the first run panicked, and the checks reported it as a failure.)
 - `windows`: one winit loop, a map `WindowId → window state` (window, softbuffer surface,
   bitmap, its own `Animator`, its damage and timer), **one `Gfx` shared by every window**
   (`Painter::new(bmp, gfx, scale)` takes it per draw). Windows A and B open at start; C opens
@@ -23,8 +35,11 @@ Run (Linux container, Xvfb 1180×280, release build, `sh spikes/s6-windows/run.s
   closes. The loop's one wake-up is the earliest deadline of all windows. Measured: it works;
   A, B and C drew 58, 96 and 76 frames. Screenshot: `s6-windows.png` (three windows, one process).
 - Memory (VmRSS, one run each, small text, so only a rough sign): with three windows open,
-  15.0 MiB with one shared `Gfx`, 18.2 MiB with a `Gfx` per window as `host::run` keeps it today.
-  About 1.5 MiB per extra window saved by sharing it, more once real text fills the caches.
+  15.0 MiB with one shared `Gfx`, 18.2 MiB with a `Gfx` per window as `host::run` keeps it today:
+  3.2 MiB less with one shared `Gfx` in this run (a rerun after the review fixes gave 14.8 and
+  17.8 MiB). Nothing here says how the difference grows with real content. Font enumeration is
+  already shared per thread by the toolkit (`mdshared-text/src/fonts.rs:3`), so a `Gfx` per
+  window repeats only its caches and font context clone, not the enumeration.
 
 Not run: anything on Windows. Not tested: DWM shadow and corners per window, snap layouts,
 UI Automation with two windows, native children, composition layers, the background mode, OLE
@@ -58,8 +73,9 @@ below come from reading the code, not from running it on Windows. The sizes are 
    `watch_contrast` keep one callback, replaced by each call (`platform.rs:495, 608-617`); the
    host calls them in `resumed` (`host/run.rs:1566-1571`). A second window would take the wake
    from the first. The host must register once and tell every window.
-7. **Per-window costs to decide.** Each window would load its own fonts (`host.rs:792`,
-   `gfx_for`); sharing is measured above. With `layers`, each window makes its own Direct3D 11
+7. **Per-window costs to decide.** Each window gets its own `Gfx` (`host.rs:792`, `gfx_for`):
+   its own caches and a clone of the thread's font context (the enumeration itself is shared
+   per thread); sharing is measured above. With `layers`, each window makes its own Direct3D 11
    and DirectComposition device (`host/layers.rs:64`); mdfile does not use layers, so this can
    wait. `platform.rs:57` allows one async file dialog per process, not per window: acceptable.
 
@@ -75,16 +91,18 @@ Sizes as PLAN.md §9: S about a week of focused agent work with review, M two to
 
 | # | Task | Who | Size |
 |---|---|---|---|
-| 1 | Split `Host` into the process part (loop, proxy, one shared `Gfx`, watchers) and a per-window part (`Win`, `Shared`, `Animator`, cursor, frost, pointer, clicks, drops, a11y, children); a map by `WindowId`; route every winit and AccessKit event by id; one `ControlFlow` from all windows' deadlines; reveal, resize turn and release per window. Keep `host::run(config, app)` working unchanged for one-window apps | T | M |
+| 1 | Split `Host` into the process part (loop, proxy, one shared `Gfx` per distinct `Config::fonts` (a window with other fixed fonts needs its own), watchers) and a per-window part (`Win`, `Shared`, `Animator`, cursor, frost, pointer, clicks, drops, a11y, children); a map by `WindowId`; route every winit and AccessKit event by id; one `ControlFlow` from all windows' deadlines; reveal, resize turn and release per window; `Config::release_when_hidden` must not clear a shared `Gfx`'s caches while another window drawing with it is still visible (release only when every window sharing it is hidden). Keep `host::run(config, app)` working unchanged for one-window apps | T | M |
 | 2 | The API: a `WindowKey`; `Cx::window_key`, `Cx::open_window(Config)`, `Cx::close_window`; `App::message` and named timers with an optional window; the rule for the last window (end the loop, or stay for a tray); `Cx::exit` still ends all. Fan the contrast, motion and theme watchers out to every window (blocker 6) | T | S |
 | 3 | Windows checks with two windows: DWM shadow, corners and dark title mode, snap layouts, background mode, native children, child focus, IME, UIA (two adapters, Inspect and Narrator). An example `host_windows` (two windows, one opened by a message, one closed) run headless on Windows and Linux, and tests for routing, deadlines and close; docs (`host.rs` header, PORTING, ROADMAP W1b row) | T | S |
 | 4 | Keep process state apart from window state from M1 on: the queue, journal, undo, history, settings, icon cache, pool and helper are the app's; tabs, panes, focus, selection and popups are a window's, in a map by window key from the first commit. Then W1b plugs in. Retrofitted in M6 instead, this is L | mdfile | S (spread over M1–M5) |
-| 5 | Hand-over and Win+E: the running instance takes `--open`/`--select` and opens a tab in the last active window or a new window per the setting; the launcher grants foreground (`AllowSetForegroundWindow`) so the window comes in front | mdfile | S |
+| 5 | Hand-over and Win+E: the running instance takes `--open`/`--select`, and a launch with no arguments (plain Win+E, the taskbar icon), and opens a tab in the last active window or a new window per the setting; hand-over keeps working after the window that was published to `single_mutex` and given `handover::listen` closes (publish and listen on another window, or on a window that lives as long as the process); the launcher grants foreground (`AllowSetForegroundWindow`) so the window comes in front | mdfile | S |
 | 6 | Window commands and session: New window (Ctrl+N), Move tab to new window, close window vs quit (with operations running), several windows saved and restored, placement per window (`window_state`), cascade | mdfile | S |
 | 7 | Per-window shell integration: OLE drop target per window (S3), a registered shell window per window for "show in folder" (S2), one AppUserModelID so the taskbar groups them; then the two-window tests: an operation started in one window shows and undoes in the other, close the window that started it, UIA script over both | mdfile | S |
 
-Totals: toolkit M + 2×S, about 4 to 5 weeks, which matches the roadmap's L. mdfile about 4×S,
-of which task 4 costs little if it starts in M1.
+Totals: toolkit M + 2×S, about 4 to 5 weeks: L under PLAN.md §9 (L is more than M's two to
+three weeks), which matches the roadmap's L. mdfile: tasks 5–7 are 3×S, about three weeks, so M,
+provided task 4 is done beforehand in M1–M5 at little cost. With task 4 counted, or retrofitted in
+M6, it is about four weeks or more: L.
 
 **For the plan** (suggested, not changed here): M6 is sized M→L and already holds the handler
 switch, the installer and the accessibility pass. Starting toolkit tasks 1–3 on a branch
