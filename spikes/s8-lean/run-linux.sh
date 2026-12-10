@@ -61,6 +61,7 @@ for n in sorted({r["entries"] for r in rows}):
     s("process start -> main", col(lambda r: r["marks_ms"]["main"]))
     s("first frame presented", col(lambda r: r["marks_ms"]["first_present"]))
     s("list shown", col(lambda r: r["marks_ms"]["list_present"]))
+    s("list after first frame", col(lambda r: r["list_after_first_ms"]))
     s("list frames after first", col(lambda r: r["frames"]["list_frames_after_first"]), "frames")
     s("read (worker)", col(lambda r: r["list_ms"]["read"]))
     s("worker -> UI message", col(lambda r: r["list_ms"]["deliver"]))

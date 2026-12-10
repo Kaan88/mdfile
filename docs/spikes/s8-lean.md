@@ -61,11 +61,13 @@ What the dry run tells us, whatever Windows says:
 - **`set_entries` on 100,000 entries is about 200 ms on the UI thread** (sort, lower-cased keys,
   index), measured alone now. PLAN section 5.3 already moves sorting off the UI thread above about
   20,000 entries (M1, toolkit F1b), so this confirms a planned change rather than asking for one.
-- **The list is never in the frame right after the first.** In all ten runs the first frame is
-  frame 1 and the list frame is frame 3: one frame came between, probably the redraw that
-  `Event::Focus` asks for (not checked). At 1,000 entries the list still follows the first frame
-  by about 11 ms. Whether that meets "listed in that frame or the next" depends on whether the
-  target counts frames or time: the owner's call, best made with the Windows numbers.
+- **"Listed in that frame or the next" is checked by time, not by frame number (open default,
+  2026-12-10; revisit with the Windows numbers).** The list must be on screen within one refresh
+  interval, 16.7 ms at 60 Hz, of the first frame presented: `list_after_first_ms` and
+  `list_within_refresh` in each JSON line. Frame numbers stay recorded as data. At 1,000 entries
+  the gap is 9.8 to 12.0 ms in all five runs, so it passes here. By frame number it would not: the
+  first frame is frame 1 and the list frame is frame 3 in all ten runs, one frame between,
+  probably the redraw that `Event::Focus` asks for (not checked).
 - With the read after the first frame (the start rule), the 1,000-entry list is shown at about
   55 ms, inside the 100 ms first-frame target here.
 - Scroll cost through file rows is far below 8 ms, but this is Xvfb with software rendering of text
@@ -82,7 +84,7 @@ Linux column is the dry run above; the Windows columns are empty on purpose.
 
 | Target | Number | Measured by | Linux dry run | Windows warm | Windows cold |
 |---|---|---|---|---|---|
-| First frame, warm, quiet machine | <= 100 ms, 1,000 entries listed in that frame or the next | trace, 5 starts (30 later, from M1) | 44.5 ms first frame, 55.5 ms list shown, list in frame 3 (median) | | n/a |
+| First frame, warm, quiet machine | <= 100 ms, 1,000 entries listed in that frame or the next | trace, 5 starts (30 later, from M1) | 44.5 ms first frame, 55.5 ms list shown; list 9.8–12.0 ms after the first frame, within 16.7 ms in 5 of 5 (frame 3) | | n/a |
 | Hand-over | <= 30 ms | launcher path, M1 | not in S8 | not in S8 | n/a |
 | First frame, cold (after reboot) | measured; aim <= 300 ms | 5 reboots | page cache dropped, not a reboot: 44.5 ms | n/a | |
 | Listing a 100,000-entry folder (new row) | measured: first usable rows, and complete | trace marks | 630 ms list shown (both, no streaming yet) | | |

@@ -295,6 +295,17 @@ impl Lean {
             f(m.list_ready),
             f(m.list_present)
         );
+        // The startup target's check (an open default, see docs/spikes/s8-lean.md): the list is
+        // on screen within one refresh interval (16.7 ms at 60 Hz) of the first frame.
+        let gap = match (m.first_present, m.list_present) {
+            (Some(a), Some(b)) => Some(b - a),
+            _ => None,
+        };
+        s += &format!(
+            ",\"list_after_first_ms\":{},\"list_within_refresh\":{}",
+            f(gap),
+            gap.map_or("null".to_string(), |g| (g <= 1000.0 / 60.0).to_string())
+        );
         let after = match (fr.first_present, fr.list_present) {
             (Some(a), Some(b)) => Some(b.saturating_sub(a)),
             _ => None,

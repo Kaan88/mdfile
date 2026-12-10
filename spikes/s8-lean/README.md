@@ -34,6 +34,8 @@ Fields:
 - `frames`: the frame numbers of `first_present` and `list_present`, and
   `list_frames_after_first` (1 = the list is in the next frame drawn after the first; more means
   another frame, a focus redraw for example, came between).
+- `list_after_first_ms` and `list_within_refresh`: the startup target's check, by time (an open
+  default, see the result page): the list on screen within 16.7 ms of the first frame.
 - `list_ms`: `read` (on the worker: its start to the moment the worker finished, stamped on the
   worker itself), `deliver` (the worker finishing to the UI thread getting the message) and
   `set_entries` (sort and index on the UI thread, alone: hidden entries are switched on before any

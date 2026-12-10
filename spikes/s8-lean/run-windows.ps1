@@ -143,6 +143,9 @@ foreach ($n in $Entries) {
     Show 'process start -> main' ($rs | % { $_.marks_ms.main }) 'ms'
     Show 'first frame presented' ($rs | % { $_.marks_ms.first_present }) 'ms'
     Show 'list shown' ($rs | % { $_.marks_ms.list_present }) 'ms'
+    Show 'list after first frame' ($rs | % { $_.list_after_first_ms }) 'ms'
+    $within = @($rs | ? { $_.list_within_refresh }).Count
+    '  {0,-28} {1} of {2} runs (target: list within 16.7 ms of the first frame)' -f 'list within one refresh', $within, $rs.Count
     Show 'list frames after first' ($rs | % { $_.frames.list_frames_after_first }) 'frames'
     Show 'read (worker)' ($rs | % { $_.list_ms.read }) 'ms'
     Show 'worker -> UI message' ($rs | % { $_.list_ms.deliver }) 'ms'
