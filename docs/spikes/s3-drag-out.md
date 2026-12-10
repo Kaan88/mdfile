@@ -59,13 +59,33 @@ Three changes from the sketch in `s3-ole.md` §3:
 2. **A guard against running inside a callback.** The host counts its own callbacks: each
    `ApplicationHandler` method takes a `Busy` guard. Sometimes the message is dispatched while
    a callback is running, for example by a loop that something started inside a callback.
-   Then it is posted again rather than run. So the work never runs where it would freeze the
-   window.
+   Then the work stays queued, marked, and the message is posted once more when the outermost
+   `Busy` ends. It is not posted again at once: a nested loop would take it again at once,
+   ahead of the input and paints it needs to end (posted messages come first), and spin. So
+   the work never runs where it would freeze the window, and never starves the loop.
 3. **Frames during the loop do not cost an expose.** The spike's stopgap, `frame_please`,
    calls `window.request_redraw()` itself. The host then counts the frame as one the system
    asked for and presents the whole window, every time. The host form asks only while
    `run_modal`'s work runs, and it sets `requested` first, so a frame draws and presents the
    damage only.
+
+After review (PR #6):
+
+4. **One slot, from accept to end.** `run_modal` answers false while work is queued, waiting
+   for its message, or running. Before, the slot was free between the hand-over to the pump
+   and the run, so a second request in the same input event (`App::raw`, then `App::event`)
+   replaced the first.
+5. **Scheduled before it answers.** `run_modal` chains the procedure and posts the message
+   itself, and answers false if either fails, so `true` is never a promise it cannot keep.
+   Once it has answered true, exactly one answer follows: the work's message, or
+   `Event::ModalDropped` (new) if the work goes unrun after all (the window went, or the
+   deferred post failed), or the work's panic.
+6. **Queued work asks for frames too.** `after()` asks for the frame while work is queued as
+   well as while it runs: the message can be dispatched before `about_to_wait`, and damage
+   from the call that queued the drag would wait for the drop.
+7. **A panic does not abort.** The work catches its own panic inside the window procedure,
+   where it cannot unwind, keeps it, and sends `Wake::ModalPanicked`. The host raises it again
+   from that callback, where winit catches it and raises it from `run`, as with any callback.
 
 When the work returns, the host sends itself `Wake::ModalEnded` before the result:
 
@@ -88,23 +108,27 @@ line at window creation.
 ## 3. The prototype
 
 `spikes/s3-ole/host-patch/run-modal.patch` applies to markdown-shared-rs at `745a073`, in a
-scratch copy and not in `ref/`. It touches 5 files and adds about 340 lines, 280 of them in the
-new `host/modal.rs`:
+scratch copy and not in `ref/`. It touches 5 files and adds about 615 lines, about 500 of them in
+the new `host/modal.rs` (half of those are tests):
 
 | File | Change |
 |---|---|
-| `host/modal.rs` (new) | `Cx::run_modal`, `Busy`, `running()`, the chained procedure and the re-post guard (Windows); off Windows the work runs at the end of the call; 3 unit tests |
-| `host/run.rs` | `Busy` in `resumed`, `user_event`, `window_event`, `about_to_wait`; `after()` asks for the frame while the work runs and hands queued work to the pump; `Wake::ModalEnded`; `with_drag_and_drop` |
-| `host.rs` | `mod modal`, `Wake::ModalEnded`, `Config::os_drag_and_drop` |
-| `host/cx.rs` | `Shared::modal` |
+| `host/modal.rs` (new) | `Cx::run_modal`, `Busy`, `running()`, `occupied()`, the one slot, the chained procedure, the deferred re-post (Windows), the caught panic; off Windows the work runs at the end of the call; 9 unit tests |
+| `host/run.rs` | `Busy` in `resumed`, `user_event`, `window_event`, `about_to_wait`; `after()` asks for the frame while work is queued or runs; `Wake::ModalEnded`, `ModalDropped`, `ModalPanicked`; `with_drag_and_drop` |
+| `host.rs` | `mod modal`, the three `Wake`s, `Event::ModalDropped`, `Config::os_drag_and_drop` |
+| `host/cx.rs` | unchanged (an earlier version kept the work in `Shared`) |
 | `.github/unsafe-allowed.txt` | `host/modal.rs` (it has `unsafe` for the Win32 calls) |
 
 **Verified here (Linux):**
 
 - `cargo check` and `cargo clippy -p mdshared-ui --features host`: clean.
 - `cargo fmt`: applied.
-- `cargo test -p mdshared-ui --features host --lib host::`: 386 passed, the 3 new ones among
-  them.
+- `cargo test -p mdshared-ui --features host --lib host::`: 392 passed, the 9 of `modal`
+  among them. The new ones cover review findings 1 (a second request refused while the first
+  is queued or running), 2 (a message during a callback waits for the outermost end, and is
+  not posted again by inner ones), 3 (work dropped unrun says so once) and 5 (the kept panic).
+  Finding 4 (the redraw condition) has no test of its own.
+- `git apply --check` of the patch on a clean `745a073`: applies.
 
 **Not verified:**
 
@@ -118,17 +142,44 @@ new `host/modal.rs`:
 let queued = cx.run_modal(move || {
     Msg::DragEnded(ole::start_drag(&[a.as_str(), b.as_str()], hooks).map(|r| r.describe()))
 });
+if !queued {
+    self.run = None; // not started: free for the next drag (PR #5's rule)
+}
 ```
 
-This replaces `defer::run_later`, `frame_please` and the hand-made press reset. The snippet follows PR #3's `app.rs`. After PR #5, `Msg::DragEnded` also carries the `During` counts snapshotted inside the closure, and that stays as it is. Point the spike's `mdshared-ui`
+and `Event::ModalDropped` also clears `self.run`, so a drag that never starts cannot hold it
+for good. This replaces `defer::run_later`, `frame_please` and the hand-made press reset. The snippet follows PR #3's `app.rs`. After PR #5, `Msg::DragEnded` also carries the `During` counts snapshotted inside the closure, and that stays as it is. Point the spike's `mdshared-ui`
 dependency at the patched checkout with `path = ...` for that run. Until the S3 run shows way 1
 works, the spike keeps its own `defer.rs` (same idea, a window subclass). A failure there
 then cannot be blamed on the patch.
 
 ## 4. What the Windows run decides
 
-- **Row 13 of the S3 table shows frames during a drag out in `Deferred` mode.** Way 1 holds.
-  Offer the patch to the toolkit (with its `docs/CHANGES.md` entry), and PLAN.md risk 3 can
-  say "solved by `run_modal`".
-- **No frames.** The nested loop does not dispatch to winit. Way 2 (own the pump) or way 3
-  (`FrameNow`) from `s3-ole.md` is next, and the plan's wording for risk 3 stands.
+Row 13 alone is not enough: an incidental repaint (the system's own, after an expose) can count
+a frame while the application's messages are still held back, and the spike as it stands asks
+for its frames itself (`frame_please`), around the host code under test. Way 1 holds only if
+all of these are seen, in `Deferred` mode:
+
+1. **Frames keep coming during the drag**, not one or two: the frame counter rises steadily
+   while the pointer moves over the window and while it stays still, for a drag of at least
+   five seconds.
+2. **Proxy messages arrive live**: the worker's ticks rise during the drag, not in a burst at
+   the drop.
+3. **The highlight follows the pointer over the window's own rows**, drag in and out of the
+   same window, frame by frame.
+4. **With the patched toolkit and without `frame_please`**: the spike's `mdshared-ui` pointed
+   at the patched checkout (`path = ...`), its `Mode::Deferred` on `cx.run_modal`, and every
+   `frame_please` call removed, so the frames come from the host's own redraw request.
+5. **With the ticks turned off**: the same drag with the worker's 100 ms tick disabled, so
+   no message wakes the loop by chance, and the highlight still follows. This is the test of
+   the redraw request for damage asked for in the call that queues the drag (review finding 4).
+
+Then:
+
+- **All five hold.** Way 1 holds. Offer the patch to the toolkit (with its `docs/CHANGES.md`
+  entry), and PLAN.md risk 3 can say "solved by `run_modal`".
+- **1–3 fail with the spike's own `defer.rs`.** The nested loop does not dispatch to winit.
+  Way 2 (own the pump) or way 3 (`FrameNow`) from `s3-ole.md` is next, and the plan's wording
+  for risk 3 stands.
+- **1–3 hold but 4 or 5 fails.** The idea holds and the patch is wrong: fix it before offering
+  it.

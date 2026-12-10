@@ -11,7 +11,7 @@ index ed85b064..8b4cff4f 100644
  crates/mdshared-ui/src/media_session/smtc.rs
  crates/mdshared-ui/src/menu_bar.rs
 diff --git a/crates/mdshared-ui/src/host.rs b/crates/mdshared-ui/src/host.rs
-index eae43fc0..a1031632 100644
+index eae43fc0..cee23b2b 100644
 --- a/crates/mdshared-ui/src/host.rs
 +++ b/crates/mdshared-ui/src/host.rs
 @@ -220,6 +220,7 @@ mod input;
@@ -22,7 +22,18 @@ index eae43fc0..a1031632 100644
  mod native_menu;
  mod presents;
  mod resize;
-@@ -560,6 +561,7 @@ pub struct Config {
+@@ -351,6 +352,10 @@ pub enum Event {
+     ///
+     /// An application whose `match` has a `_` arm and ignores it behaves as before.
+     PressLost { button: Button },
++    /// Work that [`Cx::run_modal`] accepted (it answered true) was dropped without running:
++    /// the window went before it could run, or its message could not be posted again. Its
++    /// message will not come. Sent at most once per accepted work.
++    ModalDropped,
+     /// The scale changed: a monitor of another density, or the system's setting. The whole
+     /// window is redrawn after it.
+     Scale(f32),
+@@ -560,6 +565,7 @@ pub struct Config {
      release_when_hidden: bool,
      background: bool,
      file_drop_points: bool,
@@ -30,7 +41,7 @@ index eae43fc0..a1031632 100644
      #[cfg(feature = "layers")]
      layers: bool,
      #[cfg(feature = "layers")]
-@@ -587,6 +589,7 @@ impl Config {
+@@ -587,6 +593,7 @@ impl Config {
              release_when_hidden: false,
              background: false,
              file_drop_points: false,
@@ -38,7 +49,7 @@ index eae43fc0..a1031632 100644
              #[cfg(feature = "layers")]
              layers: false,
              #[cfg(feature = "layers")]
-@@ -732,6 +735,16 @@ impl Config {
+@@ -732,6 +739,16 @@ impl Config {
          self
      }
  
@@ -55,34 +66,26 @@ index eae43fc0..a1031632 100644
      /// Lets the window have composition layers ([`layers`](crate::host::layers), feature
      /// `layers`): [`Cx::create_layer`] then works. Off by default, and off the window has no
      /// layer state: every layer call answers [`LayerError::Disabled`], nothing is made, and
-@@ -814,6 +827,8 @@ enum Wake<M> {
+@@ -814,6 +831,13 @@ enum Wake<M> {
      /// hands over the events it kept back while a frame was drawn (see `run.rs`, the redraw).
      #[cfg(windows)]
      Turn,
 +    /// Work from [`Cx::run_modal`] returned: the presses it took are told lost.
 +    ModalEnded,
++    /// Work from [`Cx::run_modal`] was dropped unrun after it was accepted: told to the
++    /// application as [`Event::ModalDropped`].
++    ModalDropped,
++    /// Work from [`Cx::run_modal`] panicked: the host raises the panic again from its call.
++    ModalPanicked,
      /// The system's wish for less motion changed while the window had the keyboard (Windows'
      /// "Animation effects", Linux's portal).
      Motion,
-diff --git a/crates/mdshared-ui/src/host/cx.rs b/crates/mdshared-ui/src/host/cx.rs
-index a5b26ad4..e3fc3602 100644
---- a/crates/mdshared-ui/src/host/cx.rs
-+++ b/crates/mdshared-ui/src/host/cx.rs
-@@ -91,6 +91,8 @@ pub(super) struct Shared {
-     /// tracking loop may have consumed releases for presses held by the host.
-     #[cfg(target_os = "macos")]
-     pub(super) menu_closed: bool,
-+    /// Work [`Cx::run_modal`] asked for, handed to the pump when the call returns.
-+    pub(super) modal: Option<super::modal::Work>,
- }
- 
- /// The host's side of the loop that an [`App`](super::App) may touch during a call: what it asks
 diff --git a/crates/mdshared-ui/src/host/modal.rs b/crates/mdshared-ui/src/host/modal.rs
 new file mode 100644
-index 00000000..a2407fc9
+index 00000000..ff2486ed
 --- /dev/null
 +++ b/crates/mdshared-ui/src/host/modal.rs
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,548 @@
 +//! Runs a system loop, such as `DoDragDrop`, from the message pump rather than from inside one
 +//! of the host's callbacks: [`Cx::run_modal`].
 +//!
@@ -97,30 +100,85 @@ index 00000000..a2407fc9
 +//! the same way, by posting `WM_NCLBUTTONDOWN` (`window.rs`).
 +//!
 +//! How (Windows): the window procedure is chained once, on first use, as `crate::handover`
-+//! does. The work is kept in a thread-local and a private message is posted to the window.
-+//! Whichever loop dispatches that message (winit's pump, or a system size or move loop) runs
-+//! the work, but only when no host callback is running. The host counts its own callbacks with
-+//! [`Busy`]. If the message arrives during one (a loop started inside a callback dispatched
-+//! it), it is posted again. winit's `with_msg_hook` is not used: it sees only the messages
++//! does. [`Cx::run_modal`] keeps the work in a thread-local slot and posts a private message to
++//! the window before it returns, so it can say whether that worked. Whichever loop dispatches
++//! the message (winit's pump, or a system size or move loop) runs the work, but only when no
++//! host callback is running. The host counts its own callbacks with [`Busy`]. If the message
++//! arrives during one (a loop started inside a callback dispatched it), the work stays queued
++//! and the message is posted once more when the outermost callback ends, not at once: a message
++//! posted again at once would be taken again at once by that loop, ahead of the input and
++//! paints it needs to end. winit's `with_msg_hook` is not used: it sees only the messages
 +//! winit's own pump takes, and a thread message that some other loop dispatches is lost.
++//!
++//! **One at a time.** The slot is taken from the moment `run_modal` accepts the work until the
++//! work has returned: queued, waiting for its message, or running. Another `run_modal` in that
++//! time answers false, so the first is never replaced.
++//!
++//! **Every accepted work is answered.** Once `run_modal` has answered true, the application
++//! gets exactly one of: its message (the work ran), [`Event::ModalDropped`] (the work was
++//! dropped unrun: the window went, or the message could not be posted again), or the work's
++//! panic, raised again from the host's next call (the work panicked: it is caught in the window
++//! procedure, where it could not unwind, and handed to the loop as winit does with its own).
 +//!
 +//! Elsewhere the work runs at the end of the call that asked for it. On those systems a nested
 +//! loop does not stop winit's events in the same way, and nothing uses this there yet.
++//!
++//! [`Event::ModalDropped`]: super::Event::ModalDropped
 +
++use std::any::Any;
 +use std::cell::{Cell, RefCell};
++use std::panic::{AssertUnwindSafe, catch_unwind};
 +
-+use super::Cx;
++use super::{Cx, Wake};
 +
-+/// One piece of work for [`Cx::run_modal`], with its result already bound to the proxy.
-+pub(super) type Work = Box<dyn FnOnce()>;
++/// One piece of work for [`Cx::run_modal`]: what to run, and what to do if it is dropped
++/// unrun (tell the application [`Event::ModalDropped`](super::Event::ModalDropped)).
++pub(super) struct Work {
++    run: Option<Box<dyn FnOnce()>>,
++    dropped: Option<Box<dyn FnOnce()>>,
++}
++
++impl Work {
++    fn new(run: impl FnOnce() + 'static, dropped: impl FnOnce() + 'static) -> Work {
++        Work {
++            run: Some(Box::new(run)),
++            dropped: Some(Box::new(dropped)),
++        }
++    }
++
++    /// Runs it. Its `dropped` is forgotten first: it ran.
++    fn run(mut self) {
++        self.dropped = None;
++        if let Some(run) = self.run.take() {
++            run();
++        }
++    }
++
++    /// Drops it without telling anyone: for work `run_modal` itself refuses (it answers false).
++    fn disarm(mut self) {
++        self.dropped = None;
++    }
++}
++
++impl Drop for Work {
++    fn drop(&mut self) {
++        if let Some(dropped) = self.dropped.take() {
++            dropped();
++        }
++    }
++}
 +
 +thread_local! {
 +    /// How many of the host's callbacks are running on this thread (nested ones count).
 +    static BUSY: Cell<u32> = const { Cell::new(0) };
 +    /// A piece of work is running now: the host asks for its own frames (see `Host::after`).
 +    static RUNNING: Cell<bool> = const { Cell::new(false) };
-+    /// The work waiting for its message. One at a time.
++    /// The work accepted and not yet started. One at a time, with `RUNNING`.
 +    static WAITING: RefCell<Option<Work>> = const { RefCell::new(None) };
++    /// The work's message came during a callback: post it again when the outermost one ends.
++    static DEFERRED: Cell<bool> = const { Cell::new(false) };
++    /// A panic caught in the work, for the host to raise again from its own call.
++    static PANIC: RefCell<Option<Box<dyn Any + Send>>> = const { RefCell::new(None) };
 +}
 +
 +/// Marks a host callback as running for as long as it lives. Every `ApplicationHandler` method
@@ -136,7 +194,15 @@ index 00000000..a2407fc9
 +
 +impl Drop for Busy {
 +    fn drop(&mut self) {
-+        BUSY.with(|b| b.set(b.get().saturating_sub(1)));
++        let left = BUSY.with(|b| {
++            let n = b.get().saturating_sub(1);
++            b.set(n);
++            n
++        });
++        if left == 0 && take_deferred() && !repost() {
++            // The message cannot be posted: the work goes unrun, and says so.
++            drop(unqueue());
++        }
 +    }
 +}
 +
@@ -145,9 +211,62 @@ index 00000000..a2407fc9
 +    RUNNING.with(Cell::get)
 +}
 +
++/// Whether the slot is taken: work queued, waiting for its message, or running.
++pub(super) fn occupied() -> bool {
++    running() || WAITING.with(|w| w.borrow().is_some())
++}
++
++/// The panic the work raised, if it did (taken once).
++pub(super) fn take_panic() -> Option<Box<dyn Any + Send>> {
++    PANIC.with(|p| p.borrow_mut().take())
++}
++
 +#[cfg(any(windows, test))]
 +fn busy() -> bool {
 +    BUSY.with(Cell::get) > 0
++}
++
++/// Takes the slot for `work`, or gives it back when the slot is taken.
++fn queue(work: Work) -> Result<(), Work> {
++    if occupied() {
++        return Err(work);
++    }
++    WAITING.with(|w| *w.borrow_mut() = Some(work));
++    Ok(())
++}
++
++fn unqueue() -> Option<Work> {
++    DEFERRED.with(|d| d.set(false));
++    WAITING.with(|w| w.borrow_mut().take())
++}
++
++/// Whether a deferred message is to be posted again now (once), with the work still queued.
++fn take_deferred() -> bool {
++    DEFERRED.with(|d| d.replace(false)) && WAITING.with(|w| w.borrow().is_some())
++}
++
++/// What the private message does when it arrives.
++#[cfg(any(windows, test))]
++enum OnMessage {
++    /// Inside a callback: the work waits for the outermost one to end.
++    Wait,
++    Run(Work),
++    /// Nothing queued (a stale message).
++    Nothing,
++}
++
++#[cfg(any(windows, test))]
++fn on_message() -> OnMessage {
++    if busy() {
++        if WAITING.with(|w| w.borrow().is_some()) {
++            DEFERRED.with(|d| d.set(true));
++        }
++        return OnMessage::Wait;
++    }
++    match unqueue() {
++        Some(work) => OnMessage::Run(work),
++        None => OnMessage::Nothing,
++    }
 +}
 +
 +/// Runs `work`, marked as running, and clears the mark however it ends.
@@ -160,7 +279,7 @@ index 00000000..a2407fc9
 +    }
 +    RUNNING.with(|r| r.set(true));
 +    let _clear = Clear;
-+    work();
++    work.run();
 +}
 +
 +impl<M: 'static> Cx<'_, M> {
@@ -180,35 +299,85 @@ index 00000000..a2407fc9
 +    /// does what it does after a lost focus: [`PressLost`](super::Event::PressLost) for each
 +    /// press it told of (the loop took the release), and the whole window is drawn again.
 +    ///
-+    /// One at a time: false, and `f` dropped unrun, while another is waiting or running, or when
-+    /// the window has gone.
++    /// False, and `f` dropped unrun, while another is queued or running, or when it cannot be
++    /// scheduled (no window, the window procedure cannot be chained, the message cannot be
++    /// posted). True means exactly one answer comes later: the message `f` returns,
++    /// [`Event::ModalDropped`](super::Event::ModalDropped) if it is dropped unrun after all,
++    /// or `f`'s panic, raised again from the host's next call as any panic in a callback is.
 +    pub fn run_modal(&mut self, f: impl FnOnce() -> M + 'static) -> bool {
-+        if self.st.modal.is_some() || running() {
++        if occupied() {
 +            return false;
 +        }
 +        let proxy = self.proxy.clone();
-+        self.st.modal = Some(Box::new(move || {
-+            let message = f();
-+            // `Ended` first: presses are told lost before the application hears the result.
-+            let _ = proxy.0.send_event(super::Wake::ModalEnded);
-+            let _ = proxy.send(message);
-+        }));
-+        true
++        let told = self.proxy.clone();
++        let work = Work::new(
++            move || match catch_unwind(AssertUnwindSafe(f)) {
++                Ok(message) => {
++                    // `Ended` first: presses are told lost before the application hears the
++                    // result.
++                    let _ = proxy.0.send_event(Wake::ModalEnded);
++                    let _ = proxy.send(message);
++                }
++                Err(payload) => {
++                    PANIC.with(|p| *p.borrow_mut() = Some(payload));
++                    let _ = proxy.0.send_event(Wake::ModalPanicked);
++                }
++            },
++            move || {
++                let _ = told.0.send_event(Wake::ModalDropped);
++            },
++        );
++        #[cfg(windows)]
++        let hwnd = super::run::hwnd(self.window).unwrap_or(0);
++        #[cfg(not(windows))]
++        let hwnd = 0;
++        match start(hwnd, work) {
++            Ok(()) => true,
++            Err(work) => {
++                work.disarm();
++                false
++            }
++        }
 +    }
 +}
 +
-+/// Hands the work an application asked for to the pump. Called by the host at the end of each
-+/// call into the application.
++/// Queues the work and posts its message (Windows). Gives the work back when either fails.
 +#[cfg(windows)]
-+pub(super) fn start(hwnd: isize, work: Work) -> bool {
-+    imp::start(hwnd, work)
++fn start(hwnd: isize, work: Work) -> Result<(), Work> {
++    if hwnd == 0 || !imp::chain(hwnd) {
++        return Err(work);
++    }
++    queue(work)?;
++    if imp::post() {
++        Ok(())
++    } else {
++        Err(unqueue().expect("queued just now"))
++    }
 +}
 +
-+/// Elsewhere: runs it now, after the application's call returned.
++/// Elsewhere: queued, and run by [`run_queued`] at the end of the call.
 +#[cfg(not(windows))]
-+pub(super) fn start(_hwnd: isize, work: Work) -> bool {
-+    run(work);
-+    true
++fn start(_hwnd: isize, work: Work) -> Result<(), Work> {
++    queue(work)
++}
++
++/// Elsewhere: runs the queued work, after the application's call returned.
++#[cfg(not(windows))]
++pub(super) fn run_queued() {
++    if let Some(work) = unqueue() {
++        run(work);
++    }
++}
++
++#[cfg(windows)]
++fn repost() -> bool {
++    imp::post()
++}
++
++/// Never deferred off Windows.
++#[cfg(not(windows))]
++fn repost() -> bool {
++    false
 +}
 +
 +#[cfg(windows)]
@@ -221,7 +390,7 @@ index 00000000..a2407fc9
 +        SetWindowLongPtrW, WM_NCDESTROY, WNDPROC,
 +    };
 +
-+    use super::{WAITING, Work, busy, run};
++    use super::{OnMessage, on_message, run, unqueue};
 +
 +    thread_local! {
 +        /// The window whose procedure is chained, and the procedure that was in place.
@@ -241,13 +410,17 @@ index 00000000..a2407fc9
 +        })
 +    }
 +
-+    fn post(hwnd: isize) -> bool {
++    /// Posts the private message to the chained window.
++    pub(super) fn post() -> bool {
++        let Some((hwnd, _)) = CHAINED.with(Cell::get) else {
++            return false;
++        };
 +        let msg = message();
 +        // SAFETY: a plain post to a window of this thread; no pointers are passed.
 +        msg != 0 && unsafe { PostMessageW(hwnd as HWND, msg, 0, 0) } != 0
 +    }
 +
-+    fn chain(hwnd: isize) -> bool {
++    pub(super) fn chain(hwnd: isize) -> bool {
 +        if let Some((chained, _)) = CHAINED.with(Cell::get) {
 +            return chained == hwnd;
 +        }
@@ -274,19 +447,6 @@ index 00000000..a2407fc9
 +        true
 +    }
 +
-+    pub(super) fn start(hwnd: isize, work: Work) -> bool {
-+        if !chain(hwnd) {
-+            return false;
-+        }
-+        WAITING.with(|w| *w.borrow_mut() = Some(work));
-+        if post(hwnd) {
-+            true
-+        } else {
-+            WAITING.with(|w| w.borrow_mut().take());
-+            false
-+        }
-+    }
-+
 +    /// # Safety
 +    /// Called by Windows as the window procedure of the chained window.
 +    unsafe extern "system" fn modal_proc(
@@ -305,11 +465,10 @@ index 00000000..a2407fc9
 +            };
 +        };
 +        if msg != 0 && msg == MESSAGE.with(Cell::get) {
-+            if busy() {
-+                // A loop started inside a callback of the host dispatched it: running the work
-+                // here would freeze the window as before. Again, for the pump.
-+                post(hwnd as isize);
-+            } else if let Some(work) = WAITING.with(|w| w.borrow_mut().take()) {
++            // Inside a callback, `on_message` leaves the work queued and marks it: the outermost
++            // `Busy` posts the message once more when it ends. Never posted again from here.
++            // The work catches its own panic (see `Cx::run_modal`): none unwinds out of here.
++            if let OnMessage::Run(work) = on_message() {
 +                run(work);
 +            }
 +            return 0;
@@ -327,8 +486,8 @@ index 00000000..a2407fc9
 +        };
 +        if msg == WM_NCDESTROY {
 +            CHAINED.with(|c| c.set(None));
-+            // Work that never ran goes with the window, unrun.
-+            WAITING.with(|w| w.borrow_mut().take());
++            // Work that never ran goes with the window, unrun, and says so.
++            drop(unqueue());
 +        }
 +        result
 +    }
@@ -336,7 +495,19 @@ index 00000000..a2407fc9
 +
 +#[cfg(test)]
 +mod tests {
++    use std::rc::Rc;
++
 +    use super::*;
++
++    /// A work that counts its runs and its drops.
++    fn counted(runs: &Rc<Cell<u32>>, drops: &Rc<Cell<u32>>) -> Work {
++        let (r, d) = (runs.clone(), drops.clone());
++        Work::new(move || r.set(r.get() + 1), move || d.set(d.get() + 1))
++    }
++
++    fn counters() -> (Rc<Cell<u32>>, Rc<Cell<u32>>) {
++        (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)))
++    }
 +
 +    #[test]
 +    fn busy_counts_nested_callbacks() {
@@ -353,55 +524,144 @@ index 00000000..a2407fc9
 +    #[test]
 +    fn running_is_set_only_while_the_work_runs() {
 +        assert!(!running());
-+        run(Box::new(|| assert!(running())));
++        run(Work::new(|| assert!(running()), || panic!("it ran")));
 +        assert!(!running());
 +    }
 +
 +    #[test]
 +    fn running_is_cleared_when_the_work_panics() {
-+        let _ = std::panic::catch_unwind(|| run(Box::new(|| panic!("in the loop"))));
++        let _ = catch_unwind(|| run(Work::new(|| panic!("in the loop"), || {})));
 +        assert!(!running());
++    }
++
++    /// Review finding 1: the slot is held from queue to end, so a second request in the same
++    /// input event (`App::raw` then `App::event`) is refused and never replaces the first.
++    #[test]
++    fn a_second_request_is_refused_while_the_first_is_queued_or_running() {
++        let (runs, drops) = counters();
++        assert!(queue(counted(&runs, &drops)).is_ok());
++        assert!(occupied());
++        let (runs2, drops2) = counters();
++        let refused = queue(counted(&runs2, &drops2)).expect_err("the slot is taken");
++        refused.disarm();
++        assert_eq!(
++            drops2.get(),
++            0,
++            "refused work is answered by `false`, not an event"
++        );
++        // Taken by its message: the slot stays held while it runs.
++        let OnMessage::Run(work) = on_message() else {
++            panic!("not busy: it runs")
++        };
++        assert!(!occupied());
++        RUNNING.with(|r| r.set(true));
++        assert!(
++            queue(Work::new(|| {}, || {}))
++                .map_err(Work::disarm)
++                .is_err()
++        );
++        RUNNING.with(|r| r.set(false));
++        run(work);
++        assert_eq!((runs.get(), drops.get()), (1, 0));
++        assert!(!occupied());
++    }
++
++    /// Review finding 2: a message that comes during a callback is not posted again at once.
++    /// The work waits, marked, and the outermost callback's end posts it once.
++    #[test]
++    fn a_message_during_a_callback_waits_for_the_outermost_end() {
++        let (runs, drops) = counters();
++        assert!(queue(counted(&runs, &drops)).is_ok());
++        let outer = Busy::enter();
++        let inner = Busy::enter();
++        // A nested loop takes the message many times: each only marks it.
++        for _ in 0..3 {
++            assert!(matches!(on_message(), OnMessage::Wait));
++        }
++        assert!(occupied(), "still queued");
++        drop(inner);
++        assert!(
++            DEFERRED.with(Cell::get),
++            "not reposted by an inner callback's end"
++        );
++        // Off Windows `repost` fails, so the outermost end drops the work, which says so.
++        drop(outer);
++        assert!(!DEFERRED.with(Cell::get));
++        assert!(!occupied());
++        assert_eq!((runs.get(), drops.get()), (0, 1));
++    }
++
++    #[test]
++    fn a_stale_message_does_nothing() {
++        assert!(matches!(on_message(), OnMessage::Nothing));
++        let busy = Busy::enter();
++        assert!(matches!(on_message(), OnMessage::Wait));
++        assert!(
++            !DEFERRED.with(Cell::get),
++            "nothing queued, nothing to post again"
++        );
++        drop(busy);
++    }
++
++    /// Review finding 3: work dropped unrun after it was accepted tells the application.
++    #[test]
++    fn work_dropped_unrun_says_so_once() {
++        let (runs, drops) = counters();
++        drop(counted(&runs, &drops));
++        assert_eq!((runs.get(), drops.get()), (0, 1));
++        let (runs, drops) = counters();
++        counted(&runs, &drops).run();
++        assert_eq!((runs.get(), drops.get()), (1, 0));
++    }
++
++    #[cfg(not(windows))]
++    #[test]
++    fn elsewhere_the_queued_work_runs_at_the_end_of_the_call() {
++        let (runs, drops) = counters();
++        assert!(start(0, counted(&runs, &drops)).is_ok());
++        assert!(occupied());
++        run_queued();
++        assert!(!occupied());
++        assert_eq!((runs.get(), drops.get()), (1, 0));
++    }
++
++    #[test]
++    fn a_panic_is_kept_for_the_host() {
++        assert!(take_panic().is_none());
++        PANIC.with(|p| *p.borrow_mut() = Some(Box::new("boom")));
++        let p = take_panic().expect("kept");
++        assert_eq!(p.downcast_ref::<&str>(), Some(&"boom"));
++        assert!(take_panic().is_none(), "taken once");
 +    }
 +}
 diff --git a/crates/mdshared-ui/src/host/run.rs b/crates/mdshared-ui/src/host/run.rs
-index ca31e204..3f3e9c89 100644
+index ca31e204..c00a8b95 100644
 --- a/crates/mdshared-ui/src/host/run.rs
 +++ b/crates/mdshared-ui/src/host/run.rs
-@@ -237,6 +237,7 @@ fn make_host<A: App>(
-         layers_reset: false,
-         #[cfg(target_os = "macos")]
-         menu_closed: false,
-+        modal: None,
-     };
-     // With `Config::fonts` the window's text is drawn with those files only (TK-1).
-     let gfx = super::gfx_for(&config);
-@@ -542,6 +543,25 @@ impl<A: App> Host<A> {
+@@ -542,6 +542,22 @@ impl<A: App> Host<A> {
              self.refresh_tree(false);
          }
          self.release_unseen();
 +        // While a system loop from `Cx::run_modal` runs, `about_to_wait` does not, and it is
 +        // what turns damage into a redraw: asked for here instead. As the loop's own request,
 +        // so the frame draws the damage only and is not taken for an expose.
++        // Queued work counts too: its message can be dispatched before `about_to_wait` runs,
++        // and damage asked for in the call that queued it would then wait for the loop's end.
 +        if frame_coming
-+            && super::modal::running()
++            && super::modal::occupied()
 +            && !self.requested
 +            && let Some(win) = self.win.as_ref()
 +        {
 +            self.requested = true;
 +            win.window.request_redraw();
 +        }
-+        if let Some(work) = self.st.modal.take() {
-+            #[cfg(windows)]
-+            let hwnd = self.win.as_ref().and_then(|w| hwnd(&w.window)).unwrap_or(0);
-+            #[cfg(not(windows))]
-+            let hwnd = 0;
-+            // Not started (no window): the work is dropped unrun, its message never sent.
-+            let _ = super::modal::start(hwnd, work);
-+        }
++        // Off Windows the work queued by this call runs now, after it (see `modal`).
++        #[cfg(not(windows))]
++        super::modal::run_queued();
      }
  
      /// With [`Config::release_when_hidden`], once the window is minimized or hidden by the
-@@ -1428,6 +1448,7 @@ pub(super) fn file_event(event: WindowEvent) -> Option<Event> {
+@@ -1428,6 +1444,7 @@ pub(super) fn file_event(event: WindowEvent) -> Option<Event> {
  
  impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
      fn resumed(&mut self, el: &ActiveEventLoop) {
@@ -409,7 +669,7 @@ index ca31e204..3f3e9c89 100644
          if self.win.is_some() {
              return;
          }
-@@ -1451,7 +1472,9 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
+@@ -1451,7 +1468,9 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
          #[cfg(windows)]
          {
              use winit::platform::windows::WindowAttributesExtWindows;
@@ -420,7 +680,7 @@ index ca31e204..3f3e9c89 100644
          }
          let attrs = window::identify(attrs, &c.app_id, c.icon_png);
          // Linux with `host-shadow`: transparent and grown by the margin on the client route.
-@@ -1575,6 +1598,7 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
+@@ -1575,6 +1594,7 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
      }
  
      fn user_event(&mut self, el: &ActiveEventLoop, wake: Wake<A::Message>) {
@@ -428,7 +688,7 @@ index ca31e204..3f3e9c89 100644
          #[cfg(all(target_os = "linux", feature = "host-gtk"))]
          {
              self.gtk_pump_work = true;
-@@ -1592,6 +1616,12 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
+@@ -1592,6 +1612,25 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
              // Sent to turn the loop (the redraw's note); the turn is all it is for.
              #[cfg(windows)]
              Wake::Turn => {}
@@ -438,10 +698,23 @@ index ca31e204..3f3e9c89 100644
 +                self.tell_lost(now);
 +                self.st.damage.all();
 +            }
++            Wake::ModalDropped => {
++                self.call(now, |app, cx| app.event(cx, Event::ModalDropped));
++            }
++            Wake::ModalPanicked => {
++                self.tell_lost(now);
++                self.st.damage.all();
++                // Caught in the window procedure, where it could not unwind; raised here, in a
++                // callback, where winit catches it and raises it again from `run` (as it does
++                // with a panic in any callback).
++                if let Some(payload) = super::modal::take_panic() {
++                    std::panic::resume_unwind(payload);
++                }
++            }
              Wake::Motion => {
                  self.anim.set_system_reduced(platform::motion_reduced());
                  // What moves now snaps, or what was still starts: the frame says which.
-@@ -1624,6 +1654,7 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
+@@ -1624,6 +1663,7 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
      }
  
      fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -449,7 +722,7 @@ index ca31e204..3f3e9c89 100644
          #[cfg(all(target_os = "linux", feature = "host-gtk"))]
          {
              self.gtk_pump_work = true;
-@@ -1683,6 +1714,7 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
+@@ -1683,6 +1723,7 @@ impl<A: App> ApplicationHandler<Wake<A::Message>> for Host<A> {
      }
  
      fn about_to_wait(&mut self, el: &ActiveEventLoop) {
