@@ -1,3 +1,6 @@
 # read-only reference clones of other repos
 /ref/
 /target/
+
+# throwaway spike projects build into their own folder
+spikes/*/target/
