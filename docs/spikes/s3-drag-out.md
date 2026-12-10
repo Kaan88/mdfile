@@ -108,7 +108,7 @@ line at window creation.
 ## 3. The prototype
 
 `spikes/s3-ole/host-patch/run-modal.patch` applies to markdown-shared-rs at `745a073`, in a
-scratch copy and not in `ref/`. It touches 5 files and adds about 615 lines, about 500 of them in
+scratch copy and not in `ref/`. It touches 5 files and adds about 615 lines, about 550 of them in
 the new `host/modal.rs` (half of those are tests):
 
 | File | Change |
