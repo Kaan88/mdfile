@@ -1,0 +1,21 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>mdfile mockup</title><link rel="stylesheet" href="kit.css"></head><body><script src="kit.js"></script><script>
+const D=DEV, f=(n,k,d,t,s,x)=>[n,k,d,t,s,x];
+const rows=[D[0],D[1],
+ f('crates','folder','10.12.2026 18:22',F,'',{exp:1}),
+ f('mdfile','folder','10.12.2026 18:22',F,'',{d:1}),
+ f('mdfile-core','folder','10.12.2026 17:48',F,'',{d:1,exp:1}),
+ f('src','folder','10.12.2026 17:48',F,'',{d:2}),
+ f('Cargo.toml','code','06.12.2026 12:30','Toml Source File','1 KB',{d:2}),
+ f('mdfile-shell','folder','09.12.2026 23:14',F,'',{d:1}),
+ f('docs','folder','10.12.2026 19:41',F,'',{exp:1}),
+ f('mockups','folder','10.12.2026 19:52',F,'',{d:1}),
+ f('research','folder','10.12.2026 19:40',F,'',{d:1}),
+ f('BRIEF.md','md','10.12.2026 19:20','Markdown Source File','5 KB',{d:1}),
+ f('PLAN.md','md','10.12.2026 19:58','Markdown Source File','61 KB',{d:1}),
+ f('SYNTH-PROMPT.md','md','10.12.2026 19:41','Markdown Source File','5 KB',{d:1}),
+ f('ref','folder','10.12.2026 19:20',F,'',{exp:1}),
+ f('','folder','','','',{d:1,load:1}),
+ D[5],D[6],D[7],D[8],D[9],D[10],D[11]];
+K.page('06-tree-in-list',K.win({tabs:[{t:'mdfile',on:1}],sel:1,main:K.details(rows,{tree:1,sel:[12],hov:4}),status:{left:'23 items (12 more shown inside 3 open folders) · 1 selected · 61 KB',view:'tree'}}),
+`<h2>Notes</h2><ul><li>Tree is its own view mode, beside Details and Grid (Ctrl+Shift+3, the third toggle in the status bar). Details never shows chevrons; Tree always does.</li><li>A click on a chevron, or → on the keyboard, opens the folder in place (← closes it, or goes to the parent row). 16 px of indent per level. The columns, sorting and selection are those of Details.</li><li>"ref" was just expanded and its children are still being read: one "Loading…" row, the rest of the list stays usable. A folder on a slow share behaves the same.</li><li>Which folders are open is remembered per folder, with the view. Sorting applies within each folder.</li></ul>`);
+</script></body></html>

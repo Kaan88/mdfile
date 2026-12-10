@@ -1,0 +1,11 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>mdfile mockup</title><link rel="stylesheet" href="kit.css"></head><body><script src="kit.js"></script><script>
+const pr=(ic,t,k='',why='',c='')=>`<div class="pr ${c}">${g(ic)}<span class="${why?'fnt':''}">${t}</span>${why?`<span class="why">${why}</span>`:''}<span class="k">${k}</span></div>`;
+const pal=`<div class="scrim" style="background:transparent"></div><div class="pal"><div class="pf">${g('search',16)}<span>co<span class="caret"></span></span><span class="sp"></span><span class="fnt" style="font-size:12px">Commands</span></div>
+<div class="ph">File</div>${pr('copy','<b>Co</b>py','Ctrl+C','','sel')}${pr('link','<b>Co</b>py path','Ctrl+Shift+C')}${pr('doc','<b>Co</b>py name')}${pr('folder','<b>Co</b>py to…')}${pr('toother','<b>Co</b>py to other pane','Ctrl+Shift+→','this tab is not split')}
+<div class="ph">View</div>${pr('view','Reset <b>co</b>lumn widths')}${pr('cup','<b>Co</b>llapse all folders')}
+<div class="ph">Tabs and panes</div>${pr('close','Close tab','Ctrl+W')}${pr('close','Close other tabs')}
+<div class="ph">Queue</div>${pr('check','Verify <b>co</b>pies: off')}
+<div class="pfoot"><span>↑↓ move</span><span>Enter run</span><span>Ctrl+P go to a file or folder</span><span class="sp"></span><span>Esc close</span></div></div>`;
+K.page('12-palette',K.win({tabs:[{t:'Documents'},{t:'mdfile',on:1}],sel:1,main:K.details(DEV,{sel:[8,12,17]}),status:{left:'23 items · 3 selected · 123 KB'},over:pal}),
+`<h2>Notes</h2><ul><li>Ctrl+Shift+P or F1, and "Find a command…" in the ⋯ menu. Every command in the product is in it, each with its key: the palette is also the manual.</li><li>A command that cannot run now stays listed, dimmed, with the reason. A palette command never skips a confirmation or a conflict question.</li><li>Ctrl+P is the same card in "go to" mode: folders and files from the index as you type, Enter opens, Ctrl+Enter in a new tab.</li><li>The card is the toolkit's palette as it is (640 wide, 50 px field, 34 px rows).</li></ul>`);
+</script></body></html>

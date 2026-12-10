@@ -1,0 +1,19 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>mdfile mockup</title><link rel="stylesheet" href="kit.css"></head><body><script src="kit.js"></script><script>
+const nav=(ic,t,s)=>`<div class="srow ${s?'sel':''}">${g(ic)}<span>${t}</span></div>`;
+const row=(t,s,c)=>`<div class="srow2"><div class="d">${t}<small>${s}</small></div>${c}</div>`, dd=t=>`<span class="dd">${t}${g('cdown',10)}</span>`;
+const main=`<div class="set"><div class="setnav">${nav('gear','General',1)}${nav('view','Appearance')}${nav('copy','File operations')}${nav('search','Search')}${nav('desktop','Windows integration')}${nav('keyboard','Keyboard')}${nav('info','About')}</div>
+<div class="setbody"><h3>General</h3>
+${row('When mdfile starts','Tabs are restored where you left them; only the active one is loaded.',dd('Restore last session'))}
+${row('A new tab opens','',dd('Home'))}
+${row('Open folders with mdfile','Win+E, folders opened by other programs, and "Show in folder". Explorer stays the desktop and taskbar. You can switch back here at any time.','<span class="btn sm">Test…</span><span class="sw"></span>')}
+${row('Confirm before deleting to the Recycle Bin','Deleting can always be undone with Ctrl+Z, so this is off.',`<span class="sw"></span>`)}
+${row('Theme','',dd('Follow Windows'))}
+${row('Win+E while a window is open','',dd('New tab'))}
+<div class="adv"><div class="ah">${g('cright',12)}Advanced<span class="mut" style="font-weight:400">· 6 settings most people never need</span></div></div>
+<div class="adv"><div class="ah">${g('cdown',12)}Advanced, opened<span class="mut" style="font-weight:400">· shown here only to illustrate what is folded away</span></div><div class="ab">
+${row('Commander keys','F5 copy, F6 move, F7 new folder, F8 delete, Insert selects. Replaces F5 refresh.',`<span class="sw"></span>`)}
+${row('Keep running after the last window closes','Faster Win+E, about 20 MB kept.',`<span class="sw"></span>`)}</div></div>
+</div></div>`;
+K.page('18-settings',K.win({tabs:[{t:'mdfile'},{t:'Settings',ic:'gear',on:1}],crumbs:['Settings','General'],side:false,main,status:{left:'mdfile 0.1.0',free:' '}}),
+`<h2>Notes</h2><ul><li>Settings is a tab, reached from the ⋯ menu or the palette. Seven short pages; no option is needed to make the program look right.</li><li>"Open folders with mdfile" is the default-file-manager switch. It lives here from day one and is never pushed: no prompt at first run. "Test…" opens a folder through Windows and reports which routes arrived.</li><li>Each page ends in one folded "Advanced" group. The mockup shows it closed and, below, opened.</li><li>File operations holds Verify copies and the undo history length; Search holds the index service (status, turn on or remove, indexed shares); Windows integration holds Quick access sync and "Restore Explorer".</li></ul>`);
+</script></body></html>

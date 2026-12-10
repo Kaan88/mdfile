@@ -1,0 +1,11 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>mdfile mockup</title><link rel="stylesheet" href="kit.css"></head><body><script src="kit.js"></script><script>
+const mi=(k,t,s,c='')=>`<div class="mi ${c}">${fi(k)}<span>${t}</span><span class="k">${s}</span></div>`;
+const foot=`<div class="msep"></div><div class="mi dis" style="height:24px;font-size:11.5px">Tab accepts · Enter goes there · Esc restores the breadcrumbs</div>`;
+const a=K.win({cap:'<b>Typing a path.</b> A click on the empty part of the breadcrumbs, Ctrl+L, Alt+D or F4 turns them into a text field. Folder names complete as you type.',
+ addr:`<div class="addr focus"><span class="ed">D:\\Projects\\md<span class="caret"></span></span></div>`,main:K.details(DEV,{}),
+ over:`<div class="menu" style="left:164px;top:80px;width:385px">${mi('folder','<b>md</b>edit','D:\\Projects')}${mi('folder','<b>md</b>file','D:\\Projects','hov')}${mi('folder','<b>md</b>hub','D:\\Projects')}${mi('folder','<b>md</b>mail','D:\\Projects')}${mi('folder','<b>md</b>view','D:\\Projects')}${foot}</div>`});
+const b=K.win({cap:'<b>shell: names and %variables%.</b> Known folders resolve to real paths; a virtual folder (Control Panel, Recycle Bin) is handed to Explorer and says so.',
+ addr:`<div class="addr focus"><span class="ed">shell:do<span class="caret"></span></span></div>`,main:K.details(DEV,{}),
+ over:`<div class="menu" style="left:164px;top:80px;width:385px">${mi('documents','shell:<b>Do</b>cuments','C:\\Users\\kaan\\Documents','hov')}${mi('downloads','shell:<b>Do</b>wnloads','C:\\Users\\kaan\\Downloads')}<div class="msep"></div>${mi('pc','shell:ControlPanelFolder','opens in Explorer')}${mi('folder','%USERPROFILE%\\<b>Do</b>cuments','expands')}${foot}</div>`});
+K.page('09-address',a+b,`<h2>Notes</h2><ul><li>Accepted as typed or pasted: quoted paths, forward slashes, <code>file:///</code>, UNC (<code>\\\\nas\\media</code>), <code>%env%</code>, <code>shell:</code>, a path to a file (opens its folder and selects the file).</li><li>Completion is read on a worker. On a slow share the list simply stays empty; typing is never blocked.</li><li>Text that is not a path stays in the field with "No such folder" under it and one extra row, "Search for …". The address bar never runs programs.</li></ul>`);
+</script></body></html>

@@ -1,0 +1,3 @@
+# read-only reference clones of other repos
+/ref/
+/target/

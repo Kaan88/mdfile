@@ -1,0 +1,894 @@
+# mdfile — the plan
+
+Written 2026-12-10; revised the same day after the owner saw the mockups and answered the
+questions (recorded in `docs/BRIEF.md`, "Answers after the mockups"). The build starts from this document. It rests on `docs/BRIEF.md` (the owner's
+decisions, which win), the two research reports, and `docs/research/COMPARISON.md` (how their
+disagreements were settled and what I checked). The mockups are in `docs/mockups/` (open
+`index.html`).
+
+**Marks.** *Checked* = read in the code or on the page today. *Assumed* = not verified; each
+assumption that the design leans on has a spike in section 9. `UI/` means
+`markdown-shared-rs/crates/mdshared-ui/src/`, `APP/` means `…/crates/mdshared-app/src/`, both at
+toolkit commit `745a073`. Roadmap rows (F1–F7, L4–L9, W1b, CS…) are those of the toolkit's
+`docs/ROADMAP.md`.
+
+## 0. The plan in one page
+
+- **What it is:** a one-pane, tabbed folder browser that looks like a quieter Explorer and behaves
+  like one, with a commander's power behind three things: split on demand, a queue with undo, and
+  instant search. Mouse first; every action also in a command palette.
+- **Look (decided):** the mdview family (look A) with the own drawn icons. Look B and system
+  icons are possible theme options, costed in section 4a.
+- **Search:** whole-drive search works out of the box by walking. An **optional** service,
+  `mdindex`, shared with Sprawl, makes it instant: one UAC prompt at install, then it is started
+  on demand by mdfile with no prompt, answers over a named pipe, and exits when idle. Nothing
+  runs between searches.
+- **Shell:** the context menu (one menu drawn by mdfile, with the shell's entries merged in),
+  per-file icons, Properties and Quick access run in a helper process
+  (`mdfile.exe --shell-host`), so third-party extensions cannot crash, hang or bloat the window.
+- **File operations:** the toolkit's F3 engine with a write-ahead journal; every operation is
+  undoable from a toast and from a history that survives restarts.
+- **Never hangs:** the UI thread never calls the file system or the shell.
+- **Order:** eight spikes (M0), a browsing window (M1), a pleasant browser with tabs and views
+  (M2), file operations and split (M3), search (M4), the shell (M5), Explorer replacement (M6 =
+  1.0).
+- **Biggest risks:** the default-handler role is unsupported by Windows; the operation engine can
+  destroy data; OLE drag and drop inside the toolkit's loop is unproven. All three are tested in
+  M0 or behind fake-file-system tests before anything depends on them.
+
+---
+
+## 1. Goals, non-goals and lean targets
+
+### Goals (from the brief)
+
+1. Replace Explorer as the everyday folder browser: Win+E, folders opened by other programs and
+   "show in folder" open mdfile. Explorer stays the desktop and taskbar.
+2. Powerful yet not intimidating: a familiar first run, progressive disclosure, Explorer's keys.
+3. v1 must-haves: tabs restored on restart, and instant whole-drive search.
+4. Lean like mdview.
+
+### Non-goals for v1
+
+Preview pane, archives as folders, built-in terminal, folder sizes, compare/sync, batch rename
+(all "later": section 2.2). MTP phones, cloud placeholders and WSL get no special work but must
+not break: they are listed like any folder where Windows gives a path, and otherwise handed to
+Explorer. Operations that need administrator rights (copying into `Program Files`) give a clear
+error with "Open in Explorer". The Recycle Bin, Control Panel and other virtual folders open in
+Explorer. No commander key set by default, no single-click mode, no plug-ins, no scripting.
+
+### Lean targets, and how each is measured
+
+mdview's own measurement file records 76.9 ms median to first frame, 26 MiB private, 44.6 MiB
+working set (both reports cite it; Fable re-measured the memory today and confirmed it, and could
+not confirm the time on a busy machine). Cold start after a reboot has never been measured.
+
+| Target | Number | Measured by |
+|---|---|---|
+| First frame, warm, quiet machine | ≤ 100 ms from process start, with a 1,000-entry local folder listed in that frame or the next | A startup trace like mdview's `MDVIEW_STARTUP_TRACE`, 30 runs, median and worst, on the owner's PC. Kept from M1 |
+| Hand-over (a folder opened while mdfile runs) | ≤ 30 ms from the second process's start to its exit | Same trace, in the launcher path |
+| First frame, cold (after reboot) | Measured and recorded; first aim ≤ 300 ms | Five reboots, external timestamp |
+| Memory at rest, one tab, small folder | ≤ 30 MB private | Read at 3 s after start, as mdview's file does |
+| Memory, 100,000-entry folder with thumbnails | ≤ 50 MB private | Generated folder; grid view; 24 MB thumbnail cap |
+| Scrolling a 100,000-entry details list | 95% of frames ≤ 8 ms | Frame timer in the host, wheel script |
+| Exe size | ≤ 6 MB, one file, no runtime | Release build; reported with each milestone |
+| Search, warm index | First rows ≤ 50 ms after a keystroke for name, `ext:`, `size:` and `dm:` queries on the owner's drives | Pipe timing in the client, same queries run in Everything |
+| Index service | Zero processes between searches. While searching: its memory reported separately, never hidden in mdfile's number. First search of a session ≤ 2 s with a saved index | Process list before and after; Task Manager figures in the milestone report |
+| Helper process | Not running until the first right-click; gone 5 minutes after the last use | Process list in the test script |
+
+One rule makes the start targets checkable: **before the first frame the process reads its
+settings file, its cached sidebar and its icon cache, and nothing else.** No COM, no shell, no
+network, no file-system call on a path the user chose. A test fails when a new stage appears in
+the trace before "first frame".
+
+What the brief's "one small exe" means: mdfile is one exe and needs nothing else. The search
+service is a second, optional binary that the owner chose to keep optional and on demand.
+
+---
+
+## 2. Features
+
+### 2.1 Version 1
+
+| # | Feature | Brief row | How it stays out of the way |
+|---|---|---|---|
+| 1 | Details list: sort, column widths, live updates | Views | It is the window |
+| 2 | Three view modes: Details, Grid (thumbnails, 4 sizes) and Tree (the folder as an indented tree with the same columns); remembered per folder. The compact list was dropped by the owner | Views | One View button; three toggles in the status bar; Ctrl+wheel |
+| 3 | Back, forward, up, refresh, history on long press | Input | Four buttons, as Explorer |
+| 4 | Address bar: breadcrumbs with sibling menus; a click or Ctrl+L makes it a text field; paths, `%env%`, `shell:`, UNC, `file://`; folder completion | Keep from Explorer | Breadcrumbs until clicked |
+| 5 | Tabs: new, close, reorder, duplicate, reopen, restored at start (lazily) | Must-have | One tab looks like a title with "+" |
+| 6 | Split on demand, per tab | Layout | One button, one key; nothing else changes until used |
+| 7 | Sidebar: Pinned, Drives, Network, Recent, Folders (tree); each collapsible; Ctrl+B hides it | Sidebar | Tree, Network and Recent start collapsed |
+| 8 | Selection as Explorer, rubber band, type-to-jump, optional check boxes | Input | Check boxes only when switched on |
+| 9 | Search box: this folder as typed; subfolders and whole drives through the index; Sprawl's query language; filter chips | Must-have, Search | A plain box; chips appear with focus |
+| 10 | Command palette (Ctrl+Shift+P) and go-to-anything (Ctrl+P) | Input | Invisible until called |
+| 11 | Copy, move, rename, new folder/file, delete to the bin, permanent delete; clipboard shared with Explorer | File ops | Explorer's verbs and keys |
+| 12 | Undo and redo for all of them; history that survives restart | File ops | A toast after each operation; Ctrl+Z |
+| 13 | Queue: pause, reorder, cancel; one job per device at a time | File ops | A pill in the status bar only while something runs |
+| 14 | Conflicts: asked once, both files side by side, rules | File ops | Never shown when there is no conflict |
+| 15 | Verify by hash (SHA-256) | File ops | A check box in the panel; off by default |
+| 16 | The context menu: mdfile's verbs plus the shell's entries (third-party included), in one menu drawn by mdfile; the raw Windows popup as fallback | Right-click | It is the right-click |
+| 17 | OLE drag and drop with other programs and between panes, tabs, sidebar, breadcrumbs | Keep from Explorer | It is how dragging works |
+| 18 | Quick access pins in step with Explorer's | Keep from Explorer | The Pinned section shows them |
+| 19 | Drives and network shares; arrival and removal; offline never blocks | Locations | An offline location is a page with Retry |
+| 20 | Home page: pins, drives with free space, recent | Not intimidating | It is the first window |
+| 21 | Default folder handler with test and one-click restore | Role | A switch in Settings; never offered unasked |
+| 22 | Open, Open with, Properties, Copy path, Open terminal here, Open in Explorer | Explorer parity | Context menu and palette |
+| 23 | Hidden items toggle; extensions always shown | Explorer parity | View menu |
+| 24 | Settings (seven short pages), key editor, light/dark/system | Family | "⋯" menu |
+| 25 | Status bar: counts, selection size, free space, view toggles, queue pill | (added by both researchers) | 26 px; can be hidden |
+| 26 | Accessibility through UI Automation, virtualised | Family | — |
+| 27 | Markdown handed to mdview (`sister::open`) | Preview row | "Open in mdview" appears only when mdview is installed |
+
+### 2.2 Later, in order (designed for, not planned in detail)
+
+1. Preview pane (Alt+P), Markdown through mdview's renderer. 2. Folder sizes as a column (nearly
+free with the index). 3. Batch rename. 4. Operations that need elevation. 5. Archives as folders
+(zip, read-only first). 6. The Recycle Bin as a location. 7. Terminal panel that follows the
+folder (`mdshared-term`, `mdshared-pty`). 8. Compare and sync of the two panes. 9. Look B as a
+theme (section 4a). 10. Linux.
+
+The seams that keep these possible: `Location` is an enum (Folder, Home, Search; later Archive,
+Bin); the operation engine talks to a file-system trait; each later feature arrives as one palette
+command and one menu entry, never a new bar.
+
+---
+
+## 3. UX specification
+
+### 3.1 Layout
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ Title row 40: logo · tabs · +                           ─  □  ✕     │
+├──────────────────────────────────────────────────────────────────────┤
+│ Bar 44: ← → ↑ ⟳ │ breadcrumbs …… │ search │ New · Cut Copy Paste Rename Delete │ View · Split · ⋯ │
+├─────────────┬────────────────────────────────────────────────────────┤
+│ Sidebar 240 │ [chips row, only while searching]                      │
+│  Pinned     │ [pane strips, only while split]                        │
+│  Drives     │ Column header 30                                       │
+│  Network ▸  │ Rows 28 …                                              │
+│  Recent ▸   │                                                        │
+│  Folders ▸  │                                                        │
+├─────────────┴────────────────────────────────────────────────────────┤
+│ Status 26: 23 items · 3 selected · 123 KB        612 GB free · ▤ ▦ ☰│
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+Two rows of chrome (Explorer has three). Default window 1280×800, minimum 640×420. As the window
+narrows: the action buttons fold into "⋯" one by one (New last) below 900; the search box becomes
+an icon below 760; the sidebar hides below 700. Exact sizes for both looks are the constants in
+`docs/mockups/kit.css`, which for look A are the toolkit's own (checked: `chrome.rs` `TITLE_H`
+40, `BAR_H` 44, tabs 90–220 from x=50; `pane.rs` rows 30/28; `menu.rs` rows 32; `palette.rs`
+640-wide card; `theme.rs` LIGHT and DARK; fonts `Segoe UI Variable Text, Segoe UI` from `gfx.rs`).
+
+Cut, Copy, Paste, Rename and Delete are always in the bar and dimmed when they cannot run, so the
+bar never changes width. The only buttons that come and go are "Copy to <other pane>" and "Move",
+with the split. Mockups: 03 (details), 19 (what appears when).
+
+### 3.2 First run (mockup 02)
+
+The window opens on **Home**: Explorer's own Quick access pins, the drives with free-space bars,
+remembered network locations with their last known state. Nothing is asked: no tour, no wizard,
+no UAC, no "make me the default". Recent is not drawn while empty. Home is drawn from a cache and
+never touches its targets. On later starts the last session's tabs come back; a folder passed on
+the command line opens as a new tab without disturbing them.
+
+Two offers exist, each shown once and only at its occasion: the optional search service at a search
+with scope "Everywhere" while it is not installed (mockup 11), and "A copy was interrupted: Resume · Undo what was done ·
+Dismiss" after a crash. Becoming the default is never offered; it is a switch in Settings.
+
+### 3.3 Navigation
+
+**Address bar (mockup 09).** At rest: breadcrumbs. Each segment is a button and a drop target;
+the chevron after it lists its sibling folders. Too long: the middle collapses into "…", a menu
+of the hidden segments. A click on the empty part, Ctrl+L, Alt+D or F4 turns it into a text field
+with the path selected. In the field:
+
+- quotes, forward slashes and `file:///` are cleaned up; a path to a file opens its folder and
+  selects the file; relative paths resolve against the current folder;
+- `%USERPROFILE%\Downloads` expands once; `shell:Downloads` resolves through the known-folder
+  table; a virtual target opens in Explorer and a toast says so;
+- completion lists matching folders, read on a worker (on a slow share the list stays empty and
+  typing is never blocked); Tab accepts, Down walks the list;
+- text that is not a path stays in the field with "No such folder" under it and one explicit row,
+  "Search for '…'". The address bar never runs programs;
+- Esc or a click away restores the breadcrumbs.
+
+**Back, forward, up.** Per pane. Up selects the folder you came from; Back restores scroll
+position and selection. Mouse buttons 4 and 5, Alt+←/→/↑ and Backspace. Long press or right-click
+on Back lists the history. A search is a place in history.
+
+**Tabs (mockup 07).** In the title row. Ctrl+T opens Home (as Explorer); middle-click on a folder
+or Ctrl+Enter opens it in a background tab; middle-click on a tab closes it; Ctrl+Shift+T reopens.
+Tabs reorder by drag; files can be dropped on a tab (it switches after 500 ms of hovering). Tab
+menu: Duplicate, Move to new window, Close, Close others, Close to the right, Reopen closed.
+Crowded: tabs shrink evenly to 36 px (icon only), then a ⌄ menu lists them all. Restored at
+start; only the active tab loads, the rest when shown. A tab not shown for 60 s drops its listing
+and keeps path, scroll and selection.
+
+**Split (mockup 08).** Ctrl+Shift+S or the Split button divides the current tab 50:50. The new
+pane opens on the folder that pane last had in this tab (the first time: the same folder). The
+active pane has a 2 px accent line on its strip; Tab or F6 moves between regions; a click
+activates. Each pane has a 28 px strip with its own breadcrumbs and a ✕, and its own history,
+sort and selection. The bar's address follows the active pane. The same key, the button or a ✕
+ends the split; a running transfer continues. The divider drags; double-click resets it.
+
+**Sidebar (mockup 03).** Sections with a collapsible head: Pinned, Drives, Network (only when
+there is something to show), Recent (last eight folders), Folders (the tree, synced to the
+current folder while open). Click navigates, middle-click opens a tab, everything is a drop
+target, pins reorder by drag. A drive row shows label, letter and a free-space bar that turns red
+under 10%. A network row shows its last known state and asks the server nothing until clicked.
+
+### 3.4 Selection and type-to-jump
+
+Explorer's rules exactly, from the toolkit's `select::Selection`: click, Ctrl+click, Shift+click,
+Ctrl+A, arrows with Shift, Ctrl+Space, rubber band from empty space. In details view a drag
+starts a rubber band unless it begins on the icon or name. Right-click inside the selection keeps
+it; outside, it selects the target. Focused row, range anchor, selected set and scroll anchor are
+separate things, and a re-sort or a watcher event keeps the same item in view.
+
+Typing letters jumps to the first name that starts with them (`select::TypeAhead`: one-second
+pause, a repeated letter cycles). This is never replaced by filtering; filtering is Ctrl+F.
+
+### 3.5 Keys
+
+Explorer's, unchanged: Alt+←/→/↑, Backspace, Alt+D / Ctrl+L / F4, Ctrl+E / Ctrl+F / F3, Ctrl+N,
+Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Shift+N (new folder), F2 (Tab renames the next
+file), Delete, Shift+Delete (permanent, with a confirmation that says "cannot be undone"),
+Ctrl+C/X/V/Z/Y/A, Ctrl+Shift+C (copy path), Alt+Enter, F5 (refresh), F6 / Shift+F6, F11,
+Shift+F10 and the Menu key, Enter, Ctrl+Shift+1..3 (Details, Grid, Tree), Ctrl+wheel, Ctrl+Shift+E (reveal in
+tree), Home/End/PgUp/PgDn, Alt+P reserved for the preview.
+
+Added:
+
+| Key | Does |
+|---|---|
+| Ctrl+Shift+P, F1 | Command palette |
+| Ctrl+P | Go to a file or folder (the index) |
+| Ctrl+Shift+S | Split / unsplit |
+| Ctrl+Shift+→ / Ctrl+Shift+← (split only) | Copy / move the selection to the other pane |
+| Ctrl+Shift+T | Reopen closed tab |
+| Ctrl+Enter | Open in a new tab; on a search result, open its folder |
+| Ctrl+B | Sidebar |
+| Ctrl+H | Hidden items |
+| Ctrl+J | Operations panel |
+| → / ← on a folder in Tree view | Open / close it in place |
+| Ctrl+1..9 | Go to pin 1..9 |
+
+All keys go through one command table (`commands::Keymap`) and can be changed in Settings. A
+"Commander keys" preset (F5 copy, F6 move, F7 new folder, F8 delete, Insert selects) is under
+Advanced, off by default. In a text field, editing keys win over file keys.
+
+### 3.6 Command palette (mockup 12)
+
+One card, the toolkit's `palette::Palette`. Empty: recent commands, then what applies now. Each
+row: name, key, and a muted reason when it cannot run. It matches ordinary words ("trash", "other
+pane"). A palette command never skips a confirmation or a conflict.
+
+| Group | Commands |
+|---|---|
+| Go | Back, Forward, Up, Home, Go to folder…, Go to pinned ›, Go to drive ›, Recent folders ›, Reveal in tree, Open in Explorer, Open terminal here |
+| Tabs and panes | New tab, Duplicate tab, Close tab, Close other tabs, Reopen closed tab, Next/Previous tab, New window, Split/unsplit, Switch pane, Swap panes, Same folder in other pane |
+| View | Details, Grid (small/medium/large/huge), Tree, Expand all and Collapse all (Tree view), Sort by ›, Group by ›, Show hidden items, Show check boxes, Toggle sidebar, Toggle folder tree, Toggle status bar, Density |
+| Select | All, None, Invert, By pattern…, Same extension, Same day |
+| File | Open, Open with…, Open in new tab, New folder, New file ›, Rename, Cut, Copy, Paste, Paste shortcut, Copy to other pane, Move to other pane, Copy to…, Move to…, Delete, Delete permanently, Properties, Copy path, Copy name, Pin/unpin |
+| Queue | Undo, Redo, Show operations, Pause all, Resume all, Verify copies on/off |
+| Search | Search this folder, Search subfolders, Search everywhere, Index this share |
+| App | Settings, Keyboard shortcuts, Theme, Open folders with mdfile, Restore Explorer, About |
+
+### 3.7 Mouse and drag
+
+Double-click opens. Middle-click opens a folder in a tab. Right-click on empty space gives the
+folder's menu. **Dragging files is always an OLE drag**, also between mdfile's own panes and
+tabs: the data object carries `CF_HDROP`, the shell ID list, the preferred effect, and a private
+format by which mdfile recognises its own drags and hands them straight to its engine.
+
+| Situation | Result |
+|---|---|
+| Drop on the same volume | Move (the cursor says "Move to X") |
+| Drop on another volume, or the volume is unknown | Copy ("Copy to X") |
+| Ctrl / Shift / Alt held | Copy / move / shortcut |
+| Right-button drag | Menu at the drop: Copy here, Move here, Create shortcut, Cancel |
+| Hover over a folder row, tab, breadcrumb or sidebar item | It lights up; after 700 ms a folder springs open or the tab switches |
+| Near the top or bottom edge | The list scrolls |
+| Drop on the item's own folder, or into its own descendant (also through a junction) | Refused, and the cursor says so |
+| Esc | Cancels |
+
+Every drop that changes files goes through the queue and is undoable. A move dragged out to
+another program is reported to it as a copy unless the move has really completed (never "moved"
+at enqueue time; one owner removes the source). Non-file data (text, a mail attachment, a browser
+image) is refused clearly in v1.
+
+### 3.8 File operations
+
+**Queue (mockup 14).** Operations under about 400 ms show nothing. Longer ones show a pill in the
+status bar ("Copying 38 of 120 · 1 min"); a click or Ctrl+J opens the Operations panel. Jobs on
+the same physical device run one at a time, jobs on different devices together; two jobs with
+overlapping paths keep their order. Waiting jobs reorder by drag; "Start now" overrides. Pause is
+per job and for all. A job that loses its share pauses itself and can resume. Closing the window
+while jobs run asks once: Finish in the background, Cancel them, Stay.
+
+**Conflicts (mockup 15).** Found in a planning pass before anything conflicting is touched, and
+asked once in a sheet over the window: Skip these · Replace only where newer · Replace all · Keep
+both · Let me decide. Skip has the focus and nothing destructive is preselected. "Let me decide"
+shows both files side by side with thumbnail, size and date, the newer date and larger size
+marked, a tick on each side (both ticks keep both). "Same size and date" is stated as that;
+"identical" only when Verify compared hashes. Files without a conflict copy while the sheet is
+open. Folders merge without a question unless a file and a folder share a name. A conflict that
+arises during the copy is collected and asked at the end, once. The destination is checked again
+at the moment a decision is carried out.
+
+**Undo (mockup 16).** A toast after every operation names it and offers Undo for eight seconds;
+with failures it stays ("118 copied, 2 failed · Show · Retry failed"). Ctrl+Z undoes the newest
+operation and says which. The history is in the Operations panel, kept 30 days or 100 entries,
+across restarts.
+
+| Operation | Undo | When it cannot be complete |
+|---|---|---|
+| Rename | Rename back | The old name is taken again: ask |
+| Move | Move back | A source folder is gone: recreate it |
+| Copy | Delete the copies that are still unchanged since we wrote them | Changed copies are kept and listed |
+| Replace | The replaced file went to the Recycle Bin first; restore it | No bin on that volume: the question said "cannot be undone" and offered Keep both |
+| Delete to the bin | Restore from the bin by the exact ticket | The bin was emptied: say so |
+| New folder / file | Delete it if still empty / unchanged | — |
+| Delete permanently; delete where there is no bin | Not undoable; confirmed beforehand in those words | — |
+
+What the shell's entries in the context menu do (7-Zip, "Send to", a vendor's command) is the
+shell's doing and is not in mdfile's history; the panel never claims otherwise. Cut, Copy,
+Paste, Delete and Rename in that menu are mdfile's own and are.
+
+### 3.9 Search (mockups 10 and 11)
+
+One box, right of the address bar; Ctrl+F focuses it.
+
+- **Typing filters the current folder at once** (scope "This folder"): no index, no delay, the
+  view mode stays.
+- While the box has focus or text, a chips row shows the scope, always labelled: **This folder ·
+  Subfolders · Everywhere**, then **Kind, Size, Modified** menus that write query text. Enter or
+  a scope chip widens the search; the last scope used with Enter is remembered.
+- **Subfolders** and **Everywhere** show a results list: Name, Folder, Date modified, Size;
+  sortable; the status bar says the count and what the answer covers ("6 results · C: and D: ·
+  index live", or "as of 19:42", or "walking… 4 found so far").
+- Results are real rows: open, drag, rename, delete, context menu. Ctrl+Enter opens the
+  containing folder in a new tab with the file selected. Esc or Back returns to the folder as it
+  was. The tab shows the query with a search glyph.
+- Without the service (the default), Subfolders and Everywhere stream results from a walk, and
+  Everywhere shows the offer to install it. With it, the first whole-drive search of a session
+  starts the service (no prompt) and shows walk results until it has caught up. Network shares are walked unless the user chose "Index
+  this share" (a per-user walked index, refreshed when the share is used, labelled with its age).
+
+**Query language: Sprawl's** (checked: `sprawl-core/src/query.rs:47-80`, the `HELP` table).
+Supported in v1: words (AND), `"quoted phrase"`, `*` `?`, `a|b` and `a;b`, `!not`, `<groups>`, a
+word with `\` or `path:` against the full path, `ext:`, `size:` and bare `>1gb`, `dm:` in all its
+forms, `folder:` / `file:`, `regex:`, `case:`, `exact:`, `parent:`, `attrib:`, `len:`, the kind
+macros `pic:` `video:` `audio:` `doc:` `exe:` `zip:`. `dc:` and `da:` are read per match. Not in
+v1, and reported as "not supported here yet" rather than treated as text: `child:`,
+`childcount:`, `childfilecount:`, `compressed:`, `dupe:`, `sizedupe:`, `depth:`, and `size:` on
+folders (folder totals come with the folder-size feature). A bad value in a known predicate is
+underlined with the parser's message. A "?" chip opens the syntax table.
+
+### 3.10 Errors, and slow or offline locations (mockup 17)
+
+**The UI thread never calls the file system or the shell**: not `exists`, not `metadata`, not a
+drive label, not an icon for a UNC path. Every path question is a request to a worker with a
+deadline and a message back.
+
+| After | The pane shows |
+|---|---|
+| 0–150 ms | The previous content (most local folders arrive in time, so nothing flashes) |
+| 150 ms | An empty list with a thin progress line |
+| 2 s | "Connecting to \\\\nas\\media… · Cancel" |
+| failure or 15 s | An error page: a plain sentence, the system's message in small type, Retry, Go back, Open Network settings |
+
+A stuck read is abandoned (and cancelled with `CancelSynchronousIo` where possible), never
+joined; blocked work is capped per server so retries cannot pile up threads. A host that timed
+out is unreachable for 30 s for everyone (tabs, sidebar, completion). A share that drops while
+shown keeps its last listing, dimmed and dated, with "Connection lost · Retry"; destructive
+actions wait for a fresh connection. On remote folders the watcher's periodic re-read is off
+(the toolkit's default is every 30 s on Windows: checked, `APP/dirwatch.rs:683`); they refresh on
+focus, on reconnect and on F5.
+
+Ordinary errors are sentences with a way out, where the thing happened: a taken name under the
+rename field; access denied as a page with "Open in Explorer"; a file in use as a failed row
+with Retry. mdfile never restarts itself as administrator.
+
+### 3.11 Settings (mockup 18)
+
+A tab with seven short pages: General, Appearance, File operations, Search, Windows integration,
+Keyboard, About. Each page ends in one folded "Advanced" group. No setting is needed to make the
+program look right. The default-file-manager switch is on General with a Test button and the
+sentence "You can switch back here at any time"; so is "Win+E while a window is open: New tab /
+New window" (new tab by default). Search holds the service: install, remove, idle time, "keep
+no index on disk".
+
+---
+
+## 4. The look (decided)
+
+**Look A, the mdview family, with the own drawn icon set, is the default.** The owner chose it
+after the mockups (`00-look-compare.html`, `01-icons-compare.html`). Sizes and colours are the
+toolkit's own (section 3.1); the drawn set is one warm filled folder and a page outline with a
+small coloured mark per family (document, sheet, slides, PDF, image, video, audio, archive, code,
+text, program).
+
+**Programs, shortcuts and `.ico` files show their own embedded icon even with the drawn set.** A
+drawn set cannot know an application's icon, and a column of identical "program" pages would hide
+exactly the information people look for in a Downloads or Start-menu folder. So:
+
+- every row is drawn at once with its drawn family icon;
+- for `.exe`, `.lnk`, `.ico`, `.cur`, `.msi` and types whose registered icon is "the file itself",
+  the real icon is fetched **in the shell host**, for visible rows only, a few at a time, keyed by
+  path, size and change time, and replaces the drawn one when it arrives (cached on disk, so a
+  folder seen before is complete in its first frame);
+- never on a share that is marked slow, and never overlay icons in v1;
+- until the shell host exists (M5), those files show the drawn "program" and "shortcut" icons.
+
+## 4a. Theme options: look B and system icons, costed
+
+The owner wants both as options **only if they are cheap**. Estimates are in agent-days with
+review; they are estimates, not measurements.
+
+| Option | What has to be designed in from day one | Cost of the design-in | Cost of the option itself | Running cost | Verdict |
+|---|---|---|---|---|---|
+| **Look B** (Fluent-like) | Every metric, radius and style choice comes from one `Skin` struct instead of constants: title and bar height, tab shape (curved / flat), row and header height, sidebar width and inset, font size, corner radius, selection style (fill / fill + pill), "content on a rounded layer" yes/no, backdrop on/off. mdfile's own layout code reads only the struct. The toolkit's `chrome.rs` and `pane.rs` keep `TITLE_H`, `BAR_H`, `TAB_MIN`, `ROW`, `ROW_H` as `pub const` today (checked), so their draw functions need variants that take the sizes from the caller: roadmap CS5 already asks for a tab "that can be placed and styled" | 2–3 days, in M1 (toolkit item 6 and `skin.rs`) | About 5–7 days: the flat tab, 4 px radii, the layer card, the two selection styles, a second set of palette values, and checking every screen. **Real Mica is not the expensive part:** the toolkit already has a system backdrop under softbuffer (checked: `frost.rs` marks chrome pixels and keys them out to transparency; `platform.rs` sets the DWM backdrop type), off by default as in mdview. The static gradient fake is not needed on Windows 11; on Windows 10 and Linux look B simply has a flat frame. No icon font: B keeps the drawn glyphs at a thinner stroke, as the mockups do | Every new screen is checked in two looks × two themes, for good. This is the real cost | **Design it in now, build it after 1.0.** The struct is cheap and also gives the "Roomy / Dense" density setting for free. The look itself adds nothing a user needs for 1.0 and doubles visual review during the months when every screen is new |
+| **System icons** for all file types | One icon-source interface from M1: `icon_for(entry) → drawn icon now, maybe pixels later`, with a cache keyed by (extension *or* path + change time, size, scale) and a "replace when it arrives" path in the list and grid. Nothing in the views knows where an icon came from | 1 day, in M1 (task 12) | About 3–4 days **on top of** the embedded-icon pipeline that section 4 needs anyway: ask the shell host by extension as well (one request per extension, not per file), an atlas file per scale so they are present at the next start without the helper, and dropping the atlas when Windows says associations changed | Small: one more switch to test in the list and grid | **Keep it, as an Appearance switch "Use Windows icons for file types", off by default, shipped in M5** with the shell host. It is cheap precisely because programs and shortcuts need the same pipeline. Folders, drives, the sidebar and all chrome stay drawn in either setting |
+
+What is deliberately not offered: a per-user icon theme format, mixing looks per region, or
+system icons in the sidebar. Each would turn two cheap switches into a theming system.
+
+---
+
+## 5. Architecture
+
+### 5.1 Repository `Kaan88/mdfile`
+
+```
+mdfile/
+  Cargo.toml              workspace; pins markdown-shared-rs by commit, and mdindex-ipc + mdindex-query
+  crates/
+    mdfile-core/          portable, no unsafe, no window: everything testable headless
+      location.rs         Location { Folder(path), Home, Search(query, scope) }
+      address.rs          parsing: env, shell:, UNC, file://, quotes; completion requests
+      session.rs          tabs → panes; history; closed-tab stack; save and restore
+      listing.rs          a pane's listing: dirlist + dirwatch + load stages + reachability
+      treelist.rs         the Tree view: one flat row list over several listings
+      viewprefs.rs        per-folder view, sort, column widths (a small LRU file)
+      commands.rs         the command table: ids, names, default keys, enable rules
+      search.rs           index client, local filter, walk fallback, walked share indexes
+      ops.rs              what the UI asks of the operation engine; the history view
+      net.rs              host reachability cache, deadlines, per-server caps
+    mdfile-win/           Windows only: every unsafe line and all COM of the application
+      helper.rs           the --shell-host process: its loop and its pipe
+      menu.rs             context menu through the toolkit's F7 piece: read the shell's menu
+                          as a tree, invoke by id, the native popup as fallback
+      quick.rs            Quick access: read, pin, unpin
+      known.rs            known folders, shell: names
+      register.rs         default-handler keys: write, test, compare-and-restore
+      shellwin.rs         the shell-window registration for "show in folder"
+      props.rs            Properties, Open with
+    mdfile/               the exe
+      main.rs             arguments; single-instance hand-over before anything else; mode switch
+      app.rs              host::App: events, layout, draw
+      skin.rs             every metric, radius and style choice of the look in one struct (4a)
+      icons.rs            icon source: drawn at once, replaced by embedded/system pixels
+      chrome.rs sidebar.rs listview.rs gridview.rs treeview.rs split.rs statusbar.rs
+      palette.rs queue_ui.rs conflict_ui.rs search_ui.rs settings.rs home.rs
+  docs/                   BRIEF, PLAN, research, mockups
+  spikes/                 M0 throwaway code
+  tests/                  headless tests, UIA scripts, the measurement scripts
+```
+
+One exe, four modes: the file manager; `--shell-host` (the helper); `--open <path>` /
+`--select <path>…` (the launcher path: hand over to the running instance and exit, before fonts,
+winit or settings are touched); `--restore-explorer`. Linux later replaces `mdfile-win` with an
+XDG crate; nothing in `mdfile-core` knows Windows types.
+
+### 5.2 Threads and processes
+
+| Thread or process | Work | Starts |
+|---|---|---|
+| UI thread | winit loop, drawing, OLE drop target and drag source | at launch |
+| Listing pool, 4 workers (`pool`) | folder reads, completion, stat; generation numbers drop stale work; separate lanes for local and remote | first listing |
+| Watchers (`dirwatch`) | one per shown folder and per expanded branch, not per restored tab | with a listing |
+| Icon thread | decoding and the icon cache only; every shell icon call is made in the helper | after the first frame |
+| Thumbnail workers, 2, low priority | `thumbs` | first grid view |
+| Operation coordinator + one worker per busy device | the F3 engine | first operation |
+| Index client | pipe I/O | first search |
+| Volumes | a hidden window for shell change notifications | after the first frame |
+| **Helper process** (`mdfile.exe --shell-host`) | shell menu, per-file icons, shell thumbnails, Quick access, Properties, Open with | first need; exits after 5 idle minutes |
+| **Index service** (`mdindex.exe`, LocalSystem, optional) | MFT read or saved index + USN replay, queries | on demand, at the first whole-drive search; exits after 10 idle minutes |
+
+At rest with one tab: about 8 threads, the same as mdview.
+
+### 5.3 The listing model (100,000+ entries)
+
+The toolkit's `dirlist` is sound in its algorithms; three additions go into the toolkit as **F1b**:
+
+1. **Streaming:** deliver batches (first after about 30 ms, then every 100 ms) merged through the
+   existing `apply` path, so a big folder's first screen appears as fast as a small one's.
+2. **A smaller entry:** today each entry owns a full `PathBuf` and a `String` (checked:
+   `dirlist.rs:95`). Store the folder once, names in one arena as OS strings (lossless for names
+   that are not valid Unicode), times as integers: about 6 MB per 100,000 entries instead of 20+.
+3. **Sorting and dropping off the UI thread** above about 20,000 entries.
+
+Plus per entry: attribute bits (system, read-only, reparse kind, offline/placeholder), so that
+junctions and cloud placeholders are marked and never read by accident. The file-type text is a
+per-extension lookup cached with the icons, never per entry. Hard links are separate rows.
+
+Drawing is virtualised: only visible rows are shaped; shaped names are cached while in view;
+column auto-width uses visible rows only. Search results are not a listing: the service keeps the
+result set and the client fetches rows by window, scrolling on the `f64` viewport (a million rows
+exceed what `rows::Rows`' `f32` holds exactly). The accessibility tree exposes visible and focused
+rows plus the full count, not 100,000 nodes.
+
+### 5.4 The operation engine (F3, in the toolkit)
+
+Built the way the toolkit's `moves` and `runs` are: every disk call behind a trait, the real disk
+as one implementation and a fake that can fail at any step as the other.
+
+- **Plan** on a worker: walk the sources, build the steps, find conflicts, check free space,
+  names and path lengths. Nothing is written.
+- **Ask** once (conflicts; "no Recycle Bin on this volume"; "not enough space").
+- **Journal:** write the plan to `%LOCALAPPDATA%\mdfile\ops\<id>.journal` and flush before the
+  first change; append a checksummed line as each step completes.
+- **Run:** same-volume move = a rename that never replaces. Copy = `CopyFile2` (keeps alternate
+  streams, attributes, times, sparse state; pause and cancel through its callback) to
+  `name.~mdfile-part`, then rename. Replace = the existing file goes to the bin (ticket in the
+  journal), then the new one is renamed in. Cross-volume move = copy, verify if asked, delete the
+  source last. Reparse points are acted on as themselves, never followed.
+- **Finish:** the completed journal is the undo record. Undo runs it backwards through the same
+  engine as a job in the same queue. Before undoing, each item is checked for change since we
+  wrote it (size, time, and file ID where available); weak evidence asks.
+- **The bin:** our own `$Recycle.Bin` writer, moved from Sprawl into the toolkit (COMPARISON row
+  5). The toolkit's current `recycle` takes one regular file on a local fixed drive (checked).
+- **Tests on the fake file system:** for every operation kind, fail the n-th call for every n and
+  assert: no source is gone unless its copy is whole; no partial file under a real name; the
+  journal describes exactly what was done; undo after any prefix restores the starting tree or
+  says precisely what it could not; a resumed job ends where an uninterrupted one would. Then the
+  same on real NTFS and a real SMB share with process kills.
+
+### 5.5 Search: the walk by default, an optional on-demand index service
+
+**Decision.** mdfile searches whole drives without anything installed, by walking. An optional
+service, `mdindex` (its own repository `Kaan88/mdindex`, shared with Sprawl), makes that instant.
+It is **not installed by default, started only when a search needs it, and gone when idle**.
+Reasons for a service at all: the index needs about 50 MB per million names (Sprawl's
+`CompactIndex`: "about 26 bytes an item plus the name", checked), which cannot live in a 30–50 MB
+file manager, and only a privileged process can read the file table and the change journal.
+
+**UAC, stated plainly.** Installing the service asks for administrator permission **once**. After
+that, neither mdfile nor Explorer ever shows a UAC prompt because of it: mdfile starts the
+service through the service manager with a right the installer granted, which needs no elevation,
+and Explorer has nothing to do with it. Removing the service asks once more.
+
+**How it runs**
+
+1. **Not installed (the default).** "Everywhere" walks the drives as the current user and streams
+   results; the results page offers "Install" (mockup 11) and Settings → Search has the same
+   switch. Nothing else changes.
+2. **Install** (one UAC prompt): copies `mdindex.exe` to `%ProgramFiles%\mdindex\` (never a
+   user-writable folder), registers it as a **demand-start** service running as LocalSystem with a
+   write-restricted token, and sets the service's security descriptor so that interactive users
+   may start it and query its status (and nothing else: not stop, not reconfigure).
+3. **First whole-drive search of a session.** mdfile calls `StartService` (no prompt), connects
+   to `\\.\pipe\mdindex` and shows walk results until the service says it is ready. The service
+   either loads its saved index and replays the USN journal from the saved cursor, or, when there
+   is no saved index, the journal has wrapped, the journal ID changed or the volume is a different
+   one, reads the file table again.
+4. **While running** it follows the journal, so results stay live while the user is searching.
+5. **Idle exit.** Ten minutes after the last query (a setting, 1–60) it merges its changes,
+   saves the index with the journal ID and cursor in one step, and exits. Between searches there
+   is no process, no memory and no CPU.
+
+**Checked today on the owner's PC, unelevated**
+
+- A service's security descriptor can grant start to ordinary users: Windows' own `wuauserv` is
+  demand-start and its descriptor gives Authenticated Users `RP` (SERVICE_START)
+  (`sc sdshow wuauserv`: `(A;;CCLCSWRPLORC;;;AU)`). Microsoft's page says `StartService` needs
+  exactly that right on the handle, and that by default only LocalSystem and Administrators have
+  it, which is why the installer must set the descriptor.
+- `FSCTL_QUERY_USN_JOURNAL` **does** work unelevated here (`fsutil usn queryjournal C:` returned
+  the journal ID and next USN). So mdfile itself can tell, for free, whether a saved index is
+  current, behind, or invalid, before starting anything.
+- Reading is what needs administrator rights: `fsutil usn readjournal`, `fsutil usn enumdata` and
+  opening `\\.\C:` for reading all failed with "Access is denied". Microsoft's pages for the two
+  control codes say they take a volume handle and do not state the privilege; the denial is from
+  the test.
+- Not verified: `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` (both documentation URLs returned 404). If
+  it works it would let mdfile keep a walked index fresh with no service; spike S5 tries it.
+
+**Access model: enrolled accounts** (settled). The pipe's DACL admits the accounts enrolled at
+install (the installing user; more through an elevated command), and they can see the name of
+every file on the indexed drives, which the install text says in those words. Anyone interactive
+may *start* the service, which reveals nothing. Why not per-user filtering now: on the owner's
+one-person PCs it changes nothing, and checking each result against the caller's rights is what
+costs the speed (Astra's own caveat). Each record keeps its security ID so that filtering can be
+added; it is required before the service is recommended on a shared PC.
+
+**The index file.** Flat arrays in `%ProgramData%\mdindex\`, readable only by SYSTEM and
+Administrators, memory-mapped while the service runs. **Option "Keep no index on disk"**
+(Settings → Search, off by default): the service then reads the file table at every start and
+writes nothing. It costs seconds at the first search of each session and removes the only
+standing copy of the file names; recommended for people who would rather wait than store it.
+
+**Expected numbers** (estimates from Sprawl's recorded figures; S5 and M4 measure them)
+
+| | With a saved index (default) | "Keep no index on disk" | Not installed |
+|---|---|---|---|
+| First whole-drive search of a session | About 0.5–2 s: start the service, map the file, replay the journal. Walk results show meanwhile | About 4–8 s per NTFS drive, drives in parallel (Sprawl reads a fragmented C: file table in 3.9 s and builds a search index over 3.7 million names in 0.2 s; reported) | Tens of seconds to minutes for a full drive walk; results stream as found |
+| Later searches while it runs | First rows within 50 ms of a keystroke (target; Sprawl's query is a parallel scan of the same arrays) | the same | each search walks again |
+| Between searches | 0 processes, 0 MB | 0 processes, 0 MB | — |
+| While searching | The mapped index (file-backed, about 50 MB per million names, given back when it exits) plus a few MB private | the same, built in memory | mdfile's own walk |
+| On disk | About 50 MB per million names: roughly 150–200 MB for the 3–4 million names of a well-used PC | 0 | 0 |
+| After a long gap | If the journal wrapped: one re-read, as the right-hand column | — | — |
+
+For someone who wants every search instant and accepts a resident process, an Advanced switch
+"Keep the search service running" sets it to automatic start. It is off by default.
+
+**Other rules, unchanged.** Keep every name of a file (hard links), unlike Sprawl's reader, which
+keeps the first (checked: `mft.rs:11`, `:1494`). Fixed NTFS volumes only by default; removable
+drives when the user asks; non-NTFS volumes and network shares are walked by mdfile as the user,
+never by the service. The pipe is local only, versioned, size-limited, in the shape of Sprawl's
+`sprawl-advisor/src/pipe.rs`; requests are `status`, `open(query, scope, sort)` → handle and
+count, `rows(handle, a..b)`, `close`, `subscribe`. The service is read-only: it never opens,
+lists or changes a file for a client and accepts no device path. Every answer says which volumes
+it covers and how fresh it is. Uninstalling mdfile leaves the service if Sprawl uses it.
+
+**What moves out of Sprawl** into the `mdindex` repository (Sprawl then depends on it):
+
+| Crate | From Sprawl | Changes |
+|---|---|---|
+| `mdindex-query` (portable, no unsafe) | `query.rs`, `filter.rs`, `kinds.rs` | Evaluate against a small item trait, with the time passed in and a capability list per provider, so one parser filters a folder listing, the service index and a walk |
+| `mdindex-core` (portable) | `compact.rs`, the parallel scan in `search.rs` | Build from records or a walk without Sprawl's `Tree`; name edges for hard links; a file layout that is saved and mapped; change overlay |
+| `mdindex-ntfs` (Windows, unsafe) | `mft.rs`, `identity.rs` | Keep all names, the security ID and the sequence number; add the USN reader and cursor (new); fuzz the record parser, since it runs as SYSTEM |
+| `mdindex-walk` | `walk.rs`, parts of `local.rs` | Streaming and cancellable; used by mdfile for everything without the service |
+| `mdindex-ipc` | the pattern of `pipe.rs` | A binary protocol with result handles; the start-on-demand client |
+| `mdindex` (the service) | — | New: demand start, idle exit, save and replay |
+
+Staying in Sprawl: disk accounting, the scan tree, cleanup rules, charts, its search UI, and the
+operators that need the whole scan (`dupe:`, folder totals). It does not go into
+`markdown-shared-rs`: it ships a privileged binary with its own review and release rhythm.
+
+---
+
+## 6. Toolkit work, in the order mdfile needs it
+
+"T" = goes into `markdown-shared-rs` (another application will want it); "A" = stays in mdfile.
+Developed on a toolkit branch that mdfile pins, and merged when mdfile has used it, as the
+roadmap's rule asks.
+
+| # | Item | Row | Where | Needed by |
+|---|---|---|---|---|
+| 1 | Breadcrumb bar with path completion | L6 (open) | T | M1 |
+| 2 | Listing: streaming, compact entry, attribute bits, off-thread sort | F1b (new) | T | M1 |
+| 3 | Volumes: drives, labels, free space, arrival/removal, never blocking; identified by volume GUID | F4 (open) | T | M1 |
+| 4 | Remote folders: watcher re-read off or slowed | F2 addition (new) | T | M1 |
+| 5 | Glyphs: up-arrow, home, new folder, USB drive, grid, terminal | new | T | M1 |
+| 6 | Chrome and pane drawing that take their metrics and radius from the caller (today `pub const` in `chrome.rs` and `pane.rs`), so a skin struct can drive them | CS5 (open) widened | T | M1 (design-in for 4a) |
+| 7 | Tab with a chosen icon; tab overflow menu | CS5 (open) + new | T | M2 |
+| 8 | Tree view | new | A first, T when stable | M2 |
+| 9 | Shell icons as pixels: per-file (exe, lnk, ico) and, for the option, by extension with an atlas; shell thumbnails. Called in the helper process | F5 (open) | T | M5 |
+| 10 | Window place and moves from the host | W12 (open) | T | M2 |
+| 11 | File operations with undo, including the Recycle Bin writer from Sprawl | F3 (open, XL) | T | M3 |
+| 12 | Files on the clipboard (`CF_HDROP`, preferred drop effect) | L9 (open) | T | M3 |
+| 13 | Confirm dialog and text prompt models; relative time; Insert key | CS11, CS10, CS3 (open) | T | M3 |
+| 14 | Shell context menu core: bind, query, **read the built menu as a plain tree** (text, state, icon pixels, lazy submenus), invoke by id, several items; and show the native popup with message forwarding as the fallback | F7 (deferred → wanted) | T; the helper process and its pipe are A | M5 |
+| 15 | OLE drag out and a full drop target; "draw a frame now" from inside the drag loop | L8 (open) | T | M5 |
+| 16 | Several windows in one process | W1b (open) | T | M6: required for 1.0 by the owner's "Win+E: new tab or new window" setting |
+| 17 | Hidden and reordered columns | L4 (open) | T | after 1.0 |
+
+Already there and used as is (checked in the catalogue and code): `host`, `chrome`, `rows`,
+`table`, `grid`, `select`, `rename`, `sections`, `pane`, `outline`, `splitter`, `palette`,
+`commands`, `menu`, `submenu`, `infobar`, `overlay::Sheet`, toasts, `thumbs` (F6), `dirlist`
+(F1), `dirwatch` (F2), `settings`, `single_mutex` + `handover`, `sister`, `notify`, `a11y`,
+`updater`, `fmt`. Not usable here: `tree::FileTree` (reads on the calling thread, 4,000-row cap;
+use `outline` fed by workers) and `platform::open_file` (an extension allow-list; use
+`ShellExecuteEx` on a worker). Several of these have never been used by an application
+(`dirlist`, `rename`, `handover`), so expect rework in M1.
+
+---
+
+## 7. Windows integration
+
+**Default folder handler.** Windows has no supported setting. Three per-user keys under
+`HKCU\Software\Classes`, each with an empty `DelegateExecute` value to mask the machine default
+(checked today against Files' own `SetFilesAsDefault.reg`):
+
+| Key | Default value | Catches |
+|---|---|---|
+| `Folder\shell\open\command` | `"…\mdfile.exe" --open "%1"` | folders opened by any program, the Run box, shortcuts |
+| `Folder\shell\explore\command` | the same | "Explore" callers |
+| `CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command` | `"…\mdfile.exe"` | Win+E and the taskbar's Explorer button |
+
+What `--open` does, before any window or font work: (1) a file-system folder → hand over to the
+running instance or start; (2) anything mdfile does not show (`::{CLSID}`, Control Panel, the
+Recycle Bin, a phone, `search-ms:`) → open it in real Explorer **without going through the verb
+we replaced** (through Explorer's automation object; assumed, spike S1), with a loop guard; (3)
+never an error for an argument it does not understand: pass it on.
+
+**Safe un-registration.**
+
+- Offered only by an installed copy at a stable path (not a portable copy).
+- Before writing, record for each value: key, name, type, the previous bytes or their absence,
+  and what we write. Restore is compare-and-restore: a value is put back only if it is still
+  ours; a newer third-party choice is left alone and reported.
+- **Tested at once:** after writing, mdfile opens a test folder through the shell and checks the
+  request arrived at itself; if not, it reverts and says so. The Test button repeats this for
+  each route and reports them separately.
+- At each start: if the keys point at an exe that is not this one or is missing, repair or remove.
+- Restore is reachable five ways: the Settings switch, the palette, `mdfile.exe
+  --restore-explorer`, the uninstaller, and three `reg delete` lines in the README for the day
+  the exe is gone and Win+E says "application not found".
+- Explorer remains the desktop, the taskbar and the file dialogs; no key touches those.
+
+**"Show in folder".** Programs call `SHOpenFolderAndSelectItems`, which Microsoft documents as
+opening "a Windows Explorer window" (checked). To receive the selection, mdfile registers each
+window in the shell-windows table and answers the calls down to "select this item" (Files'
+launcher does a version of this; reported). Programs that run `explorer.exe /select,` keep
+getting Explorer; that is accepted. This is the least certain piece of the role: spike S2 decides
+how much of it 1.0 promises, and the release notes publish the route-by-route result.
+
+**Context menu (F7): one menu drawn by mdfile, the shell's entries merged in** (decided; mockup
+13). All of the shell's part runs in the **helper process**.
+
+1. The menu opens at once with mdfile's verbs: Open, Open with, Cut, Copy, Paste, Rename, Delete,
+   Copy path, Properties. These are mdfile's clipboard and engine, so they are undoable.
+2. Meanwhile the helper binds the parent folder and the child ID lists,
+   `GetUIObjectOf(IContextMenu)`, `QueryContextMenu` into a menu it never shows, and walks it:
+   text, state, verb (`GetCommandString`), icon (the item's bitmap turned into pixels), submenu
+   flag. It sends that tree over the pipe; mdfile adds the entries under a separator, dropping
+   the shell's own duplicates of its verbs (`cut`, `copy`, `paste`, `delete`, `rename`,
+   `properties`, `open`). Usually 100–300 ms (assumed; S4 measures); one shimmer row until then.
+3. A submenu is filled when it is opened: the helper sends the shell the "menu is about to open"
+   message through `IContextMenu2/3` and reads the result.
+4. Choosing an entry sends its id back; the helper calls `InvokeCommand`. The helper owns a
+   hidden window that parents whatever the command opens, and keeps the menu object alive until
+   mdfile's menu closes.
+5. **Fallbacks.** An owner-drawn entry (no text to read) becomes "More from <its module>…", which
+   opens the real native popup from the helper at that point. Shift+right-click and "Show the
+   Windows menu" open the whole native popup (`TrackPopupMenuEx`, as Sprawl's `shellmenu.rs` does
+   for one item; checked). If the helper does not answer in 2 s the row says "Windows entries are
+   not available · Retry"; mdfile's verbs work regardless. An already-invoked third-party command
+   is never killed.
+
+Several selected items are several children of one parent. A selection across folders (search
+results) gets the shell's entries only when all share a parent. Shift asks for the extended
+verbs; the Menu key and Shift+F10 open the menu at the focused row.
+
+**OLE drag and drop (L8).** winit's own drop target is switched off (`with_drag_and_drop(false)`;
+its events carry a path and no position: checked for 0.30.13). `OleInitialize` on the UI thread
+after the first frame; our `IDropTarget` hit-tests rows, breadcrumbs, tabs and the sidebar;
+dragging out is `DoDragDrop` with our data object and a drag image. `DoDragDrop` runs its own
+loop on the UI thread, so the host needs "draw a frame now" from a callback (spike S3). External
+drops copy their paths into owned storage before the data object is released; no folder is
+enumerated during drag-over.
+
+**Clipboard (L9).** `CF_HDROP` plus the preferred drop effect, both directions. Cut rows are
+dimmed until pasted or the clipboard changes. When mdfile pastes something Explorer cut, mdfile
+moves it and reports the performed effect so Explorer does not also delete the source.
+
+**Quick access sync.** Read pinned folders by enumerating the shell's Quick access folder in the
+helper; pin and unpin with the shell's own verbs so there is one list (assumed; spike S7). Never
+read or write the jump-list files. The sidebar draws from a cached copy, so the helper is not
+needed at start. If the verbs are not there, pins are mdfile's own (imported once) and marked
+"pinned in mdfile only".
+
+**Volumes and network shares (F4).** Drive letters and types at once (no network wait); labels,
+file system and free space per drive on workers with a deadline, network drives lazily and from
+cache. Arrivals and removals from shell change notifications on a hidden window (also mapped
+drives, which device broadcasts alone miss; assumed). On removal: affected jobs pause with a
+message, open tabs are marked disconnected. UNC paths work in the address bar, as pins and as
+tabs; credentials prompts are Windows' own.
+
+---
+
+## 8. Risks, ranked
+
+| # | Risk | Mitigation | Retired by |
+|---|---|---|---|
+| 1 | **The default-handler role is unsupported.** The keys are convention; "show in folder" needs a registered shell window; a Windows update can change either. Failure looks like "Windows is broken" | Test before building on it; verify-and-revert at the moment of switching; make mdfile good as a non-default first, so the role is the last milestone, not the foundation; publish the route-by-route result | S1, S2 |
+| 2 | **The operation engine can destroy data,** above all in replace, cancel and cross-volume move | Fake-file-system tests with a failure at every step before any UI; `CopyFile2` for the bytes; temporary names; replaced files to the bin; the owner uses it on real data only after the invariants pass | M3's test suite; S7 for the bin |
+| 3 | **OLE drag and drop inside the toolkit's loop.** A modal system loop on the UI thread; no fallback keeps the brief's promise | Spike first; if it cannot be made clean, the host owns the message pump on Windows for the drag | S3 |
+| 4 | **The merged context menu.** Reading another program's menu is less exact than showing it: owner-drawn entries have no text, some entries fill in late, icons come as bitmaps of several kinds; and extensions crash, hang and bloat | The helper process; deadlines; mdfile's own verbs never depend on it; "More from <program>…" and the whole native popup as fallbacks, one key away; memory measured before and after a right-click | S4 |
+| 5 | **The service:** a SYSTEM process parsing disk structures; a second binary; file names visible to enrolled users | Opt-in; read-only; restricted token; fuzzing; fixed drives only by default; local pipe with a DACL; plain consent text | S5 |
+| 6 | **Scope.** v1 is roughly an mdview of application code, plus eight open toolkit rows (one XL, three high-risk), plus the index repository | Milestones are each usable; cut lines are named (section 9) | — |
+| 7 | **Unused toolkit pieces** (`dirlist`, `rename`, `handover`) will need rework | M1 exists to shake them; budgeted | M1 |
+| 8 | **A hidden blocking call on a share** undoes "never hangs" | File-system and shell calls are not reachable from the UI modules (the types live behind the worker API); a test opens a tab on a black-holed address | M1 task 9 |
+| 9 | **Windows path edge cases:** long paths, trailing dots, reserved names, case-sensitive folders, non-Unicode names, junction loops, placeholders that download when read | OS strings end to end; `\\?\` paths in the engine; never follow links; placeholders never opened for thumbnails or hashes | M1, M3 tests |
+| 10 | **Lean numbers under real conditions:** cold start unmeasured; under load the family's start triples | Measure from M1; three separate targets (section 1) | S8 |
+| 11 | **Quick access has no documented pin contract** | Labelled local pins as the fallback | S7 |
+| 12 | **Several windows in one process (W1b)** is now needed for 1.0 and is rated L/high in the toolkit's roadmap; the host runs one window, once per process (checked: `host.rs:172`) | Sized in M0; built at the start of M6; until then "new window" is a second process and says so | S6 |
+
+---
+
+## 9. Milestones
+
+Sizes: S about a week of focused agent work with review, M two to three, L more.
+
+| # | Milestone | Contains | Proves | Tested by |
+|---|---|---|---|---|
+| **M0** | **Spikes** (8 × S, throwaway code in `spikes/`) | S1–S8 below | That the brief's hardest promises are buildable as designed; any failure changes this plan before code depends on it | A one-page result per spike in `docs/spikes/`, with what was run and what was not |
+| **M1** | **A browsing window** (M) | One window, one tab; details view; back, forward, up; breadcrumb bar; sidebar with pins and drives from cache; type-to-jump; open files; drawn icons; load stages for slow and offline locations; settings and session files; startup trace | The lean numbers with a real 100,000-entry folder; F1b; that the unused toolkit pieces hold | Headless tests of `mdfile-core`; the trace test; a black-holed share; the 100k scroll script |
+| **M2** | **A pleasant browser** (M) | Tabs with lazy restore; Grid view with thumbnails; Tree view; folder tree in the sidebar; palette and go-to-folder; key editor; Home; rename, new folder and delete to the bin as single journalled operations; status bar; light and dark | One pane with tabs beats Explorer for looking at files; the owner can live in it read-mostly | The acceptance walk with the mouse only (open, find, rename, go back); UIA script; 20 restored tabs with two on a dead share |
+| **M3** | **File operations and split** (L) | F3 in full on the fake file system, then the real one: copy, move, queue, conflicts, undo, verify, resume after a crash; clipboard files shared with Explorer; split with "to other pane"; Operations panel, conflict sheet, toasts | The engine's invariants; that split plus a queue gives the commander's rhythm without its face | The failure-at-every-step suite; process kills on NTFS and SMB; cut/paste both ways with Explorer; the full acceptance demo (split, move 40 photos, meet a conflict, undo) |
+| **M4** | **Search** (L; the `mdindex` work can start alongside M1) | Search box, scopes, chips, results and Ctrl+P on the walk first (no service); then the crates out of Sprawl; the optional demand-start service with MFT, saved index and USN replay; the pipe; install/remove from Settings; Sprawl moved onto the shared crates | Whole-drive search with nothing installed; Everything-speed with the service and never a UAC prompt after install; zero processes between searches. **Both must-haves are in** | The index compared with a fresh walk after an hour of use; hard links found under each name; journal reset; a removable drive swapped; the query corpus against Everything |
+| **M5** | **The shell** (L) | The helper; the merged context menu with the native popup as fallback; Properties and Open with; embedded icons for programs, shortcuts and .ico files; the "System icons" option; shell thumbnails; OLE drag and drop both ways; Quick access sync; `shell:` paths | mdfile works with other programs as Explorer does and stays lean doing it | Drag matrix (Explorer, desktop, a browser, an editor, a mail client); 7-Zip's submenu; a stalled and a killed helper; memory before and after a right-click |
+| **M6** | **Explorer replacement = 1.0** (M→L) | Several windows in one process (W1b) with one shared queue and history, and the Win+E setting (new tab / new window); the default-handler switch with test and restore; shell-window registration for "show in folder"; installer and updater; accessibility pass; two weeks as the owner's default with a log of every folder open that went wrong | The role in the brief | The route matrix on a clean VM (Win+E, Run box, browser downloads, VS Code, desktop shortcuts, virtual folders, uninstall with mdfile closed, a moved exe) |
+
+**Where to cut if it runs long:** verify-by-hash and the per-file conflict table can follow M3;
+indexed network shares can follow M4; Quick access sync can fall back to imported pins;
+"show in folder" selection can ship after 1.0 with the folder merely opening; if S4 finds the
+shell's menu cannot be read reliably, 1.0 ships the native popup under mdfile's own short menu
+and the merged menu follows. **Not cut:** the
+journal and its tests, the helper process, and the rule that the UI thread never waits.
+
+### M0 broken into tasks
+
+Each is a throwaway program outside `ref/`, with a written result. None changes the registry or
+installs a service on the owner's main account without the owner's go-ahead: S1, S2 and S5 run
+on a test account or VM.
+
+| Task | Do | Done when |
+|---|---|---|
+| S1 handler keys | Write the three keys for a stub exe that logs its arguments; press Win+E; open folders from the Run box, a browser, a desktop shortcut; open `shell:ControlPanelFolder` and the Recycle Bin and pass them to Explorer through its automation object; sign out and in; delete the keys | A table: route → arrived / not, pass-through loops or not, Explorer restored or not |
+| S2 show in folder | A 30-line caller of `SHOpenFolderAndSelectItems`; then Edge, Firefox, VS Code, `explorer /select,`. First with only S1's keys, then with a registered shell window that logs what it is asked | The same table with "selection received" per caller, and how much COM it took |
+| S3 OLE in the host | In a copy of `app_skeleton`: winit drop off, `OleInitialize`, own `IDropTarget` with position, `DoDragDrop` of two files to and from Explorer, a row highlighted under the pointer during the drag | Both directions work; the window repaints during the drag; what the host had to expose |
+| S4 merged menu | Sprawl's `shellmenu.rs` in a second process, extended to several items. Walk the built `HMENU` into a tree (text, state, verb, icon bitmap → pixels, submenus filled on demand) and print it for 20 real files on the owner's PC; invoke by id from the tree; count owner-drawn and late-filled entries; time it. Then the fallback: the native popup shown by the helper over the main window; stall and kill the helper mid-build | A table per file type: entries read / owner-drawn / wrong; median time to the tree; invoke works; the fallback's focus, keyboard and dismissal behave |
+| S5 index | A throwaway demand-start service whose DACL lets an interactive user start it: start it unelevated, MFT read with all names, save index + USN cursor, exit when idle, start again and replay; try `FSCTL_ENUM_USN_DATA` as the bootstrap and the unprivileged journal read; a pipe with a DACL | No UAC after install; time from StartService to first answer with and without a saved index; bytes per name on disk; replay after a day matches a fresh walk; hard links present; behaviour when the journal wrapped |
+| S6 windows | A second `host` window in one process, or the precise blockers | A sized task list for W1b, which 1.0 needs |
+| S7 bin and pins | Sprawl's bin writer on a folder; restore two same-named items after a restart; Explorer shows them. Enumerate Quick access; pin and unpin by verb; re-read | Restore is exact; the verbs exist or the fallback is chosen |
+| S8 lean baseline | `app_skeleton` + `dirlist` on generated folders of 1,000 and 100,000 entries: trace to first frame, memory at 3 s, scroll frame times; five cold starts | The table of section 1 filled with measured numbers, and the targets restated if needed |
+
+### M1 broken into tasks
+
+Each is one pull request with tests, small enough for one agent. "T" tasks are toolkit branch
+work that mdfile pins.
+
+| # | Task | Depends on |
+|---|---|---|
+| 1 | Create the workspace: three crates, the toolkit pin, CI-less test script, `app.rs` from `app_skeleton` showing an empty window with the family title row and bar, every size and radius read from `skin.rs` (one skin, look A); startup trace with a "first frame" mark and the test that fails on new stages before it | — |
+| 2 | `mdfile-core::location` and `address`: parse quoted paths, slashes, `file://`, UNC, `%env%`, relative paths; table-driven tests (no disk) | 1 |
+| 3 | `mdfile-core::listing`: a pane's listing over `dirlist` + `dirwatch` with the load stages (150 ms / 2 s / 15 s) as a state machine driven by a fake clock; generation numbers | 1 |
+| 4 | T: F1b part 1, streaming batches from `FolderRead` | — |
+| 5 | T: F1b part 2, the compact entry with OS-string names and attribute bits; off-thread sort | 4 |
+| 6 | Details view: `rows` + `table` + `select` over the listing; hover, selection, focus ring, type-to-jump; column widths saved | 3 |
+| 7 | Navigation: back, forward, up with scroll and selection restore; mouse buttons 4/5; the keys of section 3.5 that apply | 6 |
+| 8 | T: L6 breadcrumb bar (segments, sibling menus, middle collapse, turns into a field); then completion requests through a worker | 2 |
+| 9 | `mdfile-core::net`: reachability cache, deadlines, per-server cap, abandoned reads; test with a black-holed address that the UI thread never blocks over 16 ms | 3 |
+| 10 | T: F4 volumes (letters and types at once, labels and free space on workers, change notifications), with a cache file | — |
+| 11 | Sidebar: `sections` + `pane` with Pinned (known folders for now) and Drives from the cache; collapse state saved; Ctrl+B | 10 |
+| 12 | Open files with `ShellExecuteEx` on a worker; drawn icon set (folder + families) behind the icon-source interface of 4a, and the missing glyphs incl. the Tree view toggle (T) | 6 |
+| 13 | Session and settings files: one tab's path, view, sort, window place; atomic save; restore | 7 |
+| 14 | Measurement pass: the section-1 table on 1,000 and 100,000 entries; error pages (offline, access denied, empty folder); write `docs/measurements/m1.md` | all |
+
+---
+
+## 10. Questions for the owner
+
+### Answered (2026-12-10, recorded in `docs/BRIEF.md`)
+
+| # | Question | Answer | Where it landed |
+|---|---|---|---|
+| 1 | Look and icons | Look A with drawn icons. Look B and system icons as theme options only if cheap | Sections 4 and 4a |
+| 2 | Context menu | The merged menu drawn by mdfile; the native popup only as fallback | Sections 7, 8 (risk 4), S4, M5 |
+| 3 | Search service | Optional, least resources: not installed by default, started on demand, exits when idle | Section 5.5, S5, M4 |
+| 4 | Win+E with a window open | A setting: new tab (default) or new window | Section 3.11; several windows in one process in M6 |
+| 5 | Search box default | This folder | Section 3.9 |
+| 6 | Compact list | Dropped. Details, Grid and Tree are the three views; Tree is its own mode | Sections 2.1, 3.5, 3.6; mockup 06 |
+| 7 | Delete on a share with no bin | Allowed after a "can't be undone" warning | Section 3.8 |
+| 8 | Split key | `Ctrl+Shift+S` | Section 3.5 |
+| 9 | Look B after 1.0, system icons as a switch in M5 | Yes | Section 4a |
+| 10 | Search service defaults | Keep the index file on disk; idle exit after 10 minutes | Section 5.5 |
+| 11 | Tree view details | Owner unsure: the plan keeps the recommendation (sort inside each folder, open folders remembered per folder, Size and Date stay), to be revisited once Tree can be used in a build | Sections 3.5, 3.6 |
+| 12 | "New window" before M6 | Accepted: a second process with its own queue and undo history until M6 | Section 3.11, M6 |
+| 13 | Who may use the index | Only the accounts enrolled at install; per-user filtering before it is offered on a shared PC | Section 5.5 |
+| 14 | First window and Ctrl+T | Home for both | Section 3 |
+| 15 | Admin-only operations in v1 | None: a clear error with "Open in Explorer" | Section 3.8 |
+| 16 | Windows versions | Windows 11 22H2 and later tested; Windows 10 may work, untested | Section 1 |
+| 17 | Keep running after the last window | No; an Advanced setting | Section 3.11 |
+| 18 | Where the spikes run | S1 and S2 in a VM; S5 on the real PC; each removed afterwards | Section 9 |
+
+### Open
+
+None as of 2026-12-10. New questions from the spikes go here.

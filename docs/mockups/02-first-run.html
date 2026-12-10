@@ -1,0 +1,9 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>mdfile mockup</title><link rel="stylesheet" href="kit.css"></head><body><script src="kit.js"></script><script>
+const tile=(k,t,s)=>`<div class="tile">${fi(k,28)}<div><div>${t}</div><small>${s}</small></div></div>`;
+const dt=(k,t,pct,s,full)=>`<div class="tile dtile">${fi(k,28)}<div><div>${t}</div><span class="dbar ${full?'full':''}"><i style="width:${pct}%"></i></span><small>${s}</small></div></div>`;
+const main=`<div class="home"><h4>Pinned</h4><div class="tiles">${tile('desktop','Desktop','C:\\Users\\kaan')}${tile('downloads','Downloads','C:\\Users\\kaan')}${tile('documents','Documents','C:\\Users\\kaan')}${tile('pictures','Pictures','C:\\Users\\kaan')}${tile('music','Music','C:\\Users\\kaan')}${tile('videos','Videos','C:\\Users\\kaan')}</div>
+<h4>Drives</h4><div class="tiles">${dt('cdrive','Windows (C:)',73,'128 GB free of 476 GB')}${dt('drive','Data (D:)',66,'612 GB free of 1.81 TB')}${dt('usb','KINGSTON (E:)',96,'2.1 GB free of 57.6 GB',1)}</div>
+<h4>Network</h4><div class="tiles">${tile('net','media (\\\\nas) (Z:)','last seen yesterday')}</div></div>`;
+K.page('02-first-run',K.win({tabs:[{t:'Home',ic:'home',on:1}],crumbs:['Home'],side:{sel:'Home',first:1},main,status:{left:'6 pinned · 3 drives · 1 network location',free:' '}}),
+`<h2>Notes</h2><ul><li>No tour, no wizard, no question, no UAC prompt, no "make me the default". The pins are Explorer's own Quick access pins, read from a cache.</li><li>A single tab is still drawn as a tab so that "+" needs no explanation. Recent is not drawn on day one because it is empty. The folder tree ("Folders") is present but collapsed.</li><li>Cut, Copy, Rename and Delete sit dimmed until something is selected, as in Explorer; the bar never changes width.</li><li>The network tile shows its last known state; nothing asks the server before it is clicked.</li></ul>`);
+</script></body></html>

@@ -1,0 +1,11 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>mdfile mockup</title><link rel="stylesheet" href="kit.css"></head><body><script src="kit.js"></script><script>
+const mi=(t,k='',c='')=>`<div class="mi ${c}">${t}<span class="k">${k}</span></div>`;
+const tmenu=`<div class="menu" style="left:598px;top:40px;width:240px">${mi('Duplicate tab')}${mi('Move to new window')}<div class="msep"></div>${mi('Close tab','Ctrl+W','hov')}${mi('Close other tabs')}${mi('Close tabs to the right')}<div class="msep"></div>${mi('Reopen closed tab','Ctrl+Shift+T')}</div>`;
+const a=K.win({cap:'<b>Five tabs.</b> A split tab names both panes, a search tab shows its query, the hovered tab shows its close button; right-click gives the tab menu.',
+ tabs:[{t:'Documents'},{t:'mdfile',on:1},{t:'Kapadokya ∣ Photos',ic:'split'},{t:'ext:iso size:>1gb',ic:'search',hov:1},{t:'media (\\\\nas)'}],main:K.details(DEV,{sel:[]}),over:tmenu});
+const names=['Documents','Downloads','mdfile','crates','docs','ref','target','Pictures','2026-10 Kapadokya','Invoices','Taxes 2025','Scans','Desktop','Projects','sprawl','markdown-shared-rs','mdview','ISO','Backup','media'];
+const omenu=`<div class="menu" style="left:848px;top:40px;width:260px"><div class="mhead">20 tabs</div>${names.slice(0,9).map((n,i)=>mi(g('folder')+n,'',i==2?'hov':'')).join('')}${mi('<span class="fnt">11 more…</span>')}<div class="msep"></div>${mi(g('search')+'Search tabs…','Ctrl+Shift+A')}</div>`;
+const b=K.win({cap:'<b>Twenty tabs.</b> Tabs shrink evenly to the toolkit floor of 36 px (icon only), then the ⌄ menu lists them all.',
+ tabs:names.map((n,i)=>({t:n,on:i==2,tiny:i!=2,w:i==2?150:38})),tabx:`<div class="tabplus" style="background:var(--hover)">${g('cdown',12)}</div>`,main:K.details(DEV,{sel:[]}),over:omenu});
+K.page('07-tabs',a+b,`<h2>Notes</h2><ul><li>Tabs are restored on restart; only the active one is loaded, the rest load when shown.</li><li>Ctrl+T opens Home (as Explorer), middle-click on a folder opens it in a background tab, middle-click on a tab closes it, files can be dropped on a tab.</li><li>The overflow menu is new toolkit work (roadmap CS5 covers the tab's icon; overflow is an addition).</li></ul>`);
+</script></body></html>

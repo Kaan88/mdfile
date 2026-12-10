@@ -1,0 +1,9 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>mdfile mockup</title><link rel="stylesheet" href="kit.css"></head><body><script src="kit.js"></script><script>
+const chip=(t,c='')=>`<span class="chip ${c}">${t}</span>`;
+const chips=`<div class="chips">${chip('This folder','on')}${chip('Subfolders')}${chip('Everywhere')}<span class="sep"></span>${chip('Kind '+g('cdown',10))}${chip('Size '+g('cdown',10))}${chip('Modified '+g('cdown',10))}<span class="sp"></span><span class="fnt">Enter searches subfolders · </span>${chip('?')}</div>`;
+const rows=[DOCS[5],DOCS[17],DOCS[18]];
+K.page('10-search-here',K.win({tabs:[{t:'Documents',on:1},{t:'mdfile'}],crumbs:['This PC','Windows (C:)','Users','kaan','Documents'],side:{sel:'Documents'},
+ srch:`<div class="srch focus">${g('search',14)}<span>report<span class="caret"></span></span><span class="sp"></span>${g('close',9)}</div>`,
+ main:chips+K.details(rows,{hl:'report',hov:1}),status:{left:'3 of 21 items match "report"',free:'128 GB free'}}),
+`<h2>Notes</h2><ul><li>Ctrl+F (or a click) focuses the box. Typing filters the folder you are looking at on every keystroke: no index, no delay, the view mode stays.</li><li>The chips row appears only while the box has focus or holds text. The first three chips are the scope, always labelled, so the difference between "here" and "everywhere" is never a guess.</li><li>Kind, Size and Modified are menus that write query text (<code>ext:</code>, <code>size:</code>, <code>dm:</code>); the language is never required. "?" opens the syntax table.</li><li>Typing letters in the list without Ctrl+F still jumps to the first matching name (type-to-jump), as in Explorer.</li></ul>`);
+</script></body></html>

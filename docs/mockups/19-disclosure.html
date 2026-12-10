@@ -1,0 +1,33 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>mdfile mockup</title><link rel="stylesheet" href="kit.css"></head><body><script src="kit.js"></script><script>
+const co=(n,x,y)=>`<span class="co" style="left:${x}px;top:${y}px">${n}</span>`;
+const rest=K.win({cap:'<b>At rest.</b> 13 controls in the bar, a sidebar, a list, a status line. Nothing selected, so Cut, Copy, Rename and Delete are dimmed.',tabs:[{t:'Documents',on:1}],crumbs:['This PC','Windows (C:)','Users','kaan','Documents'],side:{sel:'Documents'},main:K.details(DOCS,{}),status:{left:'21 items',free:'128 GB free'}});
+const L=DOCS.slice(0,14).map(r=>[r[0],r[1],r[2],r[4]]),R=[['2025-08 Bodrum','folder','02.09.2025 19:11',''],['2026-04 İzmir','folder','21.04.2026 10:05',''],['Documents 2026-11','folder','30.11.2026 23:40',''],['Phone','folder','01.12.2026 23:58','']];
+const cols='minmax(140px,1fr) 128px 84px',head=['Name','Date modified','Size'];
+const strip=(c,act)=>`<div class="pstrip ${act?'act':''}">${K.crumbs(c)}<span class="x">${g('close',8.5)}</span></div>`;
+const chip=(t,c='')=>`<span class="chip ${c}">${t}</span>`;
+const all=K.win({cap:'<b>Everything that can appear, and what summons it.</b> Numbers refer to the list below.',tabs:[{t:'Documents ∣ Backup',ic:'split',on:1,w:210},{t:'mdfile'}],crumbs:['…','Documents'],sel:1,clip:1,split:'Backup',
+ srch:`<div class="srch focus">${g('search',14)}<span><span class="caret"></span></span></div>`,
+ side:{sel:'Documents',closed:{net:1},tree:[[0,'Windows (C:)',1,'cdrive'],[1,'Users',1],[2,'kaan',1],[3,'Documents',1],[4,'Invoices',0]]},
+ main:`<div class="chips">${chip('This folder','on')}${chip('Subfolders')}${chip('Everywhere')}<span class="sep"></span>${chip('Kind '+g('cdown',10))}${chip('Size '+g('cdown',10))}${chip('Modified '+g('cdown',10))}</div><div class="panes"><div class="pane">${strip(['Users','kaan','Documents'],1)}${K.details(L,{cols,head,sel:[5,7]})}</div><div class="pane">${strip(['Data (D:)','Backup'])}${K.details(R,{cols,head})}</div></div>`,
+ status:{left:'21 items · 2 selected · 380 KB',free:'128 GB free',pill:'Copying 38 of 120 · 1 min'},
+ over:`<div class="toast">${g('check',16,'color:var(--ok)')}<span>Moved 12 items to <b>Backup</b></span><span class="btn flat sm">Undo</span></div>`+[1,2,3,4,6,7,8,9,10].map(n=>`<span class="co" data-n="${n}">${n>5?n-1:n}</span>`).join('')});
+K.page('19-disclosure',rest+all,`<h2>What appears, and when</h2><ol>
+<li><b>Cut, Copy, Rename, Delete light up</b> when something is selected. They are always in the same place, so the bar never jumps.</li>
+<li><b>"Copy to Backup" and "Move"</b> exist only while the tab is split, and are named after the other pane.</li>
+<li><b>Pane strips</b> (a small path and a ✕ per pane) exist only while split.</li>
+<li><b>Scope and filter chips</b> appear when the search box has focus or text.</li>
+<li><b>The folder tree</b> is a collapsed head ("Folders") until opened; so are Network and Recent.</li>
+<li><b>Selection count and size</b> join the item count in the status bar.</li>
+<li><b>The queue pill</b> appears only while an operation runs longer than about 400 ms; the panel only on a click.</li>
+<li><b>The Undo toast</b> appears after an operation, for eight seconds.</li>
+<li><b>A tab says "A ∣ B"</b> when it is split, and shows a search glyph when it is a search.</li></ol>
+<h2>Never on screen unless called</h2><ul><li>The command palette (Ctrl+Shift+P), go-to-anything (Ctrl+P), the context menu, the conflict sheet, Settings, the index offer (first whole-drive search), check boxes, commander keys, the Tree view's chevrons (only in Tree view).</li></ul>`);
+const place=()=>{const w=document.querySelectorAll('.win')[1],W=w.getBoundingClientRect(),q=(x,i=0)=>w.querySelectorAll(x)[i].getBoundingClientRect(),b=w.querySelectorAll('.bar .b');
+ const at=(n,x,y)=>{const e=w.querySelector('.co[data-n="'+n+'"]');e.style.left=(x-W.left-10)+'px';e.style.top=(y-W.top-10)+'px'};
+ let r=b[6].getBoundingClientRect();at(1,r.right+1,r.top-2);r=b[10].getBoundingClientRect();at(2,r.right-4,r.top-2);
+ r=q('.pstrip');at(3,r.right-70,r.top+r.height/2);r=q('.chips .chip',5);at(4,r.right+18,r.top+r.height/2);
+ r=q('.side .sec',4);at(6,r.left+84,r.top+r.height/2);
+ r=q('.status span');at(7,r.right+14,r.top+r.height/2);r=q('.pill');at(8,r.left-14,r.top+r.height/2);
+ r=q('.toast');at(9,r.right+16,r.top+r.height/2);r=q('.tab.on');at(10,r.right+12,r.top+12)};
+const ap=K.apply;K.apply=()=>{ap();place()};place();
+</script></body></html>
