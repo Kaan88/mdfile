@@ -3,14 +3,23 @@
 //!
 //! Marks (ms since the process was created, see `sys::process_age_ms`):
 //! `main`, `window` (App::start: window exists, hidden), `first_draw`, `first_present` (first
-//! frame the host reports ok and on screen), `list_ready` (the folder's entries arrived and went
-//! into the Listing), `list_present` (first frame shown after that). Then a memory sample at
-//! 3 s after `main`, a scripted scroll that records the cost of every frame, and one line of
-//! JSON on stdout when the run ends.
+//! frame the host reports ok and on screen), `read_start` (the folder read starts: only after
+//! the first frame, as PLAN section 1's start rule asks), `read_done` (the worker finished, read
+//! on the worker itself), `list_ready` (the entries went into the Listing), `list_present` (first
+//! frame shown after that). The frame numbers of `first_present` and `list_present` are kept
+//! too, so "the list is in the frame after the first" is checked by number, not by time.
 //!
-//! `s8-lean --dir PATH [--label TEXT] [--scroll-secs N] [--mem-secs N] [--no-scroll]`
+//! A run is complete only when the listing arrived, was shown, memory was sampled at
+//! `--mem-secs` and again after the list was shown, and the scripted scroll ran. Anything else
+//! ends the run with `"status"` other than `"ok"` and a non-zero exit code: a folder that cannot
+//! be read, an entry count that differs from `--expect`, or `--timeout-secs` passing first.
+//!
+//! `s8-lean --dir PATH [--expect N] [--label TEXT] [--scroll-secs N] [--mem-secs N]
+//!  [--timeout-secs N] [--no-scroll]`
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use mdshared_app::dirlist::{Entry, FolderRead, Kind, Listing};
@@ -20,9 +29,57 @@ use mdshared_ui::theme::{DARK, LIGHT, Palette};
 
 const ROW_H: f32 = 22.0;
 const HEAD_H: f32 = 36.0;
+/// Memory is read a second time this long after the list is first shown.
+const MEM_AFTER_LIST: Duration = Duration::from_secs(1);
+
+/// The process's exit code, set by `finish`: 0 only for a complete run, 5 when the loop ended
+/// without `finish` (no JSON line was printed then).
+static EXIT: AtomicI32 = AtomicI32::new(5);
 
 enum Msg {
     Listed,
+}
+
+/// How a run ended. Only `Ok` is a valid sample.
+enum Status {
+    Ok,
+    /// The folder could not be opened, or the read could not start.
+    ReadError(String),
+    /// The read gave a different number of entries than `--expect`.
+    CountMismatch { got: usize, want: usize },
+    /// `--timeout-secs` passed while waiting for the named stage.
+    Timeout(&'static str),
+    /// The window was closed before the run ended.
+    Closed,
+}
+
+impl Status {
+    fn code(&self) -> i32 {
+        match self {
+            Status::Ok => 0,
+            Status::ReadError(_) => 1,
+            Status::CountMismatch { .. } => 2,
+            Status::Timeout(_) => 3,
+            Status::Closed => 4,
+        }
+    }
+    fn name(&self) -> &'static str {
+        match self {
+            Status::Ok => "ok",
+            Status::ReadError(_) => "read_error",
+            Status::CountMismatch { .. } => "count_mismatch",
+            Status::Timeout(_) => "timeout",
+            Status::Closed => "closed",
+        }
+    }
+    fn detail(&self) -> Option<String> {
+        match self {
+            Status::Ok | Status::Closed => None,
+            Status::ReadError(e) => Some(e.clone()),
+            Status::CountMismatch { got, want } => Some(format!("read {got} entries, expected {want}")),
+            Status::Timeout(stage) => Some(format!("timed out waiting for {stage}")),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -32,10 +89,26 @@ struct Marks {
     first_draw: Option<f64>,
     first_present: Option<f64>,
     first_present_any: Option<f64>,
+    read_start: Option<f64>,
+    read_done: Option<f64>,
     list_ready: Option<f64>,
     list_present: Option<f64>,
+    /// Worker only: the read's start to the moment the worker finished.
     read_ms: Option<f64>,
+    /// The worker finishing to the UI thread getting the message.
+    deliver_ms: Option<f64>,
+    /// `Listing::set_entries` alone (sort, keys, index), on the UI thread.
     set_entries_ms: Option<f64>,
+}
+
+#[derive(Default)]
+struct Frames {
+    /// The number of the first frame shown on screen.
+    first_present: Option<u64>,
+    /// The number of the frame the entries were asked to be drawn in (`Cx::next_frame`).
+    list_requested: Option<u64>,
+    /// The number of the first frame shown on screen at or after `list_requested`.
+    list_present: Option<u64>,
 }
 
 struct Mem {
@@ -51,6 +124,12 @@ struct Scroll {
     last_present: Option<Instant>,
     rows_per_frame: f32,
     dir: f32,
+    /// The scroll range: from the first file row (folders sort first) to the end, so the
+    /// frames draw ordinary file rows, not the block of folders at the top.
+    lo_px: f32,
+    start_row: usize,
+    folder_rows: u64,
+    file_rows: u64,
     end: Instant,
 }
 
@@ -58,23 +137,30 @@ struct Lean {
     pal: Palette,
     dir: PathBuf,
     label: String,
+    expect: Option<usize>,
     t0: Instant,
     /// Milliseconds the process had lived when `main` ran (0 when unknown).
     age_at_main: f64,
     age_known: bool,
     marks: Marks,
+    frames: Frames,
     read: Option<FolderRead>,
     read_started: Option<Instant>,
+    /// Set on the worker thread, by the read's wake, when the read has finished.
+    read_finished: Arc<OnceLock<Instant>>,
     list: Listing,
-    list_frame: Option<u64>,
+    /// Entries the read gave, before any check: `entries` stays 0 when the count is rejected.
+    read_entries: Option<usize>,
+    folders: usize,
     scroll_px: f32,
     mem_secs: u64,
     scroll_secs: u64,
+    timeout_secs: u64,
     mem: Option<Mem>,
+    mem_list: Option<Mem>,
     scroll: Option<Scroll>,
-    scrolled: bool,
     draw_started: Option<Instant>,
-    done: bool,
+    status: Option<Status>,
 }
 
 impl Lean {
@@ -92,64 +178,152 @@ impl Lean {
         self.scroll_px = (self.scroll_px + px).clamp(0.0, self.max_scroll(view_h));
     }
 
-    fn begin_scroll(&mut self, cx: &mut Cx<'_, Msg>) {
-        let now = cx.now();
+    fn done(&self) -> bool {
+        self.status.is_some()
+    }
+
+    /// The stage the run is waiting for, named in a timeout.
+    fn stage(&self) -> &'static str {
+        if self.marks.first_present.is_none() {
+            "first_present"
+        } else if self.marks.list_ready.is_none() {
+            "listing"
+        } else if self.marks.list_present.is_none() {
+            "list_present"
+        } else if self.mem.is_none() || self.mem_list.is_none() {
+            "memory_sample"
+        } else {
+            "scroll"
+        }
+    }
+
+    /// Starts the folder read on a worker. Called after the first frame is on screen.
+    fn start_read(&mut self, cx: &mut Cx<'_, Msg>) {
+        let proxy = cx.proxy();
+        let finished = Arc::clone(&self.read_finished);
+        let now = Instant::now();
+        self.read_started = Some(now);
+        self.marks.read_start = Some(self.ms(now));
+        match FolderRead::start(self.dir.clone(), move || {
+            let _ = finished.set(Instant::now());
+            proxy.send(Msg::Listed);
+        }) {
+            Ok(r) => self.read = Some(r),
+            Err(e) => self.finish(cx, Status::ReadError(format!("cannot start the read: {e}"))),
+        }
+    }
+
+    /// Starts the scroll (or ends the run) once the list is shown and both memory samples are in.
+    fn advance(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.done()
+            || self.scroll.is_some()
+            || self.marks.list_present.is_none()
+            || self.mem.is_none()
+            || self.mem_list.is_none()
+        {
+            return;
+        }
+        if self.scroll_secs == 0 {
+            self.finish(cx, Status::Ok);
+            return;
+        }
+        let start_row = (0..self.list.len())
+            .find(|&r| self.list.entry(r).is_some_and(|e| e.kind != Kind::Folder))
+            .unwrap_or(0);
+        let view_h = cx.size().1 - HEAD_H;
+        let lo_px = (start_row as f32 * ROW_H).min(self.max_scroll(view_h));
+        self.scroll_px = lo_px;
         self.scroll = Some(Scroll {
             cost_us: Vec::with_capacity(20_000),
             interval_us: Vec::with_capacity(20_000),
             last_present: None,
             rows_per_frame: 3.0,
             dir: 1.0,
-            end: now + Duration::from_secs(self.scroll_secs),
+            lo_px,
+            start_row,
+            folder_rows: 0,
+            file_rows: 0,
+            end: cx.now() + Duration::from_secs(self.scroll_secs),
         });
-        self.scrolled = true;
         cx.request_redraw_all();
     }
 
-    fn finish(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.done {
+    fn finish(&mut self, cx: &mut Cx<'_, Msg>, status: Status) {
+        if self.done() {
             return;
         }
-        self.done = true;
+        EXIT.store(status.code(), Ordering::SeqCst);
+        if let Some(d) = status.detail() {
+            eprintln!("s8-lean: {}: {d}", status.name());
+        }
+        self.status = Some(status);
         println!("{}", self.json());
         cx.exit();
     }
 
     fn json(&self) -> String {
         let f = |v: Option<f64>| v.map_or("null".to_string(), |v| format!("{v:.1}"));
+        let u = |v: Option<u64>| v.map_or("null".to_string(), |v| v.to_string());
         let m = &self.marks;
+        let fr = &self.frames;
+        let status = self.status.as_ref();
         let mut s = String::from("{\"spike\":\"s8-lean\"");
+        s += &format!(",\"status\":\"{}\"", status.map_or("running", Status::name));
+        match status.and_then(Status::detail) {
+            Some(d) => s += &format!(",\"error\":{d:?}"),
+            None => s += ",\"error\":null",
+        }
         s += &format!(",\"os\":\"{}\"", std::env::consts::OS);
         s += &format!(",\"label\":{:?}", self.label);
         s += &format!(",\"dir\":{:?}", self.dir.display().to_string());
-        s += &format!(",\"entries\":{}", self.list.len());
+        s += &format!(",\"expect\":{}", u(self.expect.map(|n| n as u64)));
+        s += &format!(",\"read_entries\":{}", u(self.read_entries.map(|n| n as u64)));
+        s += &format!(",\"entries\":{}", self.list.all().len());
+        s += &format!(",\"rows\":{}", self.list.len());
+        s += &format!(",\"folders\":{}", self.folders);
         s += &format!(",\"start_known\":{}", self.age_known);
         s += &format!(",\"exe_bytes\":{}", sys::exe_bytes());
         s += &format!(
-            ",\"marks_ms\":{{\"main\":{:.1},\"window\":{},\"first_draw\":{},\"first_present\":{},\"first_present_any\":{},\"list_ready\":{},\"list_present\":{}}}",
+            ",\"marks_ms\":{{\"main\":{:.1},\"window\":{},\"first_draw\":{},\"first_present\":{},\"first_present_any\":{},\"read_start\":{},\"read_done\":{},\"list_ready\":{},\"list_present\":{}}}",
             m.main,
             f(m.window),
             f(m.first_draw),
             f(m.first_present),
             f(m.first_present_any),
+            f(m.read_start),
+            f(m.read_done),
             f(m.list_ready),
             f(m.list_present)
         );
+        let after = match (fr.first_present, fr.list_present) {
+            (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+            _ => None,
+        };
         s += &format!(
-            ",\"list_ms\":{{\"read\":{},\"set_entries\":{}}}",
+            ",\"frames\":{{\"first_present\":{},\"list_requested\":{},\"list_present\":{},\"list_frames_after_first\":{}}}",
+            u(fr.first_present),
+            u(fr.list_requested),
+            u(fr.list_present),
+            u(after)
+        );
+        s += &format!(
+            ",\"list_ms\":{{\"read\":{},\"deliver\":{},\"set_entries\":{}}}",
             f(m.read_ms),
+            f(m.deliver_ms),
             f(m.set_entries_ms)
         );
-        match &self.mem {
+        let mem = |name: &str, mem: &Option<Mem>| match mem {
             Some(mem) => {
-                s += &format!(",\"mem\":{{\"at_ms\":{:.1}", mem.at_ms);
+                let mut s = format!(",\"{name}\":{{\"at_ms\":{:.1}", mem.at_ms);
                 for (k, v) in &mem.values {
                     s += &format!(",\"{k}\":{v}");
                 }
-                s += "}";
+                s + "}"
             }
-            None => s += ",\"mem\":null",
-        }
+            None => format!(",\"{name}\":null"),
+        };
+        s += &mem("mem", &self.mem);
+        s += &mem("mem_after_list", &self.mem_list);
         s += &format!(",\"peak\":{{{}}}", sys::peak());
         match &self.scroll {
             Some(sc) if !sc.cost_us.is_empty() => {
@@ -166,11 +340,14 @@ impl Lean {
                 };
                 let le8 = c.iter().filter(|&&x| x <= 8000.0).count() as f64 / c.len() as f64;
                 let mean = c.iter().map(|&x| x as f64).sum::<f64>() / c.len() as f64 / 1000.0;
+                let drawn = (sc.folder_rows + sc.file_rows).max(1) as f64;
                 s += &format!(
-                    ",\"scroll\":{{\"frames\":{},\"secs\":{},\"rows_per_frame\":{},\"cost_ms\":{{\"mean\":{:.3},\"p50\":{:.3},\"p95\":{:.3},\"p99\":{:.3},\"max\":{:.3}}},\"interval_ms\":{{\"p50\":{:.3},\"p95\":{:.3},\"max\":{:.3}}},\"frac_cost_le_8ms\":{:.4}}}",
+                    ",\"scroll\":{{\"frames\":{},\"secs\":{},\"rows_per_frame\":{},\"start_row\":{},\"file_row_share\":{:.4},\"cost_ms\":{{\"mean\":{:.3},\"p50\":{:.3},\"p95\":{:.3},\"p99\":{:.3},\"max\":{:.3}}},\"interval_ms\":{{\"p50\":{:.3},\"p95\":{:.3},\"max\":{:.3}}},\"frac_cost_le_8ms\":{:.4}}}",
                     c.len(),
                     self.scroll_secs,
                     sc.rows_per_frame,
+                    sc.start_row,
+                    sc.file_rows as f64 / drawn,
                     mean,
                     q(&c, 0.5),
                     q(&c, 0.95),
@@ -194,16 +371,10 @@ impl App for Lean {
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         self.marks.window = Some(self.ms(cx.now()));
-        // The read runs on a worker; its wake only sends a message.
-        let proxy = cx.proxy();
-        self.read_started = Some(Instant::now());
-        match FolderRead::start(self.dir.clone(), move || {
-            proxy.send(Msg::Listed);
-        }) {
-            Ok(r) => self.read = Some(r),
-            Err(e) => eprintln!("s8-lean: cannot start the read: {e}"),
-        }
+        // Nothing is read before the first frame (PLAN section 1): the read starts in
+        // `presented`, once the first frame is on screen.
         cx.timer_at("mem", self.t0 + Duration::from_secs(self.mem_secs));
+        cx.timer_at("timeout", self.t0 + Duration::from_secs(self.timeout_secs));
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
@@ -221,7 +392,7 @@ impl App for Lean {
                 cx.request_redraw_all();
             }
             Event::Focus(_) => cx.request_redraw_all(),
-            Event::CloseRequested => self.finish(cx),
+            Event::CloseRequested => self.finish(cx, Status::Closed),
             _ => {}
         }
     }
@@ -231,40 +402,56 @@ impl App for Lean {
         let Some(read) = self.read.as_mut() else {
             return;
         };
-        let Some((dir, entries)) = read.take() else {
+        let Some((dir, result)) = read.take_checked() else {
             return;
         };
         let now = Instant::now();
-        if let Some(s) = self.read_started {
-            self.marks.read_ms = Some(now.duration_since(s).as_secs_f64() * 1000.0);
+        let finished = self.read_finished.get().copied();
+        if let (Some(s), Some(f)) = (self.read_started, finished) {
+            self.marks.read_ms = Some(f.duration_since(s).as_secs_f64() * 1000.0);
+            self.marks.deliver_ms = Some(now.duration_since(f).as_secs_f64() * 1000.0);
+            self.marks.read_done = Some(self.ms(f));
         }
+        let entries = match result {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.finish(cx, Status::ReadError(format!("{}: {e}", dir.display())));
+                return;
+            }
+        };
+        self.read_entries = Some(entries.len());
+        if let Some(want) = self.expect {
+            if entries.len() != want {
+                self.finish(cx, Status::CountMismatch { got: entries.len(), want });
+                return;
+            }
+        }
+        self.folders = entries.iter().filter(|e| e.kind == Kind::Folder).count();
         self.list.set_folder(Some(dir));
+        // Hidden entries are already shown (set in `main`), so this is the only rebuild.
         let t = Instant::now();
         self.list.set_entries(entries);
-        // Count every entry, the hidden ones too, so the list is as long as the folder.
-        self.list.set_show_hidden(true);
         self.marks.set_entries_ms = Some(t.elapsed().as_secs_f64() * 1000.0);
         self.marks.list_ready = Some(self.ms(Instant::now()));
-        self.list_frame = Some(cx.next_frame());
+        self.frames.list_requested = Some(cx.next_frame());
         cx.request_redraw_all();
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
-        if name != "mem" {
-            return;
+        let at = self.ms(cx.now());
+        match name {
+            "mem" => self.mem = Some(Mem { at_ms: at, values: sys::memory() }),
+            "mem_list" => self.mem_list = Some(Mem { at_ms: at, values: sys::memory() }),
+            "timeout" => {
+                if !self.done() {
+                    let stage = self.stage();
+                    self.finish(cx, Status::Timeout(stage));
+                }
+                return;
+            }
+            _ => return,
         }
-        self.mem = Some(Mem {
-            at_ms: self.ms(cx.now()),
-            values: sys::memory(),
-        });
-        if self.scroll_secs == 0 {
-            self.finish(cx);
-        } else if self.list_frame.is_none() {
-            // The listing never arrived: nothing to scroll.
-            self.finish(cx);
-        } else {
-            self.begin_scroll(cx);
-        }
+        self.advance(cx);
     }
 
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
@@ -276,39 +463,45 @@ impl App for Lean {
         if report.ok && report.on_screen {
             if self.marks.first_present.is_none() {
                 self.marks.first_present = Some(at);
+                self.frames.first_present = Some(report.frame);
+                self.start_read(cx);
             }
-            if let Some(lf) = self.list_frame {
+            if let Some(lf) = self.frames.list_requested {
                 if report.frame >= lf && self.marks.list_present.is_none() {
                     self.marks.list_present = Some(at);
+                    self.frames.list_present = Some(report.frame);
+                    cx.timer_at("mem_list", now + MEM_AFTER_LIST);
                 }
             }
         }
+        if self.done() {
+            return;
+        }
         if let Some(started) = self.draw_started.take() {
             if let Some(sc) = self.scroll.as_mut() {
-                if !self.done {
-                    sc.cost_us.push(now.duration_since(started).as_secs_f32() * 1e6);
-                    if let Some(last) = sc.last_present {
-                        sc.interval_us.push(now.duration_since(last).as_secs_f32() * 1e6);
-                    }
-                    sc.last_present = Some(now);
+                sc.cost_us.push(now.duration_since(started).as_secs_f32() * 1e6);
+                if let Some(last) = sc.last_present {
+                    sc.interval_us.push(now.duration_since(last).as_secs_f32() * 1e6);
                 }
+                sc.last_present = Some(now);
             }
         }
         // The script: next frame, uncapped, so the numbers are the cost of a frame and not the
         // display's rate.
         if let Some(sc) = self.scroll.as_mut() {
             if now >= sc.end {
-                self.finish(cx);
+                self.finish(cx, Status::Ok);
                 return;
             }
             let view_h = cx.size().1 - HEAD_H;
             let max = (self.list.len() as f32 * ROW_H - view_h).max(0.0);
+            let lo = sc.lo_px.min(max);
             let step = sc.rows_per_frame * ROW_H * sc.dir;
             let next = self.scroll_px + step;
-            if next <= 0.0 || next >= max {
+            if next <= lo || next >= max {
                 sc.dir = -sc.dir;
             }
-            self.scroll_px = next.clamp(0.0, max);
+            self.scroll_px = next.clamp(lo, max);
             cx.request_redraw_all();
         }
     }
@@ -335,15 +528,25 @@ impl App for Lean {
         let first = (self.scroll_px / ROW_H).floor() as usize;
         let mut y = HEAD_H - (self.scroll_px - first as f32 * ROW_H);
         let mut row = first;
+        let (mut folders, mut files) = (0u64, 0u64);
         while y < h {
             let Some(e) = self.list.entry(row) else { break };
             let r = Rect::new(0.0, y, w, ROW_H);
             if row % 2 == 1 {
                 p.fill_a(r, pal.hover, 0.4);
             }
+            if e.kind == Kind::Folder {
+                folders += 1;
+            } else {
+                files += 1;
+            }
             row_text(p, &pal, e, y + ROW_H / 2.0, w);
             y += ROW_H;
             row += 1;
+        }
+        if let Some(sc) = self.scroll.as_mut() {
+            sc.folder_rows += folders;
+            sc.file_rows += files;
         }
     }
 }
@@ -360,33 +563,56 @@ fn row_text(p: &mut Painter, pal: &Palette, e: &Entry, cy: f32, w: f32) {
     p.text(Face::Ui, 13.0, w - 130.0, cy, &format!("{} B", e.size), pal.muted, 110.0);
 }
 
+const USAGE: &str = "usage: s8-lean --dir PATH [--expect N] [--label TEXT] [--scroll-secs N] [--mem-secs N] [--timeout-secs N] [--no-scroll]";
+
 fn main() {
     let t0 = Instant::now();
     let (age, known) = sys::process_age_ms();
     let mut dir = None;
     let mut label = String::new();
+    let mut expect = None;
     let mut scroll_secs = 3u64;
     let mut mem_secs = 3u64;
+    let mut timeout_secs = 60u64;
     let mut args = std::env::args().skip(1);
+    let num = |v: Option<String>, flag: &str| -> u64 {
+        match v.as_deref().map(str::parse::<u64>) {
+            Some(Ok(n)) => n,
+            _ => {
+                eprintln!("s8-lean: {flag} needs a whole number\n{USAGE}");
+                std::process::exit(2);
+            }
+        }
+    };
     while let Some(a) = args.next() {
         match a.as_str() {
             "--dir" => dir = args.next().map(PathBuf::from),
             "--label" => label = args.next().unwrap_or_default(),
-            "--scroll-secs" => scroll_secs = args.next().and_then(|s| s.parse().ok()).unwrap_or(3),
-            "--mem-secs" => mem_secs = args.next().and_then(|s| s.parse().ok()).unwrap_or(3),
+            "--expect" => expect = Some(num(args.next(), "--expect") as usize),
+            "--scroll-secs" => scroll_secs = num(args.next(), "--scroll-secs"),
+            "--mem-secs" => mem_secs = num(args.next(), "--mem-secs"),
+            "--timeout-secs" => timeout_secs = num(args.next(), "--timeout-secs"),
             "--no-scroll" => scroll_secs = 0,
-            _ => {}
+            other => {
+                eprintln!("s8-lean: unknown argument {other:?}\n{USAGE}");
+                std::process::exit(2);
+            }
         }
     }
     let Some(dir) = dir else {
-        eprintln!("usage: s8-lean --dir PATH [--label TEXT] [--scroll-secs N] [--mem-secs N] [--no-scroll]");
+        eprintln!("{USAGE}");
         std::process::exit(2);
     };
     let dark = mdshared_ui::platform::system_is_dark();
+    let mut list = Listing::new();
+    // Every entry counts, the hidden ones too. Set before any entry arrives, so `set_entries`
+    // is the only time the rows are built.
+    list.set_show_hidden(true);
     let app = Lean {
         pal: if dark { DARK } else { LIGHT },
         dir,
         label,
+        expect,
         t0,
         age_at_main: age,
         age_known: known,
@@ -394,18 +620,22 @@ fn main() {
             main: age,
             ..Marks::default()
         },
+        frames: Frames::default(),
         read: None,
         read_started: None,
-        list: Listing::new(),
-        list_frame: None,
+        read_finished: Arc::new(OnceLock::new()),
+        list,
+        read_entries: None,
+        folders: 0,
         scroll_px: 0.0,
         mem_secs,
         scroll_secs,
+        timeout_secs,
         mem: None,
+        mem_list: None,
         scroll: None,
-        scrolled: false,
         draw_started: None,
-        done: false,
+        status: None,
     };
     let config = Config::new("mdfile S8")
         .size(900.0, 600.0)
@@ -416,6 +646,7 @@ fn main() {
         eprintln!("s8-lean: {e}");
         std::process::exit(1);
     }
+    std::process::exit(EXIT.load(Ordering::SeqCst));
 }
 
 /// Process age and memory, per platform.
