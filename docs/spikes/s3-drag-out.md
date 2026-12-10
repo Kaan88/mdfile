@@ -120,7 +120,7 @@ let queued = cx.run_modal(move || {
 });
 ```
 
-This replaces `defer::run_later`, `frame_please` and the hand-made press reset. Point the spike's `mdshared-ui`
+This replaces `defer::run_later`, `frame_please` and the hand-made press reset. The snippet follows PR #3's `app.rs`. After PR #5, `Msg::DragEnded` also carries the `During` counts snapshotted inside the closure, and that stays as it is. Point the spike's `mdshared-ui`
 dependency at the patched checkout with `path = ...` for that run. Until the S3 run shows way 1
 works, the spike keeps its own `defer.rs` (same idea, a window subclass). A failure there
 then cannot be blamed on the patch.
