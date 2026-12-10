@@ -1,0 +1,16 @@
+[package]
+name = "s6-windows"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Throwaway spike S6 (M0): several windows in one process. Not part of mdfile.
+
+[workspace]
+
+[dependencies]
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "745a07306ab5717c1e06f831bb4e309eddabc6df", features = ["host"] }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "745a07306ab5717c1e06f831bb4e309eddabc6df" }
+# The versions the toolkit pins, so nothing new enters the lock.
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+softbuffer = { version = "=0.4.8", default-features = false, features = ["x11", "wayland", "wayland-dlopen"] }
