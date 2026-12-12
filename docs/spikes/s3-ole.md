@@ -123,7 +123,8 @@ the default) and `--inline` (the baseline).
 | 5 | Only if a drag must run inside a handler: `Cx::modal(f)` and a `FrameNow` handle that draws the damage and presents, honoured only inside `modal` | the aliasing re-entry above | None: no-op stand-ins that count (`proposed::CxModal`, `hooks::FrameNow`) |
 | 6 | Optional, for the host to own the target: `host/ole.rs` registers the `IDropTarget` itself and sends `Event::DragEnter/Over/Leave/Drop` with the point, keys, allowed effects and an owned list of paths; the application answers the effect. It would replace `file_drop_points` on Windows | the application writes no COM; every application gets positions | The spike's `ole.rs` is that code on the application's side; it moves into the host unchanged |
 
-Items 1, 2, 4 are small. 3 is the real piece. If the run shows way 1 does not keep the window
+Items 1, 2, 4 are small. 3 is the real piece. Items 1, 3 and 4 are now worked out as a
+toolkit patch, checked against winit's source: see `s3-drag-out.md`. If the run shows way 1 does not keep the window
 alive (the nested loop does not dispatch paints or user messages to winit), 5 or the owned pump
 (way 2) is the answer, and the plan's wording for risk 3 stands.
 
