@@ -68,6 +68,7 @@ not confirm the time on a busy machine). Cold start after a reboot has never bee
 | First frame, warm, quiet machine | ≤ 100 ms from process start, with a 1,000-entry local folder listed in that frame or the next | A startup trace like mdview's `MDVIEW_STARTUP_TRACE`, 30 runs, median and worst, on the owner's PC. Kept from M1 |
 | Hand-over (a folder opened while mdfile runs) | ≤ 30 ms from the second process's start to its exit | Same trace, in the launcher path |
 | First frame, cold (after reboot) | Measured and recorded; first aim ≤ 300 ms | Five reboots, external timestamp |
+| Listing a 100,000-entry local folder | Measured and recorded, two numbers: first usable rows on screen, and the complete listing (sorted, every row reachable). Aim set from S8's Windows run | Generated folder; startup trace marks, warm and after reboot |
 | Memory at rest, one tab, small folder | ≤ 30 MB private | Read at 3 s after start, as mdview's file does |
 | Memory, 100,000-entry folder with thumbnails | ≤ 50 MB private | Generated folder; grid view; 24 MB thumbnail cap |
 | Scrolling a 100,000-entry details list | 95% of frames ≤ 8 ms | Frame timer in the host, wheel script |
