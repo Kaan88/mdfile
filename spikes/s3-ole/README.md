@@ -49,6 +49,8 @@ beside the spike's.
    puts it out; `ticks` and `frames` keep moving the whole time. Hold Ctrl, Shift, then Alt
    while over a row: the word changes (Copy, Move, Link). Drop on a row: a `DROP of 2 ... on row N`
    line names both files. Drop on the empty space below the rows: `on the list`.
+   The spike only logs a drop: it tells the source that nothing was done, whatever the word
+   said, so a Move drop never makes the source delete its files.
 2. **In, the odd cases.** Drag a single file; a folder; text selected in an editor or a browser
    (no light and a "no drop" cursor expected); a file with an accented or emoji name. Drag in and
    press Esc before dropping: the light goes out, no drop line.

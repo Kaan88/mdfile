@@ -23,6 +23,8 @@ mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "745
 # The window handle of `Cx::window()`, as winit's `rwh_06` feature gives it.
 raw-window-handle = "=0.6.2"
 # The version the toolkit already uses (its Cargo.toml), so the build holds one copy.
+# `#[implement]` expands to `::windows_core` paths, so the crate must be a direct dependency.
+windows-core = "=0.62.2"
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

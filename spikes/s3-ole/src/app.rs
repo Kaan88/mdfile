@@ -7,7 +7,7 @@
 //! the `ticks` counter, which a worker thread advances ten times a second, and the `frames`
 //! counter, which counts draws, show whether the window is alive during a drag out.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -36,8 +36,10 @@ enum Msg {
     Dirty(Dirty),
     /// Files dropped on the window.
     Dropped(Vec<String>, Dropped),
-    /// A drag out that ran from the pump ended (`Mode::Deferred`); how, in words.
-    DragEnded(Result<String, String>),
+    /// A drag out that ran from the pump ended (`Mode::Deferred`); how, in words, and what the
+    /// window did while `DoDragDrop` ran (counted right before and after it, so that ticks
+    /// queued during a frozen drag and handled after it do not count).
+    DragEnded(Result<String, String>, During),
 }
 
 /// Where `DoDragDrop` is called from (`--inline` on the command line chooses the first).
@@ -54,9 +56,25 @@ enum Mode {
 /// What a drag out started with, to say what happened during it.
 struct DragRun {
     started: Instant,
+}
+
+/// The counters as the window has handled them so far, shared with the deferred drag's closure
+/// (which runs on the same UI thread, from the pump) so it can read them around `DoDragDrop`.
+#[derive(Default)]
+struct Live {
+    frames: Cell<u32>,
+    ticks: Cell<u32>,
+}
+
+/// What happened while `DoDragDrop` ran.
+struct During {
     frames: u32,
     ticks: u32,
     wanted: u32,
+}
+
+impl During {
+    const NONE: During = During { frames: 0, ticks: 0, wanted: 0 };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +118,7 @@ struct Spike {
     selected: Option<usize>,
     ticks: u32,
     frames: u32,
+    live: Rc<Live>,
     log: Vec<String>,
     t0: Instant,
     seconds: Option<u64>,
@@ -138,6 +157,12 @@ impl Spike {
     fn status_rect(&self) -> Rect {
         let top = self.view.borrow().list.area();
         Rect::new(LIST_X, top.y + top.h + 12.0, 640.0, 22.0)
+    }
+
+    /// Where the log lines are drawn (below the status line).
+    fn log_rect(&self, w: f32) -> Rect {
+        let st = self.status_rect();
+        Rect::new(LIST_X, st.y + 20.0, w - 2.0 * LIST_X, 18.0 * LOG_LINES as f32 + 8.0)
     }
 
     fn log(&mut self, line: String) {
@@ -198,12 +223,10 @@ impl Spike {
             file_name(&a),
             file_name(&b)
         ));
-        self.run = Some(DragRun {
-            started: Instant::now(),
-            frames: self.frames,
-            ticks: self.ticks,
-            wanted: wanted_frames(),
-        });
+        let log_rect = self.log_rect(cx.size().0);
+        cx.request_redraw(log_rect);
+        let (f0, t0, w0) = (self.frames, self.ticks, wanted_frames());
+        self.run = Some(DragRun { started: Instant::now() });
         // The drag loop takes the button's release: give the press up by hand (the host's
         // `modal` / `run_modal` would send `PressLost` for it).
         self.source.finished();
@@ -212,32 +235,54 @@ impl Spike {
             Mode::Inline => {
                 // Inside the handler we are in now. The host would own this call (`Cx::modal`).
                 let result = cx.modal(|| ole::start_drag(&[a.as_str(), b.as_str()], hooks));
-                self.drag_ended(cx, result.map(|r| r.describe()));
+                // Still inside the same handler: nothing was handled meanwhile, so these are the
+                // counters right after `DoDragDrop`.
+                let during = During {
+                    frames: self.frames - f0,
+                    ticks: self.ticks.saturating_sub(t0),
+                    wanted: wanted_frames() - w0,
+                };
+                self.drag_ended(cx, result.map(|r| r.describe()), during);
             }
             Mode::Deferred => {
                 let Some(hwnd) = self.hwnd else {
-                    return self.drag_ended(cx, Err("no window handle".into()));
+                    return self.drag_ended(cx, Err("no window handle".into()), During::NONE);
                 };
+                // Without the subclass nothing would run the queued closure, and `self.run`
+                // would stay taken for good.
+                if self.sub.is_none() {
+                    let e = "the window is not subclassed".into();
+                    return self.drag_ended(cx, Err(e), During::NONE);
+                }
                 let proxy = cx.proxy();
+                let live = self.live.clone();
                 // Run from the pump once this handler has returned (the host would own this:
                 // `Cx::run_modal`). The result comes back as a message.
                 let queued = defer::run_later(
                     hwnd,
                     Box::new(move || {
+                        // Counted here, around the call, not when `DragEnded` is handled: ticks
+                        // queued during a frozen drag are handled before that message.
+                        let (f0, t0, w0) = (live.frames.get(), live.ticks.get(), wanted_frames());
                         let result = ole::start_drag(&[a.as_str(), b.as_str()], hooks)
                             .map(|r| r.describe());
-                        proxy.send(Msg::DragEnded(result));
+                        let during = During {
+                            frames: live.frames.get() - f0,
+                            ticks: live.ticks.get().saturating_sub(t0),
+                            wanted: wanted_frames() - w0,
+                        };
+                        proxy.send(Msg::DragEnded(result, during));
                     }),
                 );
                 if !queued {
-                    self.drag_ended(cx, Err("could not queue the drag".into()));
+                    self.drag_ended(cx, Err("could not queue the drag".into()), During::NONE);
                 }
             }
         }
     }
 
     /// The drag is over (or never ran): say what the window did meanwhile.
-    fn drag_ended(&mut self, cx: &mut Cx<'_, Msg>, result: Result<String, String>) {
+    fn drag_ended(&mut self, cx: &mut Cx<'_, Msg>, result: Result<String, String>, d: During) {
         let Some(run) = self.run.take() else {
             return;
         };
@@ -246,9 +291,9 @@ impl Spike {
                 "drag out {how}; {} ms; frames drawn during it: {}; ticks that arrived during it: \
                  {}; frame_now asked and not honoured: {}",
                 run.started.elapsed().as_millis(),
-                self.frames - run.frames,
-                self.ticks.saturating_sub(run.ticks),
-                wanted_frames() - run.wanted,
+                d.frames,
+                d.ticks,
+                d.wanted,
             )),
             Err(e) => self.log(format!("drag out failed: {e}")),
         }
@@ -388,11 +433,12 @@ impl App for Spike {
         match message {
             Msg::Tick(n) => {
                 self.ticks = n;
+                self.live.ticks.set(n);
                 cx.request_redraw(self.status_rect());
                 frame_please(cx);
             }
-            Msg::DragEnded(result) => {
-                self.drag_ended(cx, result);
+            Msg::DragEnded(result, during) => {
+                self.drag_ended(cx, result, during);
                 frame_please(cx);
             }
             Msg::Dirty(d) => {
@@ -403,6 +449,9 @@ impl App for Spike {
                 for r in d.rows() {
                     cx.request_redraw(rect(list.rect(r)));
                 }
+                // The log below changes too, and drawing is clipped to the damage.
+                let log_rect = self.log_rect(cx.size().0);
+                cx.request_redraw(log_rect);
                 match lit {
                     Some(l) => self.log(format!("over row {}: {}", l.row, effect::label(l.effect))),
                     None => self.log("no row lit".into()),
@@ -432,6 +481,7 @@ impl App for Spike {
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         self.frames += 1;
+        self.live.frames.set(self.frames);
         self.view.borrow_mut().scale = f64::from(cx.scale());
         self.sync_list(cx);
         let pal = self.pal;
@@ -589,6 +639,7 @@ pub fn main() {
         selected: None,
         ticks: 0,
         frames: 0,
+        live: Rc::default(),
         log: Vec::new(),
         t0: Instant::now(),
         seconds,
