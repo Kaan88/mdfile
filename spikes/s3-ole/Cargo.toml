@@ -1,0 +1,37 @@
+[package]
+name = "s3-ole"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "mdfile spike S3: OLE drag and drop inside the toolkit's loop (throwaway)"
+
+# Its own project: not part of any workspace above it.
+[workspace]
+
+[lib]
+name = "s3_logic"
+path = "src/lib.rs"
+
+[[bin]]
+name = "s3-ole"
+path = "src/main.rs"
+
+# Everything that touches Windows or the toolkit is Windows-only, so `cargo test` on Linux builds
+# and tests the platform-free logic alone (the lockfile still names these).
+[target.'cfg(windows)'.dependencies]
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "745a07306ab5717c1e06f831bb4e309eddabc6df", features = ["host"] }
+# The window handle of `Cx::window()`, as winit's `rwh_06` feature gives it.
+raw-window-handle = "=0.6.2"
+# The version the toolkit already uses (its Cargo.toml), so the build holds one copy.
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
