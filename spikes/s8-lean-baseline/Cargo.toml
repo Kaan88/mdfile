@@ -1,0 +1,13 @@
+[package]
+name = "s8-lean-baseline"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Throwaway (M0, spike S8): the headless half of the lean baseline, the toolkit's `dirlist` on
+# generated folders. The toolkit is pinned at the commit PLAN.md was written against.
+[dependencies]
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "745a073" }
+
+[profile.release]
+debug = false

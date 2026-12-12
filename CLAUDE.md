@@ -25,6 +25,9 @@ planning finished, no code yet. Next: milestone M0, the eight spikes.**
   | S5 index service | The owner's PC; installs a throwaway service (one UAC prompt, which the owner must approve), removed afterwards | Needs the owner's go-ahead |
   | S1 handler registry keys, S2 "show in folder" | **A Windows 11 VM only** | Needs a VM; the owner was asked whether one exists |
 
+- **Done on Linux (2026-12-12):** S8's headless half, S5's
+  portable half, S6 by reading the host, and S3 reading notes. Results and the findings that bear
+  on PLAN.md are in `docs/spikes/README.md`; the Windows parts of each are still to run.
 - Any spike that fails changes PLAN.md before code depends on it.
 
 ## Rules
