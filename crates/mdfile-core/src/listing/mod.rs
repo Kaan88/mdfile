@@ -284,9 +284,32 @@ pub trait Reachability {
     /// Returns `Some(reason)` if `location` is currently known to be unreachable at `now`.
     fn check(&self, location: &Location, now: Instant) -> Option<String>;
 
+    /// Captures a monotonic token/epoch for `location`'s server when an operation is admitted,
+    /// so later successes from older in-flight operations cannot clear a newer unreachable mark.
+    fn admission_token(&self, location: &Location) -> u64 {
+        let _ = location;
+        0
+    }
+
     /// Records that `location` responded at `now`.
     fn record_reachable(&mut self, location: &Location, now: Instant) {
         let _ = (location, now);
+    }
+
+    /// Records that an operation admitted at `(admitted_at, admission_token)` for `location`
+    /// succeeded at `now`.
+    ///
+    /// Implementations maintaining a 30 s unreachable window must ignore successes from
+    /// operations admitted before the active unreachable mark was recorded.
+    fn record_reachable_since(
+        &mut self,
+        location: &Location,
+        admitted_at: Instant,
+        admission_token: u64,
+        now: Instant,
+    ) {
+        let _ = (admitted_at, admission_token);
+        self.record_reachable(location, now);
     }
 
     /// Records that `location` timed out or failed as unreachable at `now`.
@@ -928,6 +951,8 @@ struct ActiveRead<H> {
     id: ReaderId,
     generation: Generation,
     target: Location,
+    admitted_at: Instant,
+    admission_token: u64,
     handle: H,
     stream: StreamBuffer,
     batches_received: usize,
@@ -1752,6 +1777,7 @@ where
         };
 
         let is_remote = self.reachability.is_remote(&location);
+        let admission_token = self.reachability.admission_token(&location);
         match self.reader.start_read(folder_path, self.batch_options) {
             Ok(handle) => {
                 let id = handle.id();
@@ -1759,6 +1785,8 @@ where
                     id,
                     generation,
                     target: location.clone(),
+                    admitted_at: now,
+                    admission_token,
                     handle,
                     stream: StreamBuffer::new(folder_path.to_path_buf()),
                     batches_received: 0,
@@ -1825,7 +1853,14 @@ where
                     }
                     let show_hidden = self.listing.show_hidden();
                     let filter_needle = self.filter_needle.as_str();
-                    let (target, batches_received, total_streamed, visible_count) = {
+                    let (
+                        target,
+                        admitted_at,
+                        admission_token,
+                        batches_received,
+                        total_streamed,
+                        visible_count,
+                    ) = {
                         let Some(read) = self.active_read.as_mut() else {
                             break;
                         };
@@ -1840,12 +1875,19 @@ where
                         }
                         (
                             read.target.clone(),
+                            read.admitted_at,
+                            read.admission_token,
                             read.batches_received,
                             read.stream.total_len(),
                             vis,
                         )
                     };
-                    self.reachability.record_reachable(&target, now);
+                    self.reachability.record_reachable_since(
+                        &target,
+                        admitted_at,
+                        admission_token,
+                        now,
+                    );
 
                     // PLAN §3.10: only enter Streaming once at least one usable (visible)
                     // row exists; batches whose entries are all hidden/filtered keep the
@@ -1883,7 +1925,12 @@ where
             let is_remote = self.reachability.is_remote(&target);
             match read.handle.take_checked() {
                 Some(Ok(entries)) => {
-                    self.reachability.record_reachable(&target, now);
+                    self.reachability.record_reachable_since(
+                        &target,
+                        read.admitted_at,
+                        read.admission_token,
+                        now,
+                    );
                     self.previous = None;
                     if let Some(folder_path) = target.as_folder() {
                         let target_path = folder_path.to_path_buf();

@@ -16,8 +16,9 @@ use crate::location::{FolderPath, Location, PathRoot};
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 /// Duration a timed-out or unreachable host stays marked unreachable for every consumer
@@ -276,12 +277,25 @@ fn extract_unc_server(raw: &str) -> Option<&str> {
 
 // --- Process-wide Host Reachability Cache -----------------------------------
 
+/// Stamp captured when an operation is admitted for a server, binding its later success
+/// to the server's timeout epoch and admission timestamp.
+///
+/// Only operations admitted *after* an active [`UnreachableEntry`] was recorded (epoch
+/// `>= entry.epoch` and `admitted_at >= entry.marked_at`) may clear that unreachable window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmissionStamp {
+    pub admitted_at: Instant,
+    pub epoch: u64,
+}
+
 /// Active negative-cache entry recording that a server timed out or failed as unreachable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnreachableEntry {
     pub server: ServerKey,
     pub marked_at: Instant,
     pub until: Instant,
+    /// Monotonic per-server timeout epoch incremented on every timeout/unreachable record.
+    pub epoch: u64,
 }
 
 impl UnreachableEntry {
@@ -299,26 +313,37 @@ impl UnreachableEntry {
     }
 }
 
+#[derive(Default)]
+struct ReachabilityState {
+    unreachable: HashMap<ServerKey, UnreachableEntry>,
+    /// Monotonic per-server timeout epoch (never resets on expiry or clear).
+    epochs: HashMap<ServerKey, u64>,
+}
+
 /// Process-wide cache of recently unreachable network hosts (PLAN §3.10).
 ///
 /// - Keyed by [`ServerKey`] (UNC server, or the UNC target of a mapped drive via [`DriveClassifier`]).
 /// - A timeout or network-unreachable failure marks the server unreachable for [`UNREACHABLE_TTL`]
-///   (30 s) across every consumer sharing clones of this cache (tabs, panes, sidebar, completion).
-/// - Any successful response clears the entry immediately.
+///   (30 s) across every consumer sharing clones of this cache (tabs, panes, sidebar, completion)
+///   and advances that server's monotonic timeout epoch.
+/// - Only a success from an operation admitted *after* that timeout (`epoch >= entry.epoch` and
+///   `admitted_at >= entry.marked_at`) may clear the unreachable mark; earlier in-flight operations
+///   completing after a newer timeout never clear the 30 s window.
 /// - Purely driven by caller-supplied `now: Instant` (zero system-clock reads).
 #[derive(Clone)]
 pub struct ReachabilityCache {
     classifier: Arc<dyn DriveClassifier>,
     ttl: Duration,
-    unreachable: Arc<Mutex<HashMap<ServerKey, UnreachableEntry>>>,
+    state: Arc<Mutex<ReachabilityState>>,
 }
 
 impl fmt::Debug for ReachabilityCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let count = self
-            .unreachable
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .unreachable
             .len();
         f.debug_struct("ReachabilityCache")
             .field("ttl", &self.ttl)
@@ -344,7 +369,7 @@ impl ReachabilityCache {
         Self {
             classifier,
             ttl,
-            unreachable: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new(Mutex::new(ReachabilityState::default())),
         }
     }
 
@@ -378,15 +403,45 @@ impl ReachabilityCache {
         self.server_key(location).is_some()
     }
 
+    /// Returns the current monotonic timeout epoch for `server` (`0` before any timeout).
+    pub fn server_epoch(&self, server: &ServerKey) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epochs
+            .get(server)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Captures an [`AdmissionStamp`] for `server` at `now`.
+    pub fn stamp_server(&self, server: &ServerKey, now: Instant) -> AdmissionStamp {
+        AdmissionStamp {
+            admitted_at: now,
+            epoch: self.server_epoch(server),
+        }
+    }
+
+    /// Captures an [`AdmissionStamp`] for `location`'s server at `now` (`epoch = 0` for local paths).
+    pub fn stamp_location(&self, location: &Location, now: Instant) -> AdmissionStamp {
+        let epoch = self
+            .server_key(location)
+            .map_or(0, |key| self.server_epoch(&key));
+        AdmissionStamp {
+            admitted_at: now,
+            epoch,
+        }
+    }
+
     /// Checks whether `server` is currently marked unreachable at `now`.
     ///
     /// Expired entries (`now >= entry.until`) are lazily pruned and return `None`.
     pub fn check_server(&self, server: &ServerKey, now: Instant) -> Option<UnreachableEntry> {
-        let mut map = self.unreachable.lock().unwrap_or_else(|e| e.into_inner());
-        match map.get(server) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.unreachable.get(server) {
             Some(entry) if now < entry.until => Some(entry.clone()),
             Some(_) => {
-                map.remove(server);
+                st.unreachable.remove(server);
                 None
             }
             None => None,
@@ -400,18 +455,20 @@ impl ReachabilityCache {
         self.check_server(&key, now)
     }
 
-    /// Marks `server` unreachable from `now` until `now + self.ttl`.
+    /// Marks `server` unreachable from `now` until `now + self.ttl` and advances its timeout epoch.
     pub fn record_timeout_server(&self, server: &ServerKey, now: Instant) {
         let until = now.checked_add(self.ttl).unwrap_or(now);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch_slot = st.epochs.entry(server.clone()).or_insert(0);
+        *epoch_slot = epoch_slot.saturating_add(1);
+        let epoch = *epoch_slot;
         let entry = UnreachableEntry {
             server: server.clone(),
             marked_at: now,
             until,
+            epoch,
         };
-        self.unreachable
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(server.clone(), entry);
+        st.unreachable.insert(server.clone(), entry);
     }
 
     /// Marks `location`'s server unreachable for `self.ttl` starting at `now`.
@@ -422,50 +479,80 @@ impl ReachabilityCache {
         }
     }
 
-    /// Clears any unreachable mark for `server` immediately.
-    pub fn record_reachable_server(&self, server: &ServerKey, _now: Instant) {
-        self.unreachable
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(server);
+    /// Records a successful response for `server` from an operation admitted with `stamp`.
+    ///
+    /// Clears an active unreachable mark only if the operation was admitted *after* that mark
+    /// was recorded (`stamp.epoch >= entry.epoch && stamp.admitted_at >= entry.marked_at`), or
+    /// if the mark has already expired at `now`. Returns `true` if an unreachable entry was cleared.
+    pub fn record_reachable_server(
+        &self,
+        server: &ServerKey,
+        stamp: AdmissionStamp,
+        now: Instant,
+    ) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let should_clear = match st.unreachable.get(server) {
+            Some(entry) => {
+                now >= entry.until
+                    || (stamp.epoch >= entry.epoch && stamp.admitted_at >= entry.marked_at)
+            }
+            None => false,
+        };
+        if should_clear {
+            st.unreachable.remove(server);
+        }
+        should_clear
     }
 
-    /// Clears any unreachable mark for `location`'s server immediately.
-    pub fn record_reachable_location(&self, location: &Location, now: Instant) {
+    /// Records a successful response for `location`'s server from an operation admitted with `stamp`.
+    /// Returns `true` if an unreachable entry was cleared.
+    pub fn record_reachable_location(
+        &self,
+        location: &Location,
+        stamp: AdmissionStamp,
+        now: Instant,
+    ) -> bool {
         if let Some(key) = self.server_key(location) {
-            self.record_reachable_server(&key, now);
+            self.record_reachable_server(&key, stamp, now)
+        } else {
+            false
         }
     }
 
     /// Removes all entries whose unreachable window has expired at `now`.
     /// Returns the number of entries pruned.
     pub fn prune_expired(&self, now: Instant) -> usize {
-        let mut map = self.unreachable.lock().unwrap_or_else(|e| e.into_inner());
-        let before = map.len();
-        map.retain(|_, entry| now < entry.until);
-        before - map.len()
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let before = st.unreachable.len();
+        st.unreachable.retain(|_, entry| now < entry.until);
+        before - st.unreachable.len()
     }
 
     /// Clears the unreachable mark for a specific server.
     pub fn clear_server(&self, server: &ServerKey) {
-        self.unreachable
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .unreachable
             .remove(server);
     }
 
     /// Clears all unreachable entries.
     pub fn clear_all(&self) {
-        self.unreachable
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .unreachable
             .clear();
     }
 
     /// Returns the number of servers still marked unreachable at `now`.
     pub fn active_unreachable_count(&self, now: Instant) -> usize {
-        let map = self.unreachable.lock().unwrap_or_else(|e| e.into_inner());
-        map.values().filter(|entry| now < entry.until).count()
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.unreachable
+            .values()
+            .filter(|entry| now < entry.until)
+            .count()
     }
 }
 
@@ -483,8 +570,38 @@ impl Reachability for ReachabilityCache {
             .map(|entry| entry.reason())
     }
 
+    fn admission_token(&self, location: &Location) -> u64 {
+        self.server_key(location)
+            .map_or(0, |key| self.server_epoch(&key))
+    }
+
     fn record_reachable(&mut self, location: &Location, now: Instant) {
-        self.record_reachable_location(location, now);
+        // Without an admission stamp/epoch, never wipe an active (non-expired) unreachable mark;
+        // only prune if already expired at `now`.
+        if let Some(key) = self.server_key(location) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st
+                .unreachable
+                .get(&key)
+                .is_some_and(|entry| now >= entry.until)
+            {
+                st.unreachable.remove(&key);
+            }
+        }
+    }
+
+    fn record_reachable_since(
+        &mut self,
+        location: &Location,
+        admitted_at: Instant,
+        admission_token: u64,
+        now: Instant,
+    ) {
+        let stamp = AdmissionStamp {
+            admitted_at,
+            epoch: admission_token,
+        };
+        let _ = self.record_reachable_location(location, stamp, now);
     }
 
     fn record_timeout(&mut self, location: &Location, now: Instant) {
@@ -531,15 +648,32 @@ impl SyncIoCanceller for NoopSyncIoCanceller {
     }
 }
 
+/// Reason [`CancelSignal::try_enter_scope`] declined to register a cancellation scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnterScopeError {
+    /// Cancellation was already requested before entering the scope.
+    AlreadyCancelled,
+    /// Another [`CancelScopeGuard`] is already active on this signal.
+    ScopeAlreadyActive,
+}
+
+struct ActiveCancelScope {
+    scope_id: u64,
+    thread_id: ThreadId,
+    thread_handle: Option<Box<dyn ThreadIoCancel>>,
+}
+
 struct CancelState {
     cancelled: bool,
-    thread_handle: Option<Box<dyn ThreadIoCancel>>,
+    next_scope_id: u64,
+    active_scope: Option<ActiveCancelScope>,
 }
 
 /// Shared cancellation signal linking a UI/caller handle to one in-flight worker operation.
 ///
 /// Synchronizes [`Self::cancel`] with [`CancelScopeGuard::drop`] under one mutex so a late
 /// cancel never targets a closed handle or an unrelated operation if a thread is reused.
+/// At most one thread-bound [`CancelScopeGuard`] may be active on a signal at a time.
 #[derive(Clone)]
 pub struct CancelSignal {
     state: Arc<Mutex<CancelState>>,
@@ -547,13 +681,13 @@ pub struct CancelSignal {
 
 impl fmt::Debug for CancelSignal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let cancelled = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancelled;
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         f.debug_struct("CancelSignal")
-            .field("cancelled", &cancelled)
+            .field("cancelled", &st.cancelled)
+            .field(
+                "active_thread",
+                &st.active_scope.as_ref().map(|s| s.thread_id),
+            )
             .finish()
     }
 }
@@ -570,7 +704,8 @@ impl CancelSignal {
         Self {
             state: Arc::new(Mutex::new(CancelState {
                 cancelled: false,
-                thread_handle: None,
+                next_scope_id: 1,
+                active_scope: None,
             })),
         }
     }
@@ -583,48 +718,108 @@ impl CancelSignal {
             .cancelled
     }
 
-    /// Marks the operation cancelled and, if the worker is currently inside a cancellable
-    /// scope, invokes [`ThreadIoCancel::cancel_synchronous_io`] without blocking.
+    /// Returns the [`ThreadId`] of the currently registered cancellation scope, if any.
+    pub fn active_scope_thread(&self) -> Option<ThreadId> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_scope
+            .as_ref()
+            .map(|scope| scope.thread_id)
+    }
+
+    /// Marks the operation cancelled and, if a worker is currently inside a cancellable
+    /// scope, invokes [`ThreadIoCancel::cancel_synchronous_io`] for that thread without blocking.
     pub fn cancel(&self) -> CancelIoOutcome {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = state;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.cancelled = true;
-        match state.thread_handle.as_deref() {
+        match state
+            .active_scope
+            .as_ref()
+            .and_then(|scope| scope.thread_handle.as_deref())
+        {
             Some(handle) => handle.cancel_synchronous_io(),
             None => CancelIoOutcome::NotPending,
         }
     }
 
-    /// Enters a cancellable blocking I/O scope on the current worker thread.
+    /// Attempts to enter a thread-bound cancellable blocking I/O scope on the current thread.
     ///
-    /// Returns `None` immediately if the signal was already cancelled before entry, allowing
-    /// the worker to skip the blocking OS call altogether. Otherwise returns a RAII
-    /// [`CancelScopeGuard`] that clears and closes the thread handle on drop.
-    pub fn enter_scope(&self, canceller: &dyn SyncIoCanceller) -> Option<CancelScopeGuard> {
+    /// Rejects entry if:
+    /// - cancellation was already requested ([`EnterScopeError::AlreadyCancelled`]), or
+    /// - another [`CancelScopeGuard`] is already active on this signal
+    ///   ([`EnterScopeError::ScopeAlreadyActive`]).
+    pub fn try_enter_scope(
+        &self,
+        canceller: &dyn SyncIoCanceller,
+    ) -> Result<CancelScopeGuard, EnterScopeError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.cancelled {
-            return None;
+            return Err(EnterScopeError::AlreadyCancelled);
         }
-        state.thread_handle = canceller.capture_current_thread();
-        Some(CancelScopeGuard {
+        if state.active_scope.is_some() {
+            return Err(EnterScopeError::ScopeAlreadyActive);
+        }
+        let scope_id = state.next_scope_id;
+        state.next_scope_id = state.next_scope_id.saturating_add(1);
+        let thread_id = thread::current().id();
+        let thread_handle = canceller.capture_current_thread();
+        state.active_scope = Some(ActiveCancelScope {
+            scope_id,
+            thread_id,
+            thread_handle,
+        });
+        Ok(CancelScopeGuard {
             state: Arc::clone(&self.state),
+            scope_id,
+            thread_id,
+            _not_send: PhantomData,
         })
+    }
+
+    /// Convenience wrapper over [`Self::try_enter_scope`] returning `None` if already cancelled
+    /// or if an overlapping scope is already active.
+    pub fn enter_scope(&self, canceller: &dyn SyncIoCanceller) -> Option<CancelScopeGuard> {
+        self.try_enter_scope(canceller).ok()
     }
 }
 
-/// RAII guard keeping a worker thread's [`ThreadIoCancel`] handle registered only for the
-/// duration of one blocking OS operation.
+/// Thread-bound (`!Send`, `!Sync`) RAII guard keeping the registering thread's [`ThreadIoCancel`]
+/// handle active only for the duration of one blocking OS operation on that thread.
 pub struct CancelScopeGuard {
     state: Arc<Mutex<CancelState>>,
+    scope_id: u64,
+    thread_id: ThreadId,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl CancelScopeGuard {
+    /// Returns the [`ThreadId`] that registered this scope.
+    pub fn thread_id(&self) -> ThreadId {
+        self.thread_id
+    }
 }
 
 impl Drop for CancelScopeGuard {
     fn drop(&mut self) {
-        let handle = {
+        debug_assert_eq!(
+            thread::current().id(),
+            self.thread_id,
+            "CancelScopeGuard must be dropped on the registering thread"
+        );
+        let scope = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.thread_handle.take()
+            if state
+                .active_scope
+                .as_ref()
+                .is_some_and(|s| s.scope_id == self.scope_id && s.thread_id == self.thread_id)
+            {
+                state.active_scope.take()
+            } else {
+                None
+            }
         };
-        drop(handle);
+        drop(scope);
     }
 }
 
@@ -1180,6 +1375,14 @@ impl<T> OpWorker<T> {
         self.cancel.is_cancelled()
     }
 
+    /// Attempts to enter a thread-bound cancellable scope on the current thread.
+    pub fn try_enter_cancel_scope(
+        &self,
+        canceller: &dyn SyncIoCanceller,
+    ) -> Result<CancelScopeGuard, EnterScopeError> {
+        self.cancel.try_enter_scope(canceller)
+    }
+
     /// Enters a cancellable scope on the current thread (useful when driving a fake worker in tests).
     pub fn enter_cancel_scope(&self, canceller: &dyn SyncIoCanceller) -> Option<CancelScopeGuard> {
         self.cancel.enter_scope(canceller)
@@ -1258,6 +1461,7 @@ pub struct PendingOp<T> {
     kind: OpKind,
     generation: OpGeneration,
     started_at: Instant,
+    admission: AdmissionStamp,
     deadline_at: Instant,
     reachability: ReachabilityCache,
     permit_handle: PermitHandle,
@@ -1366,9 +1570,13 @@ impl<T> PendingOp<io::Result<T>> {
         let outcome = self.poll(now);
         if let OpPoll::Completed(ref result) = outcome {
             match result {
-                Ok(_) => self
-                    .reachability
-                    .record_reachable_location(&self.location, now),
+                Ok(_) => {
+                    let _ = self.reachability.record_reachable_location(
+                        &self.location,
+                        self.admission,
+                        now,
+                    );
+                }
                 Err(err) if listing::is_timeout_or_unreachable_io(err) => {
                     self.reachability
                         .record_timeout_location(&self.location, now);
@@ -1679,6 +1887,7 @@ impl NetServices {
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(PendingOp<T>, OpWorker<T>), StartOpError> {
         let had_remote_slot = self.reachability.server_key(&location).is_some();
+        let admission = self.reachability.stamp_location(&location, now);
         let (permit, permit_handle) = self.acquire(&location, kind, now)?;
         let config = self.config();
         let timeout = deadline.unwrap_or_else(|| kind.default_deadline(&config));
@@ -1695,6 +1904,7 @@ impl NetServices {
             kind,
             generation,
             started_at: now,
+            admission,
             deadline_at,
             reachability: self.reachability.clone(),
             permit_handle,

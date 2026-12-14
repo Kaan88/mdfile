@@ -53,6 +53,7 @@ struct FakeCanceller {
     captures: Arc<AtomicUsize>,
     cancels: Arc<AtomicUsize>,
     dropped_handles: Arc<AtomicUsize>,
+    cancelled_threads: Arc<Mutex<Vec<ThreadId>>>,
 }
 
 impl FakeCanceller {
@@ -67,16 +68,29 @@ impl FakeCanceller {
     fn dropped_count(&self) -> usize {
         self.dropped_handles.load(Ordering::SeqCst)
     }
+
+    fn cancelled_threads(&self) -> Vec<ThreadId> {
+        self.cancelled_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 struct FakeThreadHandle {
+    owner_thread: ThreadId,
     cancels: Arc<AtomicUsize>,
     dropped_handles: Arc<AtomicUsize>,
+    cancelled_threads: Arc<Mutex<Vec<ThreadId>>>,
 }
 
 impl ThreadIoCancel for FakeThreadHandle {
     fn cancel_synchronous_io(&self) -> CancelIoOutcome {
         self.cancels.fetch_add(1, Ordering::SeqCst);
+        self.cancelled_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(self.owner_thread);
         CancelIoOutcome::Cancelled
     }
 }
@@ -91,8 +105,10 @@ impl SyncIoCanceller for FakeCanceller {
     fn capture_current_thread(&self) -> Option<Box<dyn ThreadIoCancel>> {
         self.captures.fetch_add(1, Ordering::SeqCst);
         Some(Box::new(FakeThreadHandle {
+            owner_thread: thread::current().id(),
             cancels: Arc::clone(&self.cancels),
             dropped_handles: Arc::clone(&self.dropped_handles),
+            cancelled_threads: Arc::clone(&self.cancelled_threads),
         }))
     }
 }
@@ -113,6 +129,16 @@ struct StubReadController {
 }
 
 impl StubReadController {
+    fn push_batch(&self, entries: Vec<Entry>) {
+        self.state
+            .borrow_mut()
+            .events
+            .push_back(ReaderEvent::Batch {
+                id: self.id,
+                entries,
+            });
+    }
+
     fn complete_ok(&self, entries: Vec<Entry>) {
         let total = entries.len();
         self.state.borrow_mut().result = Some(Ok(entries));
@@ -262,11 +288,21 @@ fn unc_reachability_is_case_insensitive_30s_window_and_clears_on_success() {
     assert!(cache.check_location(&docs, at_secs(45)).is_none());
     assert_eq!(cache.active_unreachable_count(at_secs(45)), 0);
 
-    // Timeout again, then success immediately clears the unreachable mark before 30 s.
+    // Timeout again at t = 50 s: a success from an operation admitted BEFORE the timeout
+    // MUST NOT clear the 30 s window; only an operation admitted AFTER the timeout may clear it.
+    let pre_timeout_stamp = cache.stamp_location(&docs, at_secs(49));
     cache.record_timeout_location(&media, at_secs(50));
     assert!(cache.check_location(&docs, at_secs(55)).is_some());
-    cache.record_reachable_location(&docs, at_secs(56));
-    assert!(cache.check_location(&media, at_secs(56)).is_none());
+    assert!(
+        !cache.record_reachable_location(&docs, pre_timeout_stamp, at_secs(56)),
+        "pre-timeout operation success must not clear newer 30 s unreachable window"
+    );
+    assert!(cache.check_location(&media, at_secs(56)).is_some());
+
+    // A fresh operation stamped AFTER the timeout (at t = 57 s) clears the mark on success.
+    let post_timeout_stamp = cache.stamp_location(&docs, at_secs(57));
+    assert!(cache.record_reachable_location(&docs, post_timeout_stamp, at_secs(58)));
+    assert!(cache.check_location(&media, at_secs(58)).is_none());
 }
 
 #[test]
@@ -298,14 +334,21 @@ fn mapped_drive_classifier_shares_server_key_with_direct_unc_and_updates_dynamic
     assert_eq!(cache.remote_key(&c_path), None);
 
     // Timeout on Z:\Photos marks X:\ and \\NAS\Docs unreachable too, but not Y:\ or C:\.
+    let pre_timeout_unc = cache.stamp_location(&unc_path, at_secs(9));
     cache.record_timeout_location(&z_path, at_secs(10));
     assert!(cache.check(&x_path, at_secs(12)).is_some());
     assert!(cache.check(&unc_path, at_secs(12)).is_some());
     assert!(cache.check(&y_path, at_secs(12)).is_none());
     assert!(cache.check(&c_path, at_secs(12)).is_none());
 
-    // Success on \\NAS\Docs clears Z:\ and X:\ immediately.
-    cache.record_reachable_location(&unc_path, at_secs(13));
+    // Earlier-admitted operation on \\NAS\Docs does NOT clear Z:\ or X:\.
+    assert!(!cache.record_reachable_location(&unc_path, pre_timeout_unc, at_secs(12)));
+    assert!(cache.check(&z_path, at_secs(12)).is_some());
+    assert!(cache.check(&x_path, at_secs(12)).is_some());
+
+    // Post-timeout success on \\NAS\Docs clears Z:\ and X:\ immediately.
+    let post_timeout_unc = cache.stamp_location(&unc_path, at_secs(13));
+    assert!(cache.record_reachable_location(&unc_path, post_timeout_unc, at_secs(13)));
     assert!(cache.check(&z_path, at_secs(13)).is_none());
     assert!(cache.check(&x_path, at_secs(13)).is_none());
 
@@ -841,4 +884,562 @@ fn start_op_runs_real_worker_thread_and_releases_permit_on_completion() {
     assert_eq!(got, Some(42));
     assert!(woke.load(Ordering::Acquire));
     assert_eq!(net.limiter().local_ops(), 0);
+}
+
+// --- Review finding regression tests ----------------------------------------
+
+#[test]
+fn earlier_admitted_pane_batch_and_completion_do_not_clear_newer_timeout_window() {
+    let net = NetServices::default();
+    let mut pane_a = PaneListing::with_reachability(
+        StubReader::default(),
+        StubWatcher,
+        net.reachability().clone(),
+    );
+    let mut pane_b = PaneListing::with_reachability(
+        StubReader::default(),
+        StubWatcher,
+        net.reachability().clone(),
+    );
+    let mut pane_c = PaneListing::with_reachability(
+        StubReader::default(),
+        StubWatcher,
+        net.reachability().clone(),
+    );
+
+    let share_a = unc_dir("nas", "shareA", &[]);
+    let share_b = unc_dir("NAS", "shareB", &[]);
+    let share_c = unc_dir("nas", "shareC", &[]);
+
+    // Pane A admitted at t = 0 s; Pane B admitted earlier at t = 5 s on the same server.
+    pane_a.navigate(share_a.clone(), at_secs(0));
+    pane_b.navigate(share_b.clone(), at_secs(5));
+    let read_b = pane_b.reader().latest();
+
+    // Pane A times out at t = 15 s -> marks "unc:nas" unreachable until t = 45 s.
+    pane_a.tick(at_secs(15));
+    assert!(matches!(
+        pane_a.phase(),
+        PanePhase::Failed(err) if err.kind == ListingErrorKind::TimedOut
+    ));
+    let mark = net
+        .reachability()
+        .check_location(&share_c, at_secs(15))
+        .expect("unc:nas must be unreachable after Pane A timeout");
+    assert_eq!(mark.until, at_secs(45));
+
+    // Pane B (admitted at t = 5 s) drains a successful batch at t = 16 s -> MUST NOT clear A's 30 s window.
+    read_b.push_batch(vec![make_entry(&share_b, "b1.txt")]);
+    pane_b.poll(at_secs(16));
+    assert!(matches!(pane_b.phase(), PanePhase::Streaming { .. }));
+    assert!(
+        net.reachability()
+            .check_location(&share_c, at_secs(16))
+            .is_some(),
+        "earlier-admitted batch must not clear newer timeout window"
+    );
+
+    // Pane B completes Ok at t = 17 s -> STILL MUST NOT clear A's 30 s window.
+    read_b.complete_ok(vec![make_entry(&share_b, "b1.txt")]);
+    pane_b.poll(at_secs(17));
+    assert!(
+        net.reachability()
+            .check_location(&share_c, at_secs(17))
+            .is_some(),
+        "earlier-admitted completion must not clear newer timeout window"
+    );
+
+    // Pane C navigates at t = 18 s -> MUST short-circuit immediately without starting a read!
+    pane_c.navigate(share_c.clone(), at_secs(18));
+    assert_eq!(pane_c.reader().start_count(), 0);
+    assert!(matches!(
+        pane_c.phase(),
+        PanePhase::Failed(err) if err.kind == ListingErrorKind::Unreachable
+    ));
+
+    // Also verify PendingOp::poll_io admitted before a timeout does not clear the timeout mark.
+    let net2 = NetServices::default();
+    let (mut op_early, worker_early) = net2
+        .prepare_op::<io::Result<&'static str>>(
+            share_b.clone(),
+            OpKind::Stat,
+            OpGeneration::new(1),
+            Some(Duration::from_secs(20)),
+            at_secs(0),
+            None,
+        )
+        .expect("early op admitted");
+    let (mut op_timeout, _worker_timeout) = net2
+        .prepare_op::<io::Result<&'static str>>(
+            share_a.clone(),
+            OpKind::Stat,
+            OpGeneration::new(2),
+            Some(Duration::from_secs(5)),
+            at_secs(0),
+            None,
+        )
+        .expect("second op admitted");
+    assert!(matches!(
+        op_timeout.poll_io(at_secs(5)),
+        OpPoll::TimedOut { .. }
+    ));
+    worker_early.finish(Ok("stale-ok"));
+    assert!(matches!(
+        op_early.poll_io(at_secs(6)),
+        OpPoll::Completed(Ok("stale-ok"))
+    ));
+    assert!(
+        net2.reachability()
+            .check_location(&share_c, at_secs(6))
+            .is_some(),
+        "earlier-admitted PendingOp::poll_io Ok must not clear newer timeout window"
+    );
+
+    // At t = 45 s (30 s window expired), Pane C is admitted and succeeds cleanly.
+    pane_c.retry(at_secs(45));
+    assert_eq!(pane_c.reader().start_count(), 1);
+    pane_c
+        .reader()
+        .latest()
+        .complete_ok(vec![make_entry(&share_c, "c1.txt")]);
+    pane_c.poll(at_ms(45_020));
+    assert_eq!(pane_c.phase(), &PanePhase::Ready { location: share_c });
+}
+
+#[test]
+fn cancel_scope_guard_is_not_send_or_sync_and_rejects_overlapping_scopes() {
+    // Compile-time check that CancelScopeGuard is !Send and !Sync: if CancelScopeGuard
+    // implemented Send or Sync, the blanket impl method would cause an ambiguity error.
+    trait NotSendFallback {
+        fn assert_not_send() {}
+    }
+    impl<T: ?Sized> NotSendFallback for T {}
+    struct SendProbe<T: ?Sized>(std::marker::PhantomData<T>);
+    impl<T: Send + ?Sized> SendProbe<T> {
+        #[allow(dead_code)]
+        fn assert_not_send() {}
+    }
+    trait NotSyncFallback {
+        fn assert_not_sync() {}
+    }
+    impl<T: ?Sized> NotSyncFallback for T {}
+    struct SyncProbe<T: ?Sized>(std::marker::PhantomData<T>);
+    impl<T: Sync + ?Sized> SyncProbe<T> {
+        #[allow(dead_code)]
+        fn assert_not_sync() {}
+    }
+    SendProbe::<CancelScopeGuard>::assert_not_send();
+    SyncProbe::<CancelScopeGuard>::assert_not_sync();
+
+    let canceller = FakeCanceller::default();
+    let signal = CancelSignal::new();
+    let main_tid = thread::current().id();
+
+    let guard1 = signal
+        .try_enter_scope(&canceller)
+        .expect("first scope enters");
+    assert_eq!(guard1.thread_id(), main_tid);
+    assert_eq!(signal.active_scope_thread(), Some(main_tid));
+    assert_eq!(canceller.capture_count(), 1);
+
+    // Overlapping scope on the SAME thread is rejected without capturing another handle.
+    assert_eq!(
+        signal.try_enter_scope(&canceller).err(),
+        Some(EnterScopeError::ScopeAlreadyActive)
+    );
+    assert!(signal.enter_scope(&canceller).is_none());
+    assert_eq!(canceller.capture_count(), 1);
+    assert_eq!(signal.active_scope_thread(), Some(main_tid));
+
+    // Overlapping scope from ANOTHER thread is also rejected without disturbing guard1.
+    let signal_other = signal.clone();
+    let canceller_other = canceller.clone();
+    let other_result = thread::spawn(move || {
+        let res = signal_other.try_enter_scope(&canceller_other);
+        res.err()
+    })
+    .join()
+    .expect("join helper thread");
+    assert_eq!(other_result, Some(EnterScopeError::ScopeAlreadyActive));
+    assert_eq!(canceller.capture_count(), 1);
+    assert_eq!(signal.active_scope_thread(), Some(main_tid));
+
+    // Cancelling targets ONLY guard1's registering thread.
+    assert_eq!(signal.cancel(), CancelIoOutcome::Cancelled);
+    assert_eq!(canceller.cancelled_threads(), vec![main_tid]);
+
+    // Dropping guard1 clears active_scope and closes handle 1.
+    drop(guard1);
+    assert_eq!(signal.active_scope_thread(), None);
+    assert_eq!(canceller.dropped_count(), 1);
+
+    // Entry on a cancelled signal fails with AlreadyCancelled.
+    assert_eq!(
+        signal.try_enter_scope(&canceller).err(),
+        Some(EnterScopeError::AlreadyCancelled)
+    );
+
+    // Sequential non-overlapping scopes on a fresh non-cancelled signal succeed cleanly.
+    let signal2 = CancelSignal::new();
+    {
+        let g = signal2.try_enter_scope(&canceller).expect("scope a");
+        assert_eq!(g.thread_id(), main_tid);
+    }
+    assert_eq!(signal2.active_scope_thread(), None);
+    {
+        let g = signal2.try_enter_scope(&canceller).expect("scope b");
+        assert_eq!(g.thread_id(), main_tid);
+    }
+    assert_eq!(signal2.active_scope_thread(), None);
+}
+
+// --- Deterministic fake blocking worker tests (Finding 5, zero network) -----
+
+struct BlockedWorkerControl {
+    worker_tid: ThreadId,
+    release_tx: std::sync::mpsc::SyncSender<()>,
+    exited_rx: std::sync::mpsc::Receiver<()>,
+}
+
+impl BlockedWorkerControl {
+    fn release_and_wait(self) {
+        let _ = self.release_tx.send(());
+        self.exited_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("released worker must exit promptly");
+    }
+}
+
+struct BlockingFakeReadHandle {
+    id: ReaderId,
+    cancel: CancelSignal,
+    permit_handle: PermitHandle,
+    shared: Arc<Mutex<BlockingFakeReadShared>>,
+    done_or_cancelled: bool,
+}
+
+struct BlockingFakeReadShared {
+    events: Vec<ReaderEvent>,
+    result: Option<io::Result<Vec<Entry>>>,
+    cancelled: bool,
+}
+
+impl BlockingFakeReadHandle {
+    fn cancel_inner(&mut self) {
+        if self.done_or_cancelled {
+            return;
+        }
+        self.done_or_cancelled = true;
+        self.permit_handle.mark_abandoned();
+        let _ = self.cancel.cancel();
+        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        st.cancelled = true;
+        st.events.clear();
+        st.result = None;
+    }
+}
+
+impl Drop for BlockingFakeReadHandle {
+    fn drop(&mut self) {
+        self.cancel_inner();
+    }
+}
+
+impl ReadHandle for BlockingFakeReadHandle {
+    fn id(&self) -> ReaderId {
+        self.id
+    }
+
+    fn take_events(&mut self) -> Vec<ReaderEvent> {
+        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cancelled {
+            st.events.clear();
+            return Vec::new();
+        }
+        std::mem::take(&mut st.events)
+    }
+
+    fn take_checked(&mut self) -> Option<io::Result<Vec<Entry>>> {
+        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cancelled {
+            st.result = None;
+            return None;
+        }
+        let res = st.result.take();
+        if res.is_some() {
+            self.done_or_cancelled = true;
+        }
+        res
+    }
+
+    fn cancel(&mut self) {
+        self.cancel_inner();
+    }
+}
+
+/// Deterministic `FolderReader` using real OS threads that block on a channel until released
+/// (for remote folders) and complete immediately (for local folders), wired to `NetServices`.
+struct BlockingFakeReader {
+    net: NetServices,
+    next_id: u64,
+    blocked: Vec<BlockedWorkerControl>,
+}
+
+impl BlockingFakeReader {
+    fn new(net: NetServices) -> Self {
+        Self {
+            net,
+            next_id: 1,
+            blocked: Vec::new(),
+        }
+    }
+
+    fn take_latest_blocked(&mut self) -> BlockedWorkerControl {
+        self.blocked.pop().expect("blocked worker recorded")
+    }
+}
+
+impl FolderReader for BlockingFakeReader {
+    type Read = BlockingFakeReadHandle;
+
+    fn start_read(&mut self, path: &FolderPath, _options: BatchOptions) -> io::Result<Self::Read> {
+        let id = ReaderId::new(self.next_id);
+        self.next_id += 1;
+
+        let server_key = self.net.reachability().server_key_for_folder(path);
+        let (permit, permit_handle) = self
+            .net
+            .limiter()
+            .try_acquire(server_key.clone(), OpKind::FolderRead)
+            .map_err(|busy| io::Error::new(io::ErrorKind::WouldBlock, busy))?;
+
+        let cancel = CancelSignal::new();
+        let shared = Arc::new(Mutex::new(BlockingFakeReadShared {
+            events: Vec::new(),
+            result: None,
+            cancelled: false,
+        }));
+
+        if server_key.is_none() {
+            // Local folder completes immediately without blocking.
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.result = Some(Ok(Vec::new()));
+            st.events.push(ReaderEvent::Complete { id, total: 0 });
+            drop(st);
+            drop(permit);
+            return Ok(BlockingFakeReadHandle {
+                id,
+                cancel,
+                permit_handle,
+                shared,
+                done_or_cancelled: false,
+            });
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<ThreadId>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (exited_tx, exited_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let worker_cancel = cancel.clone();
+        let canceller = Arc::clone(self.net.canceller());
+        let worker_shared = Arc::clone(&shared);
+
+        thread::Builder::new()
+            .name("mdfile-test-blocked-read".into())
+            .spawn(move || {
+                let _permit = permit;
+                let Some(scope) = worker_cancel.enter_scope(&*canceller) else {
+                    let _ = exited_tx.send(());
+                    return;
+                };
+                let _ = entered_tx.send(thread::current().id());
+                // Simulate a stuck synchronous OS call that blocks until released.
+                let _ = release_rx.recv();
+                drop(scope);
+                if !worker_cancel.is_cancelled() {
+                    let mut st = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.cancelled {
+                        st.result = Some(Ok(Vec::new()));
+                        st.events.push(ReaderEvent::Complete { id, total: 0 });
+                    }
+                }
+                drop(_permit);
+                let _ = exited_tx.send(());
+            })?;
+
+        let worker_tid = entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocked worker entered cancel scope");
+        self.blocked.push(BlockedWorkerControl {
+            worker_tid,
+            release_tx,
+            exited_rx,
+        });
+
+        Ok(BlockingFakeReadHandle {
+            id,
+            cancel,
+            permit_handle,
+            shared,
+            done_or_cancelled: false,
+        })
+    }
+}
+
+#[test]
+fn blocked_read_cancel_navigate_away_drop_and_timeout_never_block_over_16ms() {
+    const BUDGET: Duration = Duration::from_millis(16);
+
+    let canceller = FakeCanceller::default();
+    let net = NetServices::new(
+        NetConfig::default(),
+        Arc::new(UncOnlyClassifier),
+        Arc::new(canceller.clone()),
+    );
+    let server = ServerKey::unc("stuck");
+    let share1 = unc_dir("stuck", "s1", &[]);
+    let share2 = unc_dir("stuck", "s2", &[]);
+    let share3 = unc_dir("stuck", "s3", &[]);
+    let local = local_dir(&["FastLocal"]);
+
+    // --- 1. Live cancel() while worker is blocked ---
+    let mut pane = PaneListing::with_reachability(
+        BlockingFakeReader::new(net.clone()),
+        StubWatcher,
+        net.reachability().clone(),
+    );
+    pane.navigate(share1.clone(), at_secs(0));
+    let worker1 = pane.reader_mut().take_latest_blocked();
+    assert_eq!(net.limiter().usage(&server).active_ops, 1);
+    assert_eq!(net.limiter().usage(&server).abandoned_ops, 0);
+
+    let t = Instant::now();
+    pane.cancel(at_secs(1));
+    assert!(
+        t.elapsed() <= BUDGET,
+        "cancel() blocked for {:?}",
+        t.elapsed()
+    );
+    assert_eq!(pane.phase(), &PanePhase::Idle);
+    assert!(canceller.cancelled_threads().contains(&worker1.worker_tid));
+    // Slot MUST remain held (abandoned_ops == 1) until worker actually returns!
+    assert_eq!(
+        net.limiter().usage(&server),
+        ServerUsage {
+            active_ops: 0,
+            abandoned_ops: 1,
+            active_watches: 0,
+            abandoned_watches: 0,
+        }
+    );
+    worker1.release_and_wait();
+    assert_eq!(net.limiter().in_flight_ops(&server), 0);
+
+    // --- 2. Live navigate-away while worker is blocked ---
+    pane.navigate(share1.clone(), at_secs(2));
+    let worker2 = pane.reader_mut().take_latest_blocked();
+    assert_eq!(net.limiter().usage(&server).active_ops, 1);
+
+    let t = Instant::now();
+    pane.navigate(local.clone(), at_secs(3));
+    assert!(
+        t.elapsed() <= BUDGET,
+        "navigate-away blocked for {:?}",
+        t.elapsed()
+    );
+    assert!(canceller.cancelled_threads().contains(&worker2.worker_tid));
+    assert_eq!(
+        net.limiter().usage(&server),
+        ServerUsage {
+            active_ops: 0,
+            abandoned_ops: 1,
+            active_watches: 0,
+            abandoned_watches: 0,
+        }
+    );
+    // Local folder completes immediately even while remote worker2 is still stuck!
+    let t = Instant::now();
+    pane.poll(at_ms(3_010));
+    assert!(t.elapsed() <= BUDGET);
+    assert_eq!(pane.phase(), &PanePhase::Ready { location: local });
+
+    worker2.release_and_wait();
+    assert_eq!(net.limiter().in_flight_ops(&server), 0);
+
+    // --- 3. Live drop(pane) while worker is blocked ---
+    pane.navigate(share2.clone(), at_secs(10));
+    let worker3 = pane.reader_mut().take_latest_blocked();
+    assert_eq!(net.limiter().usage(&server).active_ops, 1);
+
+    let t = Instant::now();
+    drop(pane);
+    assert!(
+        t.elapsed() <= BUDGET,
+        "drop(pane) blocked for {:?}",
+        t.elapsed()
+    );
+    assert!(canceller.cancelled_threads().contains(&worker3.worker_tid));
+    assert_eq!(
+        net.limiter().usage(&server),
+        ServerUsage {
+            active_ops: 0,
+            abandoned_ops: 1,
+            active_watches: 0,
+            abandoned_watches: 0,
+        }
+    );
+    worker3.release_and_wait();
+    assert_eq!(net.limiter().in_flight_ops(&server), 0);
+
+    // --- 4. Live 15 s deadline abandonment while worker is blocked ---
+    let mut pane_to = PaneListing::with_reachability(
+        BlockingFakeReader::new(net.clone()),
+        StubWatcher,
+        net.reachability().clone(),
+    );
+    pane_to.navigate(share3.clone(), at_secs(20));
+    let worker4 = pane_to.reader_mut().take_latest_blocked();
+
+    for at in [at_ms(20_150), at_secs(22), at_secs(35)] {
+        let t = Instant::now();
+        pane_to.poll(at);
+        assert!(
+            t.elapsed() <= BUDGET,
+            "poll() blocked for {:?}",
+            t.elapsed()
+        );
+        let t = Instant::now();
+        pane_to.tick(at);
+        assert!(
+            t.elapsed() <= BUDGET,
+            "tick() blocked for {:?}",
+            t.elapsed()
+        );
+    }
+    assert!(matches!(
+        pane_to.phase(),
+        PanePhase::Failed(err) if err.kind == ListingErrorKind::TimedOut
+    ));
+    assert!(canceller.cancelled_threads().contains(&worker4.worker_tid));
+    assert!(
+        net.reachability()
+            .check_location(&share3, at_secs(36))
+            .is_some(),
+        "deadline abandonment must mark host unreachable for 30 s"
+    );
+    assert_eq!(
+        net.limiter().usage(&server),
+        ServerUsage {
+            active_ops: 0,
+            abandoned_ops: 1,
+            active_watches: 0,
+            abandoned_watches: 0,
+        }
+    );
+
+    let t = Instant::now();
+    drop(pane_to);
+    assert!(t.elapsed() <= BUDGET);
+    worker4.release_and_wait();
+    assert_eq!(net.limiter().in_flight_ops(&server), 0);
 }

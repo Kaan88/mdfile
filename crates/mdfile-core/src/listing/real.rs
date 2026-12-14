@@ -306,7 +306,36 @@ fn run_remote_folder_read(
     shared: &Arc<Mutex<RemoteReadShared>>,
     wake: &WakeFn,
 ) {
-    let dir_iter = match std::fs::read_dir(&folder) {
+    stream_remote_entries(
+        id,
+        || {
+            let iter = std::fs::read_dir(&folder)?;
+            Ok(iter.map(|item| item.map(|dir_entry| dir_entry_to_listing_entry(&dir_entry))))
+        },
+        REMOTE_FIRST_BATCH_CAP,
+        REMOTE_NEXT_BATCH_CAP,
+        cancel,
+        shared,
+        wake,
+    );
+}
+
+fn stream_remote_entries<I>(
+    id: ReaderId,
+    open_dir: impl FnOnce() -> io::Result<I>,
+    first_batch_cap: usize,
+    next_batch_cap: usize,
+    cancel: &CancelSignal,
+    shared: &Arc<Mutex<RemoteReadShared>>,
+    wake: &WakeFn,
+) where
+    I: Iterator<Item = io::Result<Entry>>,
+{
+    if cancel.is_cancelled() {
+        return;
+    }
+
+    let mut dir_iter = match open_dir() {
         Ok(iter) => iter,
         Err(err) => {
             if cancel.is_cancelled() {
@@ -333,20 +362,25 @@ fn run_remote_folder_read(
     let mut sent_first_batch = false;
     let mut last_flush = Instant::now();
 
-    for item in dir_iter {
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let Some(item) = dir_iter.next() else {
+            break;
+        };
         if cancel.is_cancelled() {
             return;
         }
         match item {
-            Ok(dir_entry) => {
-                let entry = dir_entry_to_listing_entry(&dir_entry);
+            Ok(entry) => {
                 all_entries.push(entry.clone());
                 pending_batch.push(entry);
 
                 let (batch_interval, batch_cap) = if sent_first_batch {
-                    (REMOTE_NEXT_BATCH_AFTER, REMOTE_NEXT_BATCH_CAP)
+                    (REMOTE_NEXT_BATCH_AFTER, next_batch_cap)
                 } else {
-                    (REMOTE_FIRST_BATCH_AFTER, REMOTE_FIRST_BATCH_CAP)
+                    (REMOTE_FIRST_BATCH_AFTER, first_batch_cap)
                 };
                 if pending_batch.len() >= batch_cap || last_flush.elapsed() >= batch_interval {
                     let batch = std::mem::take(&mut pending_batch);
@@ -662,5 +696,103 @@ impl WatchHandle for RealWatchHandle {
         // Acknowledge before taking per DirWatcher's wake contract.
         self.watcher.woken();
         self.watcher.take_with_snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn sample_entry(name: &str) -> Entry {
+        Entry {
+            path: PathBuf::from(format!(r"\\nas\share\{name}")),
+            name: name.to_owned(),
+            kind: Kind::File,
+            size: 16,
+            modified: None,
+            created: None,
+            hidden: false,
+        }
+    }
+
+    struct CountingIter {
+        items: std::vec::IntoIter<io::Result<Entry>>,
+        next_calls: Arc<AtomicUsize>,
+    }
+
+    impl Iterator for CountingIter {
+        type Item = io::Result<Entry>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.next_calls.fetch_add(1, Ordering::SeqCst);
+            self.items.next()
+        }
+    }
+
+    #[test]
+    fn remote_stream_skips_open_when_cancelled_before_start() {
+        let cancel = CancelSignal::new();
+        let _ = cancel.cancel();
+        let shared = Arc::new(Mutex::new(RemoteReadShared::new()));
+        let open_calls = Arc::new(AtomicUsize::new(0));
+        let open_calls_inner = Arc::clone(&open_calls);
+        let wake: WakeFn = Arc::new(|| {});
+
+        stream_remote_entries(
+            ReaderId::new(1),
+            move || {
+                open_calls_inner.fetch_add(1, Ordering::SeqCst);
+                Ok(std::iter::empty::<io::Result<Entry>>())
+            },
+            1,
+            1,
+            &cancel,
+            &shared,
+            &wake,
+        );
+
+        assert_eq!(open_calls.load(Ordering::SeqCst), 0);
+        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(st.events.is_empty());
+        assert!(st.final_result.is_none());
+    }
+
+    #[test]
+    fn remote_stream_checks_cancellation_before_each_next_after_batch_wake() {
+        let cancel = CancelSignal::new();
+        let shared = Arc::new(Mutex::new(RemoteReadShared::new()));
+        let next_calls = Arc::new(AtomicUsize::new(0));
+
+        // Cancel immediately when the first batch wake fires (before the loop can call next() again).
+        let wake_cancel = cancel.clone();
+        let wake: WakeFn = Arc::new(move || {
+            let _ = wake_cancel.cancel();
+        });
+
+        let iter = CountingIter {
+            items: vec![
+                Ok(sample_entry("first.txt")),
+                Ok(sample_entry("second.txt")),
+                Ok(sample_entry("third.txt")),
+            ]
+            .into_iter(),
+            next_calls: Arc::clone(&next_calls),
+        };
+
+        stream_remote_entries(
+            ReaderId::new(2),
+            move || Ok(iter),
+            1, // flush first batch after 1 entry
+            1,
+            &cancel,
+            &shared,
+            &wake,
+        );
+
+        // Must have advanced exactly once (for "first.txt") and stopped BEFORE calling next() for "second.txt".
+        assert_eq!(next_calls.load(Ordering::SeqCst), 1);
+        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(st.final_result.is_none());
     }
 }
