@@ -1,0 +1,3 @@
+SHOpenFolderAndSelectItems folder="C:\Users\tester\Downloads" file="C:\Users\tester\Downloads\api-reveal.txt" flags=0
+result=Err(Error { code: HRESULT(0x80004002), message: "No such interface supported" })
+Error: Error { code: HRESULT(0x80004002), message: "No such interface supported" }

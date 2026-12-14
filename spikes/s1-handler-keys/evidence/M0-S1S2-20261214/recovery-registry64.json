@@ -1,0 +1,21 @@
+﻿{
+    "Run":  "M0-S1S2-20261214",
+    "Capture":  "evidence-recovery",
+    "Utc":  "2026-12-14T14:29:14.7322624Z",
+    "View":  "Registry64",
+    "GuestUuid":  "3FC3CD06-B8CB-41B6-87F8-848491B128E4",
+    "Keys":  [
+                 {
+                     "Path":  "Software\\Classes\\Folder\\shell\\open\\command",
+                     "Exists":  false
+                 },
+                 {
+                     "Path":  "Software\\Classes\\Folder\\shell\\explore\\command",
+                     "Exists":  false
+                 },
+                 {
+                     "Path":  "Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\\shell\\opennewwindow\\command",
+                     "Exists":  false
+                 }
+             ]
+}

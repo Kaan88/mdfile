@@ -1,0 +1,22 @@
+Explorer buttons after removing the test pin (no windows): 0
+{"HWND":459770,"Title":"Home","URL":"","Path":"::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}","Selection":""}
+
+
+Key             : HKCU:\Software\Classes\Folder\shell\open\command
+Command         : <absent>
+DelegateExecute : 
+
+Key             : HKCU:\Software\Classes\Folder\shell\explore\command
+Command         : <absent>
+DelegateExecute : 
+
+Key             : HKCU:\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\openne
+                  wwindow\command
+Command         : <absent>
+DelegateExecute : 
+
+
+
+
+Desktop driver stop requested
+

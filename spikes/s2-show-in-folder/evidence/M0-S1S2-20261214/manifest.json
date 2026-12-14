@@ -1,0 +1,115 @@
+{
+  "Run": "M0-S1S2-20261214",
+  "RunIdAssigned": "retrospective",
+  "RecoveredUtc": "2026-12-14T14:29:14.7322624Z",
+  "Files": [
+    {
+      "File": "s2-window.log",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:39:09.83099Z",
+      "SHA256": "67E884AB79830A190F2EA6ECA504D0C21F43E1A965DC46D4D661B2CA6186680A"
+    },
+    {
+      "File": "api-absolute.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:32:43.2529467Z",
+      "SHA256": "6100705CF7C20A2313B4264665CE543BE7DD790EFAAEC8033AC2024089C54C9B"
+    },
+    {
+      "File": "api-both.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:38:01.7757081Z",
+      "SHA256": "1810D6451304903B2522123230C46CEB4511F942160BAB4F9656EA5EDBDDE1FA"
+    },
+    {
+      "File": "api-desktop.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:32:43.4018006Z",
+      "SHA256": "C4020D8930538EA0E75562342288FFC73CE3BE1849213C8EA91BE329173AA87E"
+    },
+    {
+      "File": "api-ilcreate.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:32:47.918805Z",
+      "SHA256": "F536E096D247380CDF6091D039111884099F79DEA387C84CD27326E1F12B1B92"
+    },
+    {
+      "File": "api-keys.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:22:57.0735817Z",
+      "SHA256": "357024C92CC3291FA15E2EFE55ECD19CA0079D0D38D052F94826E99DEF2BC5D2"
+    },
+    {
+      "File": "api-reduced.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:29:09.6874035Z",
+      "SHA256": "8279180ED692C87A5B24CA67C2601FF1F059C22892EAA7BA4808C3ED6A174EF6"
+    },
+    {
+      "File": "api-restored.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:39:10.9009047Z",
+      "SHA256": "1810D6451304903B2522123230C46CEB4511F942160BAB4F9656EA5EDBDDE1FA"
+    },
+    {
+      "File": "api-window-app.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:26:07.2788899Z",
+      "SHA256": "AE0BC8382BBD0801150ECAD8A485C3FBF0EF3E174D934FA55BB15F730B54111A"
+    },
+    {
+      "File": "api-window-doc.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:27:25.8277595Z",
+      "SHA256": "E376AB3B3ACABA25035E64353B3B1C659C31853C62EF8773E6C1E65CCD710B4B"
+    },
+    {
+      "File": "api-window-final.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:28:09.9455991Z",
+      "SHA256": "8279180ED692C87A5B24CA67C2601FF1F059C22892EAA7BA4808C3ED6A174EF6"
+    },
+    {
+      "File": "api-window.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:24:44.0622016Z",
+      "SHA256": "E376AB3B3ACABA25035E64353B3B1C659C31853C62EF8773E6C1E65CCD710B4B"
+    },
+    {
+      "File": "raw-absolute.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:36:45.5072725Z",
+      "SHA256": "EC786C885E252C099C93EC1562415A0BFD4AA66CA3927312894FBF733D7BA839"
+    },
+    {
+      "File": "raw-desktop.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:36:45.399474Z",
+      "SHA256": "CB8B03BCA696F9B58FDEF76C35CDD0532D41D28A06B6EBB4CF6B16999D309FCC"
+    },
+    {
+      "File": "raw-ilcreate.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:36:45.2793322Z",
+      "SHA256": "1DD0D93100FD8BFEB0E0B739CFE1E045E8A07093C217675BAB2B8D79F297C603"
+    },
+    {
+      "File": "cli-command.png",
+      "Phase": "evidence-recovery",
+      "LastWriteUtc": "2026-12-14T14:29:55.9755786Z",
+      "SHA256": "93551F0DE9CBC57A9602C5DB2F07E5A8974CB31903610310BB18AF3F25A1A17F"
+    },
+    {
+      "File": "cli-selection.png",
+      "Phase": "evidence-recovery",
+      "LastWriteUtc": "2026-12-14T14:29:59.0726669Z",
+      "SHA256": "5B9D98F194B3283A0FE21450D542818DA55B47AB9D9C9EFF39BAE0020F5EBF5E"
+    },
+    {
+      "File": "cli-recovery.txt",
+      "Phase": "evidence-recovery",
+      "LastWriteUtc": "2026-12-14T14:29:59.0899176Z",
+      "SHA256": "183D2BB53D0B512C85C027A9181011A1C013C81A23D3E92661534DE3A89DEA39"
+    }
+  ]
+}

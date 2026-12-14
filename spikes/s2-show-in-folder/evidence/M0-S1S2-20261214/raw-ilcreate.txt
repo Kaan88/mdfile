@@ -1,0 +1,2 @@
+SHOpenFolderAndSelectItems folder="C:\Users\tester\Downloads" file="C:\Users\tester\Downloads\api-reveal.txt" mode=Some("ilcreate") flags=0
+result=Ok(())
