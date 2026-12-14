@@ -4,7 +4,10 @@
 //! and radius from [`Skin`], recording a [`StartupTrace`], and keeping process-owned and
 //! window-owned state separated via [`AppState`] and [`WindowKey`].
 
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use mdfile_core::state::{AppState, WindowKey};
@@ -64,10 +67,17 @@ pub struct MdfileApp {
     trace: StartupTrace,
     post_first_frame_started: bool,
     opts: RunOptions,
+    exit_code: Arc<AtomicI32>,
 }
 
 impl MdfileApp {
-    pub fn new(skin: Skin, dark: bool, trace: StartupTrace, opts: RunOptions) -> Self {
+    pub fn new(
+        skin: Skin,
+        dark: bool,
+        trace: StartupTrace,
+        opts: RunOptions,
+        exit_code: Arc<AtomicI32>,
+    ) -> Self {
         let mut state = AppState::new();
         let window_key = state.open_window();
         Self {
@@ -80,6 +90,7 @@ impl MdfileApp {
             trace,
             post_first_frame_started: false,
             opts,
+            exit_code,
         }
     }
 
@@ -121,19 +132,21 @@ impl MdfileApp {
         }
     }
 
-    fn emit_trace(&self) {
+    fn emit_trace(&self) -> Result<(), String> {
         match &self.opts.trace_output {
-            TraceOutput::None => {}
-            TraceOutput::Stdout => println!("{}", self.trace.format_json()),
+            TraceOutput::None => Ok(()),
+            TraceOutput::Stdout => {
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "{}", self.trace.format_json())
+                    .and_then(|()| out.flush())
+                    .map_err(|e| format!("failed to write startup trace to stdout: {e}"))
+            }
             TraceOutput::File(path) => {
                 let mut line = self.trace.format_json();
                 line.push('\n');
-                if let Err(e) = std::fs::write(path, line) {
-                    eprintln!(
-                        "mdfile: failed to write startup trace to {}: {e}",
-                        path.display()
-                    );
-                }
+                std::fs::write(path, line).map_err(|e| {
+                    format!("failed to write startup trace to {}: {e}", path.display())
+                })
             }
         }
     }
@@ -145,7 +158,12 @@ impl MdfileApp {
         }
         self.post_first_frame_started = true;
         self.trace.mark(FIRST_FRAME, at);
-        self.emit_trace();
+        if let Err(e) = self.emit_trace() {
+            eprintln!("mdfile: {e}");
+            self.exit_code.store(1, Ordering::SeqCst);
+            cx.exit();
+            return;
+        }
 
         if self.opts.exit_after_first_frame {
             cx.exit();
@@ -340,7 +358,13 @@ mod tests {
     #[test]
     fn hit_testing_uses_skin_geometry() {
         let trace = StartupTrace::new(Instant::now(), false);
-        let app = MdfileApp::new(Skin::look_a(), false, trace, RunOptions::default());
+        let app = MdfileApp::new(
+            Skin::look_a(),
+            false,
+            trace,
+            RunOptions::default(),
+            Arc::new(AtomicI32::new(0)),
+        );
         let w = 1280.0;
 
         // Title drag area.

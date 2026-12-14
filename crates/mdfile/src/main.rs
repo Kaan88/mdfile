@@ -13,6 +13,8 @@ mod app;
 mod skin;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use mdfile_core::trace::StartupTrace;
@@ -42,23 +44,21 @@ fn parse_options(
         && v != "0"
         && !v.is_empty()
     {
-        opts.trace_output = if v == "1" {
-            TraceOutput::Stdout
-        } else {
-            TraceOutput::File(PathBuf::from(v))
-        };
+        opts.trace_output = TraceOutput::Stdout;
     }
 
-    let mut it = args.into_iter().peekable();
+    let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--startup-trace" => {
-                if it.peek().is_some_and(|next| !next.starts_with('-')) {
-                    let path = it.next().expect("peeked path");
-                    opts.trace_output = TraceOutput::File(PathBuf::from(path));
-                } else {
-                    opts.trace_output = TraceOutput::Stdout;
-                }
+                opts.trace_output = TraceOutput::Stdout;
+            }
+            "--startup-trace-file" => {
+                let path = it
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "--startup-trace-file requires a path".to_owned())?;
+                opts.trace_output = TraceOutput::File(PathBuf::from(path));
             }
             "--exit-after-first-frame" => opts.exit_after_first_frame = true,
             "--seconds" => {
@@ -90,7 +90,8 @@ fn main() {
 
     let skin = Skin::look_a();
     let dark = mdshared_ui::platform::system_is_dark();
-    let app = MdfileApp::new(skin, dark, trace, opts);
+    let exit_code = Arc::new(AtomicI32::new(0));
+    let app = MdfileApp::new(skin, dark, trace, opts, Arc::clone(&exit_code));
 
     let config = Config::new("mdfile")
         .size(skin.window_default_w, skin.window_default_h)
@@ -102,6 +103,10 @@ fn main() {
     if let Err(e) = host::run(config, app) {
         eprintln!("mdfile: {e}");
         std::process::exit(1);
+    }
+    let code = exit_code.load(Ordering::SeqCst);
+    if code != 0 {
+        std::process::exit(code);
     }
 }
 
@@ -119,11 +124,13 @@ mod tests {
     }
 
     #[test]
-    fn startup_trace_arg_supports_file_and_stdout() {
+    fn startup_trace_flags_and_env_do_not_consume_unrelated_args() {
         let now = Instant::now();
+
+        // Explicit --startup-trace-file writes to the given path.
         let opts = parse_options(
             [
-                "--startup-trace".to_owned(),
+                "--startup-trace-file".to_owned(),
                 "trace.json".to_owned(),
                 "--exit-after-first-frame".to_owned(),
             ],
@@ -137,16 +144,24 @@ mod tests {
         );
         assert!(opts.exit_after_first_frame);
 
+        // Missing path after --startup-trace-file is rejected.
+        assert!(parse_options(["--startup-trace-file".to_owned()], None, now).is_err());
+
+        // Bare --startup-trace writes to stdout and never consumes a following positional arg.
         let opts = parse_options(
-            [
-                "--startup-trace".to_owned(),
-                "--exit-after-first-frame".to_owned(),
-            ],
+            ["--startup-trace".to_owned(), "notes.txt".to_owned()],
             None,
             now,
         )
         .expect("valid args");
         assert_eq!(opts.trace_output, TraceOutput::Stdout);
-        assert!(opts.exit_after_first_frame);
+
+        // MDFILE_STARTUP_TRACE is strictly boolean (never treated as a file path).
+        let opts =
+            parse_options([], Some(std::ffi::OsString::from("true")), now).expect("valid env");
+        assert_eq!(opts.trace_output, TraceOutput::Stdout);
+
+        let opts = parse_options([], Some(std::ffi::OsString::from("0")), now).expect("valid env");
+        assert_eq!(opts.trace_output, TraceOutput::None);
     }
 }

@@ -12,3 +12,6 @@ a11y = ["mdshared-ui/a11y"]
 mdfile-core = { path = "../mdfile-core" }
 mdfile-win = { path = "../mdfile-win" }
 mdshared-ui.workspace = true
+
+[dev-dependencies]
+serde_json = "1"

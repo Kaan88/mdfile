@@ -194,6 +194,53 @@ impl StartupTrace {
     }
 }
 
+/// Returns true if `s` is a valid non-negative JSON number (RFC 8259, no leading `+` or `-`,
+/// no leading zeroes like `01`, no `.5`, `1.`, `NaN`, or `inf`).
+fn is_valid_nonneg_json_number(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    // Integer part: "0" or [1-9][0-9]*
+    if bytes[i] == b'0' {
+        i += 1;
+    } else if bytes[i].is_ascii_digit() {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    // Optional fraction: "." [0-9]+
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    // Optional exponent: ("e" | "E") ("+" | "-")? [0-9]+
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
 /// Parses a single-line JSON trace emitted by [`StartupTrace::format_json`].
 pub fn parse_json(input: &str) -> Result<ParsedTrace, String> {
     let s = input.trim();
@@ -226,6 +273,9 @@ pub fn parse_json(input: &str) -> Result<ParsedTrace, String> {
             let (ms_str, after_obj) = after_stage
                 .split_once('}')
                 .ok_or_else(|| format!("unterminated mark object at {after_stage:?}"))?;
+            if !is_valid_nonneg_json_number(ms_str) {
+                return Err(format!("invalid JSON number: {ms_str:?}"));
+            }
             let ms: f64 = ms_str
                 .parse()
                 .map_err(|e| format!("invalid ms value {ms_str:?}: {e}"))?;
@@ -352,5 +402,17 @@ mod tests {
         let t0 = Instant::now();
         let mut trace = StartupTrace::new(t0, true);
         trace.mark("bad\"stage", t0);
+    }
+
+    #[test]
+    fn parse_json_rejects_non_json_numbers() {
+        for bad in ["+12.5", "-1.0", "01", ".5", "1.", "NaN", "inf", " 1.0"] {
+            let raw =
+                format!("{{\"origin\":\"main\",\"marks\":[{{\"stage\":\"main\",\"ms\":{bad}}}]}}");
+            assert!(
+                parse_json(&raw).is_err(),
+                "expected parse_json to reject {bad:?}"
+            );
+        }
     }
 }
