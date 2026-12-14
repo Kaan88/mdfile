@@ -2,9 +2,29 @@
 //! a frame now. No toolkit types here, so `ole.rs` stays free of them.
 
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
-use s3_logic::drag::{Dirty, Dropped};
+use s3_logic::drag::{Dirty, Dropped, Lit};
+
+pub fn trace(t0: Instant, line: std::fmt::Arguments<'_>) {
+    crate::diagnostics::line(format_args!("{:7.3}s  {line}", t0.elapsed().as_secs_f32()));
+}
+
+pub fn highlight(lit: Option<Lit>) -> String {
+    lit.map_or_else(
+        || "no row lit".into(),
+        |l| format!("row {}: {}", l.row, s3_logic::effect::label(l.effect)),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HoverPoint {
+    pub screen: (i32, i32),
+    pub row: usize,
+    pub changed_at: Instant,
+}
 
 /// How often a callback asked for a frame it could not have (no host hook yet).
 static WANTED: AtomicU32 = AtomicU32::new(0);
@@ -50,8 +70,10 @@ impl FrameNow {
 /// state (the host holds that borrowed while a drag it started is running). It sends a message
 /// through the host's `Proxy`, or changes a `RefCell` the application shares.
 pub struct Hooks {
+    pub t0: Instant,
+    pub hover: Mutex<Option<HoverPoint>>,
     /// The rows to draw again after a `DragEnter`, `DragOver`, `DragLeave` or `Drop`.
-    pub changed: Box<dyn Fn(Dirty)>,
+    pub changed: Box<dyn Fn(Dirty, Option<Lit>)>,
     /// Files dropped on the window, copied into owned strings before the data object is let go.
     pub dropped: Box<dyn Fn(Vec<String>, Dropped)>,
     /// Called after each of those, and from the drag source's `QueryContinueDrag`.

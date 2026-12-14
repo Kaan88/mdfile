@@ -4,11 +4,18 @@
 //!
 //! The entries are made in `<dir>.partial` and the folder is renamed to `<dir>` only once every
 //! entry exists and a fresh listing counts exactly `count`, so an interrupted run never leaves a
-//! folder that looks finished. It refuses to run when `<dir>` exists; a stale `<dir>.partial` is
-//! removed first. Exit code 0 only on success.
+//! folder that looks finished. A marked partial resumes after validating each existing entry.
+//! An unmarked partial can be adopted only when its entire fixture is already complete.
+//! Exit code 0 only on success.
 
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+const MARKER_NAME: &str = ".mdfile-s8-generated-partial";
+const MARKER_CONTENT: &[u8] = b"mdfile s8-gen partial directory v1\n";
 
 struct Rng(u64);
 impl Rng {
@@ -57,55 +64,148 @@ fn fail(msg: String) -> ! {
     std::process::exit(1);
 }
 
+fn is_link(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.is_symlink()
+    }
+}
+
+fn prepare(dir: &Path) -> io::Result<(PathBuf, PathBuf, File)> {
+    let name = dir.file_name().ok_or_else(|| io::Error::other("expected a fixture directory name"))?;
+    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let parent = fs::canonicalize(parent)?;
+    let dir = parent.join(name);
+    let sibling = |suffix: &str| {
+        let mut name = name.to_os_string();
+        name.push(suffix);
+        parent.join(name)
+    };
+
+    // Keep the same sidecar across runs so concurrent generators lock the same file.
+    let lock_path = sibling(".s8-gen.lock");
+    if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file() || is_link(&m)) {
+        return Err(io::Error::other("fixture lock is not a regular file"));
+    }
+    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
+    lock.try_lock().map_err(|e| io::Error::other(format!("cannot lock fixture: {e}")))?;
+
+    match fs::symlink_metadata(&dir) {
+        Ok(_) => return Err(io::Error::other(format!("{} exists already", dir.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let partial = sibling(".partial");
+    match fs::symlink_metadata(&partial) {
+        Ok(metadata) if metadata.is_dir() && !is_link(&metadata) && fs::canonicalize(&partial)? == partial => {}
+        Ok(_) => return Err(io::Error::other(format!("unsafe partial directory {}", partial.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(&partial)?;
+            File::create_new(partial.join(MARKER_NAME))?.write_all(MARKER_CONTENT)?;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok((dir, partial, lock))
+}
+
+fn fixture_entries(count: usize) -> Vec<(String, bool)> {
+    let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ count as u64);
+    (0..count)
+        .map(|i| {
+            let k = r.below(100);
+            let mut name = name(i, &mut r);
+            let folder = k < 5;
+            if folder {
+                if let Some(dot) = name.rfind('.') {
+                    name.truncate(dot);
+                }
+            } else if k >= 99 {
+                name.insert(0, '.');
+            }
+            (name, folder)
+        })
+        .collect()
+}
+
+fn inspect_partial(partial: &Path, entries: &[(String, bool)]) -> io::Result<(Vec<bool>, bool)> {
+    let expected: HashMap<_, _> = entries.iter().enumerate()
+        .map(|(index, (name, folder))| (OsStr::new(name), (index, *folder)))
+        .collect();
+    let mut present = vec![false; entries.len()];
+    let mut marked = false;
+    for entry in fs::read_dir(partial)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        let unexpected = || io::Error::other(format!("unexpected entry in partial: {}", path.display()));
+        if is_link(&metadata) {
+            return Err(unexpected());
+        }
+        let name = entry.file_name();
+        if name == MARKER_NAME {
+            if !metadata.is_file()
+                || metadata.len() != MARKER_CONTENT.len() as u64
+                || fs::read(&path)? != MARKER_CONTENT
+            {
+                return Err(unexpected());
+            }
+            marked = true;
+            continue;
+        }
+        let &(index, folder) = expected.get(name.as_os_str()).ok_or_else(unexpected)?;
+        let valid = if folder {
+            metadata.is_dir() && fs::read_dir(&path)?.next().transpose()?.is_none()
+        } else {
+            metadata.is_file() && metadata.len() == 0
+        };
+        if !valid {
+            return Err(unexpected());
+        }
+        present[index] = true;
+    }
+    if !marked && present.contains(&false) {
+        return Err(io::Error::other(format!(
+            "unmarked partial {} does not contain the exact complete fixture", partial.display()
+        )));
+    }
+    Ok((present, marked))
+}
+
+fn generate(dir: &Path, count: usize) -> io::Result<PathBuf> {
+    let (dir, partial, _lock) = prepare(dir)?;
+    let entries = fixture_entries(count);
+    let (present, _) = inspect_partial(&partial, &entries)?;
+    for ((name, folder), exists) in entries.iter().zip(present) {
+        if !exists {
+            let path = partial.join(name);
+            if *folder { fs::create_dir(path)?; } else { File::create_new(path)?; }
+        }
+    }
+    let (present, marked) = inspect_partial(&partial, &entries)?;
+    if present.contains(&false) {
+        return Err(io::Error::other(format!("fixture {} is incomplete", partial.display())));
+    }
+    if marked {
+        fs::remove_file(partial.join(MARKER_NAME))?;
+    }
+    fs::rename(partial, &dir)?;
+    Ok(dir)
+}
+
 fn main() {
-    let mut a = std::env::args().skip(1);
-    let (Some(dir), Some(count)) = (a.next(), a.next().and_then(|c| c.parse::<usize>().ok()))
-    else {
+    let mut args = std::env::args().skip(1);
+    let count = |s: String| s.parse::<usize>().ok().filter(|&n| n > 0);
+    let (Some(dir), Some(count)) = (args.next(), args.next().and_then(count)) else {
         eprintln!("usage: s8-gen <dir> <count>");
         std::process::exit(2);
     };
-    let dir = Path::new(&dir);
-    if dir.exists() {
-        fail(format!("{} exists already; delete it to generate it again", dir.display()));
-    }
-    let mut partial = dir.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = Path::new(&partial);
-    if partial.exists() {
-        fs::remove_dir_all(partial)
-            .unwrap_or_else(|e| fail(format!("cannot remove {}: {e}", partial.display())));
-    }
-    fs::create_dir_all(partial)
-        .unwrap_or_else(|e| fail(format!("cannot create {}: {e}", partial.display())));
-    let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ count as u64);
-    for i in 0..count {
-        let k = r.below(100);
-        let mut n = name(i, &mut r);
-        let made = if k < 5 {
-            // A folder: the name without its extension.
-            if let Some((stem, _)) = n.rsplit_once('.') {
-                n = stem.to_string();
-            }
-            fs::create_dir(partial.join(&n))
-        } else {
-            if k >= 99 {
-                n.insert(0, '.');
-            }
-            fs::File::create_new(partial.join(&n)).map(drop)
-        };
-        if let Err(e) = made {
-            fail(format!("entry {i} ({n:?}): {e}"));
-        }
-    }
-    let listed = fs::read_dir(partial)
-        .and_then(|d| d.collect::<Result<Vec<_>, _>>())
-        .unwrap_or_else(|e| fail(format!("cannot list {}: {e}", partial.display())))
-        .len();
-    if listed != count {
-        fail(format!("{} lists {listed} entries, expected {count}", partial.display()));
-    }
-    fs::rename(partial, dir).unwrap_or_else(|e| {
-        fail(format!("cannot rename {} to {}: {e}", partial.display(), dir.display()))
-    });
+    let dir = generate(Path::new(&dir), count).unwrap_or_else(|e| fail(format!("{dir}: {e}")));
     println!("{}: {count} entries", dir.display());
 }

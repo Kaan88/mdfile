@@ -1,98 +1,98 @@
-# Spike S3: OLE drag and drop inside the toolkit's loop
+# Spike S3: OLE drag and drop inside the toolkit’s loop
 
-Throwaway code for milestone M0 (docs/PLAN.md §9, row S3). The page that explains it and holds
-the result table is [docs/spikes/s3-ole.md](../../docs/spikes/s3-ole.md). **Prepared, not run**:
-nothing here has been built or run on Windows yet.
+Each run creates three folders under a fresh temporary root. The incoming folder
+contains `in-echo.txt` and `in-foxtrot.txt`. The source folder holds the spike’s three
+outgoing pairs, and the destination starts empty. Interactive runs open the
+incoming and destination folders in Explorer. Outgoing drags offer Copy only by
+default. Incoming drops are logged and perform no file operation.
 
-A copy of `app_skeleton` (the toolkit at `745a073`, pinned in `Cargo.toml`) with six rows. The
-rows are real files, made in `%TEMP%\s3-ole` each time the program starts. It does three things:
+The spike refuses an outgoing pair if either destination name exists before the
+drag or at release. It verifies both originals after the drag. When matching
+copies are visible in the dedicated destination, the spike logs that path. It
+checks for up to two seconds without blocking the spike window. The runner also
+checks for late copies when the spike closes. Native move experiments
+require the explicit `--allow-move` option, which the checklist does not use.
 
-- **Drop target.** winit's own drop target is taken off the window and ours is put on
-  (`OleInitialize`, `RegisterDragDrop`). While files are dragged over the window the row under
-  the pointer is lit, with the effect it would have (Copy, Move, Link) written on it. A drop is
-  logged with the file names.
-- **Drag source.** Press on a row and move: the row and the one after it (two files) are
-  dragged out with `DoDragDrop`, as a `CF_HDROP` data object. Explorer, the desktop and other
-  programs can take them. Our own rows take them too.
-- **Is the window alive?** `ticks` is advanced by a worker ten times a second through the
-  host's `Proxy`; `frames` counts draws. During a drag both should keep moving. When the drag
-  ends, one log line says how many frames were drawn and how many ticks arrived during it.
+[Windows results](../../docs/spikes/s3-ole.md) ·
+[Five acceptance conditions](../../docs/spikes/s3-drag-out.md#4-what-the-windows-run-decides)
 
-## Build and run
+## Build and run from the repository root
 
-On the Windows PC, from this folder (Rust stable, 2024 edition; the toolkit comes by git, so
-the PC needs access to `github.com/Kaan88/markdown-shared-rs`):
+~~~powershell
+cargo test --manifest-path spikes/s3-ole/Cargo.toml --locked
+cargo build --release --manifest-path spikes/s3-ole/Cargo.toml --locked
+~~~
 
-```
-cargo run                 the drag out runs from the message pump (expected to keep the window alive)
-cargo run -- --inline     the drag out runs inside the host's event handler (the baseline)
-```
+If the ignored `toolkit-patched` checkout is missing, prepare it before building
+the patched release.
 
-Cargo's defaults only: no custom target or build folder. `cargo test` also runs here (and on
-Linux) and tests the platform-free logic: 32 tests.
+~~~powershell
+git clone --no-checkout https://github.com/Kaan88/markdown-shared-rs spikes/s3-ole/toolkit-patched
+git -C spikes/s3-ole/toolkit-patched checkout --detach 745a07306ab5717c1e06f831bb4e309eddabc6df
+git -C spikes/s3-ole/toolkit-patched apply --check ../host-patch/run-modal.patch
+git -C spikes/s3-ole/toolkit-patched apply ../host-patch/run-modal.patch
+cargo build --release --manifest-path spikes/s3-ole/patched/Cargo.toml --locked
+~~~
 
-**The Windows modules (`ole.rs`, `defer.rs`) have not been through a compiler.** The signatures
-were read from the `windows` 0.62.2 source, and `app.rs`, `hooks.rs` and `proposed.rs` were
-checked against the real toolkit on Linux with those two stubbed out. Expect to fix a few small
-errors on the first build, and paste them back.
+Build the patched release with the last command above if the checkout is already in place.
 
-Everything the run says is also printed to the console (stderr), with times, so run it from a
-terminal and keep the text.
+### Guided owner run
 
-## What to do
+~~~powershell
+pwsh -NoProfile -File .\spikes\s3-ole\owner-run.ps1
+~~~
 
-Make a folder on the desktop with two or three files for dragging in. Keep Explorer's window
-beside the spike's.
+The runner launches deferred, inline, and patched in order, then repeats patched
+with worker ticks off. It prints the steps and both Explorer paths, waits for
+the spike process to exit, and prints the five verdicts with reasons. A crash is
+reported with its exit code and the runner moves on to the next launch.
+A Windows session allows one runner and one spike process at a time.
+The timestamped logs and fixture folders stay in your temp folder. The runner
+lists each run’s folder paths at the end and in its log. You can delete the
+listed fixture folders by hand. The spike owns the log file, including panic
+messages, locations and backtraces. The runner reads that file as it grows.
 
-1. **In from Explorer.** Select two files, drag them over the rows slowly. Watch: the row under
-   the pointer lights and says `Copy`; moving to another row moves the light; leaving the window
-   puts it out; `ticks` and `frames` keep moving the whole time. Hold Ctrl, Shift, then Alt
-   while over a row: the word changes (Copy, Move, Link). Drop on a row: a `DROP of 2 ... on row N`
-   line names both files. Drop on the empty space below the rows: `on the list`.
-   The spike only logs a drop: it tells the source that nothing was done, whatever the word
-   said, so a Move drop never makes the source delete its files.
-2. **In, the odd cases.** Drag a single file; a folder; text selected in an editor or a browser
-   (no light and a "no drop" cursor expected); a file with an accented or emoji name. Drag in and
-   press Esc before dropping: the light goes out, no drop line.
-3. **Out to Explorer.** Press on a row and move the pointer a little: the drag starts. Drop on an
-   Explorer folder on another drive and on the same drive. Explorer moves on the same drive by
-   default, which takes the files out of `%TEMP%\s3-ole`; hold Ctrl to copy (the files are made
-   again the next time the program starts). Check both files arrive, with the right names.
-4. **Out to the desktop.** The same.
-5. **Out onto our own rows.** Press on a row and drag over the other rows (the drop target runs
-   inside our own drag). Do the rows light while the drag is running, or only after it? (This is
-   the case that needs the window to repaint during `DoDragDrop`.)
-6. **The baseline.** Repeat 3 and 5 with `cargo run -- --inline`. Compare the final line of each
-   drag: `frames drawn during it` and `ticks that arrived during it`. Expect them near zero
-   inline. Watch Task Manager's CPU for the process during a long inline drag (winit re-posts
-   a paint request for each one it cannot serve).
-7. **After a drag.** Does the pointer still hover the right row, is any row stuck pressed, does
-   a click on a row select it, do the caption buttons work?
-8. **Scale and screens.** Set the display scale to 150% or 200% and repeat 1: is the lit row the
-   one under the pointer? Move the window to a second monitor (and one to the left of the
-   primary) and repeat.
-9. **A program that is not Explorer.** Drag a row out onto a text editor and a mail window if
-   one is open; drag a file in from a browser's download bar.
-10. **An elevated Explorer** (or any program run as administrator): drag from it in. Windows
-    normally refuses this from a higher level to a lower one; note what the spike shows.
+Add `-DryRun` for a startup-only check. It verifies both source fixture sets and
+the empty destination, closes each spike after two seconds, leaves the Explorer
+windows unopened, and reports the drag conditions as inconclusive.
 
-Fill in the table at the end of docs/spikes/s3-ole.md, and put the console text in the page (or
-beside it). Anything that did not work is a result: write what was seen.
+To recheck just the patched launches, including the one with ticks disabled, run
+this from the repository root.
 
-## Files
+~~~powershell
+pwsh -NoProfile -File .\spikes\s3-ole\owner-run.ps1 -Only 'Patched,Patched-no-ticks'
+~~~
 
-| File | What it is |
-|---|---|
-| `src/lib.rs` and `rows`, `effect`, `drag`, `source`, `hdrop`, `coords` | The platform-free logic with tests: row hit test, the drop effect from the keys, the drop target's state and which rows to repaint, the drag threshold, the `CF_HDROP` bytes, device to logical px |
-| `src/main.rs` | The entry; Windows only |
-| `src/app.rs` | The window: `app_skeleton` with rows, the lit row, the log, the two drag modes |
-| `src/ole.rs` | `OleInitialize`, the `IDropTarget`, the `IDataObject` and `IDropSource`, `DoDragDrop` |
-| `src/defer.rs` | Runs a closure from the message pump, outside the host's handlers (a window subclass; stands in for a host entry) |
-| `src/hooks.rs` | What the OLE callbacks tell the application, and the "frame now" handle (does nothing yet, and counts) |
-| `src/proposed.rs` | **What the host does not have**, as the spike would call it, each item marked PROPOSED with its stopgap |
+### Individual launches
 
-## Safe to run
+Each line runs from the repository root in PowerShell. The spike prints the path
+to its own timestamped log under `%TEMP%` at startup.
 
-It writes six small text files into `%TEMP%\s3-ole` and nothing else. It registers no handler,
-changes no setting, installs nothing. Dragging a row out can move those six files if Explorer
-decides to move; they are only test files.
+~~~powershell
+& .\spikes\s3-ole\target\release\s3-ole.exe
+& .\spikes\s3-ole\target\release\s3-ole.exe --inline
+$env:MDSHARED_MODAL_TRACE = '1'; & .\spikes\s3-ole\patched\target\release\s3-ole.exe
+$env:MDSHARED_MODAL_TRACE = '1'; & .\spikes\s3-ole\patched\target\release\s3-ole.exe --no-ticks
+~~~
+
+## Owner’s drag checklist
+
+1. In the Explorer window whose address bar matches `Explorer drag-in directory`,
+   select `in-echo.txt` and `in-foxtrot.txt`. Drag them across at least two spike rows,
+   try Ctrl and Shift, then drop on a row. Check that the highlight follows and
+   the drop log names both files.
+2. Grab `alpha.txt` to drag the `alpha.txt` and `bravo.txt` pair. **Drop only into the Explorer window whose address
+   bar matches `Explorer destination directory`. Cancel any replace prompt.** Confirm
+   `alpha.txt` and `bravo.txt` arrive and the log says both originals are intact. Use
+   an unused pair for another Explorer copy in the same run.
+3. Grab `charlie.txt` to drag the `charlie.txt` and `delta.txt` pair. Pause a
+   second before moving. Drag across at least two
+   spike rows, hold still over a row for six seconds, then drop or press Esc. The
+   runner uses the logged stationary interval, live ticks, and matching OLE,
+   Proxy, and presentation records. Close the spike when finished. In patched
+   `--no-ticks`, the queued request and matching frame must both appear before the
+   drag returns. If the host skipped the request because a paint was already
+   pending, the verdict is inconclusive. Retry after the press repaints.
+
+If either Explorer window closes early, open File Explorer, paste its printed
+folder path into the address bar, and press Enter.

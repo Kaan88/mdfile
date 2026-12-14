@@ -23,11 +23,12 @@ against it, on any platform.
 - `driver tree`, `stall` and `crash` **only read menus**. Building a menu loads the shell
   extensions into `helper.exe`, as a right-click in Explorer loads them into Explorer; nothing
   is run. The stall and crash are test hooks inside the helper, not in any extension.
-- `driver invoke` runs one entry and refuses any file whose name does not start with `s4-test`.
-  Use only the test files made below, and only the entries listed in step 5.
-- `driver popup` reports what you choose and runs nothing, unless `--invoke` is given (also only
-  for `s4-test*` files). Do not pick Delete, Rename or anything that changes files other than the
-  test files.
+- `driver fixture` creates a fresh marked directory under `%TEMP%`. The helper accepts
+  invocation only on a regular, single-link `s4-test*` file directly in that run's fixture.
+  It checks the resolved path and rejects reparse points in the fixture path. The verb
+  allowlist is Properties, Open on `.txt`, and 7-Zip ZS Test archive on `.zip` or `.7z`.
+- `driver popup` reports the selection. The optional `--invoke` uses the same fixture and
+  canonical-verb checks. Leave it off for the owner popup checks below.
 - Nothing is installed and no registry value is written. Delete the `s4-*` files and the folder
   when done.
 
@@ -43,15 +44,14 @@ PowerShell, from the repository's folder. Needs Rust with the MSVC toolchain (as
    cargo build --release
    ```
 
-   If the build fails in `src\win\`, that code has never been compiled (it was written on Linux):
-   fix it, and note each fix in the result page.
-
 2. **Test files** (for steps 5 to 7 only):
 
    ```powershell
-   $t = "$env:USERPROFILE\Desktop\s4"; New-Item -ItemType Directory -Force $t | Out-Null
-   "hello" | Set-Content "$t\s4-test.txt"
-   Compress-Archive -Force "$t\s4-test.txt" "$t\s4-test.zip"
+   $driver = '.\target\release\driver.exe'
+   $test = & $driver fixture
+   if ($LASTEXITCODE -ne 0) { throw 'S4 fixture creation failed' }
+   $t = Split-Path -LiteralPath $test
+   Compress-Archive -LiteralPath $test -DestinationPath "$t\s4-test.zip"
    ```
 
 3. **The 20 samples.** Copy `samples.example.txt` to `samples.txt` and put in one real file of
@@ -64,15 +64,24 @@ PowerShell, from the repository's folder. Needs Rust with the MSVC toolchain (as
    ```
 
    `s4-tree.txt` holds each tree and, at the end, the table and the medians. Each path gets a
-   fresh helper, so "cold" is a first right-click after the helper starts; "warm" is 5 more
+   fresh helper. "First click" is the driver's measured time from before helper spawn through
+   receipt of the first tree. "Cold" is the build in that helper, and "warm" is five more
    builds of the same menu. `--one-helper` keeps one helper for all paths.
 
-4. **Wrong entries.** For each sample, right-click it in Explorer, choose **Show more options**
-   (Windows 11's short menu is a different thing; the helper reads the classic one) and compare
-   with its tree in `s4-tree.txt`: missing entries, extra entries, wrong text, wrong
-   enabled/disabled, wrong submenu contents. Put the count in the table's "Wrong" column and the
-   details under it. Look at a few icons in `s4-icons\` (the file name ends with the alpha kind
-   that was guessed).
+4. **Classic menu comparison.** The read-only probe obtains the selection's `IContextMenu`
+   through a hidden `IExplorerBrowser` shell view. It opens no popup. The second command
+   compares the root of the regular tree immediately before and after `WM_INITMENUPOPUP`.
+
+   ```powershell
+   .\target\release\driver.exe tree --list samples.txt --helper-arg --explorer-view --helper-arg --init-root --runs 0 > s4-explorer-tree.txt
+   .\target\release\driver.exe tree --list samples.txt --helper-arg --init-root --runs 0 --quiet > s4-root.txt
+   ```
+
+   Compare labels, enabled and checked states, and submenu contents with `s4-tree.txt`. An
+   interactive check of Explorer's **Show more options** also covers Explorer's own frame and
+   rendering. Record unavailable comparisons and inspect a few exported icons in `s4-icons\`.
+   The PNG names record inferred alpha. 32-bit pixels with ambiguous alpha keep their original
+   channel values.
 
 5. **Invoke by id**, on the test files only. The driver keeps the helper 20 s afterwards
    (`--wait-s`), because some commands' windows live in the helper's process.
@@ -80,12 +89,13 @@ PowerShell, from the repository's folder. Needs Rust with the MSVC toolchain (as
    ```powershell
    .\target\release\driver.exe invoke --verb open "$t\s4-test.txt"
    .\target\release\driver.exe invoke --verb properties "$t\s4-test.txt"
-   .\target\release\driver.exe invoke --label "Compressed (zipped) folder" "$t\s4-test.txt"
+   .\target\release\driver.exe invoke --verb SevenZipZSTest "$t\s4-test.zip"
    ```
 
-   And, if 7-Zip is installed, an entry inside its submenu, e.g.
-   `--label "Add to ""s4-test.7z"""` (the exact label is in the tree). Note for each: did it work,
-   and did its window survive the helper's exit at the end of `--wait-s`?
+   Use Open only with a known benign association and close any window created by the test.
+   The last command is 7-Zip ZS's Test archive. Confirm the verb in the ZIP tree if the installed
+   version differs. Record whether each command worked and whether its window survived the
+   helper's exit at the end of `--wait-s`.
 
 6. **Stall and crash** in the middle of a build:
 
@@ -99,9 +109,11 @@ PowerShell, from the repository's folder. Needs Rust with the MSVC toolchain (as
 
 7. **The fallback popup.**
 
+   Use the disposable text fixture from step 2. Run one mode at a time.
+
    ```powershell
-   .\target\release\driver.exe popup "$t\s4-test.txt"
-   .\target\release\driver.exe popup --foreign-owner "$t\s4-test.txt"
+   & $driver popup $test
+   & $driver popup --foreign-owner $test
    ```
 
    A window opens. Right-click in it (and press Shift+F10 / the Menu key) and check, for both
@@ -113,8 +125,16 @@ PowerShell, from the repository's folder. Needs Rust with the MSVC toolchain (as
      app); Alt+Tab. After each, is the main window active again (the console log says)?
    - **Submenus:** Send to, Open with, 7-Zip open and are filled; owner-drawn entries are drawn.
    - Press **K** while a popup is open: does the popup go, does the window stay usable?
-   - Press **S**: a stalled build; within 2 s the log must say the helper was killed, and the
-     window must stay draggable meanwhile. **R** restarts the helper.
+   - With the popup closed, press **S** to stall its build and drag the stand-in. At 2 s its
+     title should say **Windows menu unavailable**, and the log should show the helper was killed.
+     **R** restarts the helper.
+
+   Close both stand-ins before removing the fixture.
+
+   ```powershell
+   Remove-Item -LiteralPath $test,"$t\s4-test.zip","$t\.s4-fixture"
+   Remove-Item -LiteralPath $t
+   ```
 
 8. **Memory.** The table's "Δ private KB" is the helper's private bytes after the cold build
    minus before it; the startup line gives the helper's size at rest.
@@ -125,7 +145,7 @@ status to "run".
 ## On Linux (or anywhere)
 
 ```sh
-cargo test                     # 47 tests: tree, protocol, pixels, deadlines, and the driver against fakehelper
+cargo test                     # tree, fixture checks, protocol, pixels, deadlines, and real pipe tests
 cargo run --bin driver -- --helper target/debug/fakehelper tree 'C:\t\a.zip'
 ```
 
@@ -138,4 +158,5 @@ cargo run --bin driver -- --helper target/debug/fakehelper tree 'C:\t\a.zip'
 | `src/b64.rs`, `src/protocol.rs` | any | unit tests |
 | `src/watch.rs` | any | unit tests: kill at the deadline, invoke never killed |
 | `src/session.rs`, `src/fake.rs`, `src/bin/driver.rs`, `src/bin/fakehelper.rs` | any | integration tests (`tests/fake_helper.rs`): real processes, a stalled helper killed, a crash noticed, chatter on stdout ignored |
-| `src/win/*.rs`, `src/bin/helper.rs` (Windows half), `driver popup`, `process_alive` on Windows | Windows | **never compiled**: written on Linux, every call checked by hand against the `windows` 0.62.2 source; the shell calls follow Sprawl's `shellmenu.rs` |
+| `src/win/*.rs`, `src/bin/helper.rs` (Windows half), `process_alive` on Windows | Windows | Compiled and exercised for the shell reads, invocation and recovery checks. See [the result page](../../docs/spikes/s4-menu.md). |
+| `driver popup` | Windows | Compiled only. Native popup interaction is pending with the owner. |

@@ -37,16 +37,40 @@ fn held() -> isize {
     HELD.load(Ordering::Relaxed)
 }
 
-/// Resident set size from /proc, in KiB (Linux only; 0 elsewhere).
-fn rss_kib() -> u64 {
+#[cfg(target_os = "linux")]
+fn resident_mib() -> Option<f64> {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
             s.lines()
                 .find(|l| l.starts_with("VmRSS:"))
-                .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
         })
-        .unwrap_or(0)
+        .map(|kib| kib / 1024.0)
+}
+
+#[cfg(windows)]
+fn resident_mib() -> Option<f64> {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    counters.cb = size;
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    (ok != 0).then_some(counters.WorkingSetSize as f64 / (1024.0 * 1024.0))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn resident_mib() -> Option<f64> {
+    None
+}
+
+fn print_resident_memory(when: &str) {
+    match resident_mib() {
+        Some(mib) => println!("process resident memory {when}: {mib:.1} MiB"),
+        None => println!("process resident memory {when}: unavailable"),
+    }
 }
 
 /// File names shaped like a real Downloads or photo folder: camera names, documents with spaces,
@@ -163,7 +187,7 @@ fn measure(dir: &Path, n: usize) {
         compact as f64 / 1e6,
         compact as f64 / n as f64
     );
-    println!("process RSS now: {:.1} MB", rss_kib() as f64 / 1024.0);
+    print_resident_memory("now");
     drop(listing);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -175,7 +199,7 @@ fn main() {
         .unwrap_or_else(|| std::env::temp_dir().join("mdfile-s8"));
     println!("# S8 headless baseline: toolkit dirlist at 745a073");
     println!("scratch: {}", base.display());
-    println!("process RSS at start: {:.1} MB", rss_kib() as f64 / 1024.0);
+    print_resident_memory("at start");
     for n in [1_000, 100_000] {
         measure(&base.join(format!("n{n}")), n);
     }

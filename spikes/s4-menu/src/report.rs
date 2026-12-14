@@ -56,13 +56,6 @@ pub fn same_parent(paths: &[String]) -> bool {
     }
 }
 
-/// Only files whose name starts with this may be invoked on (README: invoke on a test file only).
-pub const TEST_PREFIX: &str = "s4-test";
-
-pub fn is_test_file(path: &str) -> bool {
-    name_of(path).to_ascii_lowercase().starts_with(TEST_PREFIX)
-}
-
 pub fn median(xs: &[f64]) -> Option<f64> {
     percentile(xs, 50.0)
 }
@@ -87,6 +80,12 @@ pub struct Row {
     pub counts: Counts,
     /// The first build after the helper started (extensions loading).
     pub cold_ms: Option<f64>,
+    /// Driver wall time before spawn through receipt of the first tree.
+    #[serde(default)]
+    pub first_click_ms: Option<f64>,
+    /// The first attempt's elapsed wall time, including unsuccessful first clicks.
+    #[serde(default)]
+    pub first_attempt_ms: Option<f64>,
     /// Later builds of the same menu (helper-measured total).
     pub warm_ms: Vec<f64>,
     /// Driver round trip of each build, including the pipe and JSON.
@@ -138,6 +137,8 @@ pub fn table(rows: &[Row]) -> String {
 /// The summary lines under the table: the medians the plan's "done when" asks for.
 pub fn summary(rows: &[Row]) -> String {
     let cold: Vec<f64> = rows.iter().filter_map(|r| r.cold_ms).collect();
+    let first_click: Vec<f64> = rows.iter().filter_map(|r| r.first_click_ms).collect();
+    let no_tree: Vec<f64> = rows.iter().filter(|r| r.first_click_ms.is_none()).filter_map(|r| r.first_attempt_ms).collect();
     let warm: Vec<f64> = rows.iter().flat_map(|r| r.warm_ms.iter().copied()).collect();
     let rtt: Vec<f64> = rows.iter().flat_map(|r| r.rtt_ms.iter().copied()).collect();
     let expand: Vec<f64> = rows.iter().flat_map(|r| r.expand_ms.iter().copied()).collect();
@@ -160,6 +161,10 @@ pub fn summary(rows: &[Row]) -> String {
     };
     let mut s = String::new();
     s.push_str(&line("Time to the tree, cold (first build in a fresh helper)", &cold));
+    s.push_str(&line("First click (driver wall time, fresh helper through receipt)", &first_click));
+    if !no_tree.is_empty() {
+        s.push_str(&line("First click without a tree (driver wall time through failure)", &no_tree));
+    }
     s.push_str(&line("Time to the tree, warm (helper-measured)", &warm));
     s.push_str(&line("Round trip as the driver saw it (warm)", &rtt));
     s.push_str(&line("Submenu fill", &expand));
@@ -210,14 +215,6 @@ mod tests {
     }
 
     #[test]
-    fn invoke_only_on_test_files() {
-        assert!(is_test_file(r"C:\Users\k\Desktop\s4\s4-test.txt"));
-        assert!(is_test_file(r"C:\x\S4-TEST copy.zip"));
-        assert!(!is_test_file(r"C:\x\report.docx"));
-        assert!(!is_test_file(r"C:\s4-test\report.docx"), "the folder's name does not count");
-    }
-
-    #[test]
     fn medians_and_percentiles() {
         assert_eq!(median(&[]), None);
         assert_eq!(median(&[5.0]), Some(5.0));
@@ -246,6 +243,8 @@ mod tests {
                     ..Counts::default()
                 },
                 cold_ms: Some(410.0),
+                first_click_ms: None,
+                first_attempt_ms: None,
                 warm_ms: vec![120.0, 100.0, 140.0],
                 rtt_ms: vec![125.0],
                 expand_ms: vec![10.0],

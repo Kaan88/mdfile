@@ -1,0 +1,15 @@
+mdview:     0.0 ms  single-instance check
+mdview:     1.5 ms  workspace (session; a window's file read starts on a worker)
+mdview:     2.4 ms  app setup
+mdview:    18.6 ms  event loop
+mdview:    18.7 ms  listener and file watcher
+mdview:    18.8 ms  ready to run
+mdview:    18.8 ms  resumed
+mdview:    32.1 ms  window created
+mdview:    32.5 ms  surface
+mdview:    32.6 ms  document read and parsed
+mdview:   126.1 ms  first frame drawn and presented hidden
+mdview:   129.3 ms  window shown
+mdview: first frame after 130.6 ms (0 image decodes, 0 engine jobs)
+mdview:   130.8 ms  first draw returned
+mdview: page refined after 133.3 ms (2 image decodes, 0 engine jobs)

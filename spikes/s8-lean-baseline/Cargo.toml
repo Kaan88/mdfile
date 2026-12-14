@@ -9,5 +9,11 @@ publish = false
 [dependencies]
 mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "745a073" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
 [profile.release]
 debug = false

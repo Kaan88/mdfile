@@ -11,7 +11,7 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, 
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowRect, LoadCursorW, PostQuitMessage, RegisterClassExW,
-    SetTimer, TranslateMessage, CW_USEDEFAULT, IDC_ARROW, MSG, WM_ACTIVATE, WM_CONTEXTMENU, WM_DESTROY, WM_KEYDOWN, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SetTimer, SetWindowTextW, TranslateMessage, CW_USEDEFAULT, IDC_ARROW, MSG, WM_ACTIVATE, WM_CONTEXTMENU, WM_DESTROY, WM_KEYDOWN, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::protocol::{Request, Response};
@@ -120,7 +120,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                 let _ = unsafe { GetWindowRect(h, &mut r) };
                 (x, y) = (r.left + 40, r.top + 80);
             }
-            with_app(|app| ask_popup(app, h, POINT { x, y }));
+            with_app(|app| ask_popup(app, h, POINT { x, y }, 0));
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -135,32 +135,18 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                     log(app.t0, &format!("K: helper {pid} killed (if a popup was open, did it close? is this window still usable?)"));
                 }),
                 0x52 => with_app(|app| match app.helper.restart(Duration::from_secs(10)) {
-                    Ok(()) => log(app.t0, &format!("R: helper restarted, pid {} ready in {:.0} ms", app.helper.pid, app.helper.start_ms)),
+                    Ok(()) => {
+                        app.pending = None;
+                        unsafe {
+                            let _ = SetWindowTextW(h, &HSTRING::from(TITLE));
+                        }
+                        log(app.t0, &format!("R: helper restarted, pid {} ready in {:.0} ms", app.helper.pid, app.helper.start_ms));
+                    }
                     Err(e) => log(app.t0, &format!("R: restart failed: {e}")),
                 }),
                 0x53 => with_app(|app| {
-                    let id = app.helper.next_id();
-                    let req = Request::Build {
-                        id,
-                        paths: app.paths.clone(),
-                        cmf: app.cmf,
-                        icons: false,
-                        stall_ms: 30_000,
-                        crash: false,
-                    };
-                    match app.helper.send(&req) {
-                        Ok(()) => {
-                            app.pending = Some((id, "stalled build", Watch::new(Policy::menu(app.deadline), Instant::now())));
-                            log(
-                                app.t0,
-                                &format!(
-                                    "S: stalled build sent; the helper must be killed after {} ms while this window stays responsive (drag it, resize it)",
-                                    app.deadline.as_millis()
-                                ),
-                            );
-                        }
-                        Err(e) => log(app.t0, &format!("S: {e}")),
-                    }
+                    log(app.t0, "S: injecting a stall before the popup appears");
+                    ask_popup(app, h, POINT::default(), 30_000);
                 }),
                 _ => {}
             }
@@ -195,7 +181,7 @@ fn with_app(f: impl FnOnce(&mut App)) {
     });
 }
 
-fn ask_popup(app: &mut App, main: HWND, at: POINT) {
+fn ask_popup(app: &mut App, main: HWND, at: POINT, stall_ms: u64) {
     if !app.helper.alive {
         log(app.t0, "the helper is not running (R restarts it)");
         return;
@@ -217,48 +203,80 @@ fn ask_popup(app: &mut App, main: HWND, at: POINT) {
         owner: main.0 as isize as i64,
         foreign_owner: app.foreign_owner,
         invoke: app.invoke,
+        stall_ms,
     };
+    let sent = Instant::now();
     match app.helper.send(&req) {
         Ok(()) => {
-            // the popup is the user's time: no deadline
-            app.pending = Some((id, "popup", Watch::new(Policy::NONE, Instant::now())));
+            app.pending = Some((id, "popup build", Watch::new(Policy::menu(app.deadline), sent)));
             log(app.t0, &format!("popup asked at ({}, {}); AllowSetForegroundWindow: {allowed}", at.x, at.y));
         }
-        Err(e) => log(app.t0, &e),
+        Err(e) => menu_unavailable(app, &e),
     }
+}
+
+fn menu_unavailable(app: &App, reason: &str) {
+    unsafe {
+        let _ = SetWindowTextW(HWND(app.main as *mut _), w!("S4 — Windows menu unavailable · R to restart"));
+    }
+    log(app.t0, &format!("Windows menu unavailable: {reason} (R restarts the helper)"));
 }
 
 /// On the timer: take what the helper sent, and apply the deadline of what is in flight.
 fn poll(app: &mut App) {
-    while let Some(inc) = app.helper.try_recv() {
+    for _ in 0..64 {
+        let Some(inc) = app.helper.try_recv() else { break };
         match inc {
-            Incoming::Msg(resp, _) => {
-                if app.pending.as_ref().map(|p| Some(p.0) == resp.id()).unwrap_or(false) {
-                    app.pending = None;
+            Incoming::Msg(resp, at) => {
+                let Some((id, state, watch)) = app.pending.as_mut() else { continue };
+                if Some(*id) != resp.id() || watch.answered(at).is_none() {
+                    continue;
                 }
+                if matches!(resp, Response::PopupReady { .. }) {
+                    *state = "popup tracking";
+                    *watch = Watch::new(Policy::NONE, at);
+                    log(app.t0, "popup built; native tracking started");
+                    continue;
+                }
+                if matches!(resp, Response::PopupTrackingEnded { .. }) {
+                    *state = "popup completion";
+                    *watch = Watch::new(Policy::menu(app.deadline), at);
+                    continue;
+                }
+                if matches!(resp, Response::PopupInvoking { .. }) {
+                    *state = "invoked command";
+                    *watch = Watch::new(Policy::invoke(app.deadline), at);
+                    continue;
+                }
+                app.pending = None;
                 let fg_is_main = unsafe { GetForegroundWindow() }.0 as isize == app.main;
                 match resp {
                     Response::PopupDone { chosen, verb, invoked, got_foreground, open_ms, .. } => log(
                         app.t0,
                         &format!("popup closed after {open_ms:.0} ms: chosen {chosen:?} verb {verb:?} invoked {invoked}; helper got the foreground first: {got_foreground}; this window is foreground now: {fg_is_main}"),
                     ),
-                    Response::Tree { menu, .. } => log(app.t0, &format!("build answered ({} entries)", menu.items.len())),
+                    Response::Error { message, .. } => menu_unavailable(app, &message),
                     other => log(app.t0, &format!("{other:?}")),
                 }
             }
             Incoming::Noise(s) => log(app.t0, &format!("(not protocol) {s}")),
-            Incoming::Eof(_) => {
+            Incoming::Eof(_) | Incoming::WriteFailed(_) => {
+                app.helper.kill();
                 app.pending = None;
-                log(app.t0, "the helper exited");
+                menu_unavailable(app, "the helper pipe closed");
             }
         }
     }
     if let Some((_, what, watch)) = app.pending.as_mut() {
-        if watch.poll(Instant::now()) == Verdict::Kill {
-            let what = *what;
-            app.helper.kill();
-            app.pending = None;
-            log(app.t0, &format!("{what}: no answer in {} ms, helper killed (R restarts it)", app.deadline.as_millis()));
+        match watch.poll(Instant::now()) {
+            Verdict::Kill => {
+                let what = *what;
+                app.helper.kill();
+                app.pending = None;
+                menu_unavailable(app, &format!("{what} exceeded {} ms; helper killed", app.deadline.as_millis()));
+            }
+            Verdict::Warn => log(app.t0, "the invoked command is still running"),
+            Verdict::Wait(_) => {}
         }
     }
 }

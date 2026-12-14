@@ -10,15 +10,19 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-use windows::core::{Interface, HSTRING, PCSTR, PCWSTR, PSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::core::{Interface, GUID, HSTRING, PCSTR, PCWSTR, PSTR, PWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ};
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, IDataObject, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, SHBindToParent, SHParseDisplayName, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX};
+use windows::Win32::UI::Shell::{
+    ExplorerBrowser, IExplorerBrowser, IFolderView, ILClone, ILRemoveLastID, IShellView, EBO_NOPERSISTVIEWSTATE, EBO_NOTRAVELLOG, FOLDERSETTINGS, FVM_DETAILS, SVGIO_ALLVIEW, SVGIO_SELECTION,
+    SVSI_SELECT,
+};
+use windows::Win32::UI::Shell::{IContextMenu, IContextMenu2, IContextMenu3, IShellExtInit, IShellFolder, SHBindToParent, SHParseDisplayName, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, GetCursorPos, GetMenuItemCount, GetMenuItemInfoW, GetSubMenu, PostMessageW, SetForegroundWindow, TrackPopupMenuEx, HMENU, MENUITEMINFOW, MENU_ITEM_MASK,
-    SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+    CreatePopupMenu, DestroyMenu, DispatchMessageW, GetCursorPos, GetMenuItemCount, GetMenuItemInfoW, GetSubMenu, PeekMessageW, PostMessageW, PostQuitMessage, SetForegroundWindow, TrackPopupMenuEx,
+    HMENU, MENUITEMINFOW, MENU_ITEM_MASK, MSG, PM_REMOVE, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL, WM_QUIT,
 };
 
 use crate::pixels::{bgra_to_rgba, Alpha};
@@ -49,6 +53,104 @@ impl Drop for Pidls {
     }
 }
 
+struct Browser(IExplorerBrowser);
+
+#[derive(Clone, Copy)]
+pub enum Source {
+    Folder,
+    ExplorerView,
+    Extension(GUID),
+}
+
+/// Initialize a single installed extension with a real shell selection, with no registry
+/// changes and without asking for the aggregate IContextMenu.
+unsafe fn extension_menu(clsid: GUID, owner: HWND, folder: &IShellFolder, first: *const ITEMIDLIST, children: &[*const ITEMIDLIST]) -> windows::core::Result<IContextMenu> {
+    unsafe {
+        let parent = ILClone(first);
+        if parent.is_null() {
+            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY));
+        }
+        let _parent = Pidls(vec![parent]);
+        ILRemoveLastID(Some(parent)).ok()?;
+        let selection: IDataObject = folder.GetUIObjectOf(owner, children, None)?;
+        eprintln!("Isolated handler: creating COM object");
+        let init: IShellExtInit = CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER)?;
+        eprintln!("Isolated handler: initializing selection");
+        init.Initialize(Some(parent), &selection, None)?;
+        init.cast()
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.Destroy();
+        }
+    }
+}
+
+/// Reference menu from the selection in an Explorer shell view hosted in our hidden window.
+/// Never changes the selection or focus of the owner's Explorer windows.
+fn explorer_selection(owner: HWND, first: *const ITEMIDLIST, children: &[*const ITEMIDLIST]) -> windows::core::Result<(IContextMenu, Browser)> {
+    unsafe {
+        let parent = ILClone(first);
+        if parent.is_null() {
+            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY));
+        }
+        let _parent = Pidls(vec![parent]);
+        ILRemoveLastID(Some(parent)).ok()?;
+        let browser: IExplorerBrowser = CoCreateInstance(&ExplorerBrowser, None, CLSCTX_INPROC_SERVER)?;
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 480,
+        };
+        let settings = FOLDERSETTINGS {
+            ViewMode: FVM_DETAILS.0 as u32,
+            fFlags: 0,
+        };
+        browser.Initialize(owner, &rect, Some(&settings))?;
+        let browser = Browser(browser);
+        browser.0.SetOptions(EBO_NOPERSISTVIEWSTATE | EBO_NOTRAVELLOG)?;
+        browser.0.BrowseToIDList(parent, 0)?;
+        let view: IShellView = browser.0.GetCurrentView()?;
+        let folder_view = view.cast::<IFolderView>()?;
+        let deadline = Instant::now() + Duration::from_millis(800);
+        // The first navigation creates the view synchronously. Item enumeration posts results later.
+        loop {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    return Err(windows::core::Error::new(windows::Win32::Foundation::E_ABORT, "helper quitting"));
+                }
+                DispatchMessageW(&msg);
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            for &child in children {
+                view.SelectItem(child, SVSI_SELECT.0 as u32)?;
+            }
+            let selected = folder_view.ItemCount(SVGIO_SELECTION)?;
+            if selected == children.len() as i32 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let available = folder_view.ItemCount(SVGIO_ALLVIEW)?;
+                return Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    format!("Explorer view selected {selected} of {} items ({available} in view)", children.len()),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let menu = view.GetItemObject(SVGIO_SELECTION)?;
+        Ok((menu, browser))
+    }
+}
+
 /// A built menu, kept alive until mdfile's menu closes (PLAN §7 step 4).
 /// Field order matters: the interfaces are released before the ID lists are freed.
 pub struct Built {
@@ -58,6 +160,7 @@ pub struct Built {
     pub menu: HMENU,
     /// Ids the handlers took: the low word of `QueryContextMenu`'s result (as in Sprawl).
     pub taken: u32,
+    _browser: Option<Browser>,
     _pidls: Pidls,
 }
 
@@ -72,7 +175,7 @@ impl Drop for Built {
 /// Bind `paths` (children of one folder), get their `IContextMenu` and let the handlers fill a
 /// menu. `owner` parents whatever the handlers show. The hooks simulate a hung or crashing
 /// extension right after `QueryContextMenu`.
-pub fn build(paths: &[String], owner: HWND, cmf: u32, stall_ms: u64, crash: bool, times: &mut BuildTimes) -> Result<Built, String> {
+pub fn build(paths: &[String], owner: HWND, cmf: u32, stall_ms: u64, crash: bool, times: &mut BuildTimes, source: Source) -> Result<Built, String> {
     if paths.is_empty() {
         return Err("no paths".into());
     }
@@ -97,11 +200,24 @@ pub fn build(paths: &[String], owner: HWND, cmf: u32, stall_ms: u64, crash: bool
             children.push(last as *const ITEMIDLIST);
         }
         let folder = folder.expect("at least one path");
-        let cm: IContextMenu = folder.GetUIObjectOf(owner, &children, None).map_err(|e| format!("GetUIObjectOf: {e}"))?;
+        let (cm, browser) = match source {
+            Source::ExplorerView => {
+                let (cm, browser) = explorer_selection(owner, pidls.0[0], &children).map_err(|e| format!("Explorer selection: {e}"))?;
+                (cm, Some(browser))
+            }
+            Source::Extension(clsid) => (extension_menu(clsid, owner, &folder, pidls.0[0], &children).map_err(|e| format!("Isolated handler: {e}"))?, None),
+            Source::Folder => (folder.GetUIObjectOf(owner, &children, None).map_err(|e| format!("GetUIObjectOf: {e}"))?, None),
+        };
         times.bind_ms = ms(t0.elapsed());
         let menu = CreatePopupMenu().map_err(|e| e.to_string())?;
         let t1 = Instant::now();
+        if !matches!(source, Source::Folder) {
+            eprintln!("Reference: entering QueryContextMenu");
+        }
         let q = cm.QueryContextMenu(menu, 0, FIRST_ID, LAST_ID, cmf);
+        if !matches!(source, Source::Folder) {
+            eprintln!("Reference: QueryContextMenu returned");
+        }
         times.query_ms = ms(t1.elapsed());
         if q.is_err() {
             let _ = DestroyMenu(menu);
@@ -119,6 +235,7 @@ pub fn build(paths: &[String], owner: HWND, cmf: u32, stall_ms: u64, crash: bool
             cm,
             menu,
             taken: (q.0 as u32) & 0xFFFF,
+            _browser: browser,
             _pidls: pidls,
         })
     }
@@ -251,10 +368,10 @@ unsafe fn read_icon(hb: HBITMAP) -> Result<(u32, u32, u16, Vec<u8>, Alpha), Stri
         ReleaseDC(None, dc);
         n
     };
-    if lines == 0 {
-        return Err("GetDIBits failed".into());
+    if lines != h {
+        return Err(format!("GetDIBits returned {lines} of {h} scan lines"));
     }
-    let (rgba, alpha) = bgra_to_rgba(&px, w as u32, h as u32, w as usize * 4, false).ok_or("short pixel buffer")?;
+    let (rgba, alpha) = bgra_to_rgba(&px, w as u32, h as u32, w as usize * 4, false, bm.bmBitsPixel).ok_or("short pixel buffer")?;
     Ok((w as u32, h as u32, bm.bmBitsPixel, rgba, alpha))
 }
 
@@ -277,7 +394,7 @@ fn submenu_at(root: HMENU, path: &[u32]) -> Result<(HMENU, u32), String> {
 /// Fill the submenu at `path`: send it "about to open" through `IContextMenu3` (or 2), as
 /// Explorer's menu loop would, then read it.
 pub fn expand(b: &Built, path: &[u32], icons: bool) -> Result<Filled, String> {
-    let (h, pos) = submenu_at(b.menu, path)?;
+    let (h, pos) = if path.is_empty() { (b.menu, 0) } else { submenu_at(b.menu, path)? };
     let t = Instant::now();
     let before = unsafe { GetMenuItemCount(Some(h)) }.max(0) as u32;
     // wParam: the submenu; lParam: MAKELPARAM(its position, FALSE = not the window menu)
@@ -310,10 +427,13 @@ pub fn expand(b: &Built, path: &[u32], icons: bool) -> Result<Filled, String> {
 }
 
 /// Run command `cmd` (a `wID` from the walk). Sprawl's `CMINVOKECOMMANDINFOEX`, unchanged.
-pub fn invoke(b: &Built, owner: HWND, cmd: u32) -> Result<Option<String>, String> {
+pub fn invoke(b: &Built, file: &crate::fixture::CheckedFile, owner: HWND, cmd: u32, starting: impl FnOnce()) -> Result<Option<String>, String> {
     let off = offset_of(cmd, b.taken).ok_or_else(|| format!("id {cmd} is not one of the handlers' ({} taken)", b.taken))?;
     unsafe {
         let verb = verb_of(&b.cm, off as usize);
+        if !verb.as_deref().is_some_and(|verb| file.allows(verb)) {
+            return Err("command has no allowlisted canonical verb for this fixture type".into());
+        }
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let info = CMINVOKECOMMANDINFOEX {
@@ -327,6 +447,7 @@ pub fn invoke(b: &Built, owner: HWND, cmd: u32) -> Result<Option<String>, String
             ptInvoke: pt,
             ..Default::default()
         };
+        starting();
         b.cm.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO).map_err(|e| e.to_string())?;
         Ok(verb)
     }
@@ -363,13 +484,16 @@ pub fn forward_menu_msg(m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
 /// The fallback: show the built menu as the native popup at screen (x, y), owned by `win` (a
 /// window of this thread). Returns the chosen id, whether `win` could take the foreground first
 /// (without it the popup does not close on a click outside: KB 135788), and how long it was open.
-pub fn popup(b: &Built, win: HWND, x: i32, y: i32) -> (Option<u32>, bool, f64) {
+pub fn popup(b: &Built, win: HWND, x: i32, y: i32, tracking: impl Fn(bool)) -> (Option<u32>, bool, f64) {
     OPEN.with(|o| *o.borrow_mut() = Some((b.c3.clone(), b.c2.clone())));
     let got_fg = unsafe { SetForegroundWindow(win) }.as_bool();
+    tracking(true);
     let t = Instant::now();
     let id = unsafe { TrackPopupMenuEx(b.menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, x, y, win, None) }.0 as u32;
+    let open_ms = ms(t.elapsed());
+    tracking(false);
     // the documented way to make the next click outside a later popup work
     let _ = unsafe { PostMessageW(Some(win), WM_NULL, WPARAM(0), LPARAM(0)) };
     OPEN.with(|o| *o.borrow_mut() = None);
-    ((id != 0).then_some(id), got_fg, ms(t.elapsed()))
+    ((id != 0).then_some(id), got_fg, open_ms)
 }

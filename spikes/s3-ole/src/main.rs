@@ -14,8 +14,12 @@
 
 #[cfg(windows)]
 mod app;
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "patched-toolkit")))]
 mod defer;
+#[cfg(windows)]
+mod diagnostics;
+#[cfg(windows)]
+mod files;
 #[cfg(windows)]
 mod hooks;
 #[cfg(windows)]
@@ -25,6 +29,23 @@ mod proposed;
 
 #[cfg(windows)]
 fn main() {
+    if let Err(e) = diagnostics::start() {
+        diagnostics::line(format_args!("s3-ole: cannot open run log: {e}"));
+        std::process::exit(1);
+    }
+    let _instance = match diagnostics::Instance::acquire() {
+        Ok(Some(instance)) => instance,
+        Ok(None) => {
+            diagnostics::line(format_args!(
+                "s3-ole: another spike instance is already running"
+            ));
+            std::process::exit(2);
+        }
+        Err(e) => {
+            diagnostics::line(format_args!("s3-ole: cannot acquire instance mutex: {e}"));
+            std::process::exit(1);
+        }
+    };
     app::main();
 }
 

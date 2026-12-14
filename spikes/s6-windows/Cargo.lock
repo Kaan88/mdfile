@@ -2170,9 +2170,12 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 name = "s6-windows"
 version = "0.0.0"
 dependencies = [
+ "mdshared-app",
  "mdshared-text",
  "mdshared-ui",
+ "png",
  "softbuffer",
+ "windows",
  "winit",
 ]
 

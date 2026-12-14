@@ -168,7 +168,7 @@ pub fn offset_of(id: u32, taken: u32) -> Option<u32> {
     (id >= FIRST_ID && id - FIRST_ID < taken).then(|| id - FIRST_ID)
 }
 
-/// An icon read from a menu bitmap, as straight (not premultiplied) RGBA, base64.
+/// An icon read from a menu bitmap, as base64 RGBA with its inferred alpha mode.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Icon {
     pub w: u32,

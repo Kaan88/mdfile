@@ -46,6 +46,8 @@ pub enum Request {
         owner: i64,
         foreign_owner: bool,
         invoke: bool,
+        #[serde(default)]
+        stall_ms: u64,
     },
     /// Drop the kept menu (mdfile's menu closed).
     Release { id: u64 },
@@ -118,6 +120,16 @@ pub enum Response {
         verb: Option<String>,
         ms: f64,
     },
+    /// All preparation is done and the helper is entering the native tracking loop.
+    PopupReady {
+        id: u64,
+    },
+    PopupTrackingEnded {
+        id: u64,
+    },
+    PopupInvoking {
+        id: u64,
+    },
     PopupDone {
         id: u64,
         /// The chosen `wID`, or None when dismissed.
@@ -150,6 +162,9 @@ impl Response {
             Response::Tree { id, .. }
             | Response::Submenu { id, .. }
             | Response::Invoked { id, .. }
+            | Response::PopupReady { id, .. }
+            | Response::PopupTrackingEnded { id, .. }
+            | Response::PopupInvoking { id, .. }
             | Response::PopupDone { id, .. }
             | Response::Released { id }
             | Response::Bye { id }
@@ -214,6 +229,7 @@ mod tests {
                 owner: 0x1234,
                 foreign_owner: true,
                 invoke: false,
+                stall_ms: 0,
             },
             Request::Release { id: 5 },
             Request::Quit { id: 6 },

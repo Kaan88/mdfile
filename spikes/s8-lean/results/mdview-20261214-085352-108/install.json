@@ -1,0 +1,9 @@
+{
+  "exe": "C:\\Users\\kaank\\AppData\\Local\\Programs\\mdview\\mdview.exe",
+  "version": "1.4.0",
+  "exe_bytes": 11784192,
+  "engine_exe": "C:\\Users\\kaank\\AppData\\Local\\Programs\\mdview\\mdview-engine.exe",
+  "engine_exe_bytes": 26531840,
+  "child_mdv_engine_removed": true,
+  "document": "C:\\Users\\kaank\\Desktop\\mdfile\\ref\\markdown-viewer-rs\\fixtures\\showcase.md"
+}

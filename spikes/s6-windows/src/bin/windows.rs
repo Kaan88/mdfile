@@ -9,11 +9,12 @@
 //! the process ending when the last window closes.
 //!
 //! `cargo run --release --bin windows [-- --gfx-per-window] [-- --seconds N]`.
-//! Prints a log line per step and the resident memory (VmRSS) at each.
+//! Windows also accepts `--screenshot PATH` for a capture of the three spike HWNDs.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use mdshared_text::Bitmap;
@@ -25,14 +26,22 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
+#[cfg(windows)]
+#[path = "windows/probe.rs"]
+mod probe;
+
 /// What reaches the loop from other threads.
 #[derive(Debug)]
 enum Msg {
     /// Open a window (the pipe's "new window").
     Open(&'static str),
+    #[cfg(windows)]
+    Resize,
+    #[cfg(windows)]
+    Inspect,
     /// Close the oldest window still open, as its close button would.
     CloseOldest,
-    /// Close every window: the process ends with the last one.
+    #[cfg(not(windows))]
     CloseAll,
 }
 
@@ -57,6 +66,26 @@ struct Win {
     frames: u64,
     events: u64,
     colour: u32,
+    #[cfg(windows)]
+    checks: probe::WindowChecks,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum CloseProgress {
+    Idle,
+    Destroying {
+        id: WindowId,
+        handle: windows::Win32::Foundation::HWND,
+        name: &'static str,
+        notified: bool,
+        deadline: Instant,
+    },
+    Verifying {
+        survivors: usize,
+        earliest: Instant,
+        deadline: Instant,
+    },
 }
 
 struct Loop {
@@ -65,30 +94,41 @@ struct Loop {
     wins: HashMap<WindowId, Win>,
     opened: u32,
     started: Instant,
-    pending: Vec<&'static str>,
+    ready: Option<Sender<()>>,
+    #[cfg(windows)]
+    screenshot: Option<std::path::PathBuf>,
+    #[cfg(windows)]
+    closing: CloseProgress,
+    #[cfg(windows)]
+    close_interval: Duration,
     /// Things that went wrong (a buffer or present error, a window that never drew): the
     /// process exits with 1 when any happened, so `run.sh` sees it.
     errors: u32,
 }
 
-fn rss_kib() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
+#[cfg(not(windows))]
+fn memory() -> String {
+    let rss = std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
             s.lines()
                 .find(|l| l.starts_with("VmRSS:"))
-                .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
         })
-        .unwrap_or(0)
+        .unwrap_or(0);
+    format!("VmRSS {rss} KiB")
 }
+
+#[cfg(windows)]
+use probe::memory;
 
 impl Loop {
     fn log(&self, what: &str) {
         eprintln!(
-            "[{:6.0} ms] {what} | windows open: {} | VmRSS {} KiB",
+            "[{:6.0} ms] {what} | windows open: {} | {}",
             self.started.elapsed().as_secs_f64() * 1000.0,
             self.wins.len(),
-            rss_kib()
+            memory()
         );
     }
 
@@ -97,16 +137,34 @@ impl Loop {
         self.opened += 1;
         let attrs = Window::default_attributes()
             .with_title(format!("s6 {name}"))
-            .with_decorations(false)
-            .with_visible(true)
+            .with_decorations(cfg!(windows))
+            .with_visible(!cfg!(windows))
             .with_inner_size(LogicalSize::new(360.0, 220.0))
             .with_position(LogicalPosition::new(20.0 + 380.0 * f64::from(n), 20.0));
+        #[cfg(windows)]
+        let attrs = probe::attributes(el, attrs);
         let window = Rc::new(el.create_window(attrs).expect("window"));
+        #[cfg(windows)]
+        {
+            if let Err(e) = probe::place(&window, n) {
+                eprintln!("error: window {name} {e}");
+                self.errors += 1;
+                el.exit();
+                return;
+            }
+            if let Err(e) = probe::configure(&window, n) {
+                eprintln!("error: {name} Windows setup: {e}");
+                self.errors += 1;
+            }
+            window.set_visible(true);
+        }
         let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("surface");
         let colours = [0x1f6feb, 0x2da44e, 0xbf3989, 0xd4a72c];
         let own_gfx = self.gfx_per_window.then(Gfx::new);
         let id = window.id();
+        #[cfg(windows)]
+        let checks = probe::WindowChecks::new(window.inner_size());
         self.wins.insert(
             id,
             Win {
@@ -125,25 +183,136 @@ impl Loop {
                 frames: 0,
                 events: 0,
                 colour: colours[n as usize % colours.len()],
+                #[cfg(windows)]
+                checks,
             },
         );
         self.log(&format!("opened window {name} as {id:?}"));
+        #[cfg(windows)]
+        probe::focus(self, &format!("after opening {name}"));
     }
 
-    fn close(&mut self, el: &ActiveEventLoop, id: WindowId, why: &str) {
+    fn close(&mut self, _el: &ActiveEventLoop, id: WindowId, why: &str) {
+        #[cfg(windows)]
+        if !matches!(self.closing, CloseProgress::Idle) {
+            eprintln!("error: close requested while a previous close is being verified");
+            self.errors += 1;
+            return;
+        }
         if let Some(w) = self.wins.remove(&id) {
             if w.frames == 0 {
                 self.errors += 1;
                 eprintln!("error: window {} closed without drawing a frame", w.name);
             }
-            self.log(&format!(
-                "closed window {} ({why}); it drew {} frames and had {} events",
+            #[cfg(windows)]
+            {
+                self.errors += w.checks.finish(&w);
+                self.closing = CloseProgress::Destroying {
+                    id,
+                    handle: probe::hwnd(&w.window),
+                    name: w.name,
+                    notified: false,
+                    deadline: Instant::now() + Duration::from_secs(2),
+                };
+            }
+            let summary = format!(
+                "requested close of window {} ({why}); {} draw calls returned Ok and {} events arrived",
                 w.name, w.frames, w.events
-            ));
+            );
+            drop(w);
+            self.log(&summary);
         }
+        #[cfg(not(windows))]
         if self.wins.is_empty() {
             self.log("last window closed: the loop exits");
-            el.exit();
+            _el.exit();
+        }
+    }
+
+    fn close_oldest(&mut self, el: &ActiveEventLoop) {
+        if let Some(id) = self
+            .wins
+            .iter()
+            .min_by_key(|(_, w)| w.order)
+            .map(|(id, _)| *id)
+        {
+            self.close(el, id, "script");
+        }
+    }
+
+    #[cfg(windows)]
+    fn advance_close(&mut self, el: &ActiveEventLoop, now: Instant) -> Option<Instant> {
+        match self.closing {
+            CloseProgress::Idle => None,
+            CloseProgress::Destroying {
+                id,
+                name,
+                handle,
+                notified,
+                deadline,
+            } => {
+                if !notified {
+                    if now >= deadline {
+                        eprintln!("error: window {name} did not emit winit Destroyed for {id:?}");
+                        self.errors += 1;
+                        el.exit();
+                    }
+                    return Some(deadline);
+                }
+                self.log(&format!(
+                    "window {name} {id:?} destroyed (winit Destroyed; secondary IsWindow = {})",
+                    probe::is_window(handle)
+                ));
+                if self.wins.is_empty() {
+                    self.closing = CloseProgress::Idle;
+                    self.log("last window closed: the loop exits");
+                    el.exit();
+                    return None;
+                }
+                for survivor in self.wins.values_mut() {
+                    survivor.checks.follow_close(survivor.frames);
+                    survivor.dirty = true;
+                }
+                let earliest = now + self.close_interval;
+                let deadline = earliest + Duration::from_secs(2);
+                self.closing = CloseProgress::Verifying {
+                    survivors: self.wins.len(),
+                    earliest,
+                    deadline,
+                };
+                Some(earliest)
+            }
+            CloseProgress::Verifying {
+                survivors,
+                earliest,
+                deadline,
+            } => {
+                if self.wins.len() != survivors || survivors == 0 {
+                    eprintln!("error: the expected {survivors} survivors are no longer present");
+                    self.errors += 1;
+                    el.exit();
+                    return None;
+                }
+                if now < earliest {
+                    return Some(earliest);
+                }
+                if self.wins.values().all(|w| w.checks.verified_survival()) {
+                    self.log(&format!(
+                        "all {survivors} survivors verified before next close"
+                    ));
+                    self.closing = CloseProgress::Idle;
+                    self.close_oldest(el);
+                    // The previous branch's destroy handling will take over when winit wakes.
+                    return Some(now + Duration::from_secs(2));
+                }
+                if now >= deadline {
+                    for w in self.wins.values() {
+                        self.errors += w.checks.check_survival(w);
+                    }
+                    el.exit();
+                }
+                Some(deadline)
+            }
         }
     }
 
@@ -155,10 +324,15 @@ impl Loop {
         let size = w.window.inner_size();
         let (dw, dh) = (size.width.max(1), size.height.max(1));
         if w.bmp.width != dw || w.bmp.height != dh {
-            w.bmp = Bitmap::new(dw, dh);
-            let _ = w
+            if let Err(e) = w
                 .surface
-                .resize(NonZeroU32::new(dw).unwrap(), NonZeroU32::new(dh).unwrap());
+                .resize(NonZeroU32::new(dw).unwrap(), NonZeroU32::new(dh).unwrap())
+            {
+                self.errors += 1;
+                eprintln!("surface resize: {e}");
+                return;
+            }
+            w.bmp = Bitmap::new(dw, dh);
         }
         let now = Instant::now();
         w.anim.begin_frame(now);
@@ -217,9 +391,12 @@ impl Loop {
         if let Err(e) = buf.present() {
             *errors += 1;
             eprintln!("present: {e}");
+            return;
         }
         w.frames += 1;
         w.dirty = false;
+        #[cfg(windows)]
+        probe::verify_after_frame(w, size);
     }
 }
 
@@ -233,8 +410,13 @@ impl ApplicationHandler<Msg> for Loop {
             self.gfx = Some(Gfx::new());
             self.log("the one shared Gfx made");
         }
-        for name in std::mem::take(&mut self.pending) {
-            self.open(el, name);
+        #[cfg(windows)]
+        probe::log_monitors(el);
+        self.open(el, "A");
+        #[cfg(not(windows))]
+        self.open(el, "B");
+        if let Some(ready) = self.ready.take() {
+            let _ = ready.send(());
         }
     }
 
@@ -242,16 +424,27 @@ impl ApplicationHandler<Msg> for Loop {
         self.log(&format!("message {msg:?}"));
         match msg {
             Msg::Open(name) => self.open(el, name),
-            Msg::CloseOldest => {
-                if let Some(id) = self
-                    .wins
-                    .iter()
-                    .min_by_key(|(_, w)| w.order)
-                    .map(|(id, _)| *id)
-                {
-                    self.close(el, id, "message");
+            #[cfg(windows)]
+            Msg::Resize => probe::resize(self),
+            #[cfg(windows)]
+            Msg::Inspect => {
+                if let Err(e) = probe::inspect(self) {
+                    self.errors += 1;
+                    eprintln!("error: inspection: {e}");
                 }
+                probe::move_for_dpi(self, el);
             }
+            Msg::CloseOldest => {
+                #[cfg(windows)]
+                if self.wins.len() != 3 {
+                    eprintln!("error: expected all three windows to start the close sequence");
+                    self.errors += 1;
+                    el.exit();
+                    return;
+                }
+                self.close_oldest(el);
+            }
+            #[cfg(not(windows))]
             Msg::CloseAll => {
                 let ids: Vec<_> = self.wins.keys().copied().collect();
                 for id in ids {
@@ -262,6 +455,25 @@ impl ApplicationHandler<Msg> for Loop {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(windows)]
+        if let WindowEvent::Destroyed = event {
+            match &mut self.closing {
+                CloseProgress::Destroying {
+                    id: closing_id,
+                    notified,
+                    ..
+                } if *closing_id == id => {
+                    *notified = true;
+                }
+                _ if self.wins.contains_key(&id) => {
+                    eprintln!("error: window {id:?} was destroyed outside the close sequence");
+                    self.errors += 1;
+                    el.exit();
+                }
+                _ => {}
+            }
+            return;
+        }
         let Some(w) = self.wins.get_mut(&id) else {
             // An event for a window already closed: winit can still deliver one.
             return;
@@ -269,14 +481,27 @@ impl ApplicationHandler<Msg> for Loop {
         w.events += 1;
         match event {
             WindowEvent::CloseRequested => self.close(el, id, "close requested"),
-            WindowEvent::Resized(_) => w.dirty = true,
+            WindowEvent::Resized(_size) => {
+                w.dirty = true;
+                #[cfg(windows)]
+                {
+                    w.checks.resized |= w.checks.resize_target == Some(_size);
+                }
+            }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 w.scale = scale_factor as f32;
                 w.dirty = true;
+                #[cfg(windows)]
+                {
+                    eprintln!("window {} scale event: {scale_factor}", w.name);
+                    w.checks.scale_event = true;
+                }
             }
             WindowEvent::Focused(f) => {
                 let name = w.name;
                 self.log(&format!("window {name} focus {f}"));
+                #[cfg(windows)]
+                probe::focus(self, "focus event");
             }
             WindowEvent::RedrawRequested => self.draw(id),
             _ => {}
@@ -284,9 +509,29 @@ impl ApplicationHandler<Msg> for Loop {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if el.exiting() {
+            return;
+        }
         let now = Instant::now();
+        #[cfg(windows)]
+        let mut next = self.advance_close(el, now);
+        #[cfg(windows)]
+        if el.exiting() {
+            el.set_control_flow(ControlFlow::Poll);
+            return;
+        }
+        #[cfg(not(windows))]
         let mut next: Option<Instant> = None;
         for w in self.wins.values_mut() {
+            #[cfg(windows)]
+            if let Some(retry) = w.checks.retry_readback_at {
+                if now >= retry {
+                    w.checks.retry_readback_at = None;
+                    w.dirty = true;
+                } else {
+                    next = Some(next.map_or(retry, |n| n.min(retry)));
+                }
+            }
             if now >= w.flip_at {
                 w.on = !w.on;
                 w.flip_at = now + Duration::from_millis(1000);
@@ -319,22 +564,44 @@ fn main() {
         .and_then(|i| args.get(i + 1)?.parse().ok())
         .unwrap_or(5);
     let started = Instant::now();
+    #[cfg(windows)]
+    probe::set_app_id().expect("set the process AppUserModelID");
     eprintln!(
-        "s6 windows: gfx {}; VmRSS at start {} KiB",
-        if gfx_per_window { "per window" } else { "shared" },
-        rss_kib()
+        "s6 windows: gfx {}; at start {}",
+        if gfx_per_window {
+            "per window"
+        } else {
+            "shared"
+        },
+        memory()
     );
     let event_loop = EventLoop::<Msg>::with_user_event().build().expect("loop");
     let proxy: EventLoopProxy<Msg> = event_loop.create_proxy();
+    let (ready_tx, ready_rx) = mpsc::channel();
     // The script, from another thread as the pipe and the workers would send it.
     std::thread::spawn(move || {
-        let step = Duration::from_millis(seconds * 1000 / 5);
-        std::thread::sleep(step);
+        if ready_rx.recv().is_err() {
+            return;
+        }
+        let tick = Duration::from_millis(seconds * 1000 / 10);
+        std::thread::sleep(tick);
+        #[cfg(windows)]
+        let _ = proxy.send_event(Msg::Open("B"));
+        std::thread::sleep(tick);
         let _ = proxy.send_event(Msg::Open("C"));
-        std::thread::sleep(step * 2);
+        std::thread::sleep(tick);
+        #[cfg(windows)]
+        let _ = proxy.send_event(Msg::Resize);
+        std::thread::sleep(tick * 2);
+        #[cfg(windows)]
+        let _ = proxy.send_event(Msg::Inspect);
+        std::thread::sleep(tick);
         let _ = proxy.send_event(Msg::CloseOldest);
-        std::thread::sleep(step * 2);
-        let _ = proxy.send_event(Msg::CloseAll);
+        #[cfg(not(windows))]
+        {
+            std::thread::sleep(tick * 4);
+            let _ = proxy.send_event(Msg::CloseAll);
+        }
     });
     let mut app = Loop {
         gfx: None,
@@ -342,12 +609,29 @@ fn main() {
         wins: HashMap::new(),
         opened: 0,
         started,
-        pending: vec!["A", "B"],
+        ready: Some(ready_tx),
+        #[cfg(windows)]
+        screenshot: args
+            .windows(2)
+            .find(|pair| pair[0] == "--screenshot")
+            .map(|pair| std::path::PathBuf::from(&pair[1])),
+        #[cfg(windows)]
+        closing: CloseProgress::Idle,
+        #[cfg(windows)]
+        close_interval: Duration::from_millis(seconds * 1000 / 5),
         errors: 0,
     };
     event_loop.run_app(&mut app).expect("run");
-    eprintln!("s6 windows: the loop returned after {:?}", started.elapsed());
+    eprintln!(
+        "s6 windows: the loop returned after {:?}",
+        started.elapsed()
+    );
     // A, B and C must all have opened and drawn, with no drawing errors.
+    #[cfg(windows)]
+    if !matches!(app.closing, CloseProgress::Idle) || !app.wins.is_empty() {
+        eprintln!("error: loop returned before every HWND was confirmed destroyed");
+        app.errors += 1;
+    }
     if app.opened != 3 || app.errors > 0 {
         eprintln!(
             "s6 windows: FAIL ({} windows opened of 3, {} errors)",

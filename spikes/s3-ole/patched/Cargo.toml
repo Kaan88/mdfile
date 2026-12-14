@@ -1,0 +1,56 @@
+[package]
+name = "s3-ole"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "mdfile spike S3: OLE drag and drop inside the toolkit's loop (throwaway)"
+
+# Its own project: not part of any workspace above it.
+[workspace]
+
+# Separate workspace so the regular build never needs the scratch checkout.
+[features]
+default = ["patched-toolkit"]
+patched-toolkit = []
+
+[lib]
+name = "s3_logic"
+path = "../src/lib.rs"
+
+[[bin]]
+name = "s3-ole"
+path = "../src/main.rs"
+required-features = ["patched-toolkit"]
+
+[[test]]
+name = "modal-redraw"
+path = "tests/modal_redraw.rs"
+harness = false
+required-features = ["patched-toolkit"]
+
+# Everything that touches Windows or the toolkit is Windows-only, so `cargo test` on Linux builds
+# and tests the platform-free logic alone (the lockfile still names these).
+[target.'cfg(windows)'.dependencies]
+mdshared-ui = { path = "../toolkit-patched/crates/mdshared-ui", features = ["host"] }
+# The window handle of `Cx::window()`, as winit's `rwh_06` feature gives it.
+raw-window-handle = "=0.6.2"
+# The version the toolkit already uses (its Cargo.toml), so the build holds one copy.
+# `#[implement]` expands to `::windows_core` paths, so the crate must be a direct dependency.
+windows-core = "=0.62.2"
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -3,8 +3,8 @@
 //!
 //! PLAN §7: if the helper does not answer a build in 2 s, mdfile shows "Windows entries are not
 //! available · Retry" and the helper is killed (a hung extension does not come back). But an
-//! already-invoked third-party command is never killed: an invoke only warns. A popup is the
-//! user's own time and has no deadline.
+//! already-invoked third-party command only warns while it is running. Native popup tracking
+//! is the user's time and has no deadline.
 
 use std::time::{Duration, Instant};
 
@@ -109,11 +109,12 @@ impl Watch {
 
     /// The answer came. Returns how long it took, or None when it is too late (already killed).
     pub fn answered(&mut self, now: Instant) -> Option<Duration> {
-        if self.phase != Phase::Waiting {
+        let waited = now.saturating_duration_since(self.sent);
+        if self.phase != Phase::Waiting || self.policy.kill_after.is_some_and(|deadline| waited >= deadline) {
             return None;
         }
         self.phase = Phase::Answered;
-        Some(now.saturating_duration_since(self.sent))
+        Some(waited)
     }
 
     pub fn warned(&self) -> bool {
@@ -133,6 +134,7 @@ mod tests {
         let mut w = Watch::new(Policy::menu(MS(2000)), t0);
         assert_eq!(w.poll(t0), Verdict::Wait(Some(MS(2000))));
         assert_eq!(w.poll(t0 + MS(1500)), Verdict::Wait(Some(MS(500))));
+        assert_eq!(w.answered(t0 + MS(2000)), None, "a late reply cannot cancel the watchdog");
         assert_eq!(w.poll(t0 + MS(2000)), Verdict::Kill);
         assert_eq!(w.phase, Phase::Killed);
         // a late answer is not an answer

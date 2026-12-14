@@ -1,8 +1,8 @@
 # mdfile: working notes for agents
 
-A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-13):
-M0 under way on the owner's Windows PC, on the local branch `m0-windows` (see below). The owner
-approved S3, S4, S5, S6, S7 and S8 on this PC on 2026-12-13; S1 and S2 wait ("not now").**
+A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-14):
+M0's Windows runs are done on the local branch `m0-windows` (see below): S3–S8 run and reviewed,
+with a few optional owner checks left. S1 and S2 wait ("not now", VM only).**
 
 ## Read first
 
@@ -20,15 +20,18 @@ Every spike is throwaway code in `spikes/<sN-name>/` with a one-page result in `
 Each pins the toolkit by git to `745a07306ab5717c1e06f831bb4e309eddabc6df` (`745a073`) and builds
 with cargo's defaults.
 
-| Spike | State | Pull request(s) | Where it runs |
-|---|---|---|---|
-| S6 several windows | **Done** (Linux; Windows side read, not run). One loop runs several windows; W1b sized: toolkit L, mdfile M | Kaan88/mdfile#1 | Linux done; nothing more needed for M0 |
-| S8 lean baseline | Harness ready, Linux dry run done; **Windows numbers missing** | #2, fixes in #7 (into #2) | Owner's PC |
-| S4 merged menu | Prepared, not run; Win32 code never compiled | #4 | Owner's PC (reads menus only; invokes only on `s4-test*` files) |
-| S3 OLE drag and drop | Prepared, not run; Win32 code never compiled. A toolkit patch, `Cx::run_modal`, for the drag out | #3; fixes in #5 (into #3); `run_modal` in #6 (into #3); review fixes for #6 in #8 (into #6) | Owner's PC |
-| S7 Recycle Bin and Quick access pins | Not started | — | Owner's PC; go-ahead given 2026-12-13 (puts test files in the bin, pins a test folder) |
-| S5 index service | Not started | — | Owner's PC; go-ahead given 2026-12-13 (installs a throwaway service, one UAC prompt the owner approves, removed afterwards) |
-| S1 handler registry keys, S2 "show in folder" | Not started | — | **A Windows 11 VM only**. VirtualBox VMs exist; the owner said "not now" (2026-12-13) |
+| Spike | State (Windows 11 26H2 on the owner's PC) | Next |
+|---|---|---|
+| S6 several windows | **Done.** Three windows on one winit loop, pixels read back; second `host::run` fails with `RecreationAttempt`; W1b toolkit L (4–5 wk) + mdfile M (~3 wk) | Nothing for M0 |
+| S7 Recycle Bin and Quick access pins | **Done.** Both writers recycle and restore; bin and pin name sets equal before and after. Harness hardened after review, not re-run | Nothing for M0 (do not re-run against the owner's profile without asking) |
+| S8 lean baseline | **Phase 2 run and reviewed (2026-12-14, quiet PC).** 1,000 entries: list at 70.9 ms, 10.0 MiB, PLAN warm target 5/5. 100,000: list at 247.3 ms (frame 3; 115.8 ms UI-thread `set_entries`), 54.9 MiB; scroll target met; exe 3.2 MB. mdview 1.4.0 for comparison | Open under PLAN §9: five after-reboot cold starts (owner's call), Flushed needs RAMMap (ask before downloading), thumbnail grid unmeasured |
+| S4 merged menu | **Run and reviewed.** Google Drive's `drivefsext.dll` stalls 19 of 20 menus on this PC (stack walks); with Drive quit the native popup works (owner, 2026-12-13) | Optional owner checks: per-item keyboard, submenus, Enter/Esc, focus return. Leave Google Drive alone |
+| S3 OLE drag and drop | **Owner-tested (2026-12-14).** Deferred and both patched builds pass drag-out with long holds; the ticks-off freeze is fixed, and the revised patch (recovery kept pending until a redraw) passed a live drag. Originals intact, copy only. One open toolkit note (full Win32 queue) in `docs/spikes/s3-ole.md` | Optional owner checks: drag-in for inline/patched, Ctrl/Shift/Alt effects, Esc cancel (interactive table in the result page) |
+| S5 index service | **Done (run 3, 2026-12-14).** Warm replies ~31 ms (<50 ms), snapshot restart, replay, expired-cursor rebuild and self-removal pass; ~309 MB private commit per million names | Nothing for M0. After-reboot removal check clean (2026-12-14): SCM entry, folders and pending deletions all absent |
+| S1 handler registry keys, S2 "show in folder" | Not started | **A Windows 11 VM only**. VirtualBox VMs exist; the owner said "not now" (2026-12-13) |
+
+Every Windows run and fix was reviewed by a separate `gpt-6.2-sol` (high) before reaching the
+owner. Results and the PLAN.md proposals: `docs/spikes/README.md`.
 
 **Done on Linux (2026-12-12, branch `claude/project-thread-tg07lj`, commit `3717696`):** S8's
 headless half, S5's portable half, S6 by reading the host, and S3 reading notes. That work was
@@ -40,60 +43,21 @@ in `docs/spikes/README.md`.
 then PRs #1–#9 merged in the order below (only `.gitignore` and this file conflicted). The
 Windows runs happen here, not on the separate spike branches.
 
-**Merge order** (the owner reviews and merges): #8 into #6; #5 and #6 into #3 (they touch
-different files); #7 into #2; then #1, #2, #3, #4 into `main`. Each of #1–#4 adds
-`spikes/*/target/` to `.gitignore` in its own spelling, so every one after the first has a
-one-line conflict there.
+PRs #1–#9 are all merged into `m0-windows` (`#8→#6`, `#5/#6→#3`, `#7→#2`, then #1–#4, then #9).
+They stay open on GitHub until the owner decides how `m0-windows` reaches `main`.
 
-**Decisions waiting for the owner** (not yet written into PLAN.md):
-
-- From S6: start the toolkit half of W1b alongside M4 or M5 instead of at the start of M6; and from
-  M1 on keep process state (queue, journal, history, settings) apart from window state (tabs,
-  panes), in a map by window key.
-- From S8 (decide after the Windows numbers): `Listing::set_entries` takes about 270–320 ms on the
-  UI thread for 100,000 entries (move the sort to the worker; likely M1 task 5); a plain
-  100,000-row list is about 54 MiB private, over the 50 MB row; no target yet for the time to show
-  a 100,000-entry list (about 0.9 s on Linux); the Linux exe is 6.85 MB against 6 MB.
-- From S4: five open questions, in `docs/spikes/s4-menu.md`.
+**Decisions waiting for the owner:** the nine PLAN.md proposals in `docs/spikes/README.md`
+(they supersede the S6, S8 and S4 notes from 2026-12-10). None is written into PLAN.md yet.
 
 Any spike that fails changes PLAN.md before code depends on it.
 
 ## Windows handoff
 
-For the session that runs on the owner's PC. None of the `cfg(windows)` code has ever been
-compiled (the Linux sessions did not cross-compile), so **expect small compile fixes on the first
-build of each spike**: fix them on the spike's branch and say so in its result page.
-
-**Set-up.** Check out the branch of the spike (or `main` once merged). Rust's MSVC toolchain and
-cargo's defaults: never `--target`, never a custom target or build directory. The spikes fetch the
-toolkit by git, so they do not need `ref/`. Only the S3 patched run needs a toolkit checkout, and
-it goes outside `ref/` (a scratch clone at `745a073`).
-
-**Order:** S8 first (least Windows-only code, a quick check of the build set-up), then S4, then S3.
-
-1. **S8** (`claude/m0-s8-lean`, after #7). Steps in `spikes/s8-lean/README.md`:
-   `cargo build --release`, then `run-windows.ps1 -Mode Warm`; `-Mode Flushed` needs RAMMap;
-   `-Mode AfterReboot` is one start per boot, five boots, only if the owner wants it. Fill the
-   Windows columns of the table in `docs/spikes/s8-lean.md`, then restate the section 1 targets
-   if needed (the owner decides).
-2. **S4** (`claude/m0-s4-menu`). Steps in `spikes/s4-menu/README.md`: `cargo test`,
-   `cargo build --release`, copy `samples.example.txt` to `samples.txt` with real paths (it is
-   gitignored: personal paths stay off GitHub), then `driver tree`, `invoke` (only on
-   `s4-test*` files), `stall`, `crash`, `popup`. Fill the tables in `docs/spikes/s4-menu.md`
-   and answer its open questions where the run shows the answer.
-3. **S3** (`claude/m0-s3-ole`, after #5, #6 and #8). Steps in `spikes/s3-ole/README.md`. Two runs:
-   - first with the spike as it is (its own `defer.rs`): `cargo run`, then `cargo run -- --inline`
-     as the baseline;
-   - then with the toolkit patch: apply `spikes/s3-ole/host-patch/run-modal.patch` to a scratch
-     clone of the toolkit at `745a073`, point the spike's `mdshared-ui` at it with `path = ...`,
-     move `Mode::Deferred` onto `cx.run_modal` and remove every `frame_please`.
-
-   Way 1 holds only if all five conditions of `docs/spikes/s3-drag-out.md` §4 are seen. When
-   dragging out to Explorer, hold Ctrl to copy: a plain drag on the same drive moves the test
-   files out of `%TEMP%\s3-ole` (they are recreated at each start).
-
-Record in each result page what was run and what was not, with the Windows version and the
-display scale. Results go on `m0-windows`; the owner decides when it is pushed or merged.
+Done on 2026-12-13: every spike's `cfg(windows)` code now compiles and has run on the owner's PC
+(the compile fixes are listed in each result page). What is left for the owner is in the "Next"
+column above; each step's details are in the spike's `README.md`. Record in each result page what
+was run and what was not, with the Windows version and the display scale. Results stay on
+`m0-windows`; the owner decides when it is committed, pushed or merged.
 
 ## Rules
 

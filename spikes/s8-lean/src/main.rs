@@ -1,11 +1,11 @@
 //! Spike S8, the lean baseline: `app_skeleton` (toolkit commit 745a073) with a folder listed by
 //! `dirlist` in a plain rows view. Throwaway code.
 //!
-//! Marks (ms since the process was created, see `sys::process_age_ms`):
+//! Marks (ms since the process was created, see `sys::process_start`):
 //! `main`, `window` (App::start: window exists, hidden), `first_draw`, `first_present` (first
 //! frame the host reports ok and on screen), `read_start` (the folder read starts: only after
 //! the first frame, as PLAN section 1's start rule asks), `read_done` (the worker finished, read
-//! on the worker itself), `list_ready` (the entries went into the Listing), `list_present` (first
+//! completion stamped on the worker), `list_ready` (the entries went into the Listing), `list_present` (first
 //! frame shown after that). The frame numbers of `first_present` and `list_present` are kept
 //! too, so "the list is in the frame after the first" is checked by number, not by time.
 //!
@@ -31,6 +31,8 @@ const ROW_H: f32 = 22.0;
 const HEAD_H: f32 = 36.0;
 /// Memory is read a second time this long after the list is first shown.
 const MEM_AFTER_LIST: Duration = Duration::from_secs(1);
+const MEMORY_TOLERANCE_MS: f64 = 100.0;
+const MAX_SCROLL_MISS_PERCENT: u64 = 1;
 
 /// The process's exit code, set by `finish`: 0 only for a complete run, 5 when the loop ended
 /// without `finish` (no JSON line was printed then).
@@ -51,6 +53,9 @@ enum Status {
     Timeout(&'static str),
     /// The window was closed before the run ended.
     Closed,
+    ClockError,
+    MemoryError(&'static str),
+    PresentError(&'static str),
 }
 
 impl Status {
@@ -61,6 +66,9 @@ impl Status {
             Status::CountMismatch { .. } => 2,
             Status::Timeout(_) => 3,
             Status::Closed => 4,
+            Status::ClockError => 6,
+            Status::MemoryError(_) => 7,
+            Status::PresentError(_) => 8,
         }
     }
     fn name(&self) -> &'static str {
@@ -70,6 +78,9 @@ impl Status {
             Status::CountMismatch { .. } => "count_mismatch",
             Status::Timeout(_) => "timeout",
             Status::Closed => "closed",
+            Status::ClockError => "clock_error",
+            Status::MemoryError(_) => "memory_error",
+            Status::PresentError(_) => "present_error",
         }
     }
     fn detail(&self) -> Option<String> {
@@ -78,6 +89,9 @@ impl Status {
             Status::ReadError(e) => Some(e.clone()),
             Status::CountMismatch { got, want } => Some(format!("read {got} entries, expected {want}")),
             Status::Timeout(stage) => Some(format!("timed out waiting for {stage}")),
+            Status::ClockError => Some("could not align the process creation clock".into()),
+            Status::MemoryError(sample) => Some(format!("memory counters unavailable for {sample}")),
+            Status::PresentError(detail) => Some((*detail).into()),
         }
     }
 }
@@ -93,7 +107,7 @@ struct Marks {
     read_done: Option<f64>,
     list_ready: Option<f64>,
     list_present: Option<f64>,
-    /// Worker only: the read's start to the moment the worker finished.
+    /// From the UI's call to start the read to the worker's wake, including thread launch.
     read_ms: Option<f64>,
     /// The worker finishing to the UI thread getting the message.
     deliver_ms: Option<f64>,
@@ -113,7 +127,14 @@ struct Frames {
 
 struct Mem {
     at_ms: f64,
+    timing: Option<&'static str>,
     values: Vec<(&'static str, u64)>,
+}
+
+struct Draw {
+    started: Instant,
+    folder_rows: u64,
+    file_rows: u64,
 }
 
 struct Scroll {
@@ -122,6 +143,7 @@ struct Scroll {
     /// Time between two presents, in microseconds.
     interval_us: Vec<f32>,
     last_present: Option<Instant>,
+    present_failures: u64,
     rows_per_frame: f32,
     dir: f32,
     /// The scroll range: from the first file row (folders sort first) to the end, so the
@@ -133,14 +155,18 @@ struct Scroll {
     end: Instant,
 }
 
+impl Scroll {
+    fn attempted_frames(&self) -> u64 {
+        self.cost_us.len() as u64 + self.present_failures
+    }
+}
+
 struct Lean {
     pal: Palette,
     dir: PathBuf,
     label: String,
     expect: Option<usize>,
-    t0: Instant,
-    /// Milliseconds the process had lived when `main` ran (0 when unknown).
-    age_at_main: f64,
+    process_start: Instant,
     age_known: bool,
     marks: Marks,
     frames: Frames,
@@ -158,15 +184,17 @@ struct Lean {
     timeout_secs: u64,
     mem: Option<Mem>,
     mem_list: Option<Mem>,
+    peak: Option<String>,
     scroll: Option<Scroll>,
-    draw_started: Option<Instant>,
+    draw: Option<Draw>,
+    present_failures: u64,
     status: Option<Status>,
 }
 
 impl Lean {
     /// Milliseconds since the process was created.
     fn ms(&self, at: Instant) -> f64 {
-        self.age_at_main + at.duration_since(self.t0).as_secs_f64() * 1000.0
+        at.saturating_duration_since(self.process_start).as_secs_f64() * 1000.0
     }
 
     fn max_scroll(&self, view_h: f32) -> f32 {
@@ -237,6 +265,7 @@ impl Lean {
             cost_us: Vec::with_capacity(20_000),
             interval_us: Vec::with_capacity(20_000),
             last_present: None,
+            present_failures: 0,
             rows_per_frame: 3.0,
             dir: 1.0,
             lo_px,
@@ -252,6 +281,12 @@ impl Lean {
         if self.done() {
             return;
         }
+        self.peak = sys::peak();
+        let status = if matches!(status, Status::Ok) && self.peak.is_none() {
+            Status::MemoryError("peak")
+        } else {
+            status
+        };
         EXIT.store(status.code(), Ordering::SeqCst);
         if let Some(d) = status.detail() {
             eprintln!("s8-lean: {}: {d}", status.name());
@@ -295,8 +330,7 @@ impl Lean {
             f(m.list_ready),
             f(m.list_present)
         );
-        // The startup target's check (an open default, see docs/spikes/s8-lean.md): the list is
-        // on screen within one refresh interval (16.7 ms at 60 Hz) of the first frame.
+        // Keep the 60 Hz time comparison as a diagnostic. PLAN §1 judges by frame index.
         let gap = match (m.first_present, m.list_present) {
             (Some(a), Some(b)) => Some(b - a),
             _ => None,
@@ -307,15 +341,16 @@ impl Lean {
             gap.map_or("null".to_string(), |g| (g <= 1000.0 / 60.0).to_string())
         );
         let after = match (fr.first_present, fr.list_present) {
-            (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+            (Some(a), Some(b)) => b.checked_sub(a),
             _ => None,
         };
         s += &format!(
-            ",\"frames\":{{\"first_present\":{},\"list_requested\":{},\"list_present\":{},\"list_frames_after_first\":{}}}",
+            ",\"frames\":{{\"first_present\":{},\"list_requested\":{},\"list_present\":{},\"list_frames_after_first\":{},\"list_in_first_two_frames\":{}}}",
             u(fr.first_present),
             u(fr.list_requested),
             u(fr.list_present),
-            u(after)
+            u(after),
+            after.map_or("null".to_string(), |n| (n <= 1).to_string())
         );
         s += &format!(
             ",\"list_ms\":{{\"read\":{},\"deliver\":{},\"set_entries\":{}}}",
@@ -326,6 +361,9 @@ impl Lean {
         let mem = |name: &str, mem: &Option<Mem>| match mem {
             Some(mem) => {
                 let mut s = format!(",\"{name}\":{{\"at_ms\":{:.1}", mem.at_ms);
+                if let Some(timing) = mem.timing {
+                    s += &format!(",\"timing\":\"{timing}\"");
+                }
                 for (k, v) in &mem.values {
                     s += &format!(",\"{k}\":{v}");
                 }
@@ -335,7 +373,16 @@ impl Lean {
         };
         s += &mem("mem", &self.mem);
         s += &mem("mem_after_list", &self.mem_list);
-        s += &format!(",\"peak\":{{{}}}", sys::peak());
+        match &self.peak {
+            Some(peak) => s += &format!(",\"peak\":{{{peak}}}"),
+            None => s += ",\"peak\":null",
+        }
+        s += &format!(
+            ",\"present_failures\":{},\"scroll_present_failures\":{},\"scroll_attempted_frames\":{}",
+            self.present_failures,
+            self.scroll.as_ref().map_or(0, |sc| sc.present_failures),
+            self.scroll.as_ref().map_or(0, Scroll::attempted_frames)
+        );
         match &self.scroll {
             Some(sc) if !sc.cost_us.is_empty() => {
                 let mut c = sc.cost_us.clone();
@@ -349,12 +396,14 @@ impl Lean {
                     let k = ((v.len() as f64 * p).ceil() as usize).clamp(1, v.len()) - 1;
                     v[k] as f64 / 1000.0
                 };
-                let le8 = c.iter().filter(|&&x| x <= 8000.0).count() as f64 / c.len() as f64;
+                let le8_count = c.iter().filter(|&&x| x <= 8000.0).count();
+                let le8 = le8_count as f64 / sc.attempted_frames() as f64;
                 let mean = c.iter().map(|&x| x as f64).sum::<f64>() / c.len() as f64 / 1000.0;
                 let drawn = (sc.folder_rows + sc.file_rows).max(1) as f64;
                 s += &format!(
-                    ",\"scroll\":{{\"frames\":{},\"secs\":{},\"rows_per_frame\":{},\"start_row\":{},\"file_row_share\":{:.4},\"cost_ms\":{{\"mean\":{:.3},\"p50\":{:.3},\"p95\":{:.3},\"p99\":{:.3},\"max\":{:.3}}},\"interval_ms\":{{\"p50\":{:.3},\"p95\":{:.3},\"max\":{:.3}}},\"frac_cost_le_8ms\":{:.4}}}",
+                    ",\"scroll\":{{\"frames\":{},\"frames_le_8ms\":{},\"secs\":{},\"rows_per_frame\":{},\"start_row\":{},\"file_row_share\":{:.4},\"cost_ms\":{{\"mean\":{:.3},\"p50\":{:.3},\"p95\":{:.3},\"p99\":{:.3},\"max\":{:.3}}},\"interval_ms\":{{\"p50\":{:.3},\"p95\":{:.3},\"max\":{:.3}}},\"frac_cost_le_8ms\":{:.6}}}",
                     c.len(),
+                    le8_count,
                     self.scroll_secs,
                     sc.rows_per_frame,
                     sc.start_row,
@@ -382,10 +431,14 @@ impl App for Lean {
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         self.marks.window = Some(self.ms(cx.now()));
+        if !self.age_known {
+            self.finish(cx, Status::ClockError);
+            return;
+        }
         // Nothing is read before the first frame (PLAN section 1): the read starts in
         // `presented`, once the first frame is on screen.
-        cx.timer_at("mem", self.t0 + Duration::from_secs(self.mem_secs));
-        cx.timer_at("timeout", self.t0 + Duration::from_secs(self.timeout_secs));
+        cx.timer_at("mem", self.process_start + Duration::from_secs(self.mem_secs));
+        cx.timer_at("timeout", self.process_start + Duration::from_secs(self.timeout_secs));
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
@@ -449,25 +502,45 @@ impl App for Lean {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
-        let at = self.ms(cx.now());
-        match name {
-            "mem" => self.mem = Some(Mem { at_ms: at, values: sys::memory() }),
-            "mem_list" => self.mem_list = Some(Mem { at_ms: at, values: sys::memory() }),
+        if self.done() {
+            return;
+        }
+        let target = match name {
+            "mem" => &mut self.mem,
+            "mem_list" => &mut self.mem_list,
             "timeout" => {
-                if !self.done() {
-                    let stage = self.stage();
-                    self.finish(cx, Status::Timeout(stage));
-                }
+                self.finish(cx, Status::Timeout(self.stage()));
                 return;
             }
             _ => return,
-        }
+        };
+        let sampled_at = Instant::now();
+        let Some(values) = sys::memory() else {
+            let sample = if name == "mem" { "at rest" } else { "after list" };
+            self.finish(cx, Status::MemoryError(sample));
+            return;
+        };
+        let at_ms = sampled_at.saturating_duration_since(self.process_start).as_secs_f64() * 1000.0;
+        let timing = (name == "mem").then(|| {
+            let delta = at_ms - self.mem_secs as f64 * 1000.0;
+            if delta > MEMORY_TOLERANCE_MS {
+                "late"
+            } else if delta < -MEMORY_TOLERANCE_MS {
+                "early"
+            } else {
+                "on_time"
+            }
+        });
+        *target = Some(Mem { at_ms, timing, values });
         self.advance(cx);
     }
 
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
-        let now = Instant::now();
+        let now = report.at;
         let at = self.ms(now);
+        if report.attempted && !report.ok {
+            self.present_failures += 1;
+        }
         if report.ok && self.marks.first_present_any.is_none() {
             self.marks.first_present_any = Some(at);
         }
@@ -488,20 +561,32 @@ impl App for Lean {
         if self.done() {
             return;
         }
-        if let Some(started) = self.draw_started.take() {
-            if let Some(sc) = self.scroll.as_mut() {
-                sc.cost_us.push(now.duration_since(started).as_secs_f32() * 1e6);
-                if let Some(last) = sc.last_present {
-                    sc.interval_us.push(now.duration_since(last).as_secs_f32() * 1e6);
-                }
-                sc.last_present = Some(now);
-            }
-        }
+        let drawn = self.draw.take();
         // The script: next frame, uncapped, so the numbers are the cost of a frame and not the
         // display's rate.
         if let Some(sc) = self.scroll.as_mut() {
+            if report.attempted && !report.repeat {
+                if let Some(draw) = drawn.filter(|_| report.ok && report.on_screen) {
+                    sc.cost_us.push(now.duration_since(draw.started).as_secs_f32() * 1e6);
+                    if let Some(last) = sc.last_present {
+                        sc.interval_us.push(now.duration_since(last).as_secs_f32() * 1e6);
+                    }
+                    sc.last_present = Some(now);
+                    sc.folder_rows += draw.folder_rows;
+                    sc.file_rows += draw.file_rows;
+                } else {
+                    sc.present_failures += 1;
+                }
+            }
             if now >= sc.end {
-                self.finish(cx, Status::Ok);
+                let status = if sc.cost_us.is_empty() {
+                    Status::PresentError("scroll produced no successful visible presents")
+                } else if sc.present_failures * 100 > sc.attempted_frames() * MAX_SCROLL_MISS_PERCENT {
+                    Status::PresentError("more than 1% of attempted scroll frames missed presentation")
+                } else {
+                    Status::Ok
+                };
+                self.finish(cx, status);
                 return;
             }
             let view_h = cx.size().1 - HEAD_H;
@@ -519,7 +604,6 @@ impl App for Lean {
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         let t = Instant::now();
-        self.draw_started = Some(t);
         if self.marks.first_draw.is_none() {
             self.marks.first_draw = Some(self.ms(t));
         }
@@ -555,10 +639,7 @@ impl App for Lean {
             y += ROW_H;
             row += 1;
         }
-        if let Some(sc) = self.scroll.as_mut() {
-            sc.folder_rows += folders;
-            sc.file_rows += files;
-        }
+        self.draw = Some(Draw { started: t, folder_rows: folders, file_rows: files });
     }
 }
 
@@ -577,8 +658,9 @@ fn row_text(p: &mut Painter, pal: &Palette, e: &Entry, cy: f32, w: f32) {
 const USAGE: &str = "usage: s8-lean --dir PATH [--expect N] [--label TEXT] [--scroll-secs N] [--mem-secs N] [--timeout-secs N] [--no-scroll]";
 
 fn main() {
-    let t0 = Instant::now();
-    let (age, known) = sys::process_age_ms();
+    let entered = Instant::now();
+    let start = sys::process_start();
+    let process_start = start.unwrap_or(entered);
     let mut dir = None;
     let mut label = String::new();
     let mut expect = None;
@@ -624,11 +706,10 @@ fn main() {
         dir,
         label,
         expect,
-        t0,
-        age_at_main: age,
-        age_known: known,
+        process_start,
+        age_known: start.is_some(),
         marks: Marks {
-            main: age,
+            main: entered.saturating_duration_since(process_start).as_secs_f64() * 1000.0,
             ..Marks::default()
         },
         frames: Frames::default(),
@@ -644,8 +725,10 @@ fn main() {
         timeout_secs,
         mem: None,
         mem_list: None,
+        peak: None,
         scroll: None,
-        draw_started: None,
+        draw: None,
+        present_failures: 0,
         status: None,
     };
     let config = Config::new("mdfile S8")
@@ -662,30 +745,46 @@ fn main() {
 
 /// Process age and memory, per platform.
 mod sys {
+    use std::time::Instant;
+    #[cfg(any(target_os = "linux", windows))]
+    use std::time::Duration;
+
     pub fn exe_bytes() -> u64 {
         std::env::current_exe()
             .and_then(std::fs::metadata)
             .map_or(0, |m| m.len())
     }
 
+    /// Pair a wall/boot clock reading with Instant. Discard attempts interrupted by scheduling.
+    #[cfg(any(target_os = "linux", windows))]
+    fn align_process_start(mut age_now: impl FnMut() -> Option<Duration>) -> Option<Instant> {
+        for _ in 0..5 {
+            let before = Instant::now();
+            let age = age_now()?;
+            let span = before.elapsed();
+            if span <= Duration::from_millis(1) {
+                return (before + span / 2).checked_sub(age);
+            }
+        }
+        None
+    }
+
     #[cfg(target_os = "linux")]
-    pub fn process_age_ms() -> (f64, bool) {
+    pub fn process_start() -> Option<Instant> {
         // starttime (field 22 of /proc/self/stat) is in clock ticks since boot: 10 ms steps.
-        let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
-            return (0.0, false);
-        };
-        let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
-            return (0.0, false);
-        };
-        let Some(ticks) = rest.split_whitespace().nth(19).and_then(|v| v.parse::<f64>().ok())
-        else {
-            return (0.0, false);
-        };
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let (_, rest) = stat.rsplit_once(')')?;
+        let ticks = rest.split_whitespace().nth(19)?.parse::<f64>().ok()?;
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
-        let now = ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9;
-        (((now - ticks / hz) * 1000.0).max(0.0), true)
+        if hz <= 0.0 {
+            return None;
+        }
+        align_process_start(|| {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            let ok = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0;
+            let now = ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9;
+            ok.then(|| Duration::from_secs_f64((now - ticks / hz).max(0.0)))
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -701,44 +800,48 @@ mod sys {
 
     /// RSS and the private part of it (smaps_rollup's Private_Clean + Private_Dirty), in KiB.
     #[cfg(target_os = "linux")]
-    pub fn memory() -> Vec<(&'static str, u64)> {
-        let mut v = vec![("rss_kb", status_kb("VmRSS:").unwrap_or(0))];
-        if let Ok(s) = std::fs::read_to_string("/proc/self/smaps_rollup") {
-            let get = |k: &str| {
-                s.lines()
-                    .find(|l| l.starts_with(k))
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .and_then(|x| x.parse::<u64>().ok())
-                    .unwrap_or(0)
-            };
-            v.push(("private_kb", get("Private_Clean:") + get("Private_Dirty:")));
-        }
-        v.push(("vm_size_kb", status_kb("VmSize:").unwrap_or(0)));
-        v
+    pub fn memory() -> Option<Vec<(&'static str, u64)>> {
+        let s = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+        let get = |key: &str| {
+            s.lines()
+                .find(|l| l.starts_with(key))?
+                .split_whitespace()
+                .nth(1)?
+                .parse::<u64>()
+                .ok()
+        };
+        Some(vec![
+            ("rss_kb", status_kb("VmRSS:")?),
+            ("private_kb", get("Private_Clean:")? + get("Private_Dirty:")?),
+            ("vm_size_kb", status_kb("VmSize:")?),
+        ])
     }
 
     #[cfg(target_os = "linux")]
-    pub fn peak() -> String {
-        format!("\"rss_kb\":{}", status_kb("VmHWM:").unwrap_or(0))
+    pub fn peak() -> Option<String> {
+        Some(format!("\"rss_kb\":{}", status_kb("VmHWM:")?))
     }
 
-    // ---- Windows. Not compiled in the Linux dry run. ----
-
     #[cfg(windows)]
-    pub fn process_age_ms() -> (f64, bool) {
+    pub fn process_start() -> Option<Instant> {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
         let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-        let (mut c, mut e, mut k, mut u, mut now) = (zero, zero, zero, zero, zero);
+        let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
         let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
-        unsafe { GetSystemTimePreciseAsFileTime(&mut now) };
-        let q = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
-        if ok == 0 || q(now) < q(c) {
-            return (0.0, false);
+        if ok == 0 {
+            return None;
         }
-        // 100 ns units.
-        ((q(now) - q(c)) as f64 / 10_000.0, true)
+        let q = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+        let created = q(c);
+        align_process_start(|| {
+            let mut now = zero;
+            unsafe { GetSystemTimePreciseAsFileTime(&mut now) };
+            let elapsed = q(now).checked_sub(created)?;
+            // FILETIME uses 100 ns units.
+            Some(Duration::from_nanos(elapsed.checked_mul(100)?))
+        })
     }
 
     #[cfg(windows)]
@@ -762,38 +865,34 @@ mod sys {
     /// Private bytes (what Task Manager calls "Memory (private working set)" is smaller;
     /// `PrivateUsage` is the commit charge, mdview's "private") and the working set, in bytes.
     #[cfg(windows)]
-    pub fn memory() -> Vec<(&'static str, u64)> {
-        match counters() {
-            Some(c) => vec![
-                ("private_bytes", c.PrivateUsage as u64),
-                ("working_set_bytes", c.WorkingSetSize as u64),
-            ],
-            None => vec![],
-        }
+    pub fn memory() -> Option<Vec<(&'static str, u64)>> {
+        let c = counters()?;
+        Some(vec![
+            ("private_bytes", c.PrivateUsage as u64),
+            ("working_set_bytes", c.WorkingSetSize as u64),
+        ])
     }
 
     #[cfg(windows)]
-    pub fn peak() -> String {
-        match counters() {
-            Some(c) => format!(
-                "\"working_set_bytes\":{},\"private_bytes\":{}",
-                c.PeakWorkingSetSize as u64, c.PeakPagefileUsage as u64
-            ),
-            None => String::new(),
-        }
+    pub fn peak() -> Option<String> {
+        let c = counters()?;
+        Some(format!(
+            "\"working_set_bytes\":{},\"private_bytes\":{}",
+            c.PeakWorkingSetSize as u64, c.PeakPagefileUsage as u64
+        ))
     }
 
-    // Anything else (macOS): no numbers, the run still works.
+    // Only Windows and Linux have the counters this benchmark requires.
     #[cfg(not(any(target_os = "linux", windows)))]
-    pub fn process_age_ms() -> (f64, bool) {
-        (0.0, false)
+    pub fn process_start() -> Option<Instant> {
+        None
     }
     #[cfg(not(any(target_os = "linux", windows)))]
-    pub fn memory() -> Vec<(&'static str, u64)> {
-        vec![]
+    pub fn memory() -> Option<Vec<(&'static str, u64)>> {
+        None
     }
     #[cfg(not(any(target_os = "linux", windows)))]
-    pub fn peak() -> String {
-        String::new()
+    pub fn peak() -> Option<String> {
+        None
     }
 }

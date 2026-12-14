@@ -1,16 +1,10 @@
 # S3 follow-up: starting a drag out without freezing the window
 
-**Status: designed and prototyped, not run.** This page follows `s3-ole.md`. That page found
-that `DoDragDrop`, called from inside one of the host's callbacks, should freeze the window
-until the drop. Its preferred fix is to start the drag from the message pump instead (way 1,
-`Cx::run_modal`). This page does three things:
-
-- checks way 1 against winit 0.30.13's source;
-- tightens the host design;
-- gives a working patch for the toolkit (`spikes/s3-ole/host-patch/run-modal.patch`, against
-  `745a073`).
-
-Nothing here was seen on Windows.
+**Status: built and smoke-started on Windows.** The [S3 result](s3-ole.md#5-windows-result)
+records the startup probe. The interactive conditions in §4 still need the owner. The desk study
+predicted that `DoDragDrop` inside a host callback would freeze the window until the drop. The
+patch uses `Cx::run_modal` to start the drag from the message pump (way 1). It is in
+`spikes/s3-ole/host-patch/run-modal.patch`, against `745a073`.
 
 ## 1. Way 1 checked against winit's source
 
@@ -50,12 +44,13 @@ has returned, outside every host callback. What `f` returns goes to `App::messag
 
 Three changes from the sketch in `s3-ole.md` §3:
 
-1. **A chained window procedure, not `with_msg_hook`.** The hook sees only the messages
+1. **A window subclass.** The winit hook sees only the messages
    winit's own pump takes (the toolkit's `handover.rs` notes the same limit). A thread message
    dispatched by any other loop, such as a size or move loop in progress, would be lost. A
-   message to the window is run by whichever loop dispatches it. The procedure is chained
-   with `SetWindowLongPtrW`, as `handover.rs` and `snap` already do, the first time
-   `run_modal` is used. An application that never calls it is unchanged.
+   message to the window is run by whichever loop dispatches it. The first call to
+   `run_modal` installs the Windows subclass with `SetWindowSubclass`. On
+   `WM_NCDESTROY`, it removes its own callback with `RemoveWindowSubclass` and
+   forwards destruction with `DefSubclassProc`, preserving the rest of the chain.
 2. **A guard against running inside a callback.** The host counts its own callbacks: each
    `ApplicationHandler` method takes a `Busy` guard. Sometimes the message is dispatched while
    a callback is running, for example by a loop that something started inside a callback.
@@ -130,49 +125,40 @@ the new `host/modal.rs` (half of those are tests):
   Finding 4 (the redraw condition) has no test of its own.
 - `git apply --check` of the patch on a clean `745a073`: applies.
 
-**Not verified:**
+The Windows release build compiles the Windows branch, and the startup probe dispatches a closure
+through it. The nested OLE drag still needs the owner.
 
-- The `#[cfg(windows)]` half of `modal.rs`, and the `with_drag_and_drop` line, have not been
-  compiled. No cross-compile was done, per the repo rules.
-- Nothing has run on Windows.
-
-**How the spike would use it.** In `app.rs`, `Mode::Deferred` becomes:
-
-```rust
-let queued = cx.run_modal(move || {
-    Msg::DragEnded(ole::start_drag(&[a.as_str(), b.as_str()], hooks).map(|r| r.describe()))
-});
-if !queued {
-    self.run = None; // not started: free for the next drag (PR #5's rule)
-}
-```
-
-and `Event::ModalDropped` also clears `self.run`, so a drag that never starts cannot hold it
-for good. This replaces `defer::run_later`, `frame_please` and the hand-made press reset. The snippet follows PR #3's `app.rs`. After PR #5, `Msg::DragEnded` also carries the `During` counts snapshotted inside the closure, and that stays as it is. Point the spike's `mdshared-ui`
-dependency at the patched checkout with `path = ...` for that run. Until the S3 run shows way 1
-works, the spike keeps its own `defer.rs` (same idea, a window subclass). A failure there
-then cannot be blamed on the patch.
+The spike’s patched manifest, `spikes/s3-ole/patched/Cargo.toml`, points at the local toolkit
+checkout. `Mode::Deferred` queues through `Cx::run_modal`. `Event::ModalDropped` and a refused
+queue clear the spike’s drag state. `Msg::DragEnded` carries counts taken around the OLE call.
+The patched variant uses the host’s damage and press-loss handling. Build and drag commands
+are in the [spike README](../../spikes/s3-ole/README.md).
 
 ## 4. What the Windows run decides
 
-Row 13 alone is not enough: an incidental repaint (the system's own, after an expose) can count
-a frame while the application's messages are still held back, and the spike as it stands asks
-for its frames itself (`frame_please`), around the host code under test. Way 1 holds only if
-all of these are seen, in `Deferred` mode:
+The inline run provides a baseline for frames and message delivery. The patched run
+checks the host-driven redraw path. Way 1 holds only if all of these are seen in
+`Deferred` mode.
 
-1. **Frames keep coming during the drag**, not one or two: the frame counter rises steadily
-   while the pointer moves over the window and while it stays still, for a drag of at least
-   five seconds.
-2. **Proxy messages arrive live**: the worker's ticks rise during the drag, not in a burst at
-   the drop.
+1. **Frames keep coming during the drag.** Look for fresh frames across at least two
+   hovered rows. The interval sampler marks at least four seconds at the same
+   `DragEnter` or `DragOver` screen position over a lit row. It reports new frames
+   and ticks and how many intervals painted. The runner allows one 500 ms interval
+   without a fresh frame. The sampler sends no messages or redraw requests to the host.
+2. **Proxy messages arrive live.** The same samples show the worker's ticks arriving
+   during `DoDragDrop`. The drag summary also counts only ticks handled inside the call.
 3. **The highlight follows the pointer over the window's own rows**, drag in and out of the
    same window, frame by frame.
 4. **With the patched toolkit and without `frame_please`**: the spike's `mdshared-ui` pointed
    at the patched checkout (`path = ...`), its `Mode::Deferred` on `cx.run_modal`, and every
    `frame_please` call removed, so the frames come from the host's own redraw request.
-5. **With the ticks turned off**: the same drag with the worker's 100 ms tick disabled, so
-   no message wakes the loop by chance, and the highlight still follows. This is the test of
-   the redraw request for damage asked for in the call that queues the drag (review finding 4).
+5. **With the ticks turned off.** Repeat with `--no-ticks` and
+   `MDSHARED_MODAL_TRACE=1`. Require a host log line that it requested redraw while the
+   modal work was still queued, then a fresh presentation of that numbered frame before
+   `DoDragDrop` returns. Row highlights must still follow the pointer, and the
+   sampler and drag summary must show zero worker ticks. A skip for that frame
+   because a paint was already requested makes the check inconclusive. Retry after
+   the press repaints. A Proxy-triggered highlight paint cannot replace the queued request.
 
 Then:
 

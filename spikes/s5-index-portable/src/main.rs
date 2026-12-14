@@ -9,7 +9,11 @@ use s5_index_portable::compact::{CompactIndex, SortBy};
 use s5_index_portable::query::Query;
 use s5_index_portable::{attr, Node, ScanMethod, Tree};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::fs::Metadata;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
@@ -36,9 +40,16 @@ fn held() -> isize {
     HELD.load(Ordering::Relaxed)
 }
 
+#[cfg(unix)]
+fn allocated(m: &Metadata) -> u64 { m.blocks() * 512 }
+
+#[cfg(windows)]
+fn allocated(m: &Metadata) -> u64 { m.len() }
+
 /// A plain single-threaded walk into Sprawl's `Tree` shape. Links are recorded, not followed;
 /// other file systems (proc, sys, overlays) are not entered.
 fn walk(root: &Path) -> Tree {
+    #[cfg(unix)]
     let dev = std::fs::symlink_metadata(root).map(|m| m.dev()).unwrap_or(0);
     let mut t = Tree { root_path: root.to_path_buf(), method: ScanMethod::Walk, ..Default::default() };
     t.nodes.push(Node { name: root.to_string_lossy().into_owned(), is_dir: true, ..Default::default() });
@@ -49,12 +60,14 @@ fn walk(root: &Path) -> Tree {
             continue;
         };
         for e in rd.flatten() {
-            let Ok(m) = e.metadata() else {
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else {
                 t.errors += 1;
                 continue;
             };
             let name = e.file_name().to_string_lossy().into_owned();
             let link = m.file_type().is_symlink();
+            #[cfg(windows)]
+            let link = link || m.file_attributes() & attr::REPARSE_POINT != 0;
             let is_dir = m.is_dir() && !link;
             let mut attributes = 0;
             if name.starts_with('.') {
@@ -71,14 +84,18 @@ fn walk(root: &Path) -> Tree {
                 name,
                 is_dir,
                 size: if is_dir { 0 } else { m.len() },
-                allocated: m.blocks() * 512,
+                allocated: allocated(&m),
                 modified: m.modified().ok(),
                 attributes,
                 parent: Some(at),
                 ..Default::default()
             });
             t.nodes[at].children.push(i);
-            if is_dir && m.dev() == dev {
+            #[cfg(unix)]
+            let same_volume = m.dev() == dev;
+            #[cfg(windows)]
+            let same_volume = true; // NTFS mount points are reparse points.
+            if is_dir && same_volume {
                 stack.push((i, e.path()));
             }
         }
@@ -89,14 +106,16 @@ fn walk(root: &Path) -> Tree {
 
 /// `copies` copies of `t` side by side under one root, to reach the size of a well-used PC's
 /// drive (3 to 4 million names) from a smaller real tree.
-fn replicate(t: &Tree, copies: usize) -> Tree {
+fn replicate(t: &Tree, copies: usize, limit: usize) -> Tree {
     let mut out = Tree { root_path: t.root_path.clone(), method: ScanMethod::Walk, ..Default::default() };
     out.nodes.push(Node { name: t.nodes[0].name.clone(), is_dir: true, ..Default::default() });
     for c in 0..copies {
         let base = out.nodes.len();
-        for (i, n) in t.nodes.iter().enumerate() {
+        let take = t.nodes.len().min(limit - base);
+        if take == 0 { break; }
+        for (i, n) in t.nodes.iter().take(take).enumerate() {
             let mut m = n.clone();
-            m.children = n.children.iter().map(|&k| k + base).collect();
+            m.children = n.children.iter().filter(|&&k| k < take).map(|&k| k + base).collect();
             if i == 0 {
                 m.name = format!("copy{c}");
                 m.parent = Some(0);
@@ -161,18 +180,25 @@ fn save(ix: &CompactIndex, to: &Path) -> std::io::Result<u64> {
 
 fn main() {
     let copies: usize = std::env::var("S5_COPIES").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let limit = std::env::var("S5_ITEMS").ok().map(|v| v.parse::<usize>().expect("S5_ITEMS must be a number"));
+    assert!(limit.is_none_or(|n| n > 1));
     let roots: Vec<PathBuf> = {
         let a: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
         if a.is_empty() { vec![PathBuf::from("/")] } else { a }
     };
-    println!("# S5 portable half: Sprawl's CompactIndex (a1a3655) on Linux");
+    println!("# S5 portable half: Sprawl's CompactIndex (a1a3655) on {}", std::env::consts::OS);
     println!("threads available: {}", std::thread::available_parallelism().map_or(1, |n| n.get()));
     for root in roots {
         let t0 = Instant::now();
         let mut tree = walk(&root);
         let walk_ms = ms(t0.elapsed());
-        if copies > 1 {
-            tree = replicate(&tree, copies);
+        if let Some(limit) = limit {
+            assert!(tree.nodes.len() > 1, "benchmark root is empty or unreadable");
+            let copies = (limit - 1).div_ceil(tree.nodes.len());
+            println!("\n({} source items, {copies} copies including any partial copy)", tree.nodes.len());
+            tree = replicate(&tree, copies, limit);
+        } else if copies > 1 {
+            tree = replicate(&tree, copies, usize::MAX);
             println!("\n(replicated {copies} times)");
         }
         let n = tree.nodes.len();
@@ -212,14 +238,12 @@ fn main() {
             ix.sort(&mut hits, SortBy::Size, true);
             let sort_ms = ms(t0.elapsed());
             if q.starts_with('\\') {
-                for &h in hits.iter().take(2) {
-                    println!("    e.g. {}", ix.path_of(h).display());
-                }
+                assert!(hits.first().is_none_or(|&h| ix.path_of(h).is_absolute()));
             }
             println!("query {q:<24} {:>7} hits, median {:>6.1} ms of 5; sort by size {:.1} ms", hits.len(), times[2], sort_ms);
         }
 
-        let file = std::env::temp_dir().join("mdfile-s5.index");
+        let file = std::env::temp_dir().join(format!("mdfile-s5-{}.index", std::process::id()));
         let t0 = Instant::now();
         let bytes = save(&ix, &file).unwrap();
         let save_ms = ms(t0.elapsed());

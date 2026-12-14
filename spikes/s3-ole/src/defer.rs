@@ -36,11 +36,13 @@ unsafe extern "system" fn subclass(
     _data: usize,
 ) -> LRESULT {
     if msg == WM_RUN_LATER {
-        // Taken out before it runs: the closure itself runs a nested message loop.
-        let f = PENDING.with(|p| p.borrow_mut().take());
-        if let Some(f) = f {
-            f();
-        }
+        crate::diagnostics::catch("deferred window subclass", || {
+            // Taken out before it runs: the closure itself runs a nested message loop.
+            let pending = PENDING.with(|p| p.borrow_mut().take());
+            if let Some(f) = pending {
+                f();
+            }
+        });
         return LRESULT(0);
     }
     // SAFETY: the next procedure of the chain, with the message as it came.

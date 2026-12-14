@@ -65,7 +65,7 @@ pub fn menu(paths: Vec<String>, cmf: u32) -> Menu {
         w: 1,
         h: 1,
         src_bpp: 32,
-        alpha: Alpha::Premultiplied,
+        alpha: Alpha::Unknown,
         from: "item".into(),
         rgba_b64: crate::b64::encode(&[255, 0, 0, 255]),
     });

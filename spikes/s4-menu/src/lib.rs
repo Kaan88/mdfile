@@ -5,6 +5,7 @@
 
 pub mod b64;
 pub mod fake;
+pub mod fixture;
 pub mod pixels;
 pub mod protocol;
 pub mod report;

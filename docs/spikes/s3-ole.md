@@ -1,10 +1,8 @@
 # S3: OLE drag and drop inside the toolkit's loop
 
-**Status: prepared, not run.** Nothing in this page has been seen on Windows. What was done is a
-desk study, a spike program in `spikes/s3-ole/` (steps for the run are in its README), and 32
-unit tests of its platform-free logic that pass on Linux. The Windows modules `ole.rs` and
-`defer.rs` have not been through a compiler (the `windows` crate does not build off Windows);
-the rest of the spike was checked against the real toolkit on Linux with those two stubbed.
+**Status: built and smoke-started on Windows.** Deferred, inline and patched deferred all
+opened and registered the spike’s drop target. The owner verified drag-in in Deferred and drag-out in Deferred and Patched. The desk study
+uses the toolkit and winit source. §5 records what was verified on Windows.
 
 Task (PLAN.md §9, S3): in a copy of `app_skeleton`, winit's drop off, `OleInitialize`, our own
 `IDropTarget` with position, `DoDragDrop` of two files to and from Explorer, a row lit under the
@@ -100,10 +98,26 @@ host is inside a modal call". Three ways out, in the order the spike prefers:
    (`Hooks::frame_now`, called after each OLE call and from `QueryContinueDrag`), and a stand-in
    that does nothing and counts its calls, only to show with `--inline` what is lost without it.
 
+### Linux reading notes (2026-12-12)
+
+The parallel review at `745a073` also found no `Config` switch or raw attribute hook for
+winit’s target (`host.rs:550–567`). Disabling it ends the host’s `FileHovered` and `FileDropped`
+events on that window (`host/run.rs:1404–1424` and `host/file_drop.rs`). mdfile would supply
+those updates through its own `IDropTarget`.
+
+The review traced the drawing path to the private `Host::frame` (`host/run.rs:937–1080`)
+and `draw_place_present` (:411–430). `Cx` exposes neither the bitmap nor the surface,
+and an inline call holds the host’s mutable app and rendering state. The review considered a
+host-owned `Cx::drag(data, effects, feedback)` or a lower-level `Cx::paint_now(...)` that would
+lift drawing out of `Host::frame`. It suggested a Win32 timer or `DragOver` to drive an
+animation if needed. These were preliminary alternatives to the pump approach described in
+[s3-drag-out.md](s3-drag-out.md).
+
 ## 2. What the spike is
 
-`spikes/s3-ole/`, its own Cargo project (toolkit by git at the pinned rev; Windows-only
-dependencies). `cargo test` (any system): `rows` (hit test), `effect` (Ctrl copies, Shift moves,
+`spikes/s3-ole/` is a standalone Cargo project. Its default manifest pins the toolkit by git,
+and `patched/Cargo.toml` uses a local path to the same revision with the host patch applied.
+`cargo test` covers `rows` (hit test), `effect` (Ctrl copies, Shift moves,
 Alt or Ctrl+Shift links, the source's allowed set, the default), `drag` (the drop target's state
 over `DragEnter`, `DragOver`, `DragLeave`, `Drop`, with the rows to repaint), `source` (the drag
 threshold; the press given up after `DoDragDrop`), `hdrop` (`DROPFILES` built and read back,
@@ -116,9 +130,9 @@ the default) and `--inline` (the baseline).
 
 | # | Addition | Why | Spike's stopgap |
 |---|---|---|---|
-| 1 | `Config::os_drag_and_drop(bool)`, default on; off calls `with_drag_and_drop(false)` (`run.rs:1454`) | winit's target answers COPY at no position and panics on a foreign apartment; ours needs the window free | `RevokeDragDrop` after the window exists (`proposed::release_winit_drop_target`); works, leaves winit's handler alive but unregistered |
+| 1 | `Config::os_drag_and_drop(bool)`, default on; off calls `with_drag_and_drop(false)` (`run.rs:1454`) | winit's target answers COPY at no position and panics on a foreign apartment; ours needs the window free | `RevokeDragDrop` after the window exists (`ole::register`); works, leaves winit's handler alive but unregistered |
 | 2 | `Cx::hwnd() -> Option<isize>` (the host has `run::hwnd`, `run.rs:308`, `pub(super)`) | `RegisterDragDrop`, `ScreenToClient` | `raw-window-handle` on `Cx::window()` (`cx.rs:361`); no change needed |
-| 3 | `Cx::run_modal(f) -> ()`: run `f` from the pump outside every handler, send its result back as a message; afterwards the host does what a lost focus does for input it cannot have seen (`PressLost` for held buttons, the pointer state, damage for the whole window). Windows via `with_msg_hook` and a thread message; elsewhere the closure runs after the handler returns | `DoDragDrop`, and later a native menu or dialog, must not run inside winit's handler | `defer.rs`: a window subclass and a posted message |
+| 3 | `Cx::run_modal(f) -> bool` queues `f` outside the host callbacks and sends its result back as a message. After it returns the host sends `PressLost` and damages the whole window. The patch chains the Windows window procedure and posts a window message. Elsewhere the closure runs after the handler returns. | `DoDragDrop` needs to run while winit's handler can dispatch events. | `defer.rs` uses a window subclass and a posted message. |
 | 4 | At the end of `Host::call` (and `user_event`), when damage is waiting and no frame is asked for, ask the window for one, instead of leaving it to `about_to_wait` | `about_to_wait` does not run while a system loop runs; messages arrive and nothing draws | `frame_please` in `app.rs`: `cx.window().request_redraw()` in each message handler (it also makes the host present the whole window each time, an expose) |
 | 5 | Only if a drag must run inside a handler: `Cx::modal(f)` and a `FrameNow` handle that draws the damage and presents, honoured only inside `modal` | the aliasing re-entry above | None: no-op stand-ins that count (`proposed::CxModal`, `hooks::FrameNow`) |
 | 6 | Optional, for the host to own the target: `host/ole.rs` registers the `IDropTarget` itself and sends `Event::DragEnter/Over/Leave/Drop` with the point, keys, allowed effects and an owned list of paths; the application answers the effect. It would replace `file_drop_points` on Windows | the application writes no COM; every application gets positions | The spike's `ole.rs` is that code on the application's side; it moves into the host unchanged |
@@ -128,54 +142,315 @@ toolkit patch, checked against winit's source: see `s3-drag-out.md`. If the run 
 alive (the nested loop does not dispatch paints or user messages to winit), 5 or the owned pump
 (way 2) is the answer, and the plan's wording for risk 3 stands.
 
-## 4. What is unchecked
+## 4. Checks that need a drag
 
-- Everything on Windows: no build, no run. `ole.rs` and `defer.rs` never compiled.
-- Whether `DoDragDrop`'s loop dispatches `WM_PAINT` and the thread's user message to winit at
-  all (way 1 rests on it), and how often, and the CPU cost of the inline baseline.
-- That a drag from another process calls our target from the pump with the host unborrowed (read
-  from the source, not seen), and that `ticks`/`frames` keep moving during it.
-- Position at 125%, 150%, 200% and on a monitor left of the primary (`ScreenToClient` and the
-  scale are used as `file_drop_points` does, but never run).
-- winit capturing the mouse on the press, then `DoDragDrop` taking it; whether a stray release
-  or hover arrives afterwards (the app gives its press up by hand).
-- Explorer's acceptance of a data object with only `CF_HDROP` and a private format: no shell ID
-  list, no `Preferred DropEffect`, no drag image (`IDragSourceHelper`), no `CF_FILEDESCRIPTOR`.
-  A move to the same drive: Explorer does the move itself; "moved" is not reported back (PLAN
-  §3.7 wants a move reported as a copy until the move has completed).
-- Right-button drags and their menu; Esc (coded in `QueryContinueDrag`, not seen); several
-  windows; drags from an elevated process; very large drops; non-file data and virtual files.
-- Toolkit rules the host change would meet: the unsafe allow-list for any new file with
-  `unsafe`; the `file_drop_points` path staying as it is with the new flag off.
-- `with_msg_hook` as the host's way in (way 1's host form): not tried; the spike used a window
-  subclass instead.
+- Whether the nested OLE loop dispatches paints and `Proxy` messages to the host during a
+  drag out, including time spent stationary, and the CPU cost of the inline baseline.
+- Explorer interoperability, correctness of row hit-testing at different scales
+  and monitor positions, and pointer, button and modifier state when a drag finishes.
+- Explorer’s handling of the spike’s `CF_HDROP` and private format. The spike offers no shell
+  ID list, `Preferred DropEffect`, drag image or `CF_FILEDESCRIPTOR`. The owner’s checklist
+  uses Copy-only drags into the spike’s fresh Explorer folder. Native move completion and
+  the behavior of other shell payload formats remain untested.
+- Right-button drags, non-file and virtual data, elevated sources, multiple windows
+  and very large drops.
 
-## 5. Result (to fill in after the Windows run)
+## 5. Windows result
 
-Date, machine, Windows build, display scale, Explorer elevated or not:
+**2026-12-13, owner’s PC.** Windows 11 26H2, build 26300.10248, Rust 1.100.0
+(`x86_64-pc-windows-msvc`). The spike reported **100%** display scale on all four starts.
+Explorer’s elevation was not checked. Each release started in the existing Windows session
+with a two-second, non-activating startup timer.
 
-| # | Check | Deferred (default) | `--inline` | Notes |
+**Builds and tests.** The original Win32 source needed no compile fixes. After the repaint fix,
+rebuilt both manifests with `cargo build --release --locked`. The pinned
+`cargo test --locked` and patched `cargo test --manifest-path patched/Cargo.toml --release --locked`
+each passed 37 unit tests. The Windows tests cover exclusive fixture creation, incoming file
+contents, disjoint outgoing pairs, destination collision refusal, delayed copy detection, clearing OLE output and
+hover on coordinate failure, and reporting a four-second stationary interval. The
+COM tests call the target recursively without input and force a COM callback panic
+in a child with disconnected stderr. They verify `RPC_E_CALL_REJECTED` and recovery
+for the nested call, and `E_UNEXPECTED`, a panic log with location and backtrace,
+and continued execution for the panic. The patched manifest also passed the separate
+no-input `modal-redraw` test described below. The updated
+`host-patch/run-modal.patch` passed the forward check against the clean toolkit index
+at `745a073` and the reverse check against the patched working files.
+The patched toolkit rerun passed all 394 tests selected by
+`cargo test --release --locked -p mdshared-ui --features host --lib host::`.
+
+**Review fixes.** Each run owns fresh `incoming`, `source` and `destination` directories under a
+`%TEMP%\s3-ole-<pid>-<time>` root. The spike rejects reparse points along the temp
+path and in the fixture, and creates source files with `CREATE_NEW`. It offers only
+Copy unless started with `--allow-move`. Interactive runs open the incoming folder
+with `in-echo.txt` and `in-foxtrot.txt` and the empty destination in Explorer.
+The spike checks both names before the OLE call and again at release, then verifies
+both originals after the call. Close requests wait for queued or running outbound work,
+and the outbound call holds a reference to the successful OLE registration. OLE reads
+window DPI in the callback with `GetDpiForWindow`. Each callback with an effect output
+sets it to `DROPEFFECT_NONE` before converting the point and clears hover if conversion fails.
+
+The spike logs the observed destination when matching copies appear in the dedicated
+folder. A background verifier polls the exact filenames and contents for up to two
+seconds after `DoDragDrop` returns and sends no UI wake. The runner checks again at close
+for late Explorer copies. The documented Shell
+data formats report the drop effect or target class, so the spike only identifies
+destinations supported by file evidence in the dedicated folder. The checklist asks
+the owner to match the address bar to the logged path and cancel any replace prompt.
+[Microsoft Shell clipboard formats](https://learn.microsoft.com/en-us/windows/win32/shell/clipboard#formats-for-communication-between-source-and-target)
+
+The spike owns its run log and redirects toolkit stderr to the same append handle.
+The runner tails the file while watching the process. Explorer launches with handle
+inheritance disabled. A nonzero exit is logged as a crash with its exit code, and
+the runner continues to the next launch. Separate session mutexes guard the runner
+and the spike, including direct or orphaned spike processes. All fixtures stay
+in the temporary folders. The runner records their paths in the logs and lists
+them at the end for optional manual deletion.
+
+The patched host removes its own subclass at `WM_NCDESTROY` and forwards destruction
+through the chain. It logs when it requests redraw while modal work is queued and when
+the request is skipped because a paint is already pending. The runner calls the skipped
+case inconclusive and asks for a retry after the press repaints. The 500 ms sampler
+uses the OLE pointer position to mark at least four seconds over a stationary
+highlighted row and reports the frames and ticks in that interval. The patched host
+routes redraws with `frame_please` compiled out.
+
+### Startup observations
+
+All four reruns logged `Win32 visible=true`, `first present OK`, `focused=false` and
+closed on the timer with exit code 0. `owner-run.ps1 -DryRun` ran all four from the
+repo root, verified different temporary roots with two exact incoming files, six
+exact outgoing files and empty destinations, and retained and reported every
+recorded fixture path.
+Both patched starts logged the host’s queued redraw before the no-op closure ran.
+The filtered dry run selected just `Patched` and `Patched-no-ticks`.
+Dry run leaves Explorer unopened and all drag verdicts inconclusive. Fixture tests
+and sample logs exercised the positive, stalled, skipped-paint and missing-evidence
+verdict paths. The post-fix dry run also verified that both the runner and spike
+mutex checks refuse a second runner before it creates its first log.
+A direct release launch with its stderr pipe closed still produced a complete
+file log and exited cleanly on the timer. A direct duplicate refused to start
+with exit code 2 before creating fixtures or registering OLE.
+
+| Release and arguments | OleInitialize | winit target | Spike `RegisterDragDrop` / `RevokeDragDrop` | Deferred startup probe |
 |---|---|---|---|---|
-| 1 | Builds without changes (else: the errors) | | | |
-| 2 | In from Explorer, two files: row lit under the pointer, moves with it | | | |
-| 3 | Effect word follows Ctrl, Shift, Alt | | | |
-| 4 | Leaving the window puts the light out; Esc before the drop | | | |
-| 5 | Drop on a row; drop on the empty space: both files logged, names right | | | |
-| 6 | Window repaints during the drag in (`ticks`, `frames` advance) | | | |
-| 7 | One file, a folder, accented and emoji names | | | |
-| 8 | Text or a non-file from an editor or browser: no light, no drop | | | |
-| 9 | Out to an Explorer folder, same drive and other drive (Ctrl copies): both files arrive | | | |
-| 10 | Out to the desktop: both files arrive | | | |
-| 11 | Out to a text editor, a mail window, a browser upload | | | |
-| 12 | Out onto our own rows: rows light during the drag, or only after | | | |
-| 13 | Frames drawn during a drag out (log line) | | | |
-| 14 | Ticks that arrived during a drag out (log line) | | | |
-| 15 | CPU use of the process during a long drag out | | | |
-| 16 | After a drag: no stuck press or hover; click, caption buttons work | | | |
-| 17 | Esc during a drag out cancels (`cancelled` in the log) | | | |
-| 18 | Position right at 150% and 200%; on a second monitor | | | |
-| 19 | From an elevated program | | | |
-| 20 | `OleInitialize` result (`RPC_E_CHANGED_MODE` or fine); our target registered | | | |
+| Pinned, `--seconds 2` | `0x00000001` (S_FALSE) | Revoked, `0x00000000` | `0x00000000` / `0x00000000` | `SetWindowSubclass` returned 1, closure ran and Proxy delivered the result |
+| Pinned, `--inline --seconds 2` | `0x00000001` (S_FALSE) | Revoked, `0x00000000` | `0x00000000` / `0x00000000` | Inline mode |
+| Patched, `--seconds 2` | `0x00000000` (S_OK) | Disabled in host config | `0x00000000` / `0x00000000` | `Cx::run_modal` accepted, closure ran and Proxy delivered the result |
+| Patched, `--no-ticks --seconds 2` | `0x00000000` (S_OK) | Disabled in host config | `0x00000000` / `0x00000000` | Same probe completed with worker ticks off |
 
-Verdict (both directions work / the window repaints during the drag / what the host had to
-expose), and what changes in PLAN.md: *to be written after the run.*
+### Owner run and crash diagnosis
+
+The owner’s first deferred log, `s3-owner-Deferred-20261213-040620-1987675-96608.log`,
+records five incoming drops, including a two-file drop and a drop on the blank
+area. Highlights followed the rows and frames and Proxy ticks continued.
+Each `Drop` returned `DROPEFFECT_NONE` as intended for a target that only logs.
+The first runner did no outbound drags. Inline, patched and patched-no-ticks
+closed without drags.
+
+The second deferred spike (PID 111388) was reported to crash when the owner
+dragged from its window. The Application event at 04:09:46 named
+`ucrtbase.dll` 10.0.26100.10248 at offset `0xa527e`, exception `0xc0000409`,
+fail-fast parameter 7. The x64 dump
+`%LOCALAPPDATA%\CrashDumps\s3-ole.exe.111388.dmp` was unwound with
+`tools/dump-stack.cpp` using DbgHelp and the matching release executable and PDB.
+The faulting thread was **67828**. Relevant frames, innermost first:
+
+~~~text
+ucrtbase!+0xa527e … VCRUNTIME140 … panic_unwind::imp::throw_exception
+std::panicking::panic_handler → core::panicking::panic_fmt
+std::io::stdio::_eprint (+0xa5, std/src/io/stdio.rs:1327)
+alloc::rc::Rc<s3_ole::ole::Registered>::drop_slow (+0x48)
+mdshared_ui::host::run::run<s3_ole::app::Spike> (drop glue while unwinding)
+… std::panicking::resume_unwind → std::panic::resume_unwind
+winit::platform_impl::windows::event_loop::EventLoop::run
+mdshared_ui::host::run::run<s3_ole::app::Spike> → s3_ole::app::main
+~~~
+
+The dump contains two copies of the panic message
+`failed printing to stderr: The pipe is being closed. (os error 232)`.
+The fatal print is the `RevokeDragDrop` status line in `Registered::drop`.
+Winit was already resuming an earlier panic. The first print's call site
+has unwound out of the captured stack. The dump does not show a `RefCell`
+borrow panic, a COM callback on the faulting stack, or the release collision
+check. The empty runner log had never flushed a buffer. A probe with the
+old `StreamWriter` reproduced a zero-byte file when the writer exited
+abruptly after buffering 790 characters. The dump establishes that the
+pipe reader was gone. It cannot establish why the runner stopped reading.
+
+The spike now logs straight to its run file, and a panic hook records the
+message, location and forced backtrace there. Its diagnostic and destructor
+writes ignore I/O errors. All implemented OLE interface methods contain Rust
+panics at the COM boundary and return a failure HRESULT. The target accepts
+callbacks while its own outbound drag is running, rejects overlapping target
+callbacks explicitly, and releases view borrows before calling COM or app
+hooks. The unpatched window subclass also contains panics before returning
+to Win32.
+
+For PLAN and toolkit work, treat source-to-own-target callbacks as a normal
+part of a modal OLE drag. The host must leave app state available only
+through short, non-overlapping borrows or queued messages. FFI boundaries and
+teardown need non-panicking diagnostics even without a terminal.
+
+### Owner repaint run and lost paint
+
+The owner’s runner logs end in `-34916.log` and begin between 18:40 and 18:43
+on 2026-12-13. The results below use the conditions in
+[the drag-out acceptance checklist](s3-drag-out.md#4-what-the-windows-run-decides).
+
+| Launch | What the logs establish |
+|---|---|
+| Deferred | Three Copy drags, 851–932 ms, presented 9–14 new frames and processed 7–8 Proxy ticks each. All pairs were observed in the fixture destination and the originals were intact. Repeat copies were refused. This establishes live ticks (2) and outgoing highlights (3). Incoming highlights were also observed across the owner runs. The stationary interval for (1) was too short. |
+| Inline | Closed without a drag. No interactive baseline. |
+| Patched, ticks on | The 7.625 s drag presented 83 new frames and processed 76 ticks. After crossing the rows it sustained 5–6 of each per 500 ms sample during the hold. This establishes (2), outgoing highlights in (3), and host-managed paint in (4). Frame cadence passed for the recorded hold. The pointer had left the rows, so the stationary-over-a-lit-row part of (1) remains unmeasured. |
+| Patched, no ticks | The first drag presented frames 6 and 7, then idled with no highlight damage. The two subsequent drags delivered Proxy highlights and presented zero frames, and painting stayed stalled between drags. This fails (5) on the old host patch and limits the outbound highlight evidence for (3) to the first drag. |
+
+The first no-ticks drag began at 4.680 s and lasted 9.164 s. Frame 7
+was the last presentation. At 16.120 s and again at 28.036 s, the host skipped
+the queued request for frame 8 as already pending. The repeated frame number
+and the later Proxy events show stale redraw bookkeeping while the event
+loop continued delivering messages. Returning from the first drag did not
+restore painting.
+
+Before the fix, `Host::after` and `about_to_wait` both gated requests on
+`self.requested`. Only the `RedrawRequested` branch cleared the bit.
+`Wake::ModalEnded` marked all content dirty and left the old bit in place.
+Winit 0.30.13's Windows `request_redraw` uses `RDW_INTERNALPAINT`, a
+one-shot paint that can disappear from the queue without an update region.
+The modal subclass forwards `WM_PAINT` to Winit through `DefSubclassProc`.
+The owner log proves that the pending flag outlived its delivery. It does
+not identify the exact native message retrieval that lost the paint.
+[Win32 WM_PAINT](https://learn.microsoft.com/windows/win32/gdi/wm-paint)
+
+The initial freeze fix made `Host::request_frame` check `GetUpdateRect`
+before treating a paint as pending for windows with the modal subclass.
+The fix armed an actual update
+region with `InvalidateRect` and also called Winit so that requests made
+inside painting can be rearmed by its window procedure. The host still uses
+its own damage for rendering. `Wake::ModalEnded` clears the old request and
+immediately schedules a full recovery frame for a visible window.
+
+The Windows `modal-redraw` regression runs the actual patched host with no
+worker ticks. It requests a frame from a Proxy callback during modal work,
+removes that native paint from the spike window, and requires a fresh frame
+after modal exit and another after a later redraw request. On the old host
+it removed the paint and timed out. With the fix both frames presented.
+No test performed a drag or sent mouse or keyboard input. For
+`Cx::run_modal`, recovery must be part of modal exit even when the app is
+otherwise idle. The owner’s no-ticks retest is recorded below.
+
+Both patched logs reported the Shell's Copy effect, but the fixture
+destinations were empty when inspected. The new poll covers delayed copies.
+The logs do not establish where the owner’s copies landed.
+
+### Owner retest after the freeze fix (2026-12-14)
+
+The owner ran `owner-run.ps1 -Only 'Patched,Patched-no-ticks'` on Windows 11
+26H2. Both logs report 100% display scale. Both runs completed without a
+freeze.
+
+| Launch | Result |
+|---|---|
+| Patched, ticks on | The log records an initial 3.712 s Copy of `alpha.txt` and `bravo.txt`, then a repeat correctly refused because the pair was already in the destination. Two longer Copy drags lasted 8.921 s and 8.146 s and presented 93 and 83 fresh frames. The hold samples ran at about 10 fresh frames per second with live Proxy ticks. All successful copies were verified in the fixture destination and both originals of each pair were intact. |
+| Patched, ticks off | Both drags dropped as Copy (7.278 s and 8.672 s). The host requested frames 24 and 37 while the respective modal work was queued, and both were presented on DragEnter inside `DoDragDrop`. The window repainted between drags and again on the second drag. The first hold ended at 26 total fresh frames, and the second drag raised the total to 37. The log verified both copied pairs in the fixture destination and all originals intact. |
+
+The ticks-off samples showed zero fresh frames while the pointer sat outside
+the spike. With no ticks or highlight changes, no redraw was requested, so
+that interval alone cannot distinguish an idle window from a frozen one.
+The ticks-on samples show continued presentation during the hold. The
+ticks-off proof is the fresh presentation on DragEnter in each drag and the
+repaints between them. This passes drag-out condition (5). The logs do not
+contain the four-second stationary marker over a lit row required for the
+full condition (1).
+
+Logs in the owner's temp directory:
+
+- `s3-owner-Patched-20261214-002251-0891340-16952.log`
+- `s3-owner-Patched-no-ticks-20261214-002339-9775785-16952.log`
+
+### Modal redraw refinements (2026-12-14)
+
+The host checks and invalidates the Win32 update region only while
+`Cx::run_modal` work is queued or running. When the work starts, the host
+checks whether the queued damage still has a pending paint. A new damage
+message is unnecessary.
+
+Modal exit still schedules a full host repaint using Winit’s ordinary
+redraw request. The host keeps that repaint due until it receives a visible
+redraw and retries from `about_to_wait` if an outer native loop consumed
+the first paint. When a deferred repost fails on a live window, the host
+reports `Event::ModalDropped` and schedules the same recovery from
+`about_to_wait`, where it can proceed even if the message queue was full.
+Ordinary redraws still avoid full-client Win32 invalidation.
+
+The no-input Windows regression uses a native pump on the test window. It
+removes a paint between queueing and entering the modal closure, then
+requires a fresh frame before the closure returns. It also tests a lost
+paint after new in-modal damage, consumes the first exit repaint in the
+outer pump while the app stays idle, and checks that a later ordinary
+redraw does not invalidate the native client area. Finally it forces
+`PostMessageW` to fail on the live test window, verifies that the work is
+reported abandoned, and requires a fresh frame without an app redraw
+request after the drop.
+
+Both releases built and each passed 37 unit tests. The patched release also
+passed the native-pump regression. All four dry runs passed. A separate
+filtered dry run launched the rebuilt patched executable with worker ticks
+off at 100% display scale. The patched toolkit passed 394 host tests and
+the full workspace suite. The renderer tests used `MDV_ENGINE` to locate
+the built engine from the configured Cargo intermediate directory.
+
+The earlier owner logs cover the previous patch. The short no-ticks drag
+on the revised release has since been run and passed (2026-12-14, see
+"Owner drag on the revised build" below). The command used, from the repository root:
+
+~~~powershell
+pwsh -NoProfile -File .\spikes\s3-ole\owner-run.ps1 -Only 'Patched-no-ticks'
+~~~
+
+**Open for the toolkit change (re-review, 2026-12-14; not fixed in the spike):** the reviewer
+confirmed both earlier should-fixes on the paths the regression exercises, and that the patch file
+matches the applied tree. One case remains. When the Win32 message queue is full (the 10,000-message
+`PostMessageW` limit), the `ModalStarted` wake can take the last slot. A closure that returns
+without pumping then leaves `ModalEnded` in winit's Rust channel while both native posts fail, so the
+single wake arrives after `running()` is false and does nothing. If the queued paint was already lost,
+`about_to_wait` still sees `requested=true` and skips the repaint. The real toolkit change should
+extend the failed-repost recovery to completed work, and test it with the same queue-fill harness
+(`toolkit-patched/crates/mdshared-ui/src/host/modal.rs:244`, `host/run.rs:1661`). Nit: the exit test
+carries damage from the last in-modal request, so it does not separately prove that `ModalEnded`
+damages a clean window (`spikes/s3-ole/patched/tests/modal_redraw.rs:195`, `:219`, `:257`).
+
+**Owner drag on the revised build (2026-12-14, Windows 11 26H2, scale 100%):** `owner-run.ps1 -Only 'Patched-no-ticks'`
+on the patch with recovery kept pending until a redraw arrives. Two outbound drags, both dropped as Copy:
+alpha + bravo held 8,257 ms (7 fresh frames, first at frame 13 inside DoDragDrop), and charlie + delta
+held 7,809 ms (5 fresh frames, first at frame 26 inside DoDragDrop). The window repainted between the
+drags and after them. Originals intact; the owner saw no freeze. Log:
+`%TEMP%\s3-owner-Patched-no-ticks-20261214-013506-8009437-43704.log`.
+
+### Interactive results
+
+| # | Check | Deferred | Inline | Patched |
+|---|---|---|---|---|
+| 2 | Two files in from Explorer, row highlights follow pointer | Observed in the first owner run | not run yet (needs the owner) | not run yet (needs the owner) |
+| 3 | Ctrl, Shift and Ctrl+Shift or Alt effects | not run yet (needs the owner) | not run yet (needs the owner) | not run yet (needs the owner) |
+| 4 | Leaving clears the highlight, Esc cancels | not run yet (needs the owner) | not run yet (needs the owner) | not run yet (needs the owner) |
+| 5 | Drop on a row and blank area, both names logged | Five drops logged, including both areas and the two-file pair | not run yet (needs the owner) | not run yet (needs the owner) |
+| 6 | Frames and Proxy ticks during drag in | Observed in the first owner run | not run yet (needs the owner) | not run yet (needs the owner) |
+| 7 | One file, a folder and Unicode names | not run yet (needs the owner) | not run yet (needs the owner) | not run yet (needs the owner) |
+| 8 | Text, virtual or other non-file data | not run yet (needs the owner) | not run yet (needs the owner) | not run yet (needs the owner) |
+| 9 | Copy the pair into the new Explorer destination | Three pairs observed in the fixture destination | not run yet (needs the owner) | Fixture copies verified with ticks on and off in the retest |
+| 10 | Destination names absent at release, originals intact after `DoDragDrop` | Observed. Repeat pairs refused | not run yet (needs the owner) | Observed with ticks on and off. Repeat pair refused with ticks on |
+| 11 | A close request delivered during a drag waits for the drag to return | not run yet (needs the owner) | not run yet (needs the owner) | not run yet (needs the owner) |
+| 12 | Drag over spike rows, highlights follow motion | Observed | not run yet (needs the owner) | Observed with ticks on and off in the retest |
+| 13 | Fresh frames on row changes and during a logged four-second stationary interval | Moving frames observed. No four-second interval | not run yet (needs the owner) | Moving and sustained frames observed with ticks. No four-second interval over a lit row logged |
+| 14 | Live Proxy ticks during drag out | Observed in all three short drags | not run yet (needs the owner) | Observed throughout the 8.921 s and 8.146 s ticks-on retest drags |
+| 15 | CPU use during a long drag out | not run yet (needs the owner) | not run yet (needs the owner) | not run yet (needs the owner) |
+| 16 | Post-drag hover, click and caption controls | not run yet (needs the owner) | not run yet (needs the owner) | not run yet (needs the owner) |
+| 17 | Esc cancels drag out | not run yet (needs the owner) | not run yet (needs the owner) | not run yet (needs the owner) |
+| 18 | Hit-testing at 150%, 200% or on a second monitor | not run yet (needs the owner) | not run yet (needs the owner) | not run yet (needs the owner) |
+| 19 | Incoming drag from an elevated program | not run yet (needs the owner) | not run yet (needs the owner) | not run yet (needs the owner) |
+| 21 | Host redraws during drag with `frame_please` compiled out | — | — | Observed with ticks |
+| 22 | With `--no-ticks`, explicit queued host redraw request and matching presentation, plus live row highlights | — | — | Previous patch passed: queued frames 24 and 37 presented inside the two drags, with zero ticks. The revised patch awaits the no-ticks owner drag. |
+
+The no-ticks retest cleared the repaint freeze. The full Risk 3 acceptance checklist still requires a logged stationary interval over a lit row.
+The [owner runner](../../spikes/s3-ole/README.md#guided-owner-run) can select only
+the patched launches.

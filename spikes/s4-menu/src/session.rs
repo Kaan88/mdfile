@@ -4,12 +4,15 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use crate::protocol::{decode, encode, Line, Mem, Request, Response};
-use crate::watch::{Phase, Policy, Verdict, Watch};
+use crate::watch::{Policy, Verdict, Watch};
+
+const EXIT_POLL: Duration = Duration::from_millis(5);
+const REAP_AFTER_KILL: Duration = Duration::from_millis(100);
 
 /// What the reader thread passes on.
 #[derive(Debug)]
@@ -17,8 +20,10 @@ pub enum Incoming {
     Msg(Response, Instant),
     /// A line that is not ours (an extension printing), or ours but not understood.
     Noise(String),
-    /// The helper's stdout closed: it exited or died.
+    /// Stdout closed. The child may still be running.
     Eof(Instant),
+    /// The writer could not deliver a request.
+    WriteFailed(String),
 }
 
 /// How a request ended.
@@ -37,8 +42,8 @@ pub enum Outcome {
 pub struct Helper {
     exe: PathBuf,
     args: Vec<String>,
-    child: Child,
-    stdin: Option<ChildStdin>,
+    child: Option<Child>,
+    writer: Option<Sender<String>>,
     rx: Receiver<Incoming>,
     pub pid: u32,
     /// Spawn → `Ready` line.
@@ -64,8 +69,18 @@ impl Helper {
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
         let stdout = child.stdout.take().expect("piped");
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take().expect("piped");
         let (tx, rx) = channel();
+        let (writer, requests) = channel::<String>();
+        let write_events = tx.clone();
+        std::thread::spawn(move || {
+            for line in requests {
+                if let Err(e) = writeln!(stdin, "{line}").and_then(|_| stdin.flush()) {
+                    let _ = write_events.send(Incoming::WriteFailed(format!("cannot write to the helper: {e}")));
+                    return;
+                }
+            }
+        });
         std::thread::spawn(move || {
             let mut r = BufReader::new(stdout);
             let mut buf = Vec::new();
@@ -94,8 +109,8 @@ impl Helper {
         let mut h = Helper {
             exe: exe.to_path_buf(),
             args: args.to_vec(),
-            child,
-            stdin,
+            child: Some(child),
+            writer: Some(writer),
             rx,
             pid,
             start_ms: 0.0,
@@ -108,6 +123,10 @@ impl Helper {
         let deadline = t0 + ready_within;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                h.kill();
+                return Err(format!("the helper was not ready within {} ms; killed", ready_within.as_millis()));
+            }
             match h.rx.recv_timeout(left) {
                 Ok(Incoming::Msg(Response::Ready { mem, .. }, at)) => {
                     h.start_ms = ms(at - t0);
@@ -117,9 +136,14 @@ impl Helper {
                 Ok(Incoming::Msg(other, _)) => h.noise.push(format!("before ready: {other:?}")),
                 Ok(Incoming::Noise(s)) => h.noise.push(s),
                 Ok(Incoming::Eof(_)) | Err(RecvTimeoutError::Disconnected) => {
-                    let exit = h.child.wait().ok().map(|s| s.to_string());
-                    return Err(format!("the helper exited before it was ready ({})", exit.unwrap_or_default()));
+                    let exit = h.wait_for_exit(deadline);
+                    if exit.is_none() {
+                        h.kill();
+                        return Err("the helper closed stdout before it was ready and did not exit; killed".into());
+                    }
+                    return Err(format!("the helper exited before it was ready ({})", exit.unwrap()));
                 }
+                Ok(Incoming::WriteFailed(e)) => return Err(e),
                 Err(RecvTimeoutError::Timeout) => {
                     h.kill();
                     return Err(format!("the helper was not ready within {} ms; killed", ready_within.as_millis()));
@@ -144,24 +168,15 @@ impl Helper {
         id
     }
 
-    /// Write one request without waiting (the popup window's way: the answer comes through
-    /// `try_recv`).
+    /// Queue a write. The worker owns the pipe and can block without holding up any deadline.
     pub fn send(&mut self, req: &Request) -> Result<(), String> {
-        let Some(stdin) = self.stdin.as_mut() else { return Err("the helper's input is closed".into()) };
-        let line = encode(req);
-        stdin.write_all(line.as_bytes()).and_then(|_| stdin.write_all(b"\n")).and_then(|_| stdin.flush()).map_err(|e| {
-            self.alive = false;
-            format!("cannot write to the helper: {e}")
-        })
+        let Some(writer) = &self.writer else { return Err("the helper's input is closed".into()) };
+        writer.send(encode(req)).map_err(|_| "the helper's writer has exited".into())
     }
 
     /// What has come in, without waiting.
     pub fn try_recv(&mut self) -> Option<Incoming> {
-        let got = self.rx.try_recv().ok();
-        if let Some(Incoming::Eof(_)) = got {
-            self.alive = false;
-        }
-        got
+        self.rx.try_recv().ok()
     }
 
     /// Send `req` and wait for its answer under `policy`. A stalled helper is killed;
@@ -201,44 +216,77 @@ impl Helper {
                         continue;
                     }
                     let warned = watch.warned();
-                    match watch.answered(at) {
-                        Some(rtt) => return Outcome::Answer { resp, rtt, warned },
-                        None => debug_assert_eq!(watch.phase, Phase::Killed),
+                    if let Some(rtt) = watch.answered(at) {
+                        return Outcome::Answer { resp, rtt, warned };
                     }
                 }
-                Ok(Incoming::Eof(at)) => return self.died(sent, at),
-                Err(RecvTimeoutError::Disconnected) => return self.died(sent, Instant::now()),
+                Ok(Incoming::Eof(at)) => return self.disconnected(sent, at, policy),
+                Err(RecvTimeoutError::Disconnected) => return self.disconnected(sent, Instant::now(), policy),
+                Ok(Incoming::WriteFailed(_)) => return self.disconnected(sent, Instant::now(), policy),
             }
         }
     }
 
-    fn died(&mut self, sent: Instant, at: Instant) -> Outcome {
-        self.alive = false;
-        self.stdin = None;
-        let exit = self.child.wait().ok().map(|s| s.to_string());
+    fn disconnected(&mut self, sent: Instant, at: Instant, policy: Policy) -> Outcome {
+        self.writer = None;
+        let deadline = policy.kill_after.map_or_else(|| at + Duration::from_secs(1), |limit| sent + limit);
+        let Some(exit) = self.wait_for_exit(deadline) else {
+            let k0 = Instant::now();
+            self.kill();
+            return Outcome::Killed {
+                after: k0 - sent,
+                kill_ms: ms(k0.elapsed()),
+            };
+        };
         Outcome::Died {
             after: at.saturating_duration_since(sent),
-            exit,
+            exit: Some(exit.to_string()),
+        }
+    }
+
+    fn wait_for_exit(&mut self, deadline: Instant) -> Option<ExitStatus> {
+        loop {
+            if let Some(status) = self.child.as_mut()?.try_wait().ok()? {
+                self.alive = false;
+                self.writer = None;
+                return Some(status);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            std::thread::sleep(left.min(EXIT_POLL));
         }
     }
 
     /// Kill the process (TerminateProcess on Windows) and reap it.
     pub fn kill(&mut self) {
-        self.stdin = None;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.writer = None;
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
+        if self.wait_for_exit(Instant::now() + REAP_AFTER_KILL).is_none() {
+            if let Some(mut child) = self.child.take() {
+                // Never put an unconditional wait on the caller, even after a kill.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+        }
         self.alive = false;
     }
 
     /// Ask it to quit; kill it when it does not within a second.
     pub fn quit(mut self) {
         let id = self.next_id();
+        let policy = Policy::housekeeping();
+        let deadline = Instant::now() + policy.kill_after.expect("housekeeping deadline");
         if self.alive {
-            if let Outcome::Answer { .. } = self.call(&Request::Quit { id }, Policy::housekeeping(), |_| {}) {
-                self.stdin = None;
-                let _ = self.child.wait();
-                self.alive = false;
-                return;
+            if let Outcome::Answer { resp: Response::Bye { .. }, .. } = self.call(&Request::Quit { id }, policy, |_| {}) {
+                self.writer = None;
+                if self.wait_for_exit(deadline).is_some() {
+                    return;
+                }
             }
         }
         self.kill();

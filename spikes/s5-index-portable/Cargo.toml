@@ -19,5 +19,8 @@ path = "src/main.rs"
 [dependencies]
 regex = "1.13"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Time"] }
+
 [profile.release]
 opt-level = 3

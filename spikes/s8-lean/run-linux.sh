@@ -63,17 +63,20 @@ for n in sorted({r["entries"] for r in rows}):
     s("list shown", col(lambda r: r["marks_ms"]["list_present"]))
     s("list after first frame", col(lambda r: r["list_after_first_ms"]))
     s("list frames after first", col(lambda r: r["frames"]["list_frames_after_first"]), "frames")
-    s("read (worker)", col(lambda r: r["list_ms"]["read"]))
+    print(f"  list in first two frames    {sum(r['frames']['list_in_first_two_frames'] for r in rs)} of {len(rs)}")
+    s("read incl. worker launch", col(lambda r: r["list_ms"]["read"]))
     s("worker -> UI message", col(lambda r: r["list_ms"]["deliver"]))
     s("set_entries", col(lambda r: r["list_ms"]["set_entries"]))
-    s("private at 3 s", col(lambda r: r["mem"]["private_kb"] / 1024), "MiB")
-    s("rss at 3 s", col(lambda r: r["mem"]["rss_kb"] / 1024), "MiB")
+    on_time = [r for r in rs if r["mem"]["timing"] == "on_time"]
+    print(f"  memory samples accepted      {len(on_time)} of {len(rs)}")
+    s("resident private at 3 s", [r["mem"]["private_kb"] / 1024 for r in on_time], "MiB")
+    s("rss at 3 s", [r["mem"]["rss_kb"] / 1024 for r in on_time], "MiB")
     s("private 1 s after list", col(lambda r: r["mem_after_list"]["private_kb"] / 1024), "MiB")
     s("scroll file-row share", col(lambda r: r["scroll"]["file_row_share"] * 100), "%")
     s("scroll cost p95", col(lambda r: r["scroll"]["cost_ms"]["p95"]))
     s("scroll cost p99", col(lambda r: r["scroll"]["cost_ms"]["p99"]))
     s("scroll cost max", col(lambda r: r["scroll"]["cost_ms"]["max"]))
-    s("frames <= 8 ms", col(lambda r: r["scroll"]["frac_cost_le_8ms"] * 100), "%")
+    s("attempted frames <= 8 ms", col(lambda r: r["scroll"]["frac_cost_le_8ms"] * 100), "%")
 PY
 echo "raw lines: $OUT"
 [ -s "$REJ" ] && echo "rejected: $REJ"

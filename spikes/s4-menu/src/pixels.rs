@@ -1,28 +1,22 @@
 //! Menu bitmaps → straight RGBA. The helper asks `GetDIBits` for 32 bits per pixel (BGRA rows);
-//! what the alpha byte means depends on how the handler made its bitmap, so it is guessed here:
-//!
-//! - all alpha 0: an old 24-bit-style bitmap (or 32-bit without alpha): opaque;
-//! - some colour channel above its alpha: straight alpha (not premultiplied);
-//! - otherwise premultiplied (what `AlphaBlend` wants, and what the shell usually hands out):
-//!   divided back out.
-//!
-//! The S4 run records which of the three each icon was, so the real piece knows what to expect.
+//! Channel values above alpha indicate straight alpha. The remaining 32-bit bitmaps have
+//! ambiguous alpha and keep their channel values. Sources below 32 bpp are treated as opaque.
 
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Alpha {
-    /// No alpha in the source: made opaque.
+    /// Lower-bit-depth source, treated as opaque.
     None,
     Straight,
-    Premultiplied,
+    Unknown,
 }
 
 /// Convert BGRA rows (as `GetDIBits` writes them for 32 bpp) to straight RGBA, top row first.
 /// `stride` is the source's bytes per row (≥ w × 4); `bottom_up` when the rows come last-first
 /// (a positive `biHeight`). None when the buffer is too short.
-pub fn bgra_to_rgba(src: &[u8], w: u32, h: u32, stride: usize, bottom_up: bool) -> Option<(Vec<u8>, Alpha)> {
+pub fn bgra_to_rgba(src: &[u8], w: u32, h: u32, stride: usize, bottom_up: bool, src_bpp: u16) -> Option<(Vec<u8>, Alpha)> {
     let (w, h) = (w as usize, h as usize);
     if stride < w * 4 || (h > 0 && src.len() < stride * (h - 1) + w * 4) {
         return None;
@@ -31,38 +25,27 @@ pub fn bgra_to_rgba(src: &[u8], w: u32, h: u32, stride: usize, bottom_up: bool) 
         let sy = if bottom_up { h - 1 - y } else { y };
         &src[sy * stride..sy * stride + w * 4]
     };
-    let mut any_alpha = false;
     let mut straight = false;
     for y in 0..h {
         for p in row(y).chunks_exact(4) {
             let a = p[3];
-            if a != 0 {
-                any_alpha = true;
-            }
             if p[0] > a || p[1] > a || p[2] > a {
                 straight = true;
             }
         }
     }
-    let kind = if !any_alpha {
+    let kind = if src_bpp < 32 {
         Alpha::None
     } else if straight {
         Alpha::Straight
     } else {
-        Alpha::Premultiplied
+        Alpha::Unknown
     };
     let mut out = Vec::with_capacity(w * h * 4);
     for y in 0..h {
         for p in row(y).chunks_exact(4) {
             let (b, g, r, a) = (p[0], p[1], p[2], p[3]);
-            match kind {
-                Alpha::None => out.extend_from_slice(&[r, g, b, 255]),
-                Alpha::Straight => out.extend_from_slice(&[r, g, b, a]),
-                Alpha::Premultiplied => {
-                    let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8 };
-                    out.extend_from_slice(&[un(r), un(g), un(b), a]);
-                }
-            }
+            out.extend_from_slice(&[r, g, b, if kind == Alpha::None { 255 } else { a }]);
         }
     }
     Some((out, kind))
@@ -141,24 +124,25 @@ mod tests {
     fn no_alpha_becomes_opaque_and_channels_swap() {
         // 2×1: blue, red (BGRA, alpha 0)
         let src = [255, 0, 0, 0, 0, 0, 255, 0];
-        let (px, a) = bgra_to_rgba(&src, 2, 1, 8, false).unwrap();
+        let (px, a) = bgra_to_rgba(&src, 2, 1, 8, false, 24).unwrap();
         assert_eq!(a, Alpha::None);
         assert_eq!(px, vec![0, 0, 255, 255, 255, 0, 0, 255]);
     }
 
     #[test]
-    fn premultiplied_is_divided_back_out() {
-        // half-transparent white premultiplied = 128,128,128,128; and a transparent pixel
+    fn ambiguous_alpha_keeps_the_channels() {
+        // 128 could be premultiplied white or straight gray.
         let src = [128, 128, 128, 128, 0, 0, 0, 0];
-        let (px, a) = bgra_to_rgba(&src, 2, 1, 8, false).unwrap();
-        assert_eq!(a, Alpha::Premultiplied);
-        assert_eq!(px, vec![255, 255, 255, 128, 0, 0, 0, 0]);
+        let (px, a) = bgra_to_rgba(&src, 2, 1, 8, false, 32).unwrap();
+        assert_eq!(a, Alpha::Unknown);
+        assert_eq!(px, vec![128, 128, 128, 128, 0, 0, 0, 0]);
+        assert_eq!(bgra_to_rgba(&[0; 4], 1, 1, 4, false, 32).unwrap(), (vec![0; 4], Alpha::Unknown));
     }
 
     #[test]
     fn a_channel_above_its_alpha_means_straight() {
         let src = [200, 10, 10, 100, 0, 0, 0, 255];
-        let (px, a) = bgra_to_rgba(&src, 2, 1, 8, false).unwrap();
+        let (px, a) = bgra_to_rgba(&src, 2, 1, 8, false, 32).unwrap();
         assert_eq!(a, Alpha::Straight);
         assert_eq!(px, vec![10, 10, 200, 100, 0, 0, 0, 255]);
     }
@@ -167,17 +151,17 @@ mod tests {
     fn bottom_up_rows_and_padded_stride() {
         // 1×2 with 8-byte rows (4 bytes of padding each): bottom row first in memory
         let src = [1, 2, 3, 255, 9, 9, 9, 9, 4, 5, 6, 255, 9, 9, 9, 9];
-        let (px, _) = bgra_to_rgba(&src, 1, 2, 8, true).unwrap();
+        let (px, _) = bgra_to_rgba(&src, 1, 2, 8, true, 32).unwrap();
         assert_eq!(px, vec![6, 5, 4, 255, 3, 2, 1, 255]);
-        let (px, _) = bgra_to_rgba(&src, 1, 2, 8, false).unwrap();
+        let (px, _) = bgra_to_rgba(&src, 1, 2, 8, false, 32).unwrap();
         assert_eq!(px, vec![3, 2, 1, 255, 6, 5, 4, 255]);
     }
 
     #[test]
     fn short_buffers_are_refused() {
-        assert!(bgra_to_rgba(&[0; 7], 2, 1, 8, false).is_none());
-        assert!(bgra_to_rgba(&[0; 16], 2, 1, 4, false).is_none(), "stride below w*4");
-        assert_eq!(bgra_to_rgba(&[], 0, 0, 0, false).unwrap().0, Vec::<u8>::new());
+        assert!(bgra_to_rgba(&[0; 7], 2, 1, 8, false, 32).is_none());
+        assert!(bgra_to_rgba(&[0; 16], 2, 1, 4, false, 32).is_none(), "stride below w*4");
+        assert_eq!(bgra_to_rgba(&[], 0, 0, 0, false, 32).unwrap().0, Vec::<u8>::new());
     }
 
     #[test]

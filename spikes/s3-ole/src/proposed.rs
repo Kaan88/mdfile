@@ -19,25 +19,8 @@ use std::ffi::c_void;
 use mdshared_ui::host::Cx;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Ole::RevokeDragDrop;
 
 use crate::hooks::FrameNow;
-
-/// PROPOSED 1, `Config::os_drag_and_drop(false)`. The host builds the window's attributes in
-/// `resumed` (run.rs:1440-1455, inside a `#[cfg(windows)]` block that already uses
-/// `WindowAttributesExtWindows::with_undecorated_shadow`); one more line there,
-/// `attrs.with_drag_and_drop(false)`, keeps winit from calling `OleInitialize` and
-/// `RegisterDragDrop` for the window (winit window.rs:1167-1196).
-///
-/// STOPGAP, works on the host as it is: winit has registered its own target by the time
-/// `App::start` runs, and `RegisterDragDrop` on a window that has one fails with
-/// `DRAGDROP_E_ALREADYREGISTERED`; so take winit's off first. Its handler stays alive but
-/// unregistered, which is harmless (winit revokes again at WM_DESTROY, event_loop.rs:1262, and
-/// the call just fails).
-pub fn release_winit_drop_target(hwnd: HWND) {
-    // SAFETY: a plain call on our own window; failing (nothing registered) is fine.
-    let _ = unsafe { RevokeDragDrop(hwnd) };
-}
 
 /// PROPOSED 2, `Cx::hwnd() -> Option<isize>`. The host has this as `run::hwnd` (run.rs:308,
 /// `pub(super)`); `Cx::window()` (cx.rs:361) gives the winit window, so the application can

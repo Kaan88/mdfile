@@ -3,8 +3,9 @@
 //! Runs anywhere against `fakehelper`; against the real `helper` on Windows.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use s4_menu::fixture::{self, CheckedFile, Fixture};
 use s4_menu::protocol::{Request, Response};
 use s4_menu::report::{self, Row};
 use s4_menu::session::{ms, Helper, Outcome};
@@ -29,8 +30,9 @@ commands:
       --json FILE       write every tree and row as JSON
       --icons-dir DIR   write every icon read as a PNG
       --quiet           the table only, no trees
+  fixture        create a disposable s4-test.txt and print its path
   invoke PATH (--verb V | --label TEXT | --id N) [--wait-s S]
-                  run one command from PATH's menu. PATH's file name must start with s4-test
+                  run an allowlisted command on a file in a directory created by fixture
   stall PATH [--stall-ms N]
                   a build that hangs N ms (default 10000) inside the helper: it must be killed at
                   the deadline, a new helper started, and the next build answered
@@ -164,6 +166,7 @@ fn main() {
     };
     let r = match o.cmd.as_str() {
         "tree" => cmd_tree(&o),
+        "fixture" => fixture::create().map(|path| println!("{}", path.display())),
         "invoke" => cmd_invoke(&o),
         "stall" => cmd_stall(&o, false),
         "crash" => cmd_stall(&o, true),
@@ -178,7 +181,7 @@ fn main() {
 
 /// Build one selection's menu: a cold build then `runs` warm ones, then fill its submenus.
 /// Returns the row and the last tree. A stalled or dead helper is restarted for the next sample.
-fn sample(h: &mut Helper, o: &Opts, paths: &[String], fresh: bool) -> (Row, Option<Menu>) {
+fn sample(h: &mut Helper, o: &Opts, paths: &[String], first_started: Option<Instant>) -> (Row, Option<Menu>) {
     let first = &paths[0];
     let is_dir = std::fs::metadata(first).map(|m| m.is_dir()).unwrap_or(false);
     let mut row = Row {
@@ -200,7 +203,11 @@ fn sample(h: &mut Helper, o: &Opts, paths: &[String], fresh: bool) -> (Row, Opti
             stall_ms: 0,
             crash: false,
         };
-        match h.call(&req, Policy::menu(o.deadline), |_| {}) {
+        let outcome = h.call(&req, Policy::menu(o.deadline), |_| {});
+        if let Some(started) = first_started.filter(|_| run == 0) {
+            row.first_attempt_ms = Some(ms(started.elapsed()));
+        }
+        match outcome {
             Outcome::Answer {
                 resp: Response::Tree {
                     menu: m,
@@ -212,10 +219,18 @@ fn sample(h: &mut Helper, o: &Opts, paths: &[String], fresh: bool) -> (Row, Opti
                 rtt,
                 ..
             } => {
-                if run == 0 && fresh {
+                if run == 0 && first_started.is_some() {
+                    row.first_click_ms = row.first_attempt_ms;
                     row.cold_ms = Some(times.total_ms);
                     row.mem_delta = Some(mem_after.private as i64 - mem_before.private as i64);
-                    eprintln!("  cold: bind {:.0} ms, query {:.0} ms, walk {:.0} ms", times.bind_ms, times.query_ms, times.walk_ms);
+                    eprintln!(
+                        "  cold: bind {:.0} ms, query {:.0} ms, walk {:.0} ms, private {} → {} KiB",
+                        times.bind_ms,
+                        times.query_ms,
+                        times.walk_ms,
+                        mem_before.private / 1024,
+                        mem_after.private / 1024,
+                    );
                 } else {
                     row.warm_ms.push(times.total_ms);
                     row.rtt_ms.push(ms(rtt));
@@ -326,7 +341,7 @@ fn cmd_tree(o: &Opts) -> Result<(), String> {
     let mut stale = 0;
     for (n, sel) in selections.iter().enumerate() {
         eprintln!("[{}/{}] {}", n + 1, selections.len(), sel.join(" + "));
-        let fresh = !o.one_helper || shared.is_none();
+        let first_started = (!o.one_helper || shared.as_ref().is_none_or(|h| !h.alive)).then(Instant::now);
         let mut h = match shared.take() {
             Some(h) if o.one_helper && h.alive => h,
             _ => match start(o) {
@@ -335,6 +350,7 @@ fn cmd_tree(o: &Opts) -> Result<(), String> {
                     rows.push(Row {
                         kind: "?".into(),
                         path: sel.join(" + "),
+                        first_attempt_ms: first_started.map(|started| ms(started.elapsed())),
                         error: Some(e),
                         ..Row::default()
                     });
@@ -342,7 +358,7 @@ fn cmd_tree(o: &Opts) -> Result<(), String> {
                 }
             },
         };
-        let (row, menu) = sample(&mut h, o, sel, fresh);
+        let (row, menu) = sample(&mut h, o, sel, first_started);
         if let Some(m) = &menu {
             if !o.quiet {
                 println!("\n{} — {} ({} ids taken, IContextMenu2 {}, IContextMenu3 {})", row.kind, row.path, m.taken, m.has_cm2, m.has_cm3);
@@ -395,20 +411,31 @@ fn write_icons(dir: &Path, sample: usize, items: &[tree::Item]) {
     }
 }
 
+fn authorize_fixture(o: &Opts) -> Result<(Opts, CheckedFile), String> {
+    let [path] = o.paths.as_slice() else { return Err("invoke takes exactly one test file".into()) };
+    let path = Path::new(path);
+    let dir = path.parent().ok_or("invoke needs a fixture file created by driver fixture")?;
+    let fixture = Fixture::open(dir).map_err(|e| format!("invoke runs only on a test file: {e}"))?;
+    let checked = fixture.check(path)?;
+    let mut options = o.clone();
+    options.helper_args.extend(["--fixture".into(), dir.to_string_lossy().into_owned()]);
+    Ok((options, checked))
+}
+
 fn cmd_invoke(o: &Opts) -> Result<(), String> {
-    let [path] = o.paths.as_slice() else { return Err("invoke takes exactly one path".into()) };
-    if !report::is_test_file(path) {
-        return Err(format!("invoke runs only on a test file: the file name must start with \"{}\"", report::TEST_PREFIX));
-    }
     if o.verb.is_none() && o.label.is_none() && o.id.is_none() {
         return Err("invoke needs --verb, --label or --id".into());
     }
-    let mut h = start(o)?;
+    let (authorized, checked) = authorize_fixture(o)?;
+    if o.verb.as_deref().is_some_and(|verb| !checked.allows(verb)) {
+        return Err("command has no allowlisted canonical verb for this fixture type".into());
+    }
+    let mut h = start(&authorized)?;
     let id = h.next_id();
     let mut m = match h.call(
         &Request::Build {
             id,
-            paths: vec![path.clone()],
+            paths: o.paths.clone(),
             cmf: o.cmf,
             icons: false,
             stall_ms: 0,
@@ -430,6 +457,9 @@ fn cmd_invoke(o: &Opts) -> Result<(), String> {
         None => tree::find_command(&m.items, o.verb.as_deref(), o.label.as_deref()),
     }
     .ok_or("no such command in the menu (run `tree` on the file to see what is there)")?;
+    if !item.verb.as_deref().is_some_and(|verb| checked.allows(verb)) {
+        return Err("command has no allowlisted canonical verb for this fixture type".into());
+    }
     println!("invoking [{}] {} (verb {:?})", item.id, item.label.text, item.verb);
     let id = h.next_id();
     let out = h.call(&Request::Invoke { id, cmd: item.id }, Policy::invoke(Duration::from_secs(2)), |d| {
@@ -441,8 +471,8 @@ fn cmd_invoke(o: &Opts) -> Result<(), String> {
             rtt,
             ..
         } => println!("invoked: verb {verb:?}, InvokeCommand took {took:.0} ms, round trip {:.0} ms", ms(rtt)),
-        Outcome::Answer { resp, .. } => println!("answer: {resp:?}"),
-        other => println!("{}", describe(&other, o.deadline)),
+        Outcome::Answer { resp, .. } => return Err(format!("invoke: {resp:?}")),
+        other => return Err(describe(&other, o.deadline)),
     }
     if o.wait_s > 0 {
         println!("keeping the helper alive {} s (a command's window may live in the helper's process)…", o.wait_s);
@@ -532,10 +562,14 @@ fn cmd_popup(o: &Opts) -> Result<(), String> {
     if o.paths.is_empty() {
         return Err("popup needs a path".into());
     }
-    if o.invoke && !o.paths.iter().all(|p| report::is_test_file(p)) {
-        return Err(format!("--invoke runs only on test files: their names must start with \"{}\"", report::TEST_PREFIX));
-    }
-    let h = start(o)?;
+    let (authorized, _checked);
+    let opts = if o.invoke {
+        (authorized, _checked) = authorize_fixture(o)?;
+        &authorized
+    } else {
+        o
+    };
+    let h = start(opts)?;
     s4_menu::win::mainwin::run(h, o.paths.clone(), o.cmf, o.foreign_owner, o.invoke, o.deadline)
 }
 

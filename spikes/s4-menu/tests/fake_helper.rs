@@ -13,6 +13,13 @@ const FAKE: &str = env!("CARGO_BIN_EXE_fakehelper");
 const DRIVER: &str = env!("CARGO_BIN_EXE_driver");
 const MS: fn(u64) -> Duration = Duration::from_millis;
 
+fn assert_process_gone(pid: u32) {
+    #[cfg(windows)]
+    assert_eq!(s4_menu::win::process_alive(pid), Some(false));
+    #[cfg(target_os = "linux")]
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+}
+
 fn start(args: &[&str]) -> Helper {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     Helper::start(Path::new(FAKE), &args, Duration::from_secs(5)).expect("fakehelper starts")
@@ -141,15 +148,51 @@ fn an_answer_to_an_earlier_request_is_not_taken_for_the_current_one() {
 
 #[test]
 fn a_helper_that_never_gets_ready_is_killed() {
-    // `sleep` never prints the Ready line
-    let sleep = Path::new("/bin/sleep");
-    if !sleep.exists() {
-        return;
-    }
     let t = Instant::now();
-    let r = Helper::start(sleep, &["30".to_string()], MS(300));
+    let r = Helper::start(Path::new(FAKE), &["--no-ready".into()], MS(300));
     assert!(r.is_err_and(|e| e.contains("not ready")));
     assert!(t.elapsed() < MS(3000));
+}
+
+#[test]
+fn a_child_with_closed_stdout_is_killed_at_the_deadline() {
+    let mut h = start(&["--close-stdout"]);
+    let pid = h.pid;
+    let req = build(&mut h, 0, false);
+    let t = Instant::now();
+    let out = h.call(&req, Policy::menu(MS(300)), |_| {});
+    assert!(matches!(out, Outcome::Killed { after, .. } if after >= MS(300)), "{out:?}");
+    assert!(t.elapsed() < MS(2500));
+    assert_process_gone(pid);
+}
+
+#[test]
+fn a_request_blocked_in_the_stdin_pipe_keeps_its_deadline() {
+    let mut h = start(&["--block-stdin"]);
+    let pid = h.pid;
+    let req = Request::Build {
+        id: h.next_id(),
+        paths: vec!["x".repeat(1024 * 1024)],
+        cmf: 0,
+        icons: false,
+        stall_ms: 0,
+        crash: false,
+    };
+    let t = Instant::now();
+    let out = h.call(&req, Policy::menu(MS(300)), |_| {});
+    assert!(matches!(out, Outcome::Killed { after, .. } if after >= MS(300)), "{out:?}");
+    assert!(t.elapsed() < MS(2500));
+    assert_process_gone(pid);
+}
+
+#[test]
+fn bye_does_not_allow_the_child_to_stay_alive() {
+    let h = start(&["--bye-then-stall"]);
+    let pid = h.pid;
+    let t = Instant::now();
+    h.quit();
+    assert!(t.elapsed() < MS(2500));
+    assert_process_gone(pid);
 }
 
 fn driver(args: &[&str]) -> (bool, String, String) {
@@ -185,6 +228,7 @@ fn the_driver_prints_trees_and_the_table() {
     assert!(out.contains("Time to the tree, cold (first build in a fresh helper): median 5 ms"), "{out}");
     let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
     assert_eq!(doc["rows"].as_array().unwrap().len(), 2);
+    assert!(doc["rows"][0]["first_click_ms"].as_f64().is_some_and(|ms| ms > 0.0));
     let pngs = std::fs::read_dir(&icons).unwrap().count();
     assert_eq!(pngs, 2, "one icon per sample");
     let _ = std::fs::remove_dir_all(&dir);
@@ -207,10 +251,21 @@ fn the_driver_invokes_only_on_test_files() {
     let (ok, _, err) = driver(&["invoke", "--verb", "delete", "--wait-s", "0", r"C:\t\report.docx"]);
     assert!(!ok);
     assert!(err.contains("only on a test file"), "{err}");
-    let (ok, out, err) = driver(&["invoke", "--label", "Extract Here", "--wait-s", "0", r"C:\t\s4-test.zip"]);
+    let path = s4_menu::fixture::create().unwrap();
+    let dir = path.parent().unwrap();
+    let path = path.to_str().unwrap();
+    let (ok, _, err) = driver(&["invoke", "--label", "Extract Here", "--wait-s", "0", path]);
+    assert!(!ok);
+    assert!(err.contains("allowlisted canonical verb"), "{err}");
+    let (ok, _, err) = driver(&["invoke", "--id", "60", "--wait-s", "0", path]);
+    assert!(!ok);
+    assert!(err.contains("allowlisted canonical verb"), "{err}");
+    let (ok, out, err) = driver(&["invoke", "--verb", "open", "--wait-s", "0", path]);
     assert!(ok, "{err}");
-    assert!(out.contains("invoking [  11] Extract Here") || out.contains("invoking [11] Extract Here"), "{out}");
-    assert!(out.contains("invoked: verb None"), "{out}");
+    assert!(out.contains("invoked: verb Some(\"open\")"), "{out}");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(dir.join(".s4-fixture")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 #[test]
