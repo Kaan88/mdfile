@@ -34,9 +34,11 @@ toolkit commit `745a073`. Roadmap rows (F1–F7, L4–L9, W1b, CS…) are those 
   (M2), file operations and split (M3), search (M4), the shell (M5), Explorer replacement (M6 =
   1.0).
 - **Biggest risks:** the default-handler role is unsupported by Windows, and the operation engine
-  can destroy data. The registry spikes wait for a VM and the engine gets fake-file-system tests.
+  can destroy data. The registry spikes ran in a disposable VM, with acceptance checks still
+  open for M6. The engine gets fake-file-system tests.
   OLE drag-in and deferred drag-out worked on Windows. The toolkit still needs the modal host
-  changes and repaint recovery in section 6. [S3 Windows result](spikes/s3-ole.md#5-windows-result)
+  changes and repaint recovery in section 6. [S1 results](spikes/s1-handler-keys.md) ·
+  [S2 results](spikes/s2-show-in-folder.md) · [S3 Windows result](spikes/s3-ole.md#5-windows-result)
 
 ---
 
@@ -442,11 +444,12 @@ with Retry. mdfile never restarts itself as administrator.
 A tab with seven short pages: General, Appearance, File operations, Search, Windows integration,
 Keyboard, About. Each page ends in one folded "Advanced" group. No setting is needed to make the
 program look right. The default-file-manager switch is on General with a Test button and the
-sentence "You can switch back here at any time". General also holds the planned "Win+E while a
-window is open: New tab / New window" setting (new tab by default). S1 verifies what launch intent
-Win+E and the taskbar Explorer button supply. If they are indistinguishable, ask the owner how
-the shared route should behave. Explicit New window, `--open` and `--select` keep their own routing.
-Until M6, New window uses a second process with its own queue and undo history.
+sentence "You can switch back here at any time". General holds one New tab / New window setting
+for Win+E and the pinned taskbar Explorer button when mdfile already has a window
+open. New tab is the default. The matching launch fields were observed only on build 26100.1742,
+with the inputs attributed by the worker. Explicit New window, `--open` and
+`--select` keep their own routing. Until M6, New window uses a second process with its own queue
+and undo history. [S1 launch evidence](spikes/s1-handler-keys.md) ·
 [S6 routing and sizing](spikes/s6-windows.md#size-and-implementation-order)
 
 Search holds the service settings for install, remove, idle time and "keep no index on disk".
@@ -820,42 +823,65 @@ use `outline` fed by workers) and `platform::open_file` (an extension allow-list
 ## 7. Windows integration
 
 **Default folder handler.** Windows has no supported setting. Three per-user keys under
-`HKCU\Software\Classes`, each with an empty `DelegateExecute` value to mask the machine default
+`HKCU\Software\Classes`, each with an empty `REG_SZ DelegateExecute` value to mask the machine default
 (checked today against Files' own `SetFilesAsDefault.reg`):
 
 | Key | Default value | Catches |
 |---|---|---|
-| `Folder\shell\open\command` | `"…\mdfile.exe" --open "%1"` | folders opened by any program, the Run box, shortcuts |
+| `Folder\shell\open\command` | `"…\mdfile.exe" --open "%1"` | Folder open verb, including the Run box and shortcuts |
 | `Folder\shell\explore\command` | the same | "Explore" callers |
-| `CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command` | `"…\mdfile.exe"` | Candidate route for Win+E and the taskbar Explorer button. S1 verifies each separately. |
+| `CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command` | `"…\mdfile.exe"` | Shared no-argument route for Win+E and the pinned taskbar Explorer button, observed only on build 26100.1742 under worker-reported input attribution. Both follow the existing New tab / New window setting when mdfile has a window open. [S1 launch evidence](spikes/s1-handler-keys.md) |
 
-What `--open` does, before any window or font work: (1) a file-system folder → hand over to the
-running instance or start; (2) anything mdfile does not show (`::{CLSID}`, Control Panel, the
-Recycle Bin, a phone, `search-ms:`) → open it in real Explorer **without going through the verb
-we replaced** (through Explorer's automation object; assumed, spike S1), with a loop guard; (3)
-never an error for an argument it does not understand: pass it on.
+Before window or font work, `--open` hands a file-system folder to the running instance or
+starts mdfile. Namespace targets mdfile does not show (`::{CLSID}`, Control Panel, Recycle Bin,
+a phone, `search-ms:`) go through the native Explorer handoff once that path is verified.
+
+**Native Explorer handoff.** S1's desktop new-window automation probe re-entered the stub for
+Control Panel and Recycle Bin. The in-place probe logged successful navigation calls with no
+matching re-entry in the retained trace. The visual results were worker-reported. In M6, test
+in-place navigation in a positively identified native Explorer HWND, including a choice among
+several windows. Keep the re-entry guard bounded and tied to the handoff process's lifetime.
+Verify a safe way to obtain a native window when none exists and test both Control Panel and
+Recycle Bin with the handler keys still installed before promising automatic handoff.
+[S1 Explorer handoff](spikes/s1-handler-keys.md#explorer-handoff) ·
+[S1 open checks](spikes/s1-handler-keys.md#cleanup-and-open-checks)
 
 **Safe un-registration.**
 
 - Offered only by an installed copy at a stable path (not a portable copy).
-- Before writing, record for each value: key, name, type, the previous bytes or their absence,
-  and what we write. Restore is compare-and-restore: a value is put back only if it is still
-  ours; a newer third-party choice is left alone and reported.
+- Flush a lossless registry journal before editing. Record the registry view, key, value name,
+  original type and exact data or absence, and the intended type and data. Read the journal
+  explicitly as UTF-8. Compare values with their types and exact data, using ordinal comparison
+  for strings.
+- Record which mutations were attempted. On failed install, roll back only those mutations.
+  Compare-and-restore changes a value only while it still matches mdfile's write. Leave a
+  newer third-party choice in place and report it. Keep the journal until registry read-back
+  verifies the resulting state.
+  [S1 journal flaws and open checks](spikes/s1-handler-keys.md#cleanup-and-open-checks)
 - **Tested at once:** after writing, mdfile opens a test folder through the shell and checks the
   request arrived at itself; if not, it reverts and says so. The Test button repeats this for
   each route and reports them separately.
-- At each start: if the keys point at an exe that is not this one or is missing, repair or remove.
-- Restore is reachable five ways: the Settings switch, the palette, `mdfile.exe
-  --restore-explorer`, the uninstaller, and three `reg delete` lines in the README for the day
-  the exe is gone and Win+E says "application not found".
-- Explorer remains the desktop, the taskbar and the file dialogs; no key touches those.
+- At startup, use the saved journal to identify stale paths written by mdfile. Apply the
+  same compare-and-restore rules to moved-exe recovery.
+- Restore is available from Settings, the palette, `mdfile.exe --restore-explorer` and the
+  uninstaller. If the executable is missing, the README describes manual recovery from the
+  journal using the same type-and-data checks.
+- Explorer remains the desktop and taskbar shell and continues to provide the file dialogs.
+  The pinned taskbar Explorer button follows the shared launch setting in §3.11.
 
-**"Show in folder".** Programs call `SHOpenFolderAndSelectItems`, which Microsoft documents as
-opening "a Windows Explorer window" (checked). To receive the selection, mdfile registers each
-window in the shell-windows table and answers the calls down to "select this item" (Files'
-launcher does a version of this; reported). Programs that run `explorer.exe /select,` keep
-getting Explorer; that is accepted. This is the least certain piece of the role: spike S2 decides
-how much of it 1.0 promises, and the release notes publish the route-by-route result.
+**"Show in folder".** Test window registration for both folder identities used by the
+`SHOpenFolderAndSelectItems` caller matrix. On build 26100.1742, S2's combined warm run used
+two test HWNDs and separate cookies for the same folder. The path-string registration logged
+the direct API's matching `SelectItem` call. The raw file-system PIDL registration logged
+matching calls for Edge, Firefox and VS Code. With the handler keys alone, the direct API run
+logged the folder argument and returned `E_ABORT`. [S2 caller results](spikes/s2-show-in-folder.md)
+
+Determine how a production HWND represents both identities and updates its registration when
+the active tab or folder changes. Verify cold and warm delivery, and independently verify that
+revocation removes the registrations while the handler keys are still installed. Preserve
+native Explorer selection for explicit `explorer.exe /select,` calls. Publish checked app
+versions and Windows builds by route in the release notes.
+[S2 registration and open checks](spikes/s2-show-in-folder.md#pidl-diagnostics-and-open-checks)
 
 **Context menu (F7): one menu drawn by mdfile, the shell's entries merged in** (decided; mockup
 13). All of the shell's part runs in the **helper process**.
@@ -949,7 +975,7 @@ tabs; credentials prompts are Windows' own.
 
 | # | Risk | Mitigation | Retired by |
 |---|---|---|---|
-| 1 | **The default-handler role is unsupported.** The keys are convention; "show in folder" needs a registered shell window; a Windows update can change either. Failure looks like "Windows is broken" | Test before building on it; verify-and-revert at the moment of switching; make mdfile good as a non-default first, so the role is the last milestone, not the foundation; publish the route-by-route result | S1, S2 |
+| 1 | **The default-handler role is unsupported.** The keys are convention; "show in folder" needs a registered shell window; a Windows update can change either. Failure looks like "Windows is broken" | Test before building on it; verify-and-revert at the moment of switching; make mdfile good as a non-default first, so the role is the last milestone, not the foundation; publish the route-by-route result | M6 acceptance informed by [S1](spikes/s1-handler-keys.md) and [S2](spikes/s2-show-in-folder.md) |
 | 2 | **The operation engine can destroy data,** above all in replace, cancel and cross-volume move | Fake-file-system tests with a failure at every step before any UI; `CopyFile2` for the bytes; temporary names; replaced files to the bin; the owner uses it on real data only after the invariants pass | M3's test suite; S7 for the bin |
 | 3 | **OLE drag and drop inside the toolkit's loop.** A nested system loop can lose a pending paint | Build the tested deferred modal path and cover failed repost after completion, including a full Win32 queue. [S3 recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) | M5 toolkit regression and drag checks |
 | 4 | **The merged context menu.** Lazy and owner-drawn items are harder to read. Shell extensions can stall builds and raise helper memory | Keep built-ins usable, supervise builds and submenus, verify attribution before showing an owner name, and keep the native popup as fallback. Measure successful latency, failures and memory through reuse. [S4 follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) | S4 and M5 F7 checks |
@@ -970,13 +996,13 @@ Sizes: S about a week of focused agent work with review, M two to three, L more.
 
 | # | Milestone | Contains | Proves | Tested by |
 |---|---|---|---|---|
-| **M0** | **Spikes** (8 × S, throwaway code in `spikes/`) | S3–S8 Windows runs done as of 2026-12-14. S1 and S2 deferred, Windows VM only | The completed runs inform the design and remaining acceptance checks below | [Spike results and open checks](spikes/README.md) |
+| **M0** | **Spikes** (8 × S, throwaway code in `spikes/`) | S1–S8 Windows runs done as of 2026-12-14. S1 and S2 ran in a disposable Windows VM | The completed runs inform the design and remaining acceptance checks below | [Spike results and open checks](spikes/README.md) |
 | **M1** | **A browsing window** (M) | One window, one tab; details view; back, forward, up; breadcrumb bar; sidebar with pins and drives from cache; type-to-jump; open files; drawn icons; load stages for slow and offline locations; settings and session files; startup trace | Browsing startup, first streamed rows, complete listing, Details memory, scroll and exe size. Process and window state are separate from M1 | Headless tests of `mdfile-core`, warm traces and separate after-reboot series, a black-holed share and the 100k scroll script. [S8 baseline](spikes/s8-lean.md#phase-2-on-windows) · [S6 sizing](spikes/s6-windows.md#size-and-implementation-order) |
 | **M2** | **A pleasant browser** (M) | Tabs with lazy restore; Grid view with thumbnails; Tree view; folder tree in the sidebar; palette and go-to-folder; key editor; Home; status bar; light and dark. Rename and new folder as single journalled operations. | One pane with tabs beats Explorer for looking at files; the owner can live in it read-mostly | The acceptance walk with the mouse only (open, find, rename, create a folder, go back), a UIA script, 20 restored tabs with two on a dead share and the thumbnail grid memory check |
 | **M3** | **File operations and split** (L) | F3 in full on the fake file system, then the real one: copy, move, queue, conflicts, undo, verify, resume after a crash; clipboard files shared with Explorer; split with "to other pane"; Operations panel, conflict sheet, toasts. Ship Delete to Recycle Bin after F3's durable ticket, volume policy, quota and interruption-recovery checks pass. | The engine's invariants; that split plus a queue gives the commander's rhythm without its face | The failure-at-every-step suite, process kills on NTFS and SMB, bin ticket recovery in a fresh process, a surviving hard-link alias, cut/paste both ways with Explorer and the full acceptance demo (split, move 40 photos, meet a conflict, undo). [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) |
 | **M4** | **Search** (L; the `mdindex` work can start alongside M1) | Search box, scopes, chips, results and Ctrl+P on the walk first (no service); then the crates out of Sprawl; the optional demand-start service with MFT, compact mapped snapshots and bounded USN replay, the pipe, install/remove from Settings and Sprawl moved onto the shared crates | Whole-drive search by walking, 50 ms warm and 2 s saved-index first reply targets, no UAC after install and SCM PID 0 after idle exit in default mode | Fresh-walk comparison including 24-hour replay, genuine journal reset or wrap, committed-cursor resume, quarantined-reference retry at zero lag, hard links, removable drive swap, deliberate memory refusal, a one-shot minimum-privilege diagnostic and keystroke-to-first-row timings against Everything. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14) · [S5 replay follow-up](spikes/s5-index.md#journal-failure-follow-up) |
 | **M5** | **The shell** (L) | The helper; the merged context menu with the native popup as fallback; Properties and Open with; embedded icons for programs, shortcuts and .ico files; the "System icons" option; shell thumbnails; OLE drag and drop both ways; Quick access sync; `shell:` paths | mdfile works with other programs as Explorer does and stays lean doing it | Drag matrix (Explorer, desktop, a browser, an editor, a mail client), modal repaint regression, 7-Zip submenu, merge and popup checks, stalled and killed helper, command-window lifetime, helper memory through reuse and pin classification and reread. Repeat builds and submenu fills with real installed extensions. With Properties open, force a build or submenu timeout in the helper that owns the window. Verify that Properties stays open, the old menu commands are disabled, and Retry uses a fresh helper. [S3 modal recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) · [S4 menu follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) · [S7 pin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) |
-| **M6** | **Explorer replacement = 1.0** (M→L overall, including M or about 3 weeks for mdfile's window integration) | Integrate W1b after the L (4–5 weeks) toolkit branch and its Windows checks, started alongside M4 or M5. One shared queue and history, Win+E setting (new tab / new window), default-handler switch with test and restore, shell-window registration, installer and updater, accessibility pass and two weeks as the owner's default with a log of misrouted opens | The role in the brief | Cross-window queue and undo, handover after closing the receiving window, and later-open failure and recovery. Test Win+E and the taskbar Explorer button separately on a clean VM and record the launch intent each supplies. With a window open, test Win+E with New tab as the default and New window as the alternative. Keep explicit New window, `--open` and `--select` as separate cases. If Win+E and the taskbar button are indistinguishable, ask the owner how the shared route should behave. The clean-VM matrix also covers the Run box, browsers, VS Code, shortcuts, virtual folders, uninstall and a moved exe. [S6 sizing and acceptance](spikes/s6-windows.md#size-and-implementation-order) |
+| **M6** | **Explorer replacement = 1.0** (M→L overall, including M or about 3 weeks for mdfile's window integration) | Integrate W1b after the L (4–5 weeks) toolkit branch and its Windows checks, started alongside M4 or M5. One shared queue and history, the shared Win+E and pinned taskbar Explorer button setting (new tab / new window), default-handler switch with test and restore, shell-window registration, installer and updater, accessibility pass and two weeks as the owner's default with a log of misrouted opens | The role in the brief | Cross-window queue and undo, handover after closing the receiving window, and later-open failure and recovery. With mdfile open, exercise Win+E and the pinned taskbar Explorer button separately under both choices of their shared setting. Their matching launch fields were observed only on build 26100.1742 under worker-reported input attribution. Keep explicit New window, `--open` and `--select` as separate cases. The M6 acceptance rows below cover the other Windows builds, automatic handoff with zero native Explorer windows, cold selection, revocation, uninstall and moved-exe recovery. [S1 results](spikes/s1-handler-keys.md) · [S2 results](spikes/s2-show-in-folder.md) · [S6 sizing and acceptance](spikes/s6-windows.md#size-and-implementation-order) |
 
 **Where to cut if it runs long:** verify-by-hash and the per-file conflict table can follow M3;
 indexed network shares can follow M4; Quick access sync can fall back to imported pins;
@@ -987,16 +1013,16 @@ thread never waits. [S4 menu follow-ups](spikes/s4-menu.md#open-questions-and-pl
 
 ### M0 broken into tasks
 
-Each spike has a throwaway program and a written result when run. S1 and S2 are deferred
-("not now") and will run only in a Windows 11 VM when the owner resumes them. S5 ran on the
-owner's PC with approval, and removal was verified after reboot. S3–S8 completed their Windows
-spike runs by 2026-12-14. The table records outstanding checks.
-[Spike status](spikes/README.md) · [S5 after-reboot removal check](spikes/s5-index.md#after-reboot-removal-check)
+Each spike has a throwaway program and a written result. S1 and S2 ran in a disposable Windows
+11 VM on build 26100.1742. S5 ran on the owner's PC with approval, and removal was verified after
+reboot. S1–S8 completed their Windows spike runs by 2026-12-14. The table records outstanding
+checks. [Spike status](spikes/README.md) ·
+[S5 after-reboot removal check](spikes/s5-index.md#after-reboot-removal-check)
 
 | Task | Do | Done when | Windows status (2026-12-14) |
 |---|---|---|---|
-| S1 handler keys | Write the three keys for a stub exe that logs its arguments. Test Win+E and the taskbar Explorer button separately on a clean VM and record the launch intent each supplies. Open folders from the Run box, a browser and a desktop shortcut. Pass `shell:ControlPanelFolder` and the Recycle Bin to Explorer through its automation object. Sign out and in, then delete the keys. | Record each route, the received intent, any pass-through loop and whether Explorer was restored. If Win+E and the taskbar button are indistinguishable, ask the owner how the shared route should behave. M6 tests both Win+E settings with a window open and keeps explicit New window, `--open` and `--select` as separate cases. | Open. Owner said "not now". Windows 11 VM only. [M0 status](spikes/README.md) |
-| S2 show in folder | A 30-line caller of `SHOpenFolderAndSelectItems`; then Edge, Firefox, VS Code, `explorer /select,`. First with only S1's keys, then with a registered shell window that logs what it is asked | The same table with "selection received" per caller, and how much COM it took | Open. Owner said "not now". Windows 11 VM only. [M0 status](spikes/README.md) |
+| S1 handler keys | Write the three keys for a stub exe that logs its arguments. Test Win+E and the pinned taskbar Explorer button separately on a clean VM. Exercise the Run box, a browser, a desktop shortcut, Control Panel and Recycle Bin. Remove the keys and check that Explorer is restored. | Record each route, the captured intent, re-entry and restoration evidence. Launch fields for Win+E and the pinned button matched on build 26100.1742 only, under worker-reported attribution. The owner decided on 2026-12-14 that both follow the existing New tab / New window setting when mdfile is open. | Done in a VM (2026-12-14). Some cells are worker-reported. Harness not for reuse. [S1 result](spikes/s1-handler-keys.md) |
+| S2 show in folder | Exercise the direct API, Edge, Firefox, VS Code and explicit `explorer /select,` with S1's keys alone, path-string and raw folder PIDL registrations, and recovery after key removal. | Record per-caller folder routing and selection, COM interfaces and the evidence limits. Carry cold activation and independent revocation into M6. | Done in a VM (2026-12-14). Some cells are worker-reported. Harness not for reuse. [S2 result](spikes/s2-show-in-folder.md) |
 | S3 OLE in the host | In a copy of `app_skeleton`: winit drop off, `OleInitialize`, own `IDropTarget` with position, `DoDragDrop` of two files to and from Explorer, a row highlighted under the pointer during the drag | Both directions work; the window repaints during the drag; what the host had to expose | Windows run complete. Deferred drag-in and drag-out and patched outbound Explorer Copy passed, including the revised ticks-off retest. Full Risk 3 acceptance still needs a logged four-second hold over a lit row and the completed-work full-queue repaint regression in M5. Further owner checks include inline and patched drag-in, modifiers, Esc and non-Copy outbound effects. [S3 results](spikes/s3-ole.md#5-windows-result) |
 | S4 merged menu | Sprawl's `shellmenu.rs` in a second process, extended to several items. Walk the built `HMENU` into a tree (text, state, verb, icon bitmap → pixels, submenus filled on demand) and print it for 20 real files on the owner's PC; invoke by id from the tree; count owner-drawn and late-filled entries; time it. Then the fallback: the native popup shown by the helper over the main window; stall and kill the helper mid-build | A table per file type: entries read / owner-drawn / wrong; median time to the tree; invoke works; the fallback's focus, keyboard and dismissal behave | Windows run complete. The drive root returned a tree and 19 of 20 review selections timed out. The owner saw the native popup work with Google Drive quit. An owner rerun is optional. F7 acceptance still requires repeated installed-extension runs, classic-menu comparison for stalled selections, and native popup keyboard, focus and dismissal checks. [S4 results](spikes/s4-menu.md) |
 | S5 index | A throwaway demand-start service whose DACL lets an interactive user start it: start it unelevated, MFT read with all names, save index + USN cursor, exit when idle, start again and replay; try `FSCTL_ENUM_USN_DATA` as the bootstrap and the unprivileged journal read; a pipe with a DACL | No UAC after install; time from StartService to first answer with and without a saved index; bytes per name on disk; replay after a day matches a fresh walk; hard links present; behaviour when the journal wrapped | Done on Windows. Run 3 passed the short installed scenario, offline and live replay, synthetic expired-cursor recovery and removal. Carry the 24-hour replay, genuine journal reset or wrap and deliberate memory-ceiling refusal into M4. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14) |
@@ -1039,7 +1065,11 @@ work that mdfile pins.
 | M5 | T: Add modal-scoped invalidation. Start repaint recovery on modal exit, `ModalDropped` and failed repost after completion, and keep it pending until a visible redraw. [S3 modal recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) | Native-pump regression with no app redraw, including a full Win32 queue when the closure returns without pumping |
 | M5 | Bind Quick access shell items, use canonical pin and unpin verbs under a timeout, and reread before updating the cache. [S7 pin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | Locale-independent classification, observed shell state after both verbs and labelled local pins when sync is unavailable |
 | Alongside M4 or M5 | T: W1b host refactor (L, 4–5 weeks). Use one loop with window keys, event and accessibility routing, timers and targeted messages. Preserve the existing single-window API. [S6 sizing](spikes/s6-windows.md#size-and-implementation-order) | Windows host checks and a plain Linux winit smoke test. Inject failures in window, background and surface creation. Confirm partial state is released, existing windows keep painting and the next open succeeds |
-| M6 | Integrate W1b (M, about 3 weeks). Implement New window, Move tab to new window, close-window versus quit-app behavior, and per-window session and placement restore. Preserve handover across window closure, route launch intent, and integrate per-window OLE and shell registration under one taskbar identity. [S6 sizing](spikes/s6-windows.md#size-and-implementation-order) | Check the shared queue and undo after the initiating window closes, the active-job prompt on last-window close or quit for that process, handover after close, foreground grants and the launch-route matrix above. |
+| M6 | Integrate W1b (M, about 3 weeks). Implement New window, Move tab to new window, close-window versus quit-app behavior, and per-window session and placement restore. Preserve handover across window closure, route launch intent, and integrate per-window OLE and shell registration under one taskbar identity. [S6 sizing](spikes/s6-windows.md#size-and-implementation-order) | Check the shared queue and undo after the initiating window closes, the active-job prompt on last-window close or quit for that process, handover after close, foreground grants and the launch-route matrix below. |
+| M6 | Verify the shared Win+E and pinned taskbar Explorer button route from §3.11. [S1 launch evidence](spikes/s1-handler-keys.md) | On clean VMs, exercise each input independently and record launch fields and the actual result. With mdfile open, check New tab as default and New window as the alternative for each input. Keep explicit New window, `--open` and `--select` separate, along with the Run box, browser downloads, VS Code, shortcuts and the separate `explore` verb. Repeat on other supported Windows builds. |
+| M6 | Implement the handler switch and lossless registry journal from §7. [S1 rollback notes](spikes/s1-handler-keys.md#cleanup-and-open-checks) | Verify exact type and data round trips, including date-shaped strings, ordinal string comparison and explicit UTF-8 reads. Interrupt install and rollback and introduce a competing writer. Verify rollback is limited to attempted mutations and that the journal stays until registry read-back verifies the result. Test uninstall with mdfile closed and moved-exe recovery. |
+| M6 | Verify native namespace handoff from §7 with a bounded process-lifetime guard. [S1 Explorer handoff](spikes/s1-handler-keys.md#explorer-handoff) | With the keys installed, test Control Panel and Recycle Bin starting with zero native Explorer windows and with one or several native windows. Observe the target and confirm the replaced verb is not re-entered. |
+| M6 | Verify both shell-window folder identities in the production app. [S2 PIDL and open checks](spikes/s2-show-in-folder.md#pidl-diagnostics-and-open-checks) | Test cold activation and warm delivery, active-tab and folder changes, multi-selection and other folder types. Repeat direct API, Edge, Firefox, VS Code and native `explorer /select,` cases across supported Windows builds. Repeat cross-process delivery with the non-agile registration object. Record the registering and callback thread IDs to verify STA delivery. Return a nonzero test exit status on registration or revocation failure. Independently verify revocation with S1 keys still installed after close, forced exit and interrupted or failed revocation. Publish app versions and build coverage by route. |
 
 ---
 
@@ -1052,7 +1082,7 @@ work that mdfile pins.
 | 1 | Look and icons | Look A with drawn icons. Look B and system icons as theme options only if cheap | Sections 4 and 4a |
 | 2 | Context menu | The merged menu drawn by mdfile; the native popup only as fallback | Sections 7, 8 (risk 4), S4, M5 |
 | 3 | Search service | Installation is opt-in. Demand start and idle exit are the defaults. On 2026-12-14 the owner retained the Advanced 'Keep the search service running' switch, off by default. | Section 5.5, S5, M4 |
-| 4 | Win+E with a window open | A setting: new tab (default) or new window | Section 3.11; several windows in one process in M6 |
+| 4 | Win+E and the pinned taskbar Explorer button with a window open | New tab (default) or new window. On 2026-12-14 the owner confirmed both inputs use the same setting. | Sections 3.11 and 7, M6 |
 | 5 | Search box default | This folder | Section 3.9 |
 | 6 | Compact list | Dropped. Details, Grid and Tree are the three views; Tree is its own mode | Sections 2.1, 3.5, 3.6; mockup 06 |
 | 7 | Delete on a share with no bin | Allowed after a "can't be undone" warning | Section 3.8 |
@@ -1064,7 +1094,7 @@ work that mdfile pins.
 | 13 | Who may use the index | Only the accounts enrolled at install; per-user filtering before it is offered on a shared PC | Section 5.5 |
 | 14 | First window and Ctrl+T | Home for both | Section 3 |
 | 15 | Admin-only operations in v1 | None: a clear error with "Open in Explorer" | Section 3.8 |
-| 16 | Windows versions | Windows 11 22H2 and later tested; Windows 10 may work, untested | Section 1 |
+| 16 | Windows versions | Windows 11 22H2 and later are the support target. S1 and S2 exercised build 26100.1742. M6 checks other supported builds. Windows 10 may work and remains untested. | Section 1 |
 | 17 | Keep running after the last window | No; an Advanced setting | Section 3.11 |
 | 18 | Where the spikes run | S1 and S2 in a VM; S5 on the real PC; each removed afterwards | Section 9 |
 

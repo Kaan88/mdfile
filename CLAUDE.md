@@ -1,8 +1,8 @@
 # mdfile: working notes for agents
 
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-14):
-M0's Windows runs are done on the local branch `m0-windows` (see below): S3–S8 run and reviewed,
-with a few optional owner checks left. S1 and S2 wait ("not now", VM only).**
+M0's Windows runs are done on the local branch `m0-windows` (see below): S1–S8 run and reviewed,
+with a few optional owner checks left and S8's laptop cold series in progress.**
 
 ## Read first
 
@@ -28,7 +28,7 @@ with cargo's defaults.
 | S4 merged menu | **Run and reviewed.** Google Drive's `drivefsext.dll` stalls 19 of 20 menus on this PC (stack walks); with Drive quit the native popup works (owner, 2026-12-13) | Optional owner checks: per-item keyboard, submenus, Enter/Esc, focus return. Leave Google Drive alone |
 | S3 OLE drag and drop | **Owner-tested (2026-12-14).** Deferred and both patched builds pass drag-out with long holds; the ticks-off freeze is fixed, and the revised patch (recovery kept pending until a redraw) passed a live drag. Originals intact, copy only. One open toolkit note (full Win32 queue) in `docs/spikes/s3-ole.md` | Optional owner checks: drag-in for inline/patched, Ctrl/Shift/Alt effects, Esc cancel (interactive table in the result page) |
 | S5 index service | **Done (run 3, 2026-12-14).** Warm replies ~31 ms (<50 ms), snapshot restart, replay, expired-cursor rebuild and self-removal pass; ~309 MB private commit per million names | Nothing for M0. After-reboot removal check clean (2026-12-14): SCM entry, folders and pending deletions all absent |
-| S1 handler registry keys, S2 "show in folder" | Not started | **A Windows 11 VM only**. VirtualBox VMs exist; the owner said "not now" (2026-12-13) |
+| S1 handler registry keys, S2 "show in folder" | **Done in a VM (2026-12-14),** linked clone of Inbound-Win11-Test@clean-off on this PC, since deleted. Win+E and the taskbar pin arrive identically (owner: both follow the new tab / new window setting, in BRIEF); Run box, Edge downloads and shortcuts arrive as `--open`; shell-window registration delivers the selected file from Edge, Firefox and VS Code. Some cells worker-reported; harness not for reuse | Proposals 13–15 in `docs/spikes/README.md` await the owner (fold into PLAN?) |
 
 Every Windows run and fix was reviewed by a separate `gpt-6.2-sol` (high) before reaching the
 owner. Results and the PLAN.md proposals: `docs/spikes/README.md`.
