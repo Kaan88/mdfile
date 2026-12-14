@@ -44,10 +44,11 @@ then PRs #1–#9 merged in the order below (only `.gitignore` and this file conf
 Windows runs happen here, not on the separate spike branches.
 
 PRs #1–#9 are all merged into `m0-windows` (`#8→#6`, `#5/#6→#3`, `#7→#2`, then #1–#4, then #9).
-They stay open on GitHub until the owner decides how `m0-windows` reaches `main`.
+`m0-windows` was pushed on 2026-12-14 and opened as PR #10 into `main` (owner's choice); once it is
+merged, #1–#9 are redundant and the owner closes them.
 
-**Decisions waiting for the owner:** the nine PLAN.md proposals in `docs/spikes/README.md`
-(they supersede the S6, S8 and S4 notes from 2026-12-10). None is written into PLAN.md yet.
+**PLAN.md is updated from M0 (2026-12-14):** the owner approved folding all 12 proposals from
+`docs/spikes/README.md` into PLAN.md (in PR #10). M1 starts only on the owner's go.
 
 Any spike that fails changes PLAN.md before code depends on it.
 
