@@ -67,13 +67,12 @@ was run and what was not, with the Windows version and the display scale. Result
   `markdown-shared-rs`, `sprawl` and `markdown-viewer-rs` (all public). For the toolkit, fetch
   and check out the pin: `git -C ref/markdown-shared-rs fetch --depth 400 origin main` then
   `git -C ref/markdown-shared-rs checkout 745a073`. Never edit, build or run cargo inside `ref/`.
-- The toolkit was read at commit `745a073`. Pin mdfile to a commit, and read the toolkit's
-  `docs/CHANGES.md` when moving the pin. The 21 commits after it on the toolkit's `main` (to
-  `fedb3f2`, checked 2026-12-10) are macOS and Linux composition layers only.
+- M1 product code pins toolkit main `0588e518` (owner, 2026-12-14); the spikes stay on `745a073`.
+  Read the toolkit's `docs/CHANGES.md` when moving the pin.
 - Cargo: use the defaults. Never set a custom target or build directory (the user's global
   CLAUDE.md explains why).
 - How work was run so far: the owner's workers (`cc-fable` for research and design,
-  `gpt-6.2-astra` as the independent second opinion), coordinated from the main session; in
+  `gpt-6.3-astra` as the independent second opinion), coordinated from the main session; in
   M0, Opus and Sonnet subagents, one branch and one pull request per spike, reviewed by the
   owner. Astra has the owner's GitHub sign-in: always tell it not to push or post.
 - Subagents with their own worktrees: start them from the mdfile checkout, never from inside

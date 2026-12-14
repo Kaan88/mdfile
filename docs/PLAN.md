@@ -498,7 +498,7 @@ system icons in the sidebar. Each would turn two cheap switches into a theming s
 
 ```
 mdfile/
-  Cargo.toml              workspace; pins markdown-shared-rs by commit, and mdindex-ipc + mdindex-query
+  Cargo.toml              workspace; pins markdown-shared-rs by commit from M1. Add commit pins for mdindex-ipc and mdindex-query when those crates are extracted in M4.
   crates/
     mdfile-core/          portable, no unsafe, no window: everything testable headless
       location.rs         Location { Folder(path), Home, Search(query, scope) }
@@ -1038,6 +1038,8 @@ work that mdfile pins.
 | # | Task | Depends on |
 |---|---|---|
 | 1 | Create the workspace: three crates, the toolkit pin, CI-less test script, `app.rs` from `app_skeleton` showing an empty window with the family title row and bar, every size and radius read from `skin.rs` (one skin, look A); startup trace with a "first frame" mark and the test that fails on new stages before it. Split process-owned queue, journal, history, settings and caches from tabs, panes, selection, focus and popups owned by a window key. [S6 state split](spikes/s6-windows.md#size-and-implementation-order) | — |
+| 1a | **T: CS5 metric-driven chrome and panes.** Add backward-compatible chrome and pane layout, drawing and hit-testing variants that take caller-supplied metrics and radii, keeping look A defaults for existing applications. Pin the toolkit change and route mdfile's skin through these APIs; test default equivalence and non-default metrics. Needed before tasks 6 and 11. | 1 |
+| 1b | **T: host switch to turn off winit's drop target** (§6 item 15, from S3), so no COM starts before first frame; mdfile sets it once pinned. Needed before task 14's measurement. | — |
 | 2 | `mdfile-core::location` and `address`: parse quoted paths, slashes, `file://`, UNC, `%env%`, relative paths; table-driven tests (no disk) | 1 |
 | 3 | `mdfile-core::listing`: a pane's listing over `dirlist` + `dirwatch` with the load stages (150 ms / 2 s / 15 s) as a state machine driven by a fake clock. Use generation numbers and apply streamed batches as they arrive. [S8 streaming follow-up](spikes/s8-lean.md#proposed-plan-follow-ups) | 1, 4 |
 | 4 | T: F1b part 1, stream usable batches from `FolderRead` before the full listing is prepared. [S8 streaming follow-up](spikes/s8-lean.md#proposed-plan-follow-ups) | — |
