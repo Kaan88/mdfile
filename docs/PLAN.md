@@ -115,9 +115,12 @@ S5's installed C: service returned all ten warm name replies within 50 ms, with 
 the full query set. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14)
 
 One rule makes the start targets checkable: **before the first frame the process reads its
-settings file, its cached sidebar and its icon cache, and nothing else.** No COM, no shell, no
-network, no file-system call on a path the user chose. A test fails when a new stage appears in
-the trace before "first frame".
+settings file, its cached sidebar and its icon cache, and nothing else.** No OLE and no drop
+target registration, no shell, no network, no file-system call on a path the user chose. A test
+fails when a new stage appears in the trace before "first frame". One exception, accepted by the
+owner on 2026-12-14: winit 0.30.13 calls `CoInitializeEx` (STA) for the taskbar button on every
+window it creates, and nothing outside winit can turn that off. That plain COM start is allowed;
+it is inside the measured first-frame time. mdfile itself starts no COM before the first frame.
 
 What the brief's "one small exe" means: mdfile is one exe and needs nothing else. The search
 service is a second, optional binary that the owner chose to keep optional and on demand.
@@ -1049,7 +1052,7 @@ work that mdfile pins.
 |---|---|---|
 | 1 | Create the workspace: three crates, the toolkit pin, CI-less test script, `app.rs` from `app_skeleton` showing an empty window with the family title row and bar, every size and radius read from `skin.rs` (one skin, look A); startup trace with a "first frame" mark and the test that fails on new stages before it. Split process-owned queue, journal, history, settings and caches from tabs, panes, selection, focus and popups owned by a window key. [S6 state split](spikes/s6-windows.md#size-and-implementation-order) | — |
 | 1a | **T: CS5 metric-driven chrome and panes.** Add backward-compatible chrome and pane layout, drawing and hit-testing variants that take caller-supplied metrics and radii, keeping look A defaults for existing applications. Pin the toolkit change and route mdfile's skin through these APIs; test default equivalence and non-default metrics. Needed before tasks 6 and 11. | 1 |
-| 1b | **T: host switch to turn off winit's drop target** (§6 item 15, from S3), so no COM starts before first frame; mdfile sets it once pinned. Needed before task 14's measurement. | — |
+| 1b | **T: host switch to turn off winit's drop target** (§6 item 15, from S3), so no OLE starts before first frame (winit's own taskbar `CoInitializeEx` stays, see §1); mdfile sets it once pinned. Needed before task 14's measurement. Toolkit PR Kaan88/markdown-shared-rs#391 | — |
 | 2 | `mdfile-core::location` and `address`: parse quoted paths, slashes, `file://`, UNC, `%env%`, relative paths; table-driven tests (no disk) | 1 |
 | 3 | `mdfile-core::listing`: a pane's listing over `dirlist` + `dirwatch` with the load stages (150 ms / 2 s / 15 s) as a state machine driven by a fake clock. Use generation numbers and apply streamed batches as they arrive. [S8 streaming follow-up](spikes/s8-lean.md#proposed-plan-follow-ups) | 1, 4 |
 | 4 | T: F1b part 1, stream usable batches from `FolderRead` before the full listing is prepared. [S8 streaming follow-up](spikes/s8-lean.md#proposed-plan-follow-ups) | — |
