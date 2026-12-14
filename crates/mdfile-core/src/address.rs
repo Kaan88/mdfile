@@ -154,11 +154,21 @@ pub fn parse_address(
 }
 
 fn strip_outer_quotes(raw: &str) -> Result<&str, AddressError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let trimmed_start = raw.trim_start();
+    if trimmed_start.is_empty() {
         return Err(AddressError::Empty);
     }
 
+    // Preserve trailing spaces on unquoted `\\?\` paths so verbatim validation
+    // rejects trailing-space segments instead of silently trimming them away.
+    if trimmed_start.starts_with(r"\\?\") {
+        if trimmed_start.trim_end().ends_with('"') {
+            return Err(AddressError::UnmatchedQuote);
+        }
+        return Ok(trimmed_start);
+    }
+
+    let trimmed = trimmed_start.trim_end();
     let starts_quote = trimmed.starts_with('"');
     let ends_quote = trimmed.ends_with('"');
     if starts_quote && ends_quote {
@@ -300,7 +310,7 @@ fn parse_file_url(url: &str) -> Result<FolderPath, AddressError> {
     };
     let raw_authority = &rest[..slash_idx];
     let after_authority = &rest[slash_idx + 1..];
-    let authority = percent_decode(raw_authority)?;
+    let authority = decode_file_url_segment(raw_authority)?;
 
     if authority.eq_ignore_ascii_case("localhost") {
         return parse_file_url_local(after_authority);
@@ -321,7 +331,7 @@ fn parse_file_url_local(path_part: &str) -> Result<FolderPath, AddressError> {
     }
 
     let raw_parts: Vec<&str> = path_part.split('/').collect();
-    let first = percent_decode(raw_parts[0])?;
+    let first = decode_file_url_segment(raw_parts[0])?;
 
     if let Some((drive, rest)) = split_drive_prefix(&first) {
         if !rest.is_empty() {
@@ -332,7 +342,7 @@ fn parse_file_url_local(path_part: &str) -> Result<FolderPath, AddressError> {
         let root = PathRoot::Drive(drive);
         let mut decoded = Vec::with_capacity(raw_parts.len().saturating_sub(1));
         for part in &raw_parts[1..] {
-            decoded.push(percent_decode(part)?);
+            decoded.push(decode_file_url_segment(part)?);
         }
         return normalize_segments(&root, Vec::new(), decoded.iter().map(String::as_str), false);
     }
@@ -340,7 +350,7 @@ fn parse_file_url_local(path_part: &str) -> Result<FolderPath, AddressError> {
     let mut decoded = Vec::with_capacity(raw_parts.len());
     decoded.push(first);
     for part in &raw_parts[1..] {
-        decoded.push(percent_decode(part)?);
+        decoded.push(decode_file_url_segment(part)?);
     }
     normalize_segments(
         &PathRoot::Posix,
@@ -356,7 +366,7 @@ fn parse_file_url_unc(unc_rest: &str) -> Result<FolderPath, AddressError> {
             "UNC file URL is missing share name".into(),
         ));
     };
-    let server = percent_decode(&unc_rest[..slash_idx])?;
+    let server = decode_file_url_segment(&unc_rest[..slash_idx])?;
     let after_server = &unc_rest[slash_idx + 1..];
     parse_file_url_unc_parts(&server, after_server)
 }
@@ -366,7 +376,7 @@ fn parse_file_url_unc_parts(server: &str, after_server: &str) -> Result<FolderPa
 
     let raw_parts: Vec<&str> = after_server.split('/').collect();
     let share_raw = raw_parts.first().copied().unwrap_or("");
-    let share = percent_decode(share_raw)?;
+    let share = decode_file_url_segment(share_raw)?;
     if share.is_empty() {
         return Err(AddressError::MalformedFileUrl(
             "UNC file URL is missing share name".into(),
@@ -377,9 +387,19 @@ fn parse_file_url_unc_parts(server: &str, after_server: &str) -> Result<FolderPa
     let root = PathRoot::unc(server, share);
     let mut decoded = Vec::with_capacity(raw_parts.len().saturating_sub(1));
     for part in &raw_parts[1..] {
-        decoded.push(percent_decode(part)?);
+        decoded.push(decode_file_url_segment(part)?);
     }
     normalize_segments(&root, Vec::new(), decoded.iter().map(String::as_str), false)
+}
+
+fn decode_file_url_segment(input: &str) -> Result<String, AddressError> {
+    let decoded = percent_decode(input)?;
+    if decoded.contains('/') || decoded.contains('\\') {
+        return Err(AddressError::MalformedFileUrl(
+            "path separator inside file URL segment".into(),
+        ));
+    }
+    Ok(decoded)
 }
 
 fn percent_decode(input: &str) -> Result<String, AddressError> {
@@ -577,22 +597,24 @@ fn validate_not_verbatim_only_segment(seg: &str) -> Result<(), AddressError> {
 
 fn is_windows_reserved_device_name(seg: &str) -> bool {
     let stem = seg.split('.').next().unwrap_or("").trim_end_matches(' ');
-    let bytes = stem.as_bytes();
-    match bytes.len() {
-        3 => {
-            stem.eq_ignore_ascii_case("CON")
-                || stem.eq_ignore_ascii_case("PRN")
-                || stem.eq_ignore_ascii_case("AUX")
-                || stem.eq_ignore_ascii_case("NUL")
-        }
-        4 => {
-            let prefix = &bytes[..3];
-            let digit = bytes[3];
-            (prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
-                && matches!(digit, b'1'..=b'9')
-        }
-        _ => false,
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+    {
+        return true;
     }
+
+    if let Some(rest) = strip_ascii_prefix_ignore_case(stem, "COM")
+        .or_else(|| strip_ascii_prefix_ignore_case(stem, "LPT"))
+    {
+        let mut chars = rest.chars();
+        if let (Some(digit), None) = (chars.next(), chars.next()) {
+            return matches!(digit, '1'..='9' | '¹' | '²' | '³');
+        }
+    }
+
+    false
 }
 
 fn validate_windows_segment(seg: &str) -> Result<(), AddressError> {
@@ -1298,10 +1320,31 @@ mod tests {
                 "file url decoded slash in segment",
                 "file:///C:/a%2Fb",
                 None,
-                AddressError::IllegalCharacter {
-                    ch: '/',
-                    segment: "a/b".into(),
-                },
+                AddressError::MalformedFileUrl("path separator inside file URL segment".into()),
+            ),
+            (
+                "file url decoded backslash in windows segment",
+                "file:///C:/a%5Cb",
+                None,
+                AddressError::MalformedFileUrl("path separator inside file URL segment".into()),
+            ),
+            (
+                "file url decoded backslash in posix segment",
+                "file:///%5Cnas/share",
+                None,
+                AddressError::MalformedFileUrl("path separator inside file URL segment".into()),
+            ),
+            (
+                "file url decoded slash in posix segment",
+                "file:///%2Fetc/hosts",
+                None,
+                AddressError::MalformedFileUrl("path separator inside file URL segment".into()),
+            ),
+            (
+                "file url decoded backslash in unc share",
+                "file://server/sh%5Care/dir",
+                None,
+                AddressError::MalformedFileUrl("path separator inside file URL segment".into()),
             ),
             (
                 "posix nul char",
@@ -1495,6 +1538,16 @@ mod tests {
         let rejected: &[(&str, &str, &str)] = &[
             ("trailing dot leaf", r"\\?\C:\work\report.", "report."),
             (
+                "trailing space leaf unquoted",
+                r"\\?\C:\work\report ",
+                "report ",
+            ),
+            (
+                "trailing space leaf unquoted with leading whitespace",
+                r"   \\?\C:\work\report ",
+                "report ",
+            ),
+            (
                 "trailing space leaf quoted",
                 r#""\\?\C:\work\report ""#,
                 "report ",
@@ -1529,10 +1582,28 @@ mod tests {
             ),
             ("reserved COM1", r"\\?\C:\work\COM1", "COM1"),
             (
+                "reserved COM superscript 1",
+                r"\\?\C:\work\COM¹.txt",
+                "COM¹.txt",
+            ),
+            ("reserved com superscript 2", r"\\?\C:\work\com²", "com²"),
+            (
+                "reserved COM superscript 3",
+                r"\\?\C:\work\COM³ .log",
+                "COM³ .log",
+            ),
+            (
                 "reserved lpt9 with ext",
                 r"\\?\C:\work\lpt9.dat",
                 "lpt9.dat",
             ),
+            ("reserved LPT superscript 1", r"\\?\C:\work\LPT¹", "LPT¹"),
+            (
+                "reserved lpt superscript 2",
+                r"\\?\C:\work\lpt².txt",
+                "lpt².txt",
+            ),
+            ("reserved LPT superscript 3", r"\\?\C:\work\LPT³", "LPT³"),
             (
                 "unc verbatim trailing dot",
                 r"\\?\UNC\nas\share\report.",
