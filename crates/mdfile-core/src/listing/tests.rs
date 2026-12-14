@@ -2154,3 +2154,82 @@ fn final_rereview2_shared_watcher_slot_contention_defers_without_burning_retry_b
         }
     ));
 }
+
+#[test]
+fn real_notify_error_wrapped_in_io_other_disconnects_remote_and_keeps_local_ready() {
+    let mut pane = PaneListing::with_reachability(
+        FakeReader::new(),
+        FakeWatcher::manual(),
+        FakeReachability::default(),
+    );
+
+    // Exact production chain from mdshared-app dirwatch.rs:810-814:
+    // io::Error::other(notify::Error::io(...)) where notify 9.0.0 does not implement Error::source().
+    let nas = unc_folder("nas", "dropped", &[]);
+    pane.navigate(nas.clone(), at_secs(0));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&nas, "clip.mkv", Kind::File)]);
+    pane.poll(at_ms(10));
+
+    let notify_err = io::Error::other(notify::Error::io(io::Error::new(
+        io::ErrorKind::NetworkUnreachable,
+        "network unreachable",
+    )));
+    assert_eq!(notify_err.kind(), io::ErrorKind::Other);
+    pane.watcher().latest().finish_err(notify_err);
+    pane.poll(at_ms(25));
+    assert_eq!(pane.reachability().timeout_calls, 1);
+    assert_eq!(
+        pane.phase(),
+        &PanePhase::Disconnected {
+            location: nas,
+            since: at_ms(25),
+        }
+    );
+
+    #[cfg(windows)]
+    {
+        // Exact Windows production chain: io::Error::other(notify::Error::io(from_raw_os_error(64)))
+        // (ERROR_NETNAME_DELETED) -> Disconnected for remote share.
+        let nas2 = unc_folder("nas2", "dropped", &[]);
+        pane.navigate(nas2.clone(), at_secs(40));
+        pane.reader()
+            .latest()
+            .complete_ok(vec![make_entry(&nas2, "report.pdf", Kind::File)]);
+        pane.poll(at_ms(40_010));
+
+        let win64 = io::Error::other(notify::Error::io(io::Error::from_raw_os_error(64)));
+        assert_eq!(win64.kind(), io::ErrorKind::Other);
+        pane.watcher().latest().finish_err(win64);
+        pane.poll(at_ms(40_025));
+        assert_eq!(pane.reachability().timeout_calls, 2);
+        assert_eq!(
+            pane.phase(),
+            &PanePhase::Disconnected {
+                location: nas2,
+                since: at_ms(40_025),
+            }
+        );
+        assert_eq!(pane.watch_status(), &WatchStatus::Inactive);
+        assert_eq!(visible_names(&pane), vec!["report.pdf"]);
+
+        // Same error on a local folder stays Ready with WatchStatus::Failed (never Disconnected).
+        let local = local_folder(&["Local"]);
+        pane.navigate(local.clone(), at_secs(80));
+        pane.reader()
+            .latest()
+            .complete_ok(vec![make_entry(&local, "notes.txt", Kind::File)]);
+        pane.poll(at_ms(80_010));
+
+        let local_err = io::Error::other(notify::Error::io(io::Error::from_raw_os_error(64)));
+        pane.watcher().latest().finish_err(local_err);
+        pane.poll(at_ms(80_025));
+        assert_eq!(pane.reachability().timeout_calls, 2);
+        assert_eq!(pane.phase(), &PanePhase::Ready { location: local });
+        assert!(matches!(
+            pane.watch_status(),
+            WatchStatus::Failed { attempts: 1, .. }
+        ));
+    }
+}

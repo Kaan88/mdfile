@@ -522,9 +522,23 @@ fn is_windows_network_error_code(_code: i32) -> bool {
     false
 }
 
-/// Walks `err` and any inner `io::Error` reachable through `io::Error::get_ref` and
-/// `std::error::Error::source` (for example `dirwatch` wrapping `notify::Error::Io`
-/// inside `io::Error::other`).
+/// Unwraps an inner `io::Error` directly or out of `notify::ErrorKind::Io`
+/// (`notify 9.0.0` only implements deprecated `Error::cause`, not `Error::source`).
+fn unwrap_inner_io<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a io::Error> {
+    if let Some(inner_io) = err.downcast_ref::<io::Error>() {
+        return Some(inner_io);
+    }
+    if let Some(notify_err) = err.downcast_ref::<notify::Error>()
+        && let notify::ErrorKind::Io(inner_io) = &notify_err.kind
+    {
+        return Some(inner_io);
+    }
+    None
+}
+
+/// Walks `err` and any inner `io::Error` reachable through `io::Error::get_ref`,
+/// `notify::ErrorKind::Io`, and `std::error::Error::source` (for example `dirwatch`
+/// wrapping `notify::Error::Io` inside `io::Error::other`).
 fn matches_io_chain(err: &io::Error, pred: impl Fn(&io::Error) -> bool) -> bool {
     if pred(err) {
         return true;
@@ -538,7 +552,7 @@ fn matches_io_chain(err: &io::Error, pred: impl Fn(&io::Error) -> bool) -> bool 
             break;
         }
         depth += 1;
-        if let Some(inner_io) = source.downcast_ref::<io::Error>() {
+        if let Some(inner_io) = unwrap_inner_io(source) {
             if pred(inner_io) {
                 return true;
             }
@@ -565,7 +579,7 @@ fn effective_io_kind(err: &io::Error) -> io::ErrorKind {
             break;
         }
         depth += 1;
-        if let Some(inner_io) = source.downcast_ref::<io::Error>() {
+        if let Some(inner_io) = unwrap_inner_io(source) {
             if inner_io.kind() != io::ErrorKind::Other {
                 return inner_io.kind();
             }

@@ -17,6 +17,7 @@ publish = false
 [workspace.dependencies]
 mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "32804bfcc5e43ac5ac98481c7d2f904bc26d2329" }
 mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "32804bfcc5e43ac5ac98481c7d2f904bc26d2329", features = ["host"] }
+notify = { version = "=9.0.0", default-features = false }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_SystemInformation",
