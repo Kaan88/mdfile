@@ -60,6 +60,7 @@ no web view, no UI framework). It is the same family as mdview (markdown-viewer-
 | 8 Split key | `Ctrl+Shift+S` |
 | Follow-up: look B / system icons | Look B after 1.0; system icons as an Appearance switch (off by default) in M5 |
 | Follow-up: search service defaults | Keep the index file on disk; idle exit after 10 minutes |
+| Follow-up: resident search service (2026-12-14) | Keep PLAN's Advanced switch "Keep the search service running", off by default; on-demand start and idle exit stay the default |
 | Follow-up: Tree view | Owner unsure; the plan's recommendation stands provisionally (open folders remembered per folder), revisit in a build |
 | Follow-up: new window before M6 | A second process with its own queue and undo is fine for pre-1.0 builds |
 | Remaining defaults | Accepted as recommended: index for enrolled accounts only; Home for the first window and Ctrl+T; no admin-only operations in v1; Windows 11 22H2+; no background instance |

@@ -351,7 +351,7 @@ freeze.
 | Launch | Result |
 |---|---|
 | Patched, ticks on | The log records an initial 3.712 s Copy of `alpha.txt` and `bravo.txt`, then a repeat correctly refused because the pair was already in the destination. Two longer Copy drags lasted 8.921 s and 8.146 s and presented 93 and 83 fresh frames. The hold samples ran at about 10 fresh frames per second with live Proxy ticks. All successful copies were verified in the fixture destination and both originals of each pair were intact. |
-| Patched, ticks off | Both drags dropped as Copy (7.278 s and 8.672 s). The host requested frames 24 and 37 while the respective modal work was queued, and both were presented on DragEnter inside `DoDragDrop`. The window repainted between drags and again on the second drag. The first hold ended at 26 total fresh frames, and the second drag raised the total to 37. The log verified both copied pairs in the fixture destination and all originals intact. |
+| Previous patch, ticks off | Both drags dropped as Copy (7.278 s and 8.672 s). Queued frames 24 and 37 both presented on DragEnter inside `DoDragDrop` with zero worker ticks. The window repainted between drags and again on the second drag. The first hold ended at 26 total fresh frames, and the second drag raised the total to 37. The log verified both copied pairs in the fixture destination and all originals intact. |
 
 The ticks-off samples showed zero fresh frames while the pointer sat outside
 the spike. With no ticks or highlight changes, no redraw was requested, so
@@ -420,10 +420,10 @@ carries damage from the last in-modal request, so it does not separately prove t
 damages a clean window (`spikes/s3-ole/patched/tests/modal_redraw.rs:195`, `:219`, `:257`).
 
 **Owner drag on the revised build (2026-12-14, Windows 11 26H2, scale 100%):** `owner-run.ps1 -Only 'Patched-no-ticks'`
-on the patch with recovery kept pending until a redraw arrives. Two outbound drags, both dropped as Copy:
-alpha + bravo held 8,257 ms (7 fresh frames, first at frame 13 inside DoDragDrop), and charlie + delta
-held 7,809 ms (5 fresh frames, first at frame 26 inside DoDragDrop). The window repainted between the
-drags and after them. Originals intact; the owner saw no freeze. Log:
+on the patch with recovery kept pending until a redraw arrives. Both ticks-off Copy drags presented
+fresh frames inside `DoDragDrop`. Alpha + bravo held 8,257 ms (7 fresh frames, first at frame 13), and
+charlie + delta held 7,809 ms (5 fresh frames, first at frame 26). The window repainted between and
+after the drags. Originals intact; the owner saw no freeze. Log:
 `%TEMP%\s3-owner-Patched-no-ticks-20261214-013506-8009437-43704.log`.
 
 ### Interactive results
@@ -449,7 +449,7 @@ drags and after them. Originals intact; the owner saw no freeze. Log:
 | 18 | Hit-testing at 150%, 200% or on a second monitor | not run yet (needs the owner) | not run yet (needs the owner) | not run yet (needs the owner) |
 | 19 | Incoming drag from an elevated program | not run yet (needs the owner) | not run yet (needs the owner) | not run yet (needs the owner) |
 | 21 | Host redraws during drag with `frame_please` compiled out | — | — | Observed with ticks |
-| 22 | With `--no-ticks`, explicit queued host redraw request and matching presentation, plus live row highlights | — | — | Previous patch passed: queued frames 24 and 37 presented inside the two drags, with zero ticks. The revised patch awaits the no-ticks owner drag. |
+| 22 | With `--no-ticks`, explicit queued host redraw request and matching presentation, plus live row highlights | — | — | On the previous patch, queued frames 24 and 37 both presented inside `DoDragDrop` with zero worker ticks. On the revised patch, both ticks-off Copy drags presented fresh frames inside `DoDragDrop`, and the window repainted between and after the drags. |
 
 The no-ticks retest cleared the repaint freeze. The full Risk 3 acceptance checklist still requires a logged stationary interval over a lit row.
 The [owner runner](../../spikes/s3-ole/README.md#guided-owner-run) can select only

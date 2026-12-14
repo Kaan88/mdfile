@@ -547,4 +547,8 @@ ordered map scan (`spikes/s5-service/src/index.rs:286`, `:385`; `memory.rs:35`).
 sampled admission check. Run 3 measured a 1.793 GiB high-water mark and did not exercise
 the refusal path.
 
-**After-reboot removal check (2026-12-14, owner's PC, after an ordinary reboot):** `s5-client.exe check-removal --after-reboot` reported `SCM registration: absent` and `S5 directories and pending reboot entries: absent`. All three Program Files installations and their six queued deletions are gone. S5 left nothing behind.
+### After-reboot removal check
+
+On 2026-12-14, after an ordinary reboot on the owner's PC, `s5-client.exe check-removal --after-reboot`
+reported `SCM registration: absent` and `S5 directories and pending reboot entries: absent`.
+All three Program Files installations and their six queued deletions are gone. S5 left nothing behind.
