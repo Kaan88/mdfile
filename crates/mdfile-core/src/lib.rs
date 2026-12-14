@@ -7,5 +7,6 @@
 pub mod address;
 pub mod listing;
 pub mod location;
+pub mod net;
 pub mod state;
 pub mod trace;

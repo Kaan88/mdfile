@@ -2,6 +2,10 @@
 //!
 //! Every `unsafe` line and COM call of the application lives in this crate (PLAN §5.1).
 
+pub mod io_cancel;
+
+pub use io_cancel::WinSyncIoCanceller;
+
 use std::time::Instant;
 
 /// Returns the process creation time aligned to [`Instant`], when available on this platform.

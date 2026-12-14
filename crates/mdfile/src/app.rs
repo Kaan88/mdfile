@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
+use mdfile_core::net::NetServices;
 use mdfile_core::state::{AppState, WindowKey};
 use mdfile_core::trace::{FIRST_FRAME, StartupTrace};
 #[cfg(feature = "a11y")]
@@ -78,7 +79,8 @@ impl MdfileApp {
         opts: RunOptions,
         exit_code: Arc<AtomicI32>,
     ) -> Self {
-        let mut state = AppState::new();
+        let net = NetServices::with_canceller(Arc::new(mdfile_win::WinSyncIoCanceller));
+        let mut state = AppState::with_net(net);
         let window_key = state.open_window();
         Self {
             state,

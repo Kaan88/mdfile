@@ -4,5 +4,8 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[dependencies]
+mdfile-core = { path = "../mdfile-core" }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

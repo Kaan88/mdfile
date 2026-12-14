@@ -6,6 +6,7 @@
 //!
 //! Types and ownership only for M1 task 1; most fields stay empty until their tasks arrive.
 
+use crate::net::NetServices;
 use std::collections::BTreeMap;
 
 /// Stable key identifying a top-level window inside the process.
@@ -23,6 +24,15 @@ pub struct AppState {
 impl AppState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates root application state with caller-configured process-wide [`NetServices`].
+    pub fn with_net(net: NetServices) -> Self {
+        Self {
+            process: ProcessState::with_net(net),
+            windows: BTreeMap::new(),
+            next_window_id: 0,
+        }
     }
 
     /// Registers a new window with its initial default state and returns its key.
@@ -52,13 +62,23 @@ impl AppState {
 }
 
 /// State owned by the process and shared across all windows.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct ProcessState {
     pub queue: OpQueue,
     pub journal: OpJournal,
     pub history: UndoHistory,
     pub settings: Settings,
     pub caches: SharedCaches,
+}
+
+impl ProcessState {
+    /// Creates process state with caller-configured [`NetServices`].
+    pub fn with_net(net: NetServices) -> Self {
+        Self {
+            caches: SharedCaches::with_net(net),
+            ..Self::default()
+        }
+    }
 }
 
 /// File-operation queue (M3).
@@ -78,8 +98,18 @@ pub struct UndoHistory {}
 pub struct Settings {}
 
 /// Shared caches: icons, thumbnails, reachability, volumes (M1+).
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct SharedCaches {}
+#[derive(Debug, Default)]
+pub struct SharedCaches {
+    /// Process-wide network host reachability cache, deadlines, and per-server concurrency caps.
+    pub net: NetServices,
+}
+
+impl SharedCaches {
+    /// Creates shared caches wired to the supplied [`NetServices`].
+    pub fn with_net(net: NetServices) -> Self {
+        Self { net }
+    }
+}
 
 /// State owned by a single top-level window, keyed by [`WindowKey`].
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -183,9 +213,20 @@ mod tests {
 
     #[test]
     fn closing_a_window_keeps_process_state_and_other_windows() {
+        use crate::location::{FolderPath, Location, PathRoot};
+        use std::time::Instant;
+
         let mut app = AppState::new();
         let w1 = app.open_window();
         let w2 = app.open_window();
+
+        let nas = Location::folder(FolderPath::new(PathRoot::unc("nas", "media"), Vec::new()));
+        let now = Instant::now();
+        app.process
+            .caches
+            .net
+            .reachability()
+            .record_timeout_location(&nas, now);
 
         let closed = app.close_window(w1);
         assert!(closed.is_some());
@@ -193,8 +234,19 @@ mod tests {
         assert!(app.window(w2).is_some());
         assert_eq!(app.window_count(), 1);
 
-        // Process-owned state stays intact after window close.
-        assert_eq!(app.process, ProcessState::default());
+        // Process-owned state (including reachability cache) stays intact after window close.
+        assert_eq!(app.process.queue, OpQueue::default());
+        assert_eq!(app.process.journal, OpJournal::default());
+        assert_eq!(app.process.history, UndoHistory::default());
+        assert_eq!(app.process.settings, Settings::default());
+        assert!(
+            app.process
+                .caches
+                .net
+                .reachability()
+                .check_location(&nas, now)
+                .is_some()
+        );
     }
 
     #[test]

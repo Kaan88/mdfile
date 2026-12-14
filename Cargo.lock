@@ -1315,6 +1315,7 @@ dependencies = [
 name = "mdfile-win"
 version = "0.1.0"
 dependencies = [
+ "mdfile-core",
  "windows-sys 0.59.0",
 ]
 

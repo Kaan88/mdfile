@@ -356,6 +356,8 @@ pub enum ListingErrorKind {
     PermissionDenied,
     TimedOut,
     Unreachable,
+    /// Per-server or worker-lane concurrency cap is full (failed fast without spawning).
+    Busy,
     Io,
 }
 
@@ -379,7 +381,14 @@ impl ListingError {
     pub fn from_io(location: Location, err: &io::Error, is_remote: bool) -> Self {
         let display = location.display_path();
         let (kind, summary, offer_network_settings, offer_open_in_explorer) =
-            if is_timeout_io_error(err) {
+            if crate::net::is_server_busy_io_error(err) {
+                (
+                    ListingErrorKind::Busy,
+                    format!("{display} is busy waiting for earlier requests to finish."),
+                    true,
+                    false,
+                )
+            } else if is_timeout_io_error(err) {
                 (
                     ListingErrorKind::TimedOut,
                     format!("Timed out waiting for {display}."),
@@ -502,8 +511,10 @@ fn is_windows_network_error_code(code: i32) -> bool {
         | 67    // ERROR_BAD_NET_NAME
         | 1203  // ERROR_NO_NET_OR_BAD_PATH
         | 1222  // ERROR_NO_NETWORK
+        | 1225  // ERROR_CONNECTION_REFUSED
         | 1231  // ERROR_NETWORK_UNREACHABLE
         | 1232  // ERROR_HOST_UNREACHABLE
+        | 1234  // ERROR_PORT_UNREACHABLE
         | 1236  // ERROR_CONNECTION_ABORTED
         | 10050 // WSAENETDOWN
         | 10051 // WSAENETUNREACH
@@ -609,7 +620,7 @@ fn is_network_unreachable_io_error(err: &io::Error) -> bool {
     })
 }
 
-fn is_timeout_or_unreachable_io(err: &io::Error) -> bool {
+pub(crate) fn is_timeout_or_unreachable_io(err: &io::Error) -> bool {
     is_timeout_io_error(err) || is_network_unreachable_io_error(err)
 }
 
