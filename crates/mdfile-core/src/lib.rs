@@ -1,0 +1,8 @@
+#![forbid(unsafe_code)]
+
+//! Portable, headless core of mdfile.
+//!
+//! No `unsafe`, no windowing, no Windows types. Everything here is testable without a display.
+
+pub mod state;
+pub mod trace;

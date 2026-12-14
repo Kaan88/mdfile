@@ -1,0 +1,72 @@
+//! Windows-specific platform glue for mdfile.
+//!
+//! Every `unsafe` line and COM call of the application lives in this crate (PLAN §5.1).
+
+use std::time::Instant;
+
+/// Returns the process creation time aligned to [`Instant`], when available on this platform.
+///
+/// Used as the zero point of [`mdfile_core::trace::StartupTrace`] so first-frame timings include
+/// loader and CRT startup before `main`.
+#[cfg(windows)]
+pub fn process_start() -> Option<Instant> {
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: GetCurrentProcess returns a pseudo-handle valid for the current process, and all
+    // four FILETIME out-pointers are valid, initialized stack locals.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let to_u64 = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    let created_100ns = to_u64(created);
+
+    for _ in 0..5 {
+        let before = Instant::now();
+        let mut now = zero;
+        // SAFETY: `now` is a valid mutable stack local.
+        unsafe { GetSystemTimePreciseAsFileTime(&mut now) };
+        let span = before.elapsed();
+        if span <= Duration::from_millis(1) {
+            let elapsed_100ns = to_u64(now).checked_sub(created_100ns)?;
+            let age = Duration::from_nanos(elapsed_100ns.checked_mul(100)?);
+            return (before + span / 2).checked_sub(age);
+        }
+    }
+    None
+}
+
+/// Non-Windows fallback: returns `None` so callers fall back to `main` entry time.
+#[cfg(not(windows))]
+pub fn process_start() -> Option<Instant> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_start_is_not_in_the_future() {
+        let now = Instant::now();
+        if let Some(start) = process_start() {
+            assert!(start <= now);
+        }
+    }
+}
