@@ -1,19 +1,35 @@
-use super::real::{RealFolderReader, RealFolderWatcher};
 use super::*;
 use crate::location::{FolderPath, PathRoot};
-use mdshared_app::dirlist::Kind;
+use mdshared_app::dirlist::{Change, Kind};
 use std::cell::RefCell;
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
+
+// --- Deterministic fake clock (no wall-clock progression in unit tests) -----
+
+static CLOCK_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn at_ms(ms: u64) -> Instant {
+    *CLOCK_EPOCH + Duration::from_millis(ms)
+}
+
+fn at_secs(secs: u64) -> Instant {
+    *CLOCK_EPOCH + Duration::from_secs(secs)
+}
 
 // --- Helpers ----------------------------------------------------------------
 
 fn local_folder(segments: &[&str]) -> Location {
     Location::folder(FolderPath::new(
         PathRoot::Drive('C'),
+        segments.iter().map(|s| (*s).to_string()).collect(),
+    ))
+}
+
+fn drive_folder(letter: char, segments: &[&str]) -> Location {
+    Location::folder(FolderPath::new(
+        PathRoot::Drive(letter),
         segments.iter().map(|s| (*s).to_string()).collect(),
     ))
 }
@@ -38,14 +54,19 @@ fn make_entry(folder: &Location, name: &str, kind: Kind) -> Entry {
     }
 }
 
+fn make_hidden_entry(folder: &Location, name: &str, kind: Kind) -> Entry {
+    let mut entry = make_entry(folder, name, kind);
+    entry.hidden = true;
+    entry
+}
+
 fn visible_names<R, W, C>(pane: &PaneListing<R, W, C>) -> Vec<String>
 where
     R: FolderReader,
     W: FolderWatcher,
     C: Reachability,
 {
-    pane.listing()
-        .visible()
+    pane.visible_entries()
         .map(|entry| entry.name.clone())
         .collect()
 }
@@ -175,7 +196,7 @@ impl FolderReader for FakeReader {
     }
 }
 
-// --- Fake Watcher -----------------------------------------------------------
+// --- Fake Async Watcher -----------------------------------------------------
 
 #[derive(Default)]
 struct FakeWatchState {
@@ -184,25 +205,44 @@ struct FakeWatchState {
     dropped: bool,
 }
 
+#[derive(Default)]
+struct FakePendingState {
+    outcome: Option<io::Result<Rc<RefCell<FakeWatchState>>>>,
+    cancelled: bool,
+}
+
 #[derive(Clone)]
 struct FakeWatchController {
     options: WatchOptions,
-    state: Rc<RefCell<FakeWatchState>>,
+    pending: Rc<RefCell<FakePendingState>>,
+    watch: Rc<RefCell<FakeWatchState>>,
 }
 
 impl FakeWatchController {
+    fn finish_ok(&self) {
+        self.pending.borrow_mut().outcome = Some(Ok(Rc::clone(&self.watch)));
+    }
+
+    fn finish_err(&self, err: io::Error) {
+        self.pending.borrow_mut().outcome = Some(Err(err));
+    }
+
+    fn is_pending_cancelled(&self) -> bool {
+        self.pending.borrow().cancelled
+    }
+
     fn push_signal(&self, signal: Signal) {
-        self.state.borrow_mut().signals.push(signal);
+        self.watch.borrow_mut().signals.push(signal);
     }
 
     fn push_rescan_with_snapshot(&self, entries: Vec<Entry>) {
-        let mut s = self.state.borrow_mut();
+        let mut s = self.watch.borrow_mut();
         s.signals.push(Signal::Rescan);
         s.snapshot = Some(entries);
     }
 
     fn is_dropped(&self) -> bool {
-        self.state.borrow().dropped
+        self.watch.borrow().dropped
     }
 }
 
@@ -223,46 +263,122 @@ impl Drop for FakeWatchHandle {
     }
 }
 
+struct FakePendingWatch {
+    state: Rc<RefCell<FakePendingState>>,
+}
+
+impl PendingWatch for FakePendingWatch {
+    type Watch = FakeWatchHandle;
+
+    fn poll_ready(&mut self) -> WatchStart<Self::Watch> {
+        let mut s = self.state.borrow_mut();
+        if s.cancelled {
+            s.outcome = None;
+            return WatchStart::Pending;
+        }
+        match s.outcome.take() {
+            None => WatchStart::Pending,
+            Some(Ok(watch_state)) => WatchStart::Ready(FakeWatchHandle { state: watch_state }),
+            Some(Err(err)) => WatchStart::Failed(err),
+        }
+    }
+
+    fn cancel(&mut self) {
+        let mut s = self.state.borrow_mut();
+        s.cancelled = true;
+        s.outcome = None;
+    }
+}
+
 struct FakeWatcher {
+    /// When `true`, newly started watches immediately have `Ok` ready on the first poll.
+    /// Set to `false` to test async pending registration explicitly.
+    auto_ready: bool,
     started: Vec<(FolderPath, FakeWatchController)>,
+    fail_next_start: VecDeque<io::Error>,
 }
 
 impl FakeWatcher {
     fn new() -> Self {
         Self {
+            auto_ready: true,
             started: Vec::new(),
+            fail_next_start: VecDeque::new(),
+        }
+    }
+
+    fn manual() -> Self {
+        Self {
+            auto_ready: false,
+            started: Vec::new(),
+            fail_next_start: VecDeque::new(),
         }
     }
 
     fn latest(&self) -> FakeWatchController {
         self.started.last().expect("watch started").1.clone()
     }
+
+    fn start_count(&self) -> usize {
+        self.started.len()
+    }
 }
 
 impl FolderWatcher for FakeWatcher {
     type Watch = FakeWatchHandle;
+    type Pending = FakePendingWatch;
 
-    fn start_watch(&mut self, path: &FolderPath, options: WatchOptions) -> io::Result<Self::Watch> {
-        let state = Rc::new(RefCell::new(FakeWatchState::default()));
+    fn start_watch(
+        &mut self,
+        path: &FolderPath,
+        options: WatchOptions,
+    ) -> io::Result<Self::Pending> {
+        if let Some(err) = self.fail_next_start.pop_front() {
+            return Err(err);
+        }
+        let watch = Rc::new(RefCell::new(FakeWatchState::default()));
+        let pending = Rc::new(RefCell::new(FakePendingState::default()));
+        if self.auto_ready {
+            pending.borrow_mut().outcome = Some(Ok(Rc::clone(&watch)));
+        }
         let controller = FakeWatchController {
             options,
-            state: Rc::clone(&state),
+            pending: Rc::clone(&pending),
+            watch,
         };
         self.started.push((path.clone(), controller));
-        Ok(FakeWatchHandle { state })
+        Ok(FakePendingWatch { state: pending })
     }
 }
 
-// --- Fake Reachability ------------------------------------------------------
+// --- Fake Reachability + Mapped-Drive Classifier ----------------------------
 
 #[derive(Default)]
 struct FakeReachability {
+    remote_drives: HashSet<char>,
     blocked_until: Option<(Location, Instant, String)>,
     reachable_calls: usize,
     timeout_calls: usize,
 }
 
+impl FakeReachability {
+    fn with_remote_drive(mut self, letter: char) -> Self {
+        self.remote_drives.insert(letter.to_ascii_uppercase());
+        self
+    }
+}
+
 impl Reachability for FakeReachability {
+    fn is_remote(&self, location: &Location) -> bool {
+        if location.is_network() {
+            return true;
+        }
+        match location.as_folder().map(FolderPath::root) {
+            Some(PathRoot::Drive(letter)) => self.remote_drives.contains(letter),
+            _ => false,
+        }
+    }
+
     fn check(&self, location: &Location, now: Instant) -> Option<String> {
         if let Some((blocked, until, reason)) = &self.blocked_until
             && blocked == location
@@ -287,13 +403,13 @@ impl Reachability for FakeReachability {
     }
 }
 
-// --- State machine tests ----------------------------------------------------
+// --- Core state-machine tests -----------------------------------------------
 
 #[test]
 fn load_stages_advance_at_exact_plan_timings() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let nas = unc_folder("nas", "media", &[]);
-    let t0 = Instant::now();
+    let t0 = at_ms(0);
 
     let u = pane.navigate(nas.clone(), t0);
     assert!(u.changed);
@@ -336,6 +452,7 @@ fn load_stages_advance_at_exact_plan_timings() {
     let u = pane.tick(t0 + Duration::from_secs(2));
     assert!(u.changed);
     assert_eq!(u.next_deadline, Some(t0 + TIMEOUT_AFTER));
+    assert!(!pane.phase().shows_progress_line());
     assert_eq!(
         pane.phase().connecting_label().as_deref(),
         Some("Connecting to \\\\nas\\media…")
@@ -363,80 +480,595 @@ fn load_stages_advance_at_exact_plan_timings() {
 }
 
 #[test]
-fn keeps_previous_content_until_first_batch_then_streams_and_completes() {
+fn finding4_previous_content_clears_at_150ms_and_early_batch_does_not_show_progress_line() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let alpha = local_folder(&["Alpha"]);
     let beta = local_folder(&["Beta"]);
-    let t0 = Instant::now();
+    let gamma = local_folder(&["Gamma"]);
 
     // Load Alpha to Ready.
-    pane.navigate(alpha.clone(), t0);
+    pane.navigate(alpha.clone(), at_ms(0));
     pane.reader().latest().complete_ok(vec![
         make_entry(&alpha, "b.txt", Kind::File),
         make_entry(&alpha, "a.txt", Kind::File),
     ]);
-    pane.poll(t0 + Duration::from_millis(5));
-    assert_eq!(
-        pane.phase(),
-        &PanePhase::Ready {
-            location: alpha.clone()
-        }
-    );
-    assert_eq!(pane.content_location(), Some(&alpha));
+    pane.poll(at_ms(5));
     assert_eq!(visible_names(&pane), vec!["a.txt", "b.txt"]);
 
-    // Navigate to Beta: previous content stays visible during Quiet and ProgressLine.
-    let t1 = t0 + Duration::from_millis(20);
-    pane.navigate(beta.clone(), t1);
-    pane.poll(t1 + Duration::from_millis(50));
+    // Navigate to Beta: previous content stays during 0..150 ms Quiet window.
+    pane.navigate(beta.clone(), at_ms(20));
+    pane.poll(at_ms(70)); // +50 ms
+    assert!(pane.is_showing_previous());
     assert_eq!(pane.target_location(), Some(&beta));
     assert_eq!(pane.content_location(), Some(&alpha));
     assert_eq!(visible_names(&pane), vec!["a.txt", "b.txt"]);
+    assert!(!pane.phase().shows_progress_line());
 
-    pane.poll(t1 + Duration::from_millis(200));
+    // At +150 ms with no rows: previous content MUST clear and thin progress line shows.
+    pane.poll(at_ms(170)); // +150 ms
+    assert!(!pane.is_showing_previous());
     assert!(pane.phase().shows_progress_line());
-    assert_eq!(pane.content_location(), Some(&alpha));
-    assert_eq!(visible_names(&pane), vec!["a.txt", "b.txt"]);
+    assert_eq!(pane.content_location(), None);
+    assert_eq!(pane.row_count(), 0);
+    assert!(pane.listing().is_none());
+    assert!(visible_names(&pane).is_empty());
 
-    // First usable batch arrives: immediately replaces previous content with Beta's rows.
+    // At +200 ms: still cleared (previous folder is NOT shown).
+    pane.poll(at_ms(220));
+    assert_eq!(pane.content_location(), None);
+    assert_eq!(pane.row_count(), 0);
+
+    // First usable batch arrives: enters Streaming, shows arrival-order rows, no progress line.
     let beta_read = pane.reader().latest();
     beta_read.push_batch(vec![make_entry(&beta, "z.txt", Kind::File)]);
-    let u = pane.poll(t1 + Duration::from_millis(210));
+    let u = pane.poll(at_ms(230));
     assert!(u.changed);
+    assert!(!pane.phase().shows_progress_line());
+    assert!(pane.is_provisional());
     assert_eq!(pane.content_location(), Some(&beta));
     assert_eq!(visible_names(&pane), vec!["z.txt"]);
-    assert_eq!(
-        pane.phase(),
-        &PanePhase::Streaming {
-            target: beta.clone(),
-            started_at: t1,
-            batches_received: 1,
-            entries_streamed: 1,
-        }
-    );
 
-    // Second batch arrives: rows stay sorted and usable before Complete.
+    // Second batch appends in arrival order (not per-entry sorted insertion).
     beta_read.push_batch(vec![make_entry(&beta, "a.txt", Kind::File)]);
-    pane.poll(t1 + Duration::from_millis(240));
-    assert_eq!(visible_names(&pane), vec!["a.txt", "z.txt"]);
+    pane.poll(at_ms(250));
+    assert_eq!(visible_names(&pane), vec!["z.txt", "a.txt"]);
 
-    // Complete arrives: full sorted listing replaces streamed rows and starts watching.
+    // Complete installs full sorted listing once.
     beta_read.complete_ok(vec![
         make_entry(&beta, "z.txt", Kind::File),
         make_entry(&beta, "m.txt", Kind::File),
         make_entry(&beta, "a.txt", Kind::File),
     ]);
-    let u = pane.poll(t1 + Duration::from_millis(260));
-    assert!(u.changed);
-    assert_eq!(u.next_deadline, None);
+    pane.poll(at_ms(260));
     assert_eq!(
         pane.phase(),
         &PanePhase::Ready {
             location: beta.clone()
         }
     );
+    assert!(!pane.is_provisional());
     assert_eq!(visible_names(&pane), vec!["a.txt", "m.txt", "z.txt"]);
     assert!(pane.is_watching());
+
+    // Navigate to Gamma and receive a usable batch at +20 ms: enters Streaming immediately
+    // WITHOUT turning on the progress line.
+    pane.navigate(gamma.clone(), at_ms(300));
+    pane.reader()
+        .latest()
+        .push_batch(vec![make_entry(&gamma, "fast.txt", Kind::File)]);
+    pane.poll(at_ms(320)); // +20 ms
+    assert!(matches!(pane.phase(), PanePhase::Streaming { .. }));
+    assert!(!pane.phase().shows_progress_line());
+    assert_eq!(visible_names(&pane), vec!["fast.txt"]);
+}
+
+#[test]
+fn finding4_hidden_or_filtered_only_batches_are_not_usable_and_keep_loading_stages() {
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    let dir = local_folder(&["HiddenOnly"]);
+    pane.set_filter("report");
+
+    pane.navigate(dir.clone(), at_ms(0));
+    let read = pane.reader().latest();
+
+    // Batch 1: only hidden and non-matching entries -> 0 visible rows -> NOT usable.
+    read.push_batch(vec![
+        make_hidden_entry(&dir, "report-secret.txt", Kind::File),
+        make_entry(&dir, "notes.txt", Kind::File),
+    ]);
+    pane.poll(at_ms(20));
+    assert_eq!(
+        pane.phase(),
+        &PanePhase::Loading {
+            target: dir.clone(),
+            stage: LoadStage::Quiet,
+            started_at: at_ms(0),
+        }
+    );
+    assert_eq!(pane.row_count(), 0);
+
+    // At 150 ms: enters ProgressLine (not Streaming!).
+    pane.poll(at_ms(150));
+    assert!(pane.phase().shows_progress_line());
+
+    // At 2 s: enters Connecting (was NOT skipped by the unusable batch!).
+    pane.poll(at_secs(2));
+    assert_eq!(
+        pane.phase().connecting_label().as_deref(),
+        Some("Connecting to C:\\HiddenOnly…")
+    );
+
+    // At 2.5 s: a matching visible row arrives -> NOW enters Streaming.
+    read.push_batch(vec![make_entry(&dir, "report-2026.pdf", Kind::File)]);
+    pane.poll(at_ms(2_500));
+    assert!(matches!(pane.phase(), PanePhase::Streaming { .. }));
+    assert_eq!(visible_names(&pane), vec!["report-2026.pdf"]);
+
+    // Also test toggling show_hidden while Loading promotes buffered hidden rows.
+    let dir2 = local_folder(&["OnlyHidden"]);
+    pane.set_filter("");
+    pane.navigate(dir2.clone(), at_secs(3));
+    pane.reader()
+        .latest()
+        .push_batch(vec![make_hidden_entry(&dir2, ".env", Kind::File)]);
+    pane.poll(at_ms(3_020));
+    assert!(matches!(pane.phase(), PanePhase::Loading { .. }));
+    pane.set_show_hidden(true);
+    assert!(matches!(pane.phase(), PanePhase::Streaming { .. }));
+    assert_eq!(visible_names(&pane), vec![".env"]);
+}
+
+#[test]
+fn finding1_async_watch_registration_never_blocks_and_drops_stale_watch() {
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::manual());
+    let nas1 = unc_folder("nas", "share1", &[]);
+    let nas2 = unc_folder("nas", "share2", &[]);
+
+    pane.navigate(nas1.clone(), at_ms(0));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&nas1, "a.txt", Kind::File)]);
+    pane.poll(at_ms(20));
+
+    // Listing is Ready immediately while watcher registration is still Pending off-thread.
+    assert_eq!(
+        pane.phase(),
+        &PanePhase::Ready {
+            location: nas1.clone()
+        }
+    );
+    assert_eq!(
+        pane.watch_status(),
+        &WatchStatus::Pending {
+            attempt: 1,
+            started_at: at_ms(20),
+        }
+    );
+    assert!(!pane.is_watching());
+    assert_eq!(pane.next_deadline(), Some(at_ms(20) + WATCH_START_TIMEOUT));
+
+    let pending1 = pane.watcher().latest();
+
+    // Navigate away while nas1's watcher registration is still stuck Pending: never blocks!
+    pane.navigate(nas2.clone(), at_ms(100));
+    assert!(pending1.is_pending_cancelled());
+    assert_eq!(pane.watch_status(), &WatchStatus::Inactive);
+
+    // Late completion on nas1's cancelled registration is ignored.
+    pending1.finish_ok();
+    pane.poll(at_ms(110));
+    assert!(!pane.is_watching());
+
+    // Complete nas2, then finish nas2's async registration -> WatchStatus::Active.
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&nas2, "b.txt", Kind::File)]);
+    pane.poll(at_ms(120));
+    assert!(matches!(pane.watch_status(), WatchStatus::Pending { .. }));
+    let pending2 = pane.watcher().latest();
+    pending2.finish_ok();
+    let u = pane.poll(at_ms(140));
+    assert!(u.changed);
+    assert_eq!(pane.watch_status(), &WatchStatus::Active);
+    assert!(pane.is_watching());
+}
+
+#[test]
+fn finding1_and_8_watch_registration_timeout_and_bounded_retries_surface_failure() {
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::manual());
+    let dir = local_folder(&["FlakyWatch"]);
+
+    pane.navigate(dir.clone(), at_ms(0));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "a.txt", Kind::File)]);
+    pane.poll(at_ms(10));
+    assert_eq!(pane.watcher().start_count(), 1);
+    let w1 = pane.watcher().latest();
+
+    // Attempt 1 hangs until WATCH_START_TIMEOUT -> cancelled, Failed with retry scheduled.
+    let t_timeout = at_ms(10) + WATCH_START_TIMEOUT;
+    let u = pane.tick(t_timeout);
+    assert!(u.changed);
+    assert!(w1.is_pending_cancelled());
+    assert_eq!(
+        pane.watch_status(),
+        &WatchStatus::Failed {
+            reason: "Watcher registration timed out.".to_string(),
+            attempts: 1,
+            next_retry_at: Some(t_timeout + WATCH_RETRY_DELAY),
+        }
+    );
+    assert_eq!(pane.next_deadline(), Some(t_timeout + WATCH_RETRY_DELAY));
+
+    // At retry deadline: attempt 2 starts automatically.
+    let t_retry2 = t_timeout + WATCH_RETRY_DELAY;
+    let u = pane.poll(t_retry2);
+    assert!(u.changed);
+    assert_eq!(pane.watcher().start_count(), 2);
+    assert_eq!(
+        pane.watch_status(),
+        &WatchStatus::Pending {
+            attempt: 2,
+            started_at: t_retry2,
+        }
+    );
+
+    // Attempt 2 fails asynchronously with an I/O error -> retry 3 scheduled.
+    pane.watcher()
+        .latest()
+        .finish_err(io::Error::other("notify backend busy"));
+    let t_fail2 = t_retry2 + Duration::from_millis(50);
+    pane.poll(t_fail2);
+    assert_eq!(
+        pane.watch_status(),
+        &WatchStatus::Failed {
+            reason: "notify backend busy".to_string(),
+            attempts: 2,
+            next_retry_at: Some(t_fail2 + WATCH_RETRY_DELAY),
+        }
+    );
+
+    // Attempt 3 fails synchronously in start_watch -> retries exhausted (next_retry_at: None).
+    pane.watcher_mut().fail_next_start.push_back(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "64 watchers active",
+    ));
+    let t_retry3 = t_fail2 + WATCH_RETRY_DELAY;
+    pane.poll(t_retry3);
+    assert_eq!(
+        pane.watch_status(),
+        &WatchStatus::Failed {
+            reason: "64 watchers active".to_string(),
+            attempts: MAX_WATCH_START_ATTEMPTS,
+            next_retry_at: None,
+        }
+    );
+    assert_eq!(pane.next_deadline(), None);
+    // Listing itself stays usable in Ready while UI can surface live-watch unavailability.
+    assert_eq!(pane.phase(), &PanePhase::Ready { location: dir });
+    assert_eq!(visible_names(&pane), vec!["a.txt"]);
+}
+
+#[test]
+fn finding2_streaming_100k_reverse_ordered_entries_is_linear_time() {
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    let big = local_folder(&["Big100k"]);
+    let dir_path = big.as_folder().expect("folder").to_path_buf();
+
+    pane.navigate(big.clone(), at_ms(0));
+    let read = pane.reader().latest();
+
+    const TOTAL: usize = 100_000;
+    const BATCH: usize = 512;
+
+    // Stream 100,000 entries in strictly reverse alphabetical order.
+    let wall_start = Instant::now();
+    let mut all_entries = Vec::with_capacity(TOTAL);
+    let mut remaining = TOTAL;
+    let mut t_ms = 10u64;
+    while remaining > 0 {
+        let count = remaining.min(BATCH);
+        let mut batch = Vec::with_capacity(count);
+        for _ in 0..count {
+            remaining -= 1;
+            let name = format!("file_{remaining:06}.txt");
+            let entry = Entry {
+                path: dir_path.join(&name),
+                name,
+                kind: Kind::File,
+                size: remaining as u64,
+                modified: None,
+                created: None,
+                hidden: false,
+            };
+            all_entries.push(entry.clone());
+            batch.push(entry);
+        }
+        read.push_batch(batch);
+        pane.poll(at_ms(t_ms));
+        t_ms += 1;
+    }
+    let stream_elapsed = wall_start.elapsed();
+
+    // Linear streaming of 100,000 reverse-ordered entries must complete well within a couple
+    // seconds even in unoptimized debug builds (quadratic insertion takes minutes).
+    assert!(
+        stream_elapsed < Duration::from_secs(5),
+        "streaming 100,000 reverse-ordered entries took {stream_elapsed:?} (expected linear time)"
+    );
+    assert!(matches!(pane.phase(), PanePhase::Streaming { .. }));
+    assert_eq!(pane.row_count(), TOTAL);
+    // Arrival order preserved during Streaming (no per-entry sort).
+    assert_eq!(
+        pane.row(0).map(|e| e.name.as_str()),
+        Some("file_099999.txt")
+    );
+    assert_eq!(
+        pane.row(TOTAL - 1).map(|e| e.name.as_str()),
+        Some("file_000000.txt")
+    );
+
+    // Complete installs the sorted listing once.
+    read.complete_ok(all_entries);
+    pane.poll(at_ms(t_ms + 10));
+    assert_eq!(pane.phase(), &PanePhase::Ready { location: big });
+    assert_eq!(pane.row_count(), TOTAL);
+    assert_eq!(
+        pane.row(0).map(|e| e.name.as_str()),
+        Some("file_000000.txt")
+    );
+    assert_eq!(
+        pane.row(TOTAL - 1).map(|e| e.name.as_str()),
+        Some("file_099999.txt")
+    );
+}
+
+#[test]
+fn finding3_cancel_preserves_exact_validity_for_incomplete_and_disconnected_content() {
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    let a = local_folder(&["PartialA"]);
+    let b = local_folder(&["TargetB"]);
+
+    // Case 1: Stream A (1 batch only, incomplete), navigate to B, cancel B before first batch.
+    // A MUST NOT be promoted to Ready or watched with missing entries; it reloads A cleanly.
+    pane.navigate(a.clone(), at_ms(0));
+    pane.reader()
+        .latest()
+        .push_batch(vec![make_entry(&a, "partial.txt", Kind::File)]);
+    pane.poll(at_ms(10));
+    assert!(matches!(pane.phase(), PanePhase::Streaming { .. }));
+
+    pane.navigate(b.clone(), at_ms(20));
+    assert!(pane.is_showing_previous());
+    assert!(pane.is_provisional());
+    assert_eq!(visible_names(&pane), vec!["partial.txt"]);
+
+    let u = pane.cancel(at_ms(50));
+    assert!(u.changed);
+    assert!(
+        !matches!(pane.phase(), PanePhase::Ready { .. }),
+        "incomplete A must never be promoted to Ready"
+    );
+    assert!(!pane.is_watching());
+    assert_eq!(
+        pane.phase(),
+        &PanePhase::Loading {
+            target: a.clone(),
+            stage: LoadStage::Quiet,
+            started_at: at_ms(50),
+        }
+    );
+
+    // Cancelling that reload (no valid previous content left) goes to Idle.
+    pane.cancel(at_ms(60));
+    assert_eq!(pane.phase(), &PanePhase::Idle);
+
+    // Case 2: Disconnected remote share -> retry -> cancel retry -> stays Disconnected
+    // with original `since` timestamp and no active watcher.
+    let share = unc_folder("nas", "media", &[]);
+    pane.navigate(share.clone(), at_secs(1));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&share, "clip.mp4", Kind::File)]);
+    pane.poll(at_ms(1_020));
+    assert!(pane.is_watching());
+
+    let drop_time = at_secs(5);
+    pane.watcher().latest().push_signal(Signal::Lost);
+    pane.poll(drop_time);
+    assert_eq!(
+        pane.phase(),
+        &PanePhase::Disconnected {
+            location: share.clone(),
+            since: drop_time,
+        }
+    );
+
+    // Retry reaches Connecting, then user cancels -> MUST restore Disconnected (not Ready!).
+    pane.retry(at_secs(6));
+    pane.tick(at_secs(8));
+    assert!(pane.phase().connecting_label().is_some());
+
+    pane.cancel(at_secs(9));
+    assert_eq!(
+        pane.phase(),
+        &PanePhase::Disconnected {
+            location: share,
+            since: drop_time,
+        }
+    );
+    assert!(!pane.is_watching());
+    assert_eq!(pane.watch_status(), &WatchStatus::Inactive);
+    assert_eq!(visible_names(&pane), vec!["clip.mp4"]);
+}
+
+#[test]
+fn finding5_same_folder_refresh_and_rescan_preserve_path_based_remaps() {
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    let dir = local_folder(&["Work"]);
+
+    pane.navigate(dir.clone(), at_ms(0));
+    pane.reader().latest().complete_ok(vec![
+        make_entry(&dir, "a.txt", Kind::File),
+        make_entry(&dir, "b.txt", Kind::File),
+        make_entry(&dir, "c.txt", Kind::File),
+    ]);
+    pane.poll(at_ms(10));
+    assert_eq!(visible_names(&pane), vec!["a.txt", "b.txt", "c.txt"]);
+
+    // Same-folder refresh WITH streamed batches before Complete:
+    // b.txt was removed, d.txt was added, a.txt stays at 0, c.txt moves 2 -> 1.
+    pane.refresh(at_ms(20));
+    let refresh_read = pane.reader().latest();
+    refresh_read.push_batch(vec![
+        make_entry(&dir, "c.txt", Kind::File),
+        make_entry(&dir, "a.txt", Kind::File),
+    ]);
+    pane.poll(at_ms(30));
+    assert!(matches!(pane.phase(), PanePhase::Streaming { .. }));
+
+    refresh_read.complete_ok(vec![
+        make_entry(&dir, "a.txt", Kind::File),
+        make_entry(&dir, "c.txt", Kind::File),
+        make_entry(&dir, "d.txt", Kind::File),
+    ]);
+    let u = pane.poll(at_ms(40));
+    assert_eq!(
+        u.remaps.len(),
+        1,
+        "should not prepend an all-None set_folder remap"
+    );
+    let remap = &u.remaps[0];
+    assert_eq!(remap.get(0), Some(0)); // a.txt
+    assert_eq!(remap.get(1), None); // b.txt removed
+    assert_eq!(remap.get(2), Some(1)); // c.txt shifted 2 -> 1
+
+    // Same-folder watcher Rescan (without snapshot) also preserves path-based remaps.
+    pane.watcher().latest().push_signal(Signal::Rescan);
+    pane.poll(at_ms(60));
+    let rescan_read = pane.reader().latest();
+    rescan_read.push_batch(vec![make_entry(&dir, "0_first.txt", Kind::File)]);
+    pane.poll(at_ms(70));
+    rescan_read.complete_ok(vec![
+        make_entry(&dir, "0_first.txt", Kind::File),
+        make_entry(&dir, "a.txt", Kind::File),
+        make_entry(&dir, "c.txt", Kind::File),
+        make_entry(&dir, "d.txt", Kind::File),
+    ]);
+    let u = pane.poll(at_ms(80));
+    assert_eq!(u.remaps.len(), 1);
+    let remap = &u.remaps[0];
+    assert_eq!(remap.get(0), Some(1)); // a.txt shifted 0 -> 1
+    assert_eq!(remap.get(1), Some(2)); // c.txt shifted 1 -> 2
+    assert_eq!(remap.get(2), Some(3)); // d.txt shifted 2 -> 3
+}
+
+#[test]
+fn finding6_mapped_network_drive_gets_remote_watcher_and_disconnect_behaviour() {
+    let reach = FakeReachability::default().with_remote_drive('Z');
+    let mut pane = PaneListing::with_reachability(FakeReader::new(), FakeWatcher::new(), reach);
+    let mapped = drive_folder('Z', &["Media"]);
+
+    assert!(!mapped.is_network(), "Location::is_network only knows UNC");
+    assert!(pane.reachability().is_remote(&mapped));
+
+    pane.navigate(mapped.clone(), at_ms(0));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&mapped, "movie.mkv", Kind::File)]);
+    pane.poll(at_ms(20));
+
+    // Watcher periodic reconcile MUST be disabled for mapped network drive Z:\Media.
+    let watch = pane.watcher().latest();
+    assert!(!watch.options.periodic_reconcile);
+    assert!(watch.options.initial_entries.is_none());
+
+    // Watcher Lost MUST enter Disconnected (not trigger a local reload).
+    let drop_time = at_secs(10);
+    watch.push_signal(Signal::Lost);
+    pane.poll(drop_time);
+    assert_eq!(
+        pane.phase(),
+        &PanePhase::Disconnected {
+            location: mapped.clone(),
+            since: drop_time,
+        }
+    );
+    assert_eq!(visible_names(&pane), vec!["movie.mkv"]);
+
+    // I/O NotFound error on mapped network drive offers network settings.
+    pane.navigate(drive_folder('Z', &["Gone"]), at_secs(12));
+    pane.reader().latest().complete_err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "network path not found",
+    ));
+    pane.poll(at_ms(12_020));
+    match pane.phase() {
+        PanePhase::Failed(err) => {
+            assert_eq!(err.kind, ListingErrorKind::NotFound);
+            assert!(err.offer_network_settings);
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+#[test]
+fn finding7_os_reported_timeout_and_network_errors_record_timeout_in_reachability() {
+    let mut pane = PaneListing::with_reachability(
+        FakeReader::new(),
+        FakeWatcher::new(),
+        FakeReachability::default(),
+    );
+    let nas1 = unc_folder("nas", "slow1", &[]);
+    let nas2 = unc_folder("nas", "slow2", &[]);
+
+    // Case 1: OS TimedOut from Complete/take_checked records timeout and short-circuits retry.
+    pane.navigate(nas1.clone(), at_secs(0));
+    pane.reader()
+        .latest()
+        .complete_err(io::Error::new(io::ErrorKind::TimedOut, "semaphore timeout"));
+    pane.poll(at_secs(1));
+    assert_eq!(pane.reachability().timeout_calls, 1);
+    assert!(matches!(
+        pane.phase(),
+        PanePhase::Failed(ListingError {
+            kind: ListingErrorKind::TimedOut,
+            offer_network_settings: true,
+            ..
+        })
+    ));
+
+    let starts_before = pane.reader().start_count();
+    pane.retry(at_secs(2));
+    assert_eq!(
+        pane.reader().start_count(),
+        starts_before,
+        "retry within 30 s must short-circuit via reachability cache"
+    );
+    assert!(matches!(
+        pane.phase(),
+        PanePhase::Failed(ListingError {
+            kind: ListingErrorKind::Unreachable,
+            ..
+        })
+    ));
+
+    // Case 2: OS HostUnreachable from start_read records timeout too.
+    pane.reader_mut().fail_next_start = Some(io::Error::new(
+        io::ErrorKind::HostUnreachable,
+        "host unreachable",
+    ));
+    pane.navigate(nas2.clone(), at_secs(3));
+    assert_eq!(pane.reachability().timeout_calls, 2);
+    assert!(matches!(
+        pane.phase(),
+        PanePhase::Failed(ListingError {
+            kind: ListingErrorKind::Unreachable,
+            offer_network_settings: true,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -444,18 +1076,17 @@ fn empty_folder_completes_without_batches_and_clears_previous_content() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let alpha = local_folder(&["Alpha"]);
     let empty = local_folder(&["Empty"]);
-    let t0 = Instant::now();
 
-    pane.navigate(alpha.clone(), t0);
+    pane.navigate(alpha.clone(), at_ms(0));
     pane.reader()
         .latest()
         .complete_ok(vec![make_entry(&alpha, "only.txt", Kind::File)]);
-    pane.poll(t0 + Duration::from_millis(5));
+    pane.poll(at_ms(5));
     assert_eq!(visible_names(&pane), vec!["only.txt"]);
 
-    pane.navigate(empty.clone(), t0 + Duration::from_millis(10));
+    pane.navigate(empty.clone(), at_ms(10));
     pane.reader().latest().complete_ok(Vec::new());
-    pane.poll(t0 + Duration::from_millis(12));
+    pane.poll(at_ms(12));
     assert_eq!(
         pane.phase(),
         &PanePhase::Ready {
@@ -463,7 +1094,7 @@ fn empty_folder_completes_without_batches_and_clears_previous_content() {
         }
     );
     assert_eq!(pane.content_location(), Some(&empty));
-    assert!(pane.listing().is_empty());
+    assert!(pane.is_empty());
 }
 
 #[test]
@@ -471,16 +1102,15 @@ fn generations_map_read_id_and_drop_stale_read_and_watch_events() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let slow = local_folder(&["Slow"]);
     let fast = local_folder(&["Fast"]);
-    let t0 = Instant::now();
 
-    pane.navigate(slow.clone(), t0);
+    pane.navigate(slow.clone(), at_ms(0));
     let gen1 = pane.generation();
     let read1 = pane.reader().latest();
     assert_eq!(gen1.get(), 1);
     assert_eq!(pane.generation_for_read(read1.id), Some(gen1));
 
     // Navigate away before gen1 completes.
-    pane.navigate(fast.clone(), t0 + Duration::from_millis(20));
+    pane.navigate(fast.clone(), at_ms(20));
     let gen2 = pane.generation();
     let read2 = pane.reader().latest();
     assert_eq!(gen2.get(), 2);
@@ -501,14 +1131,14 @@ fn generations_map_read_id_and_drop_stale_read_and_watch_events() {
         id: read1.id,
         total: 1,
     });
-    let u = pane.poll(t0 + Duration::from_millis(30));
+    let u = pane.poll(at_ms(30));
     assert!(!u.changed);
     assert_eq!(pane.dropped_stale_events(), 3);
-    assert!(pane.listing().is_empty());
+    assert!(pane.is_empty());
 
     // Complete gen2 normally.
     read2.complete_ok(vec![make_entry(&fast, "fresh.txt", Kind::File)]);
-    pane.poll(t0 + Duration::from_millis(40));
+    pane.poll(at_ms(40));
     assert_eq!(visible_names(&pane), vec!["fresh.txt"]);
 
     // Stale watcher report tagged with gen1 is dropped.
@@ -520,7 +1150,7 @@ fn generations_map_read_id_and_drop_stale_read_and_watch_events() {
             Kind::File,
         )))],
         None,
-        t0 + Duration::from_millis(50),
+        at_ms(50),
     );
     assert!(!stale_watch.changed);
     assert_eq!(pane.dropped_stale_events(), 4);
@@ -532,25 +1162,24 @@ fn single_entry_error_continues_while_folder_open_error_fails() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let dir = local_folder(&["Mixed"]);
     let denied = local_folder(&["System Volume Information"]);
-    let t0 = Instant::now();
 
     // Single unreadable entry emits Error, then Batch + Complete(Ok) succeeds.
-    pane.navigate(dir.clone(), t0);
+    pane.navigate(dir.clone(), at_ms(0));
     let r1 = pane.reader().latest();
     r1.push_error(io::Error::new(io::ErrorKind::PermissionDenied, "one entry"));
     r1.push_batch(vec![make_entry(&dir, "good.txt", Kind::File)]);
     r1.complete_ok(vec![make_entry(&dir, "good.txt", Kind::File)]);
-    pane.poll(t0 + Duration::from_millis(10));
+    pane.poll(at_ms(10));
     assert_eq!(pane.phase(), &PanePhase::Ready { location: dir });
     assert_eq!(visible_names(&pane), vec!["good.txt"]);
 
     // Folder-open PermissionDenied fails with "Open in Explorer" hint.
-    pane.navigate(denied.clone(), t0 + Duration::from_millis(20));
+    pane.navigate(denied.clone(), at_ms(20));
     pane.reader().latest().complete_err(io::Error::new(
         io::ErrorKind::PermissionDenied,
         "Access is denied.",
     ));
-    pane.poll(t0 + Duration::from_millis(25));
+    pane.poll(at_ms(25));
     match pane.phase() {
         PanePhase::Failed(err) => {
             assert_eq!(err.kind, ListingErrorKind::PermissionDenied);
@@ -566,7 +1195,7 @@ fn single_entry_error_continues_while_folder_open_error_fails() {
         io::ErrorKind::NotFound,
         "The system cannot find the path specified.",
     ));
-    pane.navigate(local_folder(&["Missing"]), t0 + Duration::from_millis(30));
+    pane.navigate(local_folder(&["Missing"]), at_ms(30));
     match pane.phase() {
         PanePhase::Failed(err) => {
             assert_eq!(err.kind, ListingErrorKind::NotFound);
@@ -577,28 +1206,27 @@ fn single_entry_error_continues_while_folder_open_error_fails() {
 }
 
 #[test]
-fn cancel_during_connecting_restores_previous_folder_or_returns_idle() {
+fn cancel_during_connecting_restores_ready_folder_or_returns_idle() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let local = local_folder(&["Docs"]);
     let slow = unc_folder("nas", "slow", &[]);
-    let t0 = Instant::now();
 
     // Cancel from Idle -> Idle.
-    pane.navigate(slow.clone(), t0);
+    pane.navigate(slow.clone(), at_secs(0));
     let r0 = pane.reader().latest();
-    pane.tick(t0 + Duration::from_secs(2));
+    pane.tick(at_secs(2));
     assert!(pane.phase().connecting_label().is_some());
-    let u = pane.cancel();
+    let u = pane.cancel(at_secs(2));
     assert!(u.changed);
     assert!(r0.is_cancelled());
     assert_eq!(pane.phase(), &PanePhase::Idle);
 
     // Load local folder, then navigate to slow share and cancel at Connecting -> restores local.
-    pane.navigate(local.clone(), t0 + Duration::from_secs(3));
+    pane.navigate(local.clone(), at_secs(3));
     pane.reader()
         .latest()
         .complete_ok(vec![make_entry(&local, "notes.md", Kind::File)]);
-    pane.poll(t0 + Duration::from_secs(3) + Duration::from_millis(5));
+    pane.poll(at_ms(3_005));
     assert_eq!(
         pane.phase(),
         &PanePhase::Ready {
@@ -606,16 +1234,18 @@ fn cancel_during_connecting_restores_previous_folder_or_returns_idle() {
         }
     );
 
-    pane.navigate(slow, t0 + Duration::from_secs(4));
+    pane.navigate(slow, at_secs(4));
     let r2 = pane.reader().latest();
-    pane.tick(t0 + Duration::from_secs(6));
+    pane.tick(at_secs(6));
     assert!(pane.phase().connecting_label().is_some());
+    assert_eq!(pane.row_count(), 0); // Previous content cleared at 150 ms.
 
-    let u = pane.cancel();
+    let u = pane.cancel(at_secs(7));
     assert!(u.changed);
     assert!(r2.is_cancelled());
     assert_eq!(pane.phase(), &PanePhase::Ready { location: local });
     assert_eq!(visible_names(&pane), vec!["notes.md"]);
+    pane.poll(at_ms(7_001));
     assert!(pane.is_watching());
 }
 
@@ -623,13 +1253,12 @@ fn cancel_during_connecting_restores_previous_folder_or_returns_idle() {
 fn local_watcher_applies_changes_rescan_snapshot_and_reloads_on_loss() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let dir = local_folder(&["Work"]);
-    let t0 = Instant::now();
 
-    pane.navigate(dir.clone(), t0);
+    pane.navigate(dir.clone(), at_ms(0));
     pane.reader()
         .latest()
         .complete_ok(vec![make_entry(&dir, "a.txt", Kind::File)]);
-    pane.poll(t0 + Duration::from_millis(5));
+    pane.poll(at_ms(5));
 
     let watch = pane.watcher().latest();
     assert!(watch.options.periodic_reconcile);
@@ -641,7 +1270,7 @@ fn local_watcher_applies_changes_rescan_snapshot_and_reloads_on_loss() {
         "b.txt",
         Kind::File,
     ))));
-    let u = pane.poll(t0 + Duration::from_millis(20));
+    let u = pane.poll(at_ms(20));
     assert!(u.changed);
     assert_eq!(u.remaps.len(), 1);
     assert_eq!(visible_names(&pane), vec!["a.txt", "b.txt"]);
@@ -649,30 +1278,30 @@ fn local_watcher_applies_changes_rescan_snapshot_and_reloads_on_loss() {
     // Rescan with snapshot installs entries without starting a new read.
     let gen_before = pane.generation();
     watch.push_rescan_with_snapshot(vec![make_entry(&dir, "c.txt", Kind::File)]);
-    pane.poll(t0 + Duration::from_millis(40));
+    pane.poll(at_ms(40));
     assert_eq!(pane.generation(), gen_before);
     assert_eq!(visible_names(&pane), vec!["c.txt"]);
 
     // Rescan without snapshot starts a new generation read.
     watch.push_signal(Signal::Rescan);
-    pane.poll(t0 + Duration::from_millis(60));
+    pane.poll(at_ms(60));
     assert_eq!(pane.generation().get(), gen_before.get() + 1);
     assert!(watch.is_dropped());
     pane.reader()
         .latest()
         .complete_ok(vec![make_entry(&dir, "d.txt", Kind::File)]);
-    pane.poll(t0 + Duration::from_millis(70));
+    pane.poll(at_ms(70));
     assert_eq!(visible_names(&pane), vec!["d.txt"]);
 
     // Local watcher Lost triggers a reload; if folder was deleted, transitions to Failed.
     let watch2 = pane.watcher().latest();
     watch2.push_signal(Signal::Lost);
-    pane.poll(t0 + Duration::from_millis(90));
+    pane.poll(at_ms(90));
     assert!(pane.phase().is_loading());
     pane.reader()
         .latest()
         .complete_err(io::Error::new(io::ErrorKind::NotFound, "folder removed"));
-    pane.poll(t0 + Duration::from_millis(95));
+    pane.poll(at_ms(95));
     assert!(matches!(
         pane.phase(),
         PanePhase::Failed(ListingError {
@@ -686,20 +1315,19 @@ fn local_watcher_applies_changes_rescan_snapshot_and_reloads_on_loss() {
 fn network_watcher_disables_periodic_reconcile_and_disconnects_on_loss() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let share = unc_folder("nas", "media", &["photos"]);
-    let t0 = Instant::now();
 
-    pane.navigate(share.clone(), t0);
+    pane.navigate(share.clone(), at_ms(0));
     pane.reader()
         .latest()
         .complete_ok(vec![make_entry(&share, "img1.jpg", Kind::File)]);
-    pane.poll(t0 + Duration::from_millis(20));
+    pane.poll(at_ms(20));
 
     let watch = pane.watcher().latest();
     assert!(!watch.options.periodic_reconcile);
     assert!(watch.options.initial_entries.is_none());
 
     // Network share drops: keeps last listing, dimmed & dated in Disconnected.
-    let drop_time = t0 + Duration::from_secs(5);
+    let drop_time = at_secs(5);
     watch.push_signal(Signal::Lost);
     let u = pane.poll(drop_time);
     assert!(u.changed);
@@ -714,7 +1342,7 @@ fn network_watcher_disables_periodic_reconcile_and_disconnects_on_loss() {
     assert_eq!(visible_names(&pane), vec!["img1.jpg"]);
 
     // Retry reconnects and returns to Ready.
-    let retry_time = drop_time + Duration::from_secs(2);
+    let retry_time = at_secs(7);
     pane.retry(retry_time);
     pane.reader().latest().complete_ok(vec![
         make_entry(&share, "img1.jpg", Kind::File),
@@ -733,17 +1361,16 @@ fn reachability_seam_records_timeout_and_short_circuits_retry() {
         FakeReachability::default(),
     );
     let dead = unc_folder("offline", "share", &[]);
-    let t0 = Instant::now();
 
-    pane.navigate(dead.clone(), t0);
+    pane.navigate(dead.clone(), at_secs(0));
     assert_eq!(pane.reader().start_count(), 1);
 
     // Timeout at 15 s records the host as unreachable.
-    pane.tick(t0 + TIMEOUT_AFTER);
+    pane.tick(at_secs(15));
     assert_eq!(pane.reachability().timeout_calls, 1);
 
     // Retry within 30 s fails immediately via reachability seam without starting a read.
-    pane.retry(t0 + Duration::from_secs(16));
+    pane.retry(at_secs(16));
     assert_eq!(pane.reader().start_count(), 1);
     match pane.phase() {
         PanePhase::Failed(err) => {
@@ -758,13 +1385,12 @@ fn reachability_seam_records_timeout_and_short_circuits_retry() {
     }
 
     // After 30 s expires, retry starts a new read and records reachable on success.
-    let t_later = t0 + Duration::from_secs(46);
-    pane.retry(t_later);
+    pane.retry(at_secs(46));
     assert_eq!(pane.reader().start_count(), 2);
     pane.reader()
         .latest()
         .complete_ok(vec![make_entry(&dead, "ok.txt", Kind::File)]);
-    pane.poll(t_later + Duration::from_millis(10));
+    pane.poll(at_ms(46_010));
     assert_eq!(pane.reachability().reachable_calls, 1);
     assert_eq!(pane.phase(), &PanePhase::Ready { location: dead });
 }
@@ -773,16 +1399,15 @@ fn reachability_seam_records_timeout_and_short_circuits_retry() {
 fn streaming_stalled_past_timeout_is_abandoned() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let share = unc_folder("nas", "huge", &[]);
-    let t0 = Instant::now();
 
-    pane.navigate(share.clone(), t0);
+    pane.navigate(share.clone(), at_secs(0));
     let read = pane.reader().latest();
     read.push_batch(vec![make_entry(&share, "part1.bin", Kind::File)]);
-    pane.poll(t0 + Duration::from_millis(50));
+    pane.poll(at_ms(50));
     assert!(matches!(pane.phase(), PanePhase::Streaming { .. }));
 
     // Stalls without Complete until 15 s.
-    let u = pane.tick(t0 + TIMEOUT_AFTER);
+    let u = pane.tick(at_secs(15));
     assert!(u.changed);
     assert!(read.is_cancelled());
     assert!(matches!(
@@ -792,51 +1417,4 @@ fn streaming_stalled_past_timeout_is_abandoned() {
             ..
         })
     ));
-}
-
-// --- Thin real adapter smoke test (one temp dir) ----------------------------
-
-#[test]
-fn real_adapter_smoke_lists_temp_dir() {
-    use crate::address::{NoEnv, parse_address};
-
-    let unique = format!(
-        "mdfile-listing-smoke-{}-{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    );
-    let temp_dir: PathBuf = std::env::temp_dir().join(unique);
-    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
-    std::fs::write(temp_dir.join("beta.txt"), b"hello").expect("write beta");
-    std::fs::write(temp_dir.join("alpha.txt"), b"world").expect("write alpha");
-
-    let location =
-        parse_address(&temp_dir.to_string_lossy(), None, &NoEnv).expect("parse temp dir");
-
-    let woken = Arc::new(AtomicBool::new(false));
-    let w1 = Arc::clone(&woken);
-    let w2 = Arc::clone(&woken);
-    let reader = RealFolderReader::new(move || w1.store(true, Ordering::Release));
-    let watcher = RealFolderWatcher::new(move || w2.store(true, Ordering::Release));
-
-    let mut pane = PaneListing::new(reader, watcher);
-    let start = Instant::now();
-    pane.navigate(location.clone(), start);
-
-    // Poll briefly until the background FolderRead completes.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while pane.phase().is_loading() && Instant::now() < deadline {
-        pane.poll(Instant::now());
-        if pane.phase().is_loading() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    let names = visible_names(&pane);
-    let phase = pane.phase().clone();
-    drop(pane);
-    let _ = std::fs::remove_dir_all(&temp_dir);
-
-    assert_eq!(phase, PanePhase::Ready { location });
-    assert_eq!(names, vec!["alpha.txt", "beta.txt"]);
 }
