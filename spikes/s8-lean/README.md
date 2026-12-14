@@ -61,9 +61,12 @@ Fields:
 
 ## Steps on the owner's Windows PC
 
-The 2026-12-14 quiet warm and mdview series are recorded in the
-[S8 result page](../../docs/spikes/s8-lean.md#phase-2-on-windows).
-AfterReboot and Flushed remain unrun. RAMMap is not installed.
+The 2026-12-14 [desktop warm and mdview series](../../docs/spikes/s8-lean.md#phase-2-on-windows)
+and [laptop Warm, AfterReboot and Flushed series](../../docs/spikes/s8-lean.md#laptop-follow-up)
+are complete. The laptop supplied five after-reboot starts per size. Its Flushed series
+used RAMMap64 in an elevated scheduled task. The first attempt failed the admin check
+with `IsInRole('Administrator')`. The coordinating session (Claude) fixed both runner copies to use
+`IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)` and reran it.
 
 Needs Rust (the toolchain you already use) and a quiet machine: close other programs, plug in
 power, no updates running.
