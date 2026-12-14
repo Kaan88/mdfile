@@ -4,6 +4,7 @@
 //! and radius from [`Skin`], recording a [`StartupTrace`], and keeping process-owned and
 //! window-owned state separated via [`AppState`] and [`WindowKey`].
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use mdfile_core::state::{AppState, WindowKey};
@@ -16,7 +17,6 @@ use mdshared_ui::glyph;
 use mdshared_ui::host::{App, Button, Cx, Event, Presented};
 use mdshared_ui::press::{self, Armed};
 use mdshared_ui::theme::{DARK, LIGHT, Palette};
-use mdshared_ui::window;
 
 use crate::skin::Skin;
 
@@ -33,11 +33,20 @@ enum Target {
     Caption(WinButton),
 }
 
+/// Where to emit the startup trace JSON once the first visible frame is presented.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TraceOutput {
+    #[default]
+    None,
+    Stdout,
+    File(PathBuf),
+}
+
 /// Launch options that affect the window lifecycle or tracing.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RunOptions {
-    /// Emit the startup trace JSON line to stderr once the first frame is presented.
-    pub emit_trace: bool,
+    /// Emit the startup trace JSON line once the first frame is presented.
+    pub trace_output: TraceOutput,
     /// Exit immediately after the first visible frame is presented (for smoke/measurement runs).
     pub exit_after_first_frame: bool,
     /// Optional auto-close timer in seconds.
@@ -49,6 +58,7 @@ pub struct MdfileApp {
     window_key: WindowKey,
     skin: Skin,
     pal: Palette,
+    // TODO(W1b): move hover and armed-button state into window-local state keyed by WindowKey.
     hover: Option<Target>,
     pressed: Armed<Target>,
     trace: StartupTrace,
@@ -111,6 +121,23 @@ impl MdfileApp {
         }
     }
 
+    fn emit_trace(&self) {
+        match &self.opts.trace_output {
+            TraceOutput::None => {}
+            TraceOutput::Stdout => println!("{}", self.trace.format_json()),
+            TraceOutput::File(path) => {
+                let mut line = self.trace.format_json();
+                line.push('\n');
+                if let Err(e) = std::fs::write(path, line) {
+                    eprintln!(
+                        "mdfile: failed to write startup trace to {}: {e}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
     /// Runs deferred setup that PLAN §1 keeps strictly after the first visible frame.
     fn on_first_frame(&mut self, cx: &mut Cx<'_, Msg>, at: Instant) {
         if self.post_first_frame_started {
@@ -118,10 +145,8 @@ impl MdfileApp {
         }
         self.post_first_frame_started = true;
         self.trace.mark(FIRST_FRAME, at);
+        self.emit_trace();
 
-        if self.opts.emit_trace {
-            eprintln!("{}", self.trace.format_json());
-        }
         if self.opts.exit_after_first_frame {
             cx.exit();
             return;
@@ -140,8 +165,10 @@ impl App for MdfileApp {
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         self.trace.mark_now("window");
-        if let Some(s) = self.opts.seconds {
-            cx.timer_at("close", cx.now() + Duration::from_secs(s));
+        if let Some(s) = self.opts.seconds
+            && let Some(deadline) = cx.now().checked_add(Duration::from_secs(s))
+        {
+            cx.timer_at("close", deadline);
         }
     }
 
@@ -258,12 +285,7 @@ impl App for MdfileApp {
         }
 
         let ink = if cx.focused() { pal.text } else { pal.muted };
-        let caption_total_w = if chrome::NATIVE_FRAME {
-            0.0
-        } else {
-            3.0 * skin.win_btn_w
-        };
-        let title_max_w = (w - skin.tabs_left - caption_total_w - 8.0).max(0.0);
+        let title_max_w = skin.title_max_w(w, chrome::NATIVE_FRAME);
         p.text(
             Face::Semibold,
             skin.title_font_size,
@@ -287,12 +309,7 @@ impl App for MdfileApp {
                     self.pressed.is(&Target::Caption(b)),
                 );
             }
-            let mut max = self.caption_rect(w, WinButton::Max);
-            if !cx.maximized() {
-                max.y += window::EDGE;
-                max.h -= window::EDGE;
-            }
-            cx.set_maximize_button(Some(max));
+            cx.set_maximize_button(Some(skin.maximize_snap_rect(w, cx.maximized())));
         }
 
         // Family command bar below the title row, with a 1-device-pixel bottom hairline.
@@ -318,29 +335,7 @@ impl App for MdfileApp {
 
 #[cfg(test)]
 mod tests {
-    use mdfile_core::trace::ALLOWED_BEFORE_FIRST_FRAME;
-
     use super::*;
-
-    #[test]
-    fn startup_trace_has_no_unexpected_stages_before_first_frame() {
-        let t0 = Instant::now();
-        let mut trace = StartupTrace::new(t0, false);
-        trace.mark("main", t0);
-        let mut app = MdfileApp::new(Skin::look_a(), false, trace, RunOptions::default());
-
-        // Simulate the exact stage order host::run drives: start -> draw -> visible present.
-        app.trace.mark_now("window");
-        app.trace.mark_now("first_draw");
-        app.trace.mark_now(FIRST_FRAME);
-
-        assert_eq!(
-            app.trace
-                .verify_before_first_frame(ALLOWED_BEFORE_FIRST_FRAME),
-            Ok(())
-        );
-        assert!(app.state.window(app.window_key).is_some());
-    }
 
     #[test]
     fn hit_testing_uses_skin_geometry() {

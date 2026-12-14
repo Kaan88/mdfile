@@ -19,11 +19,11 @@ try {
     Invoke-Step 'cargo fmt --all -- --check' {
         cargo fmt --all -- --check
     }
-    Invoke-Step 'cargo clippy --workspace --all-targets -- -D warnings' {
-        cargo clippy --workspace --all-targets -- -D warnings
+    Invoke-Step 'cargo clippy --locked --workspace --all-targets -- -D warnings' {
+        cargo clippy --locked --workspace --all-targets -- -D warnings
     }
-    Invoke-Step 'cargo test --workspace' {
-        cargo test --workspace
+    Invoke-Step 'cargo test --locked --workspace' {
+        cargo test --locked --workspace
     }
     Write-Host 'All checks passed.'
 } finally {

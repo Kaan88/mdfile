@@ -5,6 +5,7 @@
 
 use mdshared_ui::chrome;
 use mdshared_ui::gfx::{Rect, Rgb, rgb};
+use mdshared_ui::window;
 
 /// Shape of tabs in the title row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub struct Skin {
     pub status_h: f32,
     pub sidebar_w: f32,
     pub win_btn_w: f32,
+    pub title_end_gap: f32,
 
     // Title-row logo badge
     pub logo_x: f32,
@@ -92,6 +94,7 @@ impl Skin {
             status_h: 26.0,
             sidebar_w: 240.0,
             win_btn_w: chrome::WIN_BTN_W,
+            title_end_gap: 8.0,
 
             logo_x: 14.0,
             logo_y: 9.0,
@@ -148,6 +151,27 @@ impl Skin {
             self.win_btn_w,
             self.title_h,
         )
+    }
+
+    /// Maximum width available for title text before the caption buttons (or right edge on macOS).
+    pub fn title_max_w(&self, w: f32, native_frame: bool) -> f32 {
+        let caption_total_w = if native_frame {
+            0.0
+        } else {
+            3.0 * self.win_btn_w
+        };
+        (w - self.tabs_left - caption_total_w - self.title_end_gap).max(0.0)
+    }
+
+    /// Hit rectangle reported to Windows 11 Snap Layouts for the maximize button, inset clear of
+    /// the top resize band while the window is restored.
+    pub fn maximize_snap_rect(&self, w: f32, maximized: bool) -> Rect {
+        let mut r = self.caption_rect(w, 1);
+        if !maximized {
+            r.y += window::EDGE;
+            r.h -= window::EDGE;
+        }
+        r
     }
 }
 
