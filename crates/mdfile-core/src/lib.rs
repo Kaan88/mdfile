@@ -4,6 +4,7 @@
 //!
 //! No `unsafe`, no windowing, no Windows types. Everything here is testable without a display.
 
+pub mod address;
 pub mod location;
 pub mod state;
 pub mod trace;
