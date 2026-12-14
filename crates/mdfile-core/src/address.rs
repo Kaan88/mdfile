@@ -79,6 +79,9 @@ pub enum AddressError {
     IncompleteUncPath,
     /// An unsupported Windows device or extended path prefix (e.g. `\\?\Volume{...}` or `\\.\`).
     UnsupportedPrefix(String),
+    /// A `\\?\` verbatim path contained a segment that normal Windows path
+    /// handling would alter or reject (trailing dot/space or reserved device name).
+    UnsupportedVerbatimSegment(String),
     /// A drive-relative path such as `C:foo` was entered without a leading separator.
     DriveRelativePath { drive: char },
     /// `..` attempted to ascend above the root of a UNC share (`\\server\share`).
@@ -101,6 +104,13 @@ impl fmt::Display for AddressError {
             }
             Self::UnsupportedPrefix(prefix) => {
                 write!(f, "unsupported path prefix '{prefix}'")
+            }
+            Self::UnsupportedVerbatimSegment(segment) => {
+                write!(
+                    f,
+                    "verbatim path segment {:?} is not supported without a \\\\?\\ prefix",
+                    segment
+                )
             }
             Self::DriveRelativePath { drive } => {
                 write!(
@@ -168,7 +178,38 @@ fn strip_outer_quotes(raw: &str) -> Result<&str, AddressError> {
 }
 
 fn has_file_scheme(s: &str) -> bool {
-    s.len() >= 5 && s[..5].eq_ignore_ascii_case("file:")
+    strip_ascii_prefix_ignore_case(s, "file:").is_some()
+}
+
+/// Strips an ASCII prefix case-insensitively without slicing inside multi-byte UTF-8 characters.
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    debug_assert!(prefix.is_ascii());
+    let head = s.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Splits a leading ASCII drive prefix (`C:`) into its uppercase drive letter and the remainder.
+fn split_drive_prefix(s: &str) -> Option<(char, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(((bytes[0] as char).to_ascii_uppercase(), &s[2..]))
+    } else {
+        None
+    }
+}
+
+/// Strips any two leading path separators (`\\`, `//`, `\/`, `/\`) for UNC paths.
+fn strip_unc_prefix(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+        Some(&s[2..])
+    } else {
+        None
+    }
 }
 
 fn expand_env_once(input: &str, env: &(impl EnvLookup + ?Sized)) -> Result<String, AddressError> {
@@ -226,13 +267,12 @@ fn expand_env_once(input: &str, env: &(impl EnvLookup + ?Sized)) -> Result<Strin
 }
 
 fn parse_file_url(url: &str) -> Result<FolderPath, AddressError> {
-    if url.len() < 7 || !url[..7].eq_ignore_ascii_case("file://") {
+    let Some(rest) = strip_ascii_prefix_ignore_case(url, "file://") else {
         return Err(AddressError::MalformedFileUrl(
             "expected 'file://' scheme".into(),
         ));
-    }
+    };
 
-    let rest = &url[7..];
     if rest.is_empty() {
         return Err(AddressError::MalformedFileUrl("missing path".into()));
     }
@@ -283,20 +323,18 @@ fn parse_file_url_local(path_part: &str) -> Result<FolderPath, AddressError> {
     let raw_parts: Vec<&str> = path_part.split('/').collect();
     let first = percent_decode(raw_parts[0])?;
 
-    if let Some(drive) = parse_drive_spec(&first) {
+    if let Some((drive, rest)) = split_drive_prefix(&first) {
+        if !rest.is_empty() {
+            return Err(AddressError::MalformedFileUrl(
+                "missing slash after drive letter".into(),
+            ));
+        }
         let root = PathRoot::Drive(drive);
         let mut decoded = Vec::with_capacity(raw_parts.len().saturating_sub(1));
         for part in &raw_parts[1..] {
             decoded.push(percent_decode(part)?);
         }
-        return normalize_segments(&root, Vec::new(), decoded.iter().map(String::as_str));
-    }
-
-    // Catch malformed drive forms like `file:///C:foo`.
-    if first.len() > 2 && is_drive_spec(&first[..2]) {
-        return Err(AddressError::MalformedFileUrl(
-            "missing slash after drive letter".into(),
-        ));
+        return normalize_segments(&root, Vec::new(), decoded.iter().map(String::as_str), false);
     }
 
     let mut decoded = Vec::with_capacity(raw_parts.len());
@@ -308,6 +346,7 @@ fn parse_file_url_local(path_part: &str) -> Result<FolderPath, AddressError> {
         &PathRoot::Posix,
         Vec::new(),
         decoded.iter().map(String::as_str),
+        false,
     )
 }
 
@@ -340,7 +379,7 @@ fn parse_file_url_unc_parts(server: &str, after_server: &str) -> Result<FolderPa
     for part in &raw_parts[1..] {
         decoded.push(percent_decode(part)?);
     }
-    normalize_segments(&root, Vec::new(), decoded.iter().map(String::as_str))
+    normalize_segments(&root, Vec::new(), decoded.iter().map(String::as_str), false)
 }
 
 fn percent_decode(input: &str) -> Result<String, AddressError> {
@@ -389,13 +428,14 @@ fn parse_filesystem_path(
 ) -> Result<FolderPath, AddressError> {
     // Extended-length prefix `\\?\...`.
     if let Some(rest) = path.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
-            return parse_unc_path(&rest[4..]);
+        if let Some(unc_rest) = strip_ascii_prefix_ignore_case(rest, "UNC\\") {
+            return parse_unc_path(unc_rest, true);
         }
-        if rest.len() >= 3 && is_drive_spec(&rest[..2]) && rest.as_bytes()[2] == b'\\' {
-            let drive = (rest.as_bytes()[0] as char).to_ascii_uppercase();
+        if let Some((drive, after_drive)) = split_drive_prefix(rest)
+            && let Some(after_sep) = after_drive.strip_prefix('\\')
+        {
             let root = PathRoot::Drive(drive);
-            return normalize_segments(&root, Vec::new(), split_windows_segments(&rest[3..]));
+            return normalize_segments(&root, Vec::new(), split_windows_segments(after_sep), true);
         }
         return Err(AddressError::UnsupportedPrefix(path.to_string()));
     }
@@ -405,21 +445,19 @@ fn parse_filesystem_path(
         return Err(AddressError::UnsupportedPrefix(path.to_string()));
     }
 
-    // UNC path `\\server\share\...` or `//server/share/...`.
-    if let Some(rest) = path.strip_prefix(r"\\").or_else(|| path.strip_prefix("//")) {
-        return parse_unc_path(rest);
+    // UNC path: any two leading separators (`\\`, `//`, `\/`, `/\`).
+    if let Some(rest) = strip_unc_prefix(path) {
+        return parse_unc_path(rest, false);
     }
 
     // Windows drive prefix `C:`, `C:\...`, `C:/...`, or drive-relative `C:foo`.
-    if path.len() >= 2 && is_drive_spec(&path[..2]) {
-        let drive = (path.as_bytes()[0] as char).to_ascii_uppercase();
-        let rest = &path[2..];
+    if let Some((drive, rest)) = split_drive_prefix(path) {
         if rest.is_empty() {
             return Ok(FolderPath::new(PathRoot::Drive(drive), Vec::new()));
         }
         if let Some(after_sep) = rest.strip_prefix('\\').or_else(|| rest.strip_prefix('/')) {
             let root = PathRoot::Drive(drive);
-            return normalize_segments(&root, Vec::new(), split_windows_segments(after_sep));
+            return normalize_segments(&root, Vec::new(), split_windows_segments(after_sep), false);
         }
         return Err(AddressError::DriveRelativePath { drive });
     }
@@ -430,12 +468,17 @@ fn parse_filesystem_path(
             .and_then(Location::as_folder)
             .filter(|folder| folder.is_windows())
             .ok_or(AddressError::NoBaseLocation)?;
-        return normalize_segments(base.root(), Vec::new(), split_windows_segments(after_sep));
+        return normalize_segments(
+            base.root(),
+            Vec::new(),
+            split_windows_segments(after_sep),
+            false,
+        );
     }
 
     // POSIX absolute path `/foo/bar`.
     if let Some(after_sep) = path.strip_prefix('/') {
-        return normalize_segments(&PathRoot::Posix, Vec::new(), after_sep.split('/'));
+        return normalize_segments(&PathRoot::Posix, Vec::new(), after_sep.split('/'), false);
     }
 
     // Relative path against the current folder location.
@@ -444,13 +487,13 @@ fn parse_filesystem_path(
         .ok_or(AddressError::NoBaseLocation)?;
     let initial = base.segments().to_vec();
     if base.is_windows() {
-        normalize_segments(base.root(), initial, split_windows_segments(path))
+        normalize_segments(base.root(), initial, split_windows_segments(path), false)
     } else {
-        normalize_segments(base.root(), initial, path.split('/'))
+        normalize_segments(base.root(), initial, path.split('/'), false)
     }
 }
 
-fn parse_unc_path(rest: &str) -> Result<FolderPath, AddressError> {
+fn parse_unc_path(rest: &str, verbatim: bool) -> Result<FolderPath, AddressError> {
     let mut parts = rest.split(['\\', '/']);
     let server = parts.next().unwrap_or("");
     if server.is_empty() {
@@ -463,9 +506,12 @@ fn parse_unc_path(rest: &str) -> Result<FolderPath, AddressError> {
         return Err(AddressError::IncompleteUncPath);
     }
     validate_unc_component(share, false)?;
+    if verbatim {
+        validate_not_verbatim_only_segment(share)?;
+    }
 
     let root = PathRoot::unc(server, share);
-    normalize_segments(&root, Vec::new(), parts)
+    normalize_segments(&root, Vec::new(), parts, verbatim)
 }
 
 fn validate_unc_component(name: &str, from_file_url: bool) -> Result<(), AddressError> {
@@ -486,14 +532,6 @@ fn is_drive_spec(s: &str) -> bool {
     bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-fn parse_drive_spec(s: &str) -> Option<char> {
-    if is_drive_spec(s) {
-        Some((s.as_bytes()[0] as char).to_ascii_uppercase())
-    } else {
-        None
-    }
-}
-
 fn split_windows_segments(s: &str) -> impl Iterator<Item = &str> {
     s.split(['\\', '/'])
 }
@@ -502,6 +540,7 @@ fn normalize_segments<'a>(
     root: &PathRoot,
     mut segments: Vec<String>,
     raw: impl Iterator<Item = &'a str>,
+    verbatim: bool,
 ) -> Result<FolderPath, AddressError> {
     for seg in raw {
         if seg.is_empty() || seg == "." {
@@ -515,6 +554,9 @@ fn normalize_segments<'a>(
         }
         if root.is_windows() {
             validate_windows_segment(seg)?;
+            if verbatim {
+                validate_not_verbatim_only_segment(seg)?;
+            }
         } else {
             validate_posix_segment(seg)?;
         }
@@ -522,6 +564,35 @@ fn normalize_segments<'a>(
     }
 
     Ok(FolderPath::new(root.clone(), segments))
+}
+
+/// Rejects segments that Win32 only preserves under a `\\?\` verbatim prefix
+/// (trailing dots or spaces, or reserved DOS device names).
+fn validate_not_verbatim_only_segment(seg: &str) -> Result<(), AddressError> {
+    if seg.ends_with('.') || seg.ends_with(' ') || is_windows_reserved_device_name(seg) {
+        return Err(AddressError::UnsupportedVerbatimSegment(seg.to_string()));
+    }
+    Ok(())
+}
+
+fn is_windows_reserved_device_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let bytes = stem.as_bytes();
+    match bytes.len() {
+        3 => {
+            stem.eq_ignore_ascii_case("CON")
+                || stem.eq_ignore_ascii_case("PRN")
+                || stem.eq_ignore_ascii_case("AUX")
+                || stem.eq_ignore_ascii_case("NUL")
+        }
+        4 => {
+            let prefix = &bytes[..3];
+            let digit = bytes[3];
+            (prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
+                && matches!(digit, b'1'..=b'9')
+        }
+        _ => false,
+    }
 }
 
 fn validate_windows_segment(seg: &str) -> Result<(), AddressError> {
@@ -1260,5 +1331,270 @@ mod tests {
 
         let err = parse_address(r"%TEMP%\a", None, &NoEnv).expect_err("unknown var");
         assert_eq!(err, AddressError::UnknownEnvVar("TEMP".into()));
+    }
+
+    #[test]
+    fn non_ascii_inputs_at_prefix_positions_never_panic() {
+        let win_cur = drive('C', &["work"]);
+
+        let accepted: &[(&str, &str, Option<&Location>, Location)] = &[
+            ("cjk drive path", r"C:\中文", None, drive('C', &["中文"])),
+            (
+                "emoji drive path",
+                r"C:\🎉\docs",
+                None,
+                drive('C', &["🎉", "docs"]),
+            ),
+            (
+                "accented drive path",
+                r"C:\café\naïve",
+                None,
+                drive('C', &["café", "naïve"]),
+            ),
+            (
+                "cjk relative path",
+                "中文",
+                Some(&win_cur),
+                drive('C', &["work", "中文"]),
+            ),
+            (
+                "emoji relative path",
+                "🎉\\sub",
+                Some(&win_cur),
+                drive('C', &["work", "🎉", "sub"]),
+            ),
+            (
+                "accented relative path",
+                "café",
+                Some(&win_cur),
+                drive('C', &["work", "café"]),
+            ),
+            (
+                "cjk unc path",
+                r"\\中文\共享\目录",
+                None,
+                unc("中文", "共享", &["目录"]),
+            ),
+            (
+                "emoji unc path",
+                r"\\nas\🎉\café",
+                None,
+                unc("nas", "🎉", &["café"]),
+            ),
+            (
+                "extended drive cjk",
+                r"\\?\C:\中文\🎉",
+                None,
+                drive('C', &["中文", "🎉"]),
+            ),
+            (
+                "extended unc cjk",
+                r"\\?\UNC\中文\共享\café",
+                None,
+                unc("中文", "共享", &["café"]),
+            ),
+            (
+                "file url local cjk",
+                "file:///中文/文档",
+                None,
+                posix(&["中文", "文档"]),
+            ),
+            (
+                "file url local emoji",
+                "file:///🎉/café",
+                None,
+                posix(&["🎉", "café"]),
+            ),
+            (
+                "file url unc cjk",
+                "file://中文/共享/🎉",
+                None,
+                unc("中文", "共享", &["🎉"]),
+            ),
+        ];
+
+        for (label, input, current, expected) in accepted {
+            let actual = parse_address(input, *current, &test_env)
+                .unwrap_or_else(|err| panic!("case '{label}' ({input:?}) failed: {err}"));
+            assert_eq!(&actual, expected, "case '{label}' ({input:?})");
+        }
+
+        // Prefix checks on non-ASCII inputs that should return structured errors, never panic.
+        assert_eq!(
+            parse_address(r"\\?\中文", None, &NoEnv),
+            Err(AddressError::UnsupportedPrefix(r"\\?\中文".into()))
+        );
+        assert_eq!(
+            parse_address(r"\\?\🎉", None, &NoEnv),
+            Err(AddressError::UnsupportedPrefix(r"\\?\🎉".into()))
+        );
+        assert_eq!(
+            parse_address("file:中文", None, &NoEnv),
+            Err(AddressError::MalformedFileUrl(
+                "expected 'file://' scheme".into()
+            ))
+        );
+        assert_eq!(
+            parse_address("é:\\foo", Some(&win_cur), &NoEnv),
+            Err(AddressError::IllegalCharacter {
+                ch: ':',
+                segment: "é:".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn mixed_leading_separators_parse_as_unc() {
+        let win_cur = drive('C', &["work"]);
+
+        let cases: &[(&str, &str, Option<&Location>, Location)] = &[
+            (
+                "backslash-slash unc",
+                r"\/nas/share/docs",
+                Some(&win_cur),
+                unc("nas", "share", &["docs"]),
+            ),
+            (
+                "slash-backslash unc",
+                r"/\nas\share\docs",
+                Some(&win_cur),
+                unc("nas", "share", &["docs"]),
+            ),
+            (
+                "backslash-slash unc root",
+                r"\/nas\share",
+                None,
+                unc("nas", "share", &[]),
+            ),
+            (
+                "slash-backslash unc root",
+                r"/\nas/share/",
+                None,
+                unc("nas", "share", &[]),
+            ),
+        ];
+
+        for (label, input, current, expected) in cases {
+            let actual = parse_address(input, *current, &NoEnv)
+                .unwrap_or_else(|err| panic!("case '{label}' ({input:?}) failed: {err}"));
+            assert_eq!(&actual, expected, "case '{label}' ({input:?})");
+        }
+
+        assert_eq!(
+            parse_address(r"\/", Some(&win_cur), &NoEnv),
+            Err(AddressError::IncompleteUncPath)
+        );
+        assert_eq!(
+            parse_address(r"/\", Some(&win_cur), &NoEnv),
+            Err(AddressError::IncompleteUncPath)
+        );
+    }
+
+    #[test]
+    fn verbatim_prefix_rejects_trailing_dots_spaces_and_reserved_names() {
+        let rejected: &[(&str, &str, &str)] = &[
+            ("trailing dot leaf", r"\\?\C:\work\report.", "report."),
+            (
+                "trailing space leaf quoted",
+                r#""\\?\C:\work\report ""#,
+                "report ",
+            ),
+            (
+                "trailing space leaf before separator",
+                r"\\?\C:\work\report \",
+                "report ",
+            ),
+            (
+                "trailing dot intermediate",
+                r"\\?\C:\work\report.\sub",
+                "report.",
+            ),
+            (
+                "trailing space intermediate",
+                r"\\?\C:\work\dir \sub",
+                "dir ",
+            ),
+            ("triple dot segment", r"\\?\C:\work\...", "..."),
+            ("reserved CON", r"\\?\C:\work\CON", "CON"),
+            ("reserved nul lowercase", r"\\?\C:\work\nul", "nul"),
+            (
+                "reserved PRN with extension",
+                r"\\?\C:\work\PRN.txt",
+                "PRN.txt",
+            ),
+            (
+                "reserved AUX with space before ext",
+                r"\\?\C:\work\aux .log",
+                "aux .log",
+            ),
+            ("reserved COM1", r"\\?\C:\work\COM1", "COM1"),
+            (
+                "reserved lpt9 with ext",
+                r"\\?\C:\work\lpt9.dat",
+                "lpt9.dat",
+            ),
+            (
+                "unc verbatim trailing dot",
+                r"\\?\UNC\nas\share\report.",
+                "report.",
+            ),
+            (
+                "unc verbatim reserved name",
+                r"\\?\UNC\nas\share\NUL",
+                "NUL",
+            ),
+        ];
+
+        for (label, input, bad_seg) in rejected {
+            assert_eq!(
+                parse_address(input, None, &NoEnv),
+                Err(AddressError::UnsupportedVerbatimSegment((*bad_seg).into())),
+                "case '{label}' ({input:?})"
+            );
+        }
+
+        // Valid lookalikes under `\\?\` remain accepted.
+        assert_eq!(
+            parse_address(r"\\?\C:\work\console\COM10\.hidden", None, &NoEnv),
+            Ok(drive('C', &["work", "console", "COM10", ".hidden"]))
+        );
+    }
+
+    #[test]
+    fn edit_text_round_trips_percent_quotes_whitespace_and_non_ascii() {
+        let env = |name: &str| match name.to_ascii_uppercase().as_str() {
+            "TEMP" => Some(r"C:\ExpandedTemp".into()),
+            "USERPROFILE" => Some(r"C:\Users\alice".into()),
+            _ => None,
+        };
+
+        // Regression from review: file:///C:/%25TEMP%25 -> display_path is C:\%TEMP%,
+        // while edit_text() escapes '%' so submitting unchanged does not expand %TEMP%.
+        let from_url = parse_address("file:///C:/%25TEMP%25", None, &env).expect("parse file url");
+        assert_eq!(from_url.display_path(), r"C:\%TEMP%");
+        assert_eq!(from_url.edit_text(), r"C:\%%TEMP%%");
+        assert_eq!(
+            parse_address(&from_url.edit_text(), None, &env),
+            Ok(from_url)
+        );
+
+        let round_trip_cases = vec![
+            drive('C', &["%TEMP%", "%USERPROFILE%"]),
+            drive('C', &["100% done", "50% to 75%"]),
+            drive('C', &["中文", "🎉", "café"]),
+            unc("nas", "share", &["%TEMP%", "中文 🎉"]),
+            posix(&["home", "%TEMP%", "café"]),
+            posix(&["home", r#"a"b"#, "中文"]),
+            posix(&["home", r#"trailing""#]),
+            posix(&["home", "trailing space "]),
+            posix(&["home", r#" %TEMP% "🎉""#]),
+        ];
+
+        for loc in round_trip_cases {
+            let edited = loc.edit_text();
+            let reparsed = parse_address(&edited, None, &env)
+                .unwrap_or_else(|err| panic!("edit_text {edited:?} for {loc:?} failed: {err}"));
+            assert_eq!(reparsed, loc, "round-trip failed for edit_text {edited:?}");
+        }
     }
 }

@@ -175,7 +175,12 @@ impl FolderPath {
         trail
     }
 
-    /// Formats this path using its root's canonical separator.
+    /// Formats this path for display using its root's canonical separator.
+    ///
+    /// For display only (window chrome, breadcrumbs, labels). Do not feed this
+    /// directly into an editable address field because literal `%` characters
+    /// would be interpreted as `%ENV%` references on submit; use
+    /// [`FolderPath::edit_text`] instead.
     pub fn to_path_string(&self) -> String {
         match &self.root {
             PathRoot::Drive(letter) => {
@@ -199,6 +204,21 @@ impl FolderPath {
                     format!("/{}", self.segments.join("/"))
                 }
             }
+        }
+    }
+
+    /// Formats this path for pre-filling an editable address field so that
+    /// submitting the text unchanged round-trips back to the same [`FolderPath`].
+    ///
+    /// Escapes `%` as `%%` so literal `%` characters are not expanded as
+    /// environment variables, and wraps the path in double quotes if it starts
+    /// or ends with whitespace or a double quote.
+    pub fn edit_text(&self) -> String {
+        let escaped = self.to_path_string().replace('%', "%%");
+        if escaped.starts_with('"') || escaped.ends_with('"') || escaped.trim() != escaped {
+            format!("\"{escaped}\"")
+        } else {
+            escaped
         }
     }
 
@@ -253,9 +273,21 @@ impl Location {
     }
 
     /// Formats this location for display in the address bar or window chrome.
+    ///
+    /// For display only; use [`Location::edit_text`] when populating an
+    /// editable address field so literal `%` characters round-trip without
+    /// environment expansion.
     pub fn display_path(&self) -> String {
         match self {
             Self::Folder(path) => path.to_path_string(),
+        }
+    }
+
+    /// Formats this location for an editable address field so submitting it
+    /// unchanged parses back to the same [`Location`].
+    pub fn edit_text(&self) -> String {
+        match self {
+            Self::Folder(path) => path.edit_text(),
         }
     }
 }
