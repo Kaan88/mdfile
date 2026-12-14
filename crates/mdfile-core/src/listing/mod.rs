@@ -16,25 +16,38 @@
 //! - `2 s..15 s` ([`LoadStage::Connecting`]): show `"Connecting to <path>…"` with Cancel.
 //! - First usable batch (at least one visible row after hidden/filter rules): switch to
 //!   [`PanePhase::Streaming`] immediately and append batches in arrival order in
-//!   `O(batch.len())` time without sorting or shifting existing rows.
+//!   `O(batch.len())` time without sorting or shifting existing rows. If a filter or
+//!   hidden-items change removes the last visible provisional row while enumeration is
+//!   still in flight, the pane returns to [`PanePhase::Loading`] at the stage matching
+//!   the elapsed time (`Quiet` / `ProgressLine` / `Connecting` / `Failed(TimedOut)`).
 //! - `Complete`: install the complete sorted listing once ([`PanePhase::Ready`]),
-//!   preserving path-based [`Remap`]s on same-folder refreshes/rescans, and start
-//!   watcher registration off the UI thread ([`WatchStatus::Pending`]).
+//!   returning both a committed-to-final [`Remap`] (preserving path-based selection on
+//!   same-folder refreshes/rescans) and a provisional-to-final [`ProvisionalRemap`]
+//!   when completing from [`PanePhase::Streaming`], then start watcher registration off
+//!   the UI thread ([`WatchStatus::Pending`]).
+//! - **Current caller-thread work on `Complete`:** sorting, lower-cased key building,
+//!   path indexing, and installing the full listing inside `Listing::set_entries` still
+//!   run on the caller thread until M1 task 5 (toolkit F1b part 2) moves listing
+//!   preparation and disposal off the UI thread.
 //! - Failure or `15 s` timeout: abandon/cancel the read, notify [`Reachability`] on
 //!   timeout or network-unreachable I/O errors, and enter [`PanePhase::Failed`].
-//! - Remote watcher loss while [`PanePhase::Ready`]: keep the last listing in
-//!   [`PanePhase::Disconnected`] (dimmed and dated, with Retry).
+//! - Remote watcher loss or network-class watcher registration failure while
+//!   [`PanePhase::Ready`]: keep the last listing in [`PanePhase::Disconnected`] (dimmed
+//!   and dated, with Retry). Outstanding watcher registrations (including abandoned
+//!   attempts whose worker has not yet returned) are capped per remote server at
+//!   [`MAX_PENDING_WATCHES_PER_SERVER`].
 
 pub mod real;
 
 #[cfg(test)]
 mod tests;
 
-use crate::location::{FolderPath, Location};
+use crate::location::{FolderPath, Location, PathRoot};
 use mdshared_app::dirlist::{BatchOptions, Column, Entry, Listing, ReadId, Remap, Sort};
 use mdshared_app::dirwatch::Signal;
+use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Delay before showing the thin progress line when no usable batch has arrived (PLAN §3.10).
@@ -46,7 +59,7 @@ pub const CONNECTING_AFTER: Duration = Duration::from_secs(2);
 /// Deadline after which an unfinished read is abandoned and transitions to an error page (PLAN §3.10).
 pub const TIMEOUT_AFTER: Duration = Duration::from_secs(15);
 
-/// Deadline for a background watcher registration attempt before abandoning and retrying.
+/// Deadline for a background watcher registration attempt before abandoning it.
 pub const WATCH_START_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Delay before automatically retrying a failed watcher registration.
@@ -54,6 +67,10 @@ pub const WATCH_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Maximum total watcher registration attempts (initial + retries) before surfacing permanent failure.
 pub const MAX_WATCH_START_ATTEMPTS: u32 = 3;
+
+/// Maximum concurrent in-flight watcher registrations per remote server (including
+/// abandoned registrations whose worker thread has not yet returned).
+pub const MAX_PENDING_WATCHES_PER_SERVER: usize = 1;
 
 /// Maximum entry count for cloning an initial baseline into a local watcher.
 ///
@@ -159,6 +176,9 @@ pub struct WatchOptions {
     pub periodic_reconcile: bool,
     /// Optional initial listing baseline for local reconciliation.
     pub initial_entries: Option<Vec<Entry>>,
+    /// Remote server key used to bound concurrent/stuck registrations per server, or `None`
+    /// for local folders.
+    pub remote_key: Option<String>,
 }
 
 /// Handle to an active, already-registered folder watcher.
@@ -184,6 +204,11 @@ pub trait PendingWatch {
     /// Non-blocking poll for whether background registration has finished.
     fn poll_ready(&mut self) -> WatchStart<Self::Watch>;
 
+    /// Returns `true` while the background registration worker is still running,
+    /// including after [`Self::cancel`] if the underlying OS registration call has
+    /// not yet returned.
+    fn is_in_flight(&self) -> bool;
+
     /// Cancels/abandons the pending registration without blocking.
     /// If the worker finishes later, it must drop the resulting watcher.
     fn cancel(&mut self);
@@ -206,9 +231,10 @@ pub trait FolderWatcher {
 
 /// Seam for network classification and reachability caching (M1 tasks 9–10).
 ///
-/// Checked before starting a read, queried for whether a location is remote
-/// (including mapped network drives such as `Z:\Media` in addition to UNC paths),
-/// and notified when a read succeeds or times out / hits a network error.
+/// Checked before starting reads and watcher retries, queried for whether a location is
+/// remote (including mapped network drives such as `Z:\Media` in addition to UNC paths)
+/// and its server key for per-server caps, and notified when reads or watches succeed
+/// or fail with timeouts / network errors.
 pub trait Reachability {
     /// Returns `true` if `location` is backed by a remote/network share, including
     /// mapped network drives (not only UNC paths).
@@ -217,6 +243,25 @@ pub trait Reachability {
     /// classifier without synchronous drive queries inside [`PaneListing`].
     fn is_remote(&self, location: &Location) -> bool {
         location.is_network()
+    }
+
+    /// Returns the per-server key used to bound in-flight watcher registrations for
+    /// remote locations, or `None` for local locations.
+    ///
+    /// Defaults to `"unc:<lowercase-server>"` for UNC roots and `"drive:<LETTER>"` for
+    /// drive roots where [`Self::is_remote`] is `true`. Task 9/10 can override this to
+    /// map a network drive letter to its underlying UNC server key.
+    fn remote_key(&self, location: &Location) -> Option<String> {
+        if !self.is_remote(location) {
+            return None;
+        }
+        match location.as_folder().map(FolderPath::root) {
+            Some(PathRoot::Unc { server, .. }) => {
+                Some(format!("unc:{}", server.to_ascii_lowercase()))
+            }
+            Some(PathRoot::Drive(letter)) => Some(format!("drive:{letter}")),
+            _ => Some(location.display_path()),
+        }
     }
 
     /// Returns `Some(reason)` if `location` is currently known to be unreachable at `now`.
@@ -253,12 +298,13 @@ pub enum WatchStatus {
     Pending { attempt: u32, started_at: Instant },
     /// Watcher is registered and delivering live changes.
     Active,
-    /// Watcher registration failed or timed out.
+    /// Watcher registration failed or is blocked by an existing stuck registration for
+    /// the same remote server.
     ///
     /// When `next_retry_at` is `Some`, [`PaneListing::poll`] / [`PaneListing::tick`]
-    /// will automatically retry up to [`MAX_WATCH_START_ATTEMPTS`] times. Once
-    /// exhausted, `next_retry_at` is `None` so the UI can surface that live updates
-    /// are unavailable (manual refresh still works).
+    /// will automatically retry (checking [`Reachability::check`] and the per-server cap)
+    /// up to [`MAX_WATCH_START_ATTEMPTS`] times. Once exhausted, `next_retry_at` is `None`
+    /// so the UI can surface that live updates are unavailable (manual refresh still works).
     Failed {
         reason: String,
         attempts: u32,
@@ -411,7 +457,8 @@ pub enum PanePhase {
     Idle,
     /// Reading `target`; no usable (visible) rows have arrived yet.
     ///
-    /// Previous content (if any) is displayed only during [`LoadStage::Quiet`] (`0..150 ms`).
+    /// Previous content (if any) is displayed only during [`LoadStage::Quiet`] (`0..150 ms`)
+    /// before provisional rows for `target` have been shown.
     Loading {
         target: Location,
         stage: LoadStage,
@@ -465,13 +512,80 @@ impl PanePhase {
     }
 }
 
+/// Path-based row mapping from provisional streamed rows to final sorted [`Listing`] rows
+/// when [`PanePhase::Streaming`] finishes into [`PanePhase::Ready`].
+///
+/// Mirrors [`mdshared_app::dirlist::Remap`]'s lookup interface so task 6 can carry
+/// selection and scroll anchors from provisional rows onto the final sorted list via
+/// `selection.remap(remap.mapping())`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProvisionalRemap {
+    new_of: Vec<Option<usize>>,
+}
+
+impl ProvisionalRemap {
+    fn between(stream: &StreamBuffer, final_listing: &Listing) -> Self {
+        let mut at: HashMap<&Path, usize> = HashMap::with_capacity(final_listing.len());
+        for (row, entry) in final_listing.visible().enumerate() {
+            at.insert(entry.path.as_path(), row);
+        }
+        let new_of = stream
+            .visible
+            .iter()
+            .map(|&idx| at.get(stream.entries[idx].path.as_path()).copied())
+            .collect();
+        Self { new_of }
+    }
+
+    /// Returns the new row index in the final sorted [`Listing`] for provisional row `old`,
+    /// or `None` if that entry is absent or hidden/filtered in the final listing.
+    pub fn get(&self, old: usize) -> Option<usize> {
+        self.new_of.get(old).copied().flatten()
+    }
+
+    /// Number of provisional visible rows this remap covers.
+    pub fn len(&self) -> usize {
+        self.new_of.len()
+    }
+
+    /// Returns `true` if there were no provisional visible rows.
+    pub fn is_empty(&self) -> bool {
+        self.new_of.is_empty()
+    }
+
+    /// Returns a mapping closure matching [`mdshared_app::dirlist::Remap::mapping`],
+    /// for `selection.remap(remap.mapping())`.
+    pub fn mapping(&self) -> impl Fn(usize) -> Option<usize> + '_ {
+        |old| self.get(old)
+    }
+}
+
 /// Result of a state-machine step (`navigate`, `refresh`, `retry`, `cancel`, `poll`, `tick`).
+///
+/// # Which remap applies when
+///
+/// - **`provisional_remap` is `Some` (provisional → final):** the pane transitioned from
+///   [`PanePhase::Streaming`] to [`PanePhase::Ready`] on this step. If the caller's active
+///   selection or scroll anchor indexes into the displayed provisional rows, apply
+///   `provisional_remap` (path-based from provisional rows to final sorted rows).
+/// - **`remaps` (committed → final):** records edits to the committed [`Listing`]:
+///   - During [`PanePhase::Ready`] live watcher updates (`Signal::Changed`, `Signal::Rescan`
+///     with snapshot), apply `remaps` in order to the displayed rows.
+///   - When a same-folder refresh or rescan completes directly from [`PanePhase::Loading`]
+///     without entering `Streaming` (`provisional_remap` is `None`), apply `remaps` directly
+///     to carry selection/scroll from the prior committed listing to the new sorted listing.
+///   - When a same-folder refresh *did* enter `Streaming`, `remaps` still maps pre-refresh
+///     committed rows → final rows (useful if the UI saved pre-refresh selection), while
+///     `provisional_remap` maps the displayed provisional rows → final rows.
 #[derive(Debug)]
 pub struct ListingUpdate {
     /// Whether visible phase, watch status, or displayed rows changed.
     pub changed: bool,
-    /// Row remaps produced while updating the committed [`Listing`], in application order.
+    /// Row remaps produced on the committed [`Listing`], in application order.
     pub remaps: Vec<Remap>,
+    /// Path-based remap from provisional streamed rows → final sorted rows when
+    /// completing out of [`PanePhase::Streaming`]; `None` otherwise.
+    pub provisional_remap: Option<ProvisionalRemap>,
     /// Next instant when [`PaneListing::tick`] or [`PaneListing::poll`] should be called
     /// to advance load-stage or watch timers, or `None` when no timer is active.
     pub next_deadline: Option<Instant>,
@@ -644,13 +758,22 @@ struct ActiveRead<H> {
     stream: StreamBuffer,
     batches_received: usize,
     entry_errors: usize,
+    /// Set once provisional rows for `target` have been displayed; prevents flashing
+    /// a prior folder back if a filter/hidden toggle later hides all provisional rows.
+    ever_shown_stream: bool,
 }
 
 struct PendingWatchSlot<P> {
     generation: Generation,
     location: Location,
+    server_key: Option<String>,
     attempt: u32,
     started_at: Instant,
+    handle: P,
+}
+
+struct AbandonedWatch<P> {
+    server_key: Option<String>,
     handle: P,
 }
 
@@ -660,7 +783,8 @@ struct ActiveWatch<W> {
 }
 
 /// A pane's listing model combining `dirlist::Listing`, linear-time batch streaming,
-/// non-blocking `DirWatcher` registration, generation filtering, and PLAN §3.10 load stages.
+/// non-blocking per-server-bounded `DirWatcher` registration, generation filtering,
+/// and PLAN §3.10 load stages.
 pub struct PaneListing<R, W, C = AlwaysReachable>
 where
     R: FolderReader,
@@ -674,14 +798,18 @@ where
     generation: Generation,
     phase: PanePhase,
     /// Committed complete listing (displayed in `Ready`, `Disconnected`, and during
-    /// `Loading(Quiet)` when `previous` is `Ready` or `Disconnected`). Kept untouched
-    /// during streaming so same-folder refreshes produce path-based [`Remap`]s on `Complete`.
+    /// `Loading(Quiet)` when `previous` is `Ready` or `Disconnected` and no provisional
+    /// rows for the new target have been shown). Kept untouched during streaming so
+    /// same-folder refreshes produce path-based [`Remap`]s on `Complete`.
     listing: Listing,
     /// Lower-cased copy of `listing.filter()` for fast `StreamBuffer` visibility checks.
     filter_needle: String,
     previous: Option<PreviousContent>,
     active_read: Option<ActiveRead<R::Read>>,
     pending_watch: Option<PendingWatchSlot<W::Pending>>,
+    /// Abandoned watch registrations whose worker threads have not yet returned, tracked
+    /// across generations to enforce [`MAX_PENDING_WATCHES_PER_SERVER`].
+    abandoned_watches: Vec<AbandonedWatch<W::Pending>>,
     active_watch: Option<ActiveWatch<W::Watch>>,
     watch_status: WatchStatus,
     dropped_stale_events: usize,
@@ -718,6 +846,7 @@ where
             previous: None,
             active_read: None,
             pending_watch: None,
+            abandoned_watches: Vec::new(),
             active_watch: None,
             watch_status: WatchStatus::Inactive,
             dropped_stale_events: 0,
@@ -762,6 +891,20 @@ where
         matches!(self.watch_status, WatchStatus::Active) && self.active_watch.is_some()
     }
 
+    /// Returns the number of still-in-flight watcher registrations tracked for `server_key`
+    /// (both active pending registration and abandoned registrations whose worker has not returned).
+    pub fn in_flight_watches_for_server(&self, server_key: &str) -> usize {
+        let active = usize::from(self.pending_watch.as_ref().is_some_and(|p| {
+            p.server_key.as_deref() == Some(server_key) && p.handle.is_in_flight()
+        }));
+        let abandoned = self
+            .abandoned_watches
+            .iter()
+            .filter(|w| w.server_key.as_deref() == Some(server_key) && w.handle.is_in_flight())
+            .count();
+        active + abandoned
+    }
+
     /// Returns the number of stale read or watcher events dropped due to generation mismatch.
     pub fn dropped_stale_events(&self) -> usize {
         self.dropped_stale_events
@@ -773,15 +916,22 @@ where
     }
 
     /// Returns `true` while previous content is kept visible during the `0..150 ms`
-    /// [`LoadStage::Quiet`] window.
+    /// [`LoadStage::Quiet`] window (and provisional rows for the new target have not
+    /// yet been displayed).
     pub fn is_showing_previous(&self) -> bool {
-        matches!(
-            self.phase,
-            PanePhase::Loading {
-                stage: LoadStage::Quiet,
-                ..
-            }
-        ) && self.previous.is_some()
+        let ever_shown = self
+            .active_read
+            .as_ref()
+            .is_some_and(|read| read.ever_shown_stream);
+        !ever_shown
+            && matches!(
+                self.phase,
+                PanePhase::Loading {
+                    stage: LoadStage::Quiet,
+                    ..
+                }
+            )
+            && self.previous.is_some()
     }
 
     /// Returns `true` when displayed rows come from the provisional arrival-order stream
@@ -790,10 +940,9 @@ where
     pub fn is_provisional(&self) -> bool {
         match &self.phase {
             PanePhase::Streaming { .. } => true,
-            PanePhase::Loading {
-                stage: LoadStage::Quiet,
-                ..
-            } => matches!(self.previous, Some(PreviousContent::Incomplete { .. })),
+            PanePhase::Loading { .. } if self.is_showing_previous() => {
+                matches!(self.previous, Some(PreviousContent::Incomplete { .. }))
+            }
             _ => false,
         }
     }
@@ -812,23 +961,17 @@ where
 
     /// Returns the location whose rows are currently displayed, or `None` when no
     /// content is displayed (`Idle`, `ProgressLine`, `Connecting`, `Failed`, or `Quiet`
-    /// with no prior content).
+    /// with no displayable prior content).
     pub fn content_location(&self) -> Option<&Location> {
         match &self.phase {
-            PanePhase::Loading {
-                stage: LoadStage::Quiet,
-                ..
-            } => self.previous.as_ref().map(PreviousContent::location),
+            PanePhase::Loading { .. } if self.is_showing_previous() => {
+                self.previous.as_ref().map(PreviousContent::location)
+            }
             PanePhase::Streaming { target, .. } => Some(target),
             PanePhase::Ready { location } | PanePhase::Disconnected { location, .. } => {
                 Some(location)
             }
-            PanePhase::Idle
-            | PanePhase::Loading {
-                stage: LoadStage::ProgressLine | LoadStage::Connecting,
-                ..
-            }
-            | PanePhase::Failed(_) => None,
+            PanePhase::Idle | PanePhase::Loading { .. } | PanePhase::Failed(_) => None,
         }
     }
 
@@ -842,10 +985,7 @@ where
     pub fn listing(&self) -> Option<&Listing> {
         match &self.phase {
             PanePhase::Ready { .. } | PanePhase::Disconnected { .. } => Some(&self.listing),
-            PanePhase::Loading {
-                stage: LoadStage::Quiet,
-                ..
-            } => match self.previous {
+            PanePhase::Loading { .. } if self.is_showing_previous() => match self.previous {
                 Some(PreviousContent::Ready { .. } | PreviousContent::Disconnected { .. }) => {
                     Some(&self.listing)
                 }
@@ -863,22 +1003,14 @@ where
                 .active_read
                 .as_ref()
                 .map_or(0, |r| r.stream.visible_len()),
-            PanePhase::Loading {
-                stage: LoadStage::Quiet,
-                ..
-            } => match &self.previous {
+            PanePhase::Loading { .. } if self.is_showing_previous() => match &self.previous {
                 Some(PreviousContent::Ready { .. } | PreviousContent::Disconnected { .. }) => {
                     self.listing.len()
                 }
                 Some(PreviousContent::Incomplete { stream, .. }) => stream.visible_len(),
                 None => 0,
             },
-            PanePhase::Idle
-            | PanePhase::Loading {
-                stage: LoadStage::ProgressLine | LoadStage::Connecting,
-                ..
-            }
-            | PanePhase::Failed(_) => 0,
+            PanePhase::Idle | PanePhase::Loading { .. } | PanePhase::Failed(_) => 0,
         }
     }
 
@@ -895,22 +1027,14 @@ where
                 .active_read
                 .as_ref()
                 .map_or(0, |r| r.stream.total_len()),
-            PanePhase::Loading {
-                stage: LoadStage::Quiet,
-                ..
-            } => match &self.previous {
+            PanePhase::Loading { .. } if self.is_showing_previous() => match &self.previous {
                 Some(PreviousContent::Ready { .. } | PreviousContent::Disconnected { .. }) => {
                     self.listing.all().len()
                 }
                 Some(PreviousContent::Incomplete { stream, .. }) => stream.total_len(),
                 None => 0,
             },
-            PanePhase::Idle
-            | PanePhase::Loading {
-                stage: LoadStage::ProgressLine | LoadStage::Connecting,
-                ..
-            }
-            | PanePhase::Failed(_) => 0,
+            PanePhase::Idle | PanePhase::Loading { .. } | PanePhase::Failed(_) => 0,
         }
     }
 
@@ -921,22 +1045,14 @@ where
             PanePhase::Streaming { .. } => {
                 self.active_read.as_ref().and_then(|r| r.stream.row(index))
             }
-            PanePhase::Loading {
-                stage: LoadStage::Quiet,
-                ..
-            } => match &self.previous {
+            PanePhase::Loading { .. } if self.is_showing_previous() => match &self.previous {
                 Some(PreviousContent::Ready { .. } | PreviousContent::Disconnected { .. }) => {
                     self.listing.entry(index)
                 }
                 Some(PreviousContent::Incomplete { stream, .. }) => stream.row(index),
                 None => None,
             },
-            PanePhase::Idle
-            | PanePhase::Loading {
-                stage: LoadStage::ProgressLine | LoadStage::Connecting,
-                ..
-            }
-            | PanePhase::Failed(_) => None,
+            PanePhase::Idle | PanePhase::Loading { .. } | PanePhase::Failed(_) => None,
         }
     }
 
@@ -957,10 +1073,7 @@ where
                 },
                 None => VisibleEntriesInner::Empty,
             },
-            PanePhase::Loading {
-                stage: LoadStage::Quiet,
-                ..
-            } => match &self.previous {
+            PanePhase::Loading { .. } if self.is_showing_previous() => match &self.previous {
                 Some(PreviousContent::Ready { .. } | PreviousContent::Disconnected { .. }) => {
                     VisibleEntriesInner::Listing {
                         listing: &self.listing,
@@ -974,12 +1087,9 @@ where
                 },
                 None => VisibleEntriesInner::Empty,
             },
-            PanePhase::Idle
-            | PanePhase::Loading {
-                stage: LoadStage::ProgressLine | LoadStage::Connecting,
-                ..
+            PanePhase::Idle | PanePhase::Loading { .. } | PanePhase::Failed(_) => {
+                VisibleEntriesInner::Empty
             }
-            | PanePhase::Failed(_) => VisibleEntriesInner::Empty,
         };
         VisibleEntries { inner }
     }
@@ -1039,24 +1149,29 @@ where
         self.listing.toggle_sort(column)
     }
 
-    /// Updates the local name filter, refreshing any in-flight stream buffer as well.
+    /// Updates the local name filter at `now`, refreshing any in-flight stream buffer.
     ///
-    /// If buffered entries during [`PanePhase::Loading`] become visible under the new
-    /// filter, transitions immediately to [`PanePhase::Streaming`].
-    pub fn set_filter(&mut self, filter: &str) -> Remap {
+    /// - If buffered entries during [`PanePhase::Loading`] become visible, transitions
+    ///   immediately to [`PanePhase::Streaming`].
+    /// - If filtering removes the last visible provisional row during [`PanePhase::Streaming`],
+    ///   transitions back to [`PanePhase::Loading`] at the stage matching `now - started_at`
+    ///   (or [`PanePhase::Failed`] if `>= 15 s` have elapsed). Callers should re-check
+    ///   [`Self::next_deadline`].
+    pub fn set_filter(&mut self, filter: &str, now: Instant) -> Remap {
         self.filter_needle = filter.to_lowercase();
         let remap = self.listing.set_filter(filter);
-        self.refresh_stream_visibility();
+        self.refresh_stream_visibility(now);
         remap
     }
 
-    /// Shows or hides hidden entries, refreshing any in-flight stream buffer as well.
+    /// Shows or hides hidden entries at `now`, refreshing any in-flight stream buffer.
     ///
-    /// If buffered hidden entries during [`PanePhase::Loading`] become visible,
-    /// transitions immediately to [`PanePhase::Streaming`].
-    pub fn set_show_hidden(&mut self, show: bool) -> Remap {
+    /// Transitions between [`PanePhase::Loading`] and [`PanePhase::Streaming`] in both
+    /// directions as visible provisional rows appear or disappear (using `now` to compute
+    /// the elapsed loading stage). Callers should re-check [`Self::next_deadline`].
+    pub fn set_show_hidden(&mut self, show: bool, now: Instant) -> Remap {
         let remap = self.listing.set_show_hidden(show);
-        self.refresh_stream_visibility();
+        self.refresh_stream_visibility(now);
         remap
     }
 
@@ -1111,6 +1226,7 @@ where
             return ListingUpdate {
                 changed: false,
                 remaps: Vec::new(),
+                provisional_remap: None,
                 next_deadline: self.next_deadline(),
             };
         };
@@ -1138,6 +1254,7 @@ where
             return ListingUpdate {
                 changed: false,
                 remaps: Vec::new(),
+                provisional_remap: None,
                 next_deadline: self.next_deadline(),
             };
         }
@@ -1171,16 +1288,19 @@ where
         ListingUpdate {
             changed: true,
             remaps,
+            provisional_remap: None,
             next_deadline: self.next_deadline(),
         }
     }
 
     /// Advances load-stage and watch timers to `now` without polling active read/watch streams.
     pub fn tick(&mut self, now: Instant) -> ListingUpdate {
+        self.reap_abandoned_watches();
         let changed = self.advance_timers(now);
         ListingUpdate {
             changed,
             remaps: Vec::new(),
+            provisional_remap: None,
             next_deadline: self.next_deadline(),
         }
     }
@@ -1188,14 +1308,19 @@ where
     /// Drains reader events, pending watch registrations, live watcher signals, and
     /// advances load-stage and watch timers to `now`.
     pub fn poll(&mut self, now: Instant) -> ListingUpdate {
+        self.reap_abandoned_watches();
         let mut changed = false;
         let mut remaps = Vec::new();
+        let mut provisional_remap = None;
 
         // 1. Drain events from the active read.
         if self.active_read.is_some() {
-            let (read_changed, mut read_remaps) = self.poll_read(now);
+            let (read_changed, mut read_remaps, prov) = self.poll_read(now);
             changed |= read_changed;
             remaps.append(&mut read_remaps);
+            if prov.is_some() {
+                provisional_remap = prov;
+            }
         }
 
         // 2. Poll any in-flight background watcher registration.
@@ -1232,6 +1357,7 @@ where
         ListingUpdate {
             changed,
             remaps,
+            provisional_remap,
             next_deadline: self.next_deadline(),
         }
     }
@@ -1252,6 +1378,7 @@ where
             return ListingUpdate {
                 changed: false,
                 remaps: Vec::new(),
+                provisional_remap: None,
                 next_deadline: self.next_deadline(),
             };
         }
@@ -1262,6 +1389,7 @@ where
                 return ListingUpdate {
                     changed: false,
                     remaps: Vec::new(),
+                    provisional_remap: None,
                     next_deadline: self.next_deadline(),
                 };
             }
@@ -1320,6 +1448,7 @@ where
         ListingUpdate {
             changed,
             remaps,
+            provisional_remap: None,
             next_deadline: self.next_deadline(),
         }
     }
@@ -1361,9 +1490,31 @@ where
         }
     }
 
+    fn abandon_pending_watch(&mut self, mut pending: PendingWatchSlot<W::Pending>) {
+        pending.handle.cancel();
+        if pending.handle.is_in_flight() {
+            self.abandoned_watches.push(AbandonedWatch {
+                server_key: pending.server_key,
+                handle: pending.handle,
+            });
+        }
+    }
+
+    fn reap_abandoned_watches(&mut self) {
+        self.abandoned_watches.retain_mut(|abandoned| {
+            if abandoned.handle.is_in_flight() {
+                true
+            } else {
+                // Ensure any late result is dropped cleanly before releasing the handle.
+                abandoned.handle.cancel();
+                false
+            }
+        });
+    }
+
     fn clear_watch(&mut self) {
-        if let Some(mut pending) = self.pending_watch.take() {
-            pending.handle.cancel();
+        if let Some(pending) = self.pending_watch.take() {
+            self.abandon_pending_watch(pending);
         }
         self.active_watch = None;
         self.watch_status = WatchStatus::Inactive;
@@ -1375,6 +1526,7 @@ where
         now: Instant,
         previous: Option<PreviousContent>,
     ) -> ListingUpdate {
+        self.reap_abandoned_watches();
         let generation = self.bump_generation();
         self.cancel_active_read();
         self.clear_watch();
@@ -1390,6 +1542,7 @@ where
             return ListingUpdate {
                 changed: true,
                 remaps,
+                provisional_remap: None,
                 next_deadline: None,
             };
         }
@@ -1404,6 +1557,7 @@ where
             return ListingUpdate {
                 changed: true,
                 remaps,
+                provisional_remap: None,
                 next_deadline: None,
             };
         };
@@ -1420,6 +1574,7 @@ where
                     stream: StreamBuffer::new(folder_path.to_path_buf()),
                     batches_received: 0,
                     entry_errors: 0,
+                    ever_shown_stream: false,
                 });
                 self.phase = PanePhase::Loading {
                     target: location,
@@ -1429,6 +1584,7 @@ where
                 ListingUpdate {
                     changed: true,
                     remaps: Vec::new(),
+                    provisional_remap: None,
                     next_deadline: self.next_deadline(),
                 }
             }
@@ -1445,25 +1601,27 @@ where
                 ListingUpdate {
                     changed: true,
                     remaps,
+                    provisional_remap: None,
                     next_deadline: None,
                 }
             }
         }
     }
 
-    fn poll_read(&mut self, now: Instant) -> (bool, Vec<Remap>) {
+    fn poll_read(&mut self, now: Instant) -> (bool, Vec<Remap>, Option<ProvisionalRemap>) {
         let Some(read) = self.active_read.as_mut() else {
-            return (false, Vec::new());
+            return (false, Vec::new(), None);
         };
         let events = read.handle.take_events();
         if events.is_empty() {
-            return (false, Vec::new());
+            return (false, Vec::new(), None);
         }
 
         let expected_id = read.id;
         let expected_gen = read.generation;
         let mut changed = false;
         let mut remaps = Vec::new();
+        let mut provisional_remap = None;
         let mut completed = false;
 
         for event in events {
@@ -1487,11 +1645,15 @@ where
                         if accepted > 0 {
                             read.batches_received += 1;
                         }
+                        let vis = read.stream.visible_len();
+                        if vis > 0 {
+                            read.ever_shown_stream = true;
+                        }
                         (
                             read.target.clone(),
                             read.batches_received,
                             read.stream.total_len(),
-                            read.stream.visible_len(),
+                            vis,
                         )
                     };
                     self.reachability.record_reachable(&target, now);
@@ -1527,6 +1689,7 @@ where
         }
 
         if completed && let Some(mut read) = self.active_read.take() {
+            let was_streaming = matches!(self.phase, PanePhase::Streaming { .. });
             let target = read.target;
             let is_remote = self.reachability.is_remote(&target);
             match read.handle.take_checked() {
@@ -1542,6 +1705,10 @@ where
                         }
                     }
                     remaps.push(self.listing.set_entries(entries));
+                    if was_streaming {
+                        provisional_remap =
+                            Some(ProvisionalRemap::between(&read.stream, &self.listing));
+                    }
                     self.phase = PanePhase::Ready {
                         location: target.clone(),
                     };
@@ -1570,35 +1737,87 @@ where
             }
         }
 
-        (changed, remaps)
+        (changed, remaps, provisional_remap)
     }
 
-    fn refresh_stream_visibility(&mut self) {
+    fn refresh_stream_visibility(&mut self, now: Instant) {
         let show_hidden = self.listing.show_hidden();
         let needle = self.filter_needle.as_str();
         if let Some(PreviousContent::Incomplete { stream, .. }) = &mut self.previous {
             stream.rebuild_visible(show_hidden, needle);
         }
-        if let Some(read) = &mut self.active_read {
+        let transition = if let Some(read) = &mut self.active_read {
             read.stream.rebuild_visible(show_hidden, needle);
-            if matches!(self.phase, PanePhase::Loading { .. }) && read.stream.visible_len() > 0 {
-                let started_at = match &self.phase {
-                    PanePhase::Loading { started_at, .. } => *started_at,
-                    _ => return,
-                };
+            let visible = read.stream.visible_len();
+            match &self.phase {
+                PanePhase::Loading { started_at, .. } if visible > 0 => {
+                    read.ever_shown_stream = true;
+                    Some(VisibilityTransition::ToStreaming {
+                        target: read.target.clone(),
+                        started_at: *started_at,
+                        batches_received: read.batches_received,
+                        entries_streamed: read.stream.total_len(),
+                    })
+                }
+                PanePhase::Streaming {
+                    target, started_at, ..
+                } if visible == 0 => Some(VisibilityTransition::ToLoading {
+                    target: target.clone(),
+                    started_at: *started_at,
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        match transition {
+            Some(VisibilityTransition::ToStreaming {
+                target,
+                started_at,
+                batches_received,
+                entries_streamed,
+            }) => {
                 self.phase = PanePhase::Streaming {
-                    target: read.target.clone(),
+                    target,
                     started_at,
-                    batches_received: read.batches_received,
-                    entries_streamed: read.stream.total_len(),
+                    batches_received,
+                    entries_streamed,
                 };
             }
+            Some(VisibilityTransition::ToLoading { target, started_at }) => {
+                let elapsed = now.saturating_duration_since(started_at);
+                if elapsed >= TIMEOUT_AFTER {
+                    self.cancel_active_read();
+                    self.previous = None;
+                    if self.listing.folder().is_some() {
+                        self.listing.set_folder(None);
+                    }
+                    self.reachability.record_timeout(&target, now);
+                    self.phase = PanePhase::Failed(ListingError::timed_out(target));
+                } else {
+                    let stage = if elapsed >= CONNECTING_AFTER {
+                        LoadStage::Connecting
+                    } else if elapsed >= PROGRESS_LINE_AFTER {
+                        LoadStage::ProgressLine
+                    } else {
+                        LoadStage::Quiet
+                    };
+                    self.phase = PanePhase::Loading {
+                        target,
+                        stage,
+                        started_at,
+                    };
+                }
+            }
+            None => {}
         }
     }
 
     fn begin_watch_registration(&mut self, location: &Location, now: Instant, attempt: u32) {
-        if let Some(mut pending) = self.pending_watch.take() {
-            pending.handle.cancel();
+        self.reap_abandoned_watches();
+        if let Some(pending) = self.pending_watch.take() {
+            self.abandon_pending_watch(pending);
         }
         self.active_watch = None;
 
@@ -1606,7 +1825,37 @@ where
             self.watch_status = WatchStatus::Inactive;
             return;
         };
+
         let is_remote = self.reachability.is_remote(location);
+        let server_key = self.reachability.remote_key(location);
+
+        // Respect Reachability::check before starting or retrying a watch registration.
+        if let Some(reason) = self.reachability.check(location, now) {
+            if is_remote {
+                self.disconnect_remote(location.clone(), now);
+            } else {
+                self.watch_status = WatchStatus::Failed {
+                    reason,
+                    attempts: MAX_WATCH_START_ATTEMPTS,
+                    next_retry_at: None,
+                };
+            }
+            return;
+        }
+
+        // Enforce per-server bound on in-flight (including abandoned) watch registrations
+        // so a hung remote server cannot spawn unbounded init/registration threads.
+        if let Some(key) = &server_key
+            && self.in_flight_watches_for_server(key) >= MAX_PENDING_WATCHES_PER_SERVER
+        {
+            self.record_watch_failure(
+                "A previous watcher registration for this server is still in flight.".to_string(),
+                attempt,
+                now,
+            );
+            return;
+        }
+
         let periodic_reconcile = !is_remote;
         let initial_entries =
             if periodic_reconcile && self.listing.all().len() <= WATCH_BASELINE_CAP {
@@ -1617,12 +1866,14 @@ where
         let options = WatchOptions {
             periodic_reconcile,
             initial_entries,
+            remote_key: server_key.clone(),
         };
         match self.watcher.start_watch(folder_path, options) {
             Ok(handle) => {
                 self.pending_watch = Some(PendingWatchSlot {
                     generation: self.generation,
                     location: location.clone(),
+                    server_key,
                     attempt,
                     started_at: now,
                     handle,
@@ -1633,10 +1884,7 @@ where
                 };
             }
             Err(err) => {
-                if is_remote && is_timeout_or_unreachable_io(&err) {
-                    self.reachability.record_timeout(location, now);
-                }
-                self.record_watch_failure(err.to_string(), attempt, now);
+                self.handle_watch_registration_error(location, &err, attempt, now);
             }
         }
     }
@@ -1675,14 +1923,34 @@ where
                     self.dropped_stale_events += 1;
                     return false;
                 }
-                let is_remote = self.reachability.is_remote(&pending.location);
-                if is_remote && is_timeout_or_unreachable_io(&err) {
-                    self.reachability.record_timeout(&pending.location, now);
-                }
-                self.record_watch_failure(err.to_string(), pending.attempt, now);
+                self.handle_watch_registration_error(&pending.location, &err, pending.attempt, now);
                 true
             }
         }
+    }
+
+    fn handle_watch_registration_error(
+        &mut self,
+        location: &Location,
+        err: &io::Error,
+        attempt: u32,
+        now: Instant,
+    ) {
+        let is_remote = self.reachability.is_remote(location);
+        if is_remote && is_timeout_or_unreachable_io(err) {
+            self.reachability.record_timeout(location, now);
+            self.disconnect_remote(location.clone(), now);
+            return;
+        }
+        self.record_watch_failure(err.to_string(), attempt, now);
+    }
+
+    fn disconnect_remote(&mut self, location: Location, now: Instant) {
+        self.clear_watch();
+        self.phase = PanePhase::Disconnected {
+            location,
+            since: now,
+        };
     }
 
     fn record_watch_failure(&mut self, reason: String, attempts: u32, now: Instant) {
@@ -1758,20 +2026,23 @@ where
         // 2. Background watcher registration timeout.
         if let Some(pending) = self.pending_watch.as_ref()
             && now.saturating_duration_since(pending.started_at) >= WATCH_START_TIMEOUT
-            && let Some(mut timed_out) = self.pending_watch.take()
+            && let Some(timed_out) = self.pending_watch.take()
         {
-            timed_out.handle.cancel();
-            if timed_out.generation == self.generation
-                && matches!(self.phase, PanePhase::Ready { .. })
-            {
-                if self.reachability.is_remote(&timed_out.location) {
-                    self.reachability.record_timeout(&timed_out.location, now);
+            let generation = timed_out.generation;
+            let location = timed_out.location.clone();
+            let attempt = timed_out.attempt;
+            self.abandon_pending_watch(timed_out);
+            if generation == self.generation && matches!(self.phase, PanePhase::Ready { .. }) {
+                if self.reachability.is_remote(&location) {
+                    self.reachability.record_timeout(&location, now);
+                    self.disconnect_remote(location, now);
+                } else {
+                    self.record_watch_failure(
+                        "Watcher registration timed out.".to_string(),
+                        attempt,
+                        now,
+                    );
                 }
-                self.record_watch_failure(
-                    "Watcher registration timed out.".to_string(),
-                    timed_out.attempt,
-                    now,
-                );
                 changed = true;
             }
         }
@@ -1793,4 +2064,17 @@ where
 
         changed
     }
+}
+
+enum VisibilityTransition {
+    ToStreaming {
+        target: Location,
+        started_at: Instant,
+        batches_received: usize,
+        entries_streamed: usize,
+    },
+    ToLoading {
+        target: Location,
+        started_at: Instant,
+    },
 }

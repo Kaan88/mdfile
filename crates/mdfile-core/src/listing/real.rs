@@ -3,19 +3,24 @@
 //!
 //! Watcher registration runs on a short-lived worker thread so `DirWatcher::builder::start`
 //! (which blocks waiting for native watch registration) can never freeze the UI thread.
+//! Outstanding registrations for a remote server key (including abandoned attempts whose
+//! thread has not yet returned) are capped at [`MAX_PENDING_WATCHES_PER_SERVER`] so a hung
+//! share cannot exhaust worker threads or the toolkit's 64-watcher limit.
 
 use super::{
-    FolderReader, FolderWatcher, PendingWatch, ReadHandle, ReaderEvent, ReaderId, WatchHandle,
-    WatchOptions, WatchStart,
+    FolderReader, FolderWatcher, MAX_PENDING_WATCHES_PER_SERVER, PendingWatch, ReadHandle,
+    ReaderEvent, ReaderId, WatchHandle, WatchOptions, WatchStart,
 };
 use crate::location::FolderPath;
 use mdshared_app::dirlist::{BatchOptions, Entry, FolderRead, ReadEvent};
 use mdshared_app::dirwatch::{DirWatcher, Signal};
+use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
+type ServerFlightMap = Arc<Mutex<HashMap<String, usize>>>;
 
 /// Production [`FolderReader`] backed by [`FolderRead::start_streaming`].
 #[derive(Clone)]
@@ -83,10 +88,12 @@ impl ReadHandle for RealReadHandle {
     }
 }
 
-/// Production [`FolderWatcher`] backed by [`DirWatcher::builder`], registering off the UI thread.
+/// Production [`FolderWatcher`] backed by [`DirWatcher::builder`], registering off the UI thread
+/// with a per-server in-flight cap shared across clones.
 #[derive(Clone)]
 pub struct RealFolderWatcher {
     wake: WakeFn,
+    inflight_by_server: ServerFlightMap,
 }
 
 impl RealFolderWatcher {
@@ -94,14 +101,51 @@ impl RealFolderWatcher {
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
             wake: Arc::new(wake),
+            inflight_by_server: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
 
-#[derive(Default)]
 struct PendingState {
+    in_flight: bool,
     cancelled: bool,
     result: Option<io::Result<DirWatcher>>,
+}
+
+impl PendingState {
+    fn new() -> Self {
+        Self {
+            in_flight: true,
+            cancelled: false,
+            result: None,
+        }
+    }
+}
+
+/// RAII guard releasing the in-flight flag and per-server counter when the registration
+/// worker actually returns (even if cancelled or panicked).
+struct WorkerFlightGuard {
+    state: Arc<Mutex<PendingState>>,
+    server_slot: Option<(ServerFlightMap, String)>,
+}
+
+impl Drop for WorkerFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.in_flight = false;
+        }
+        if let Some((map, key)) = self.server_slot.take() {
+            let mut counts = map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = counts.get_mut(&key) {
+                if *count <= 1 {
+                    counts.remove(&key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
 }
 
 /// Handle to a background [`DirWatcher`] registration in flight.
@@ -123,6 +167,13 @@ impl PendingWatch for RealPendingWatch {
             Some(Ok(watcher)) => WatchStart::Ready(RealWatchHandle { watcher }),
             Some(Err(err)) => WatchStart::Failed(err),
         }
+    }
+
+    fn is_in_flight(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
     }
 
     fn cancel(&mut self) {
@@ -150,15 +201,39 @@ impl FolderWatcher for RealFolderWatcher {
         path: &FolderPath,
         options: WatchOptions,
     ) -> io::Result<Self::Pending> {
+        let server_slot = if let Some(key) = options.remote_key {
+            let mut counts = self
+                .inflight_by_server
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = counts.entry(key.clone()).or_insert(0);
+            if *entry >= MAX_PENDING_WATCHES_PER_SERVER {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "A watcher registration for this server is already in flight.",
+                ));
+            }
+            *entry += 1;
+            Some((Arc::clone(&self.inflight_by_server), key))
+        } else {
+            None
+        };
+
         let folder = path.to_path_buf();
-        let state = Arc::new(Mutex::new(PendingState::default()));
+        let state = Arc::new(Mutex::new(PendingState::new()));
         let worker_state = Arc::clone(&state);
         let ready_wake = Arc::clone(&self.wake);
         let event_wake = Arc::clone(&self.wake);
 
-        thread::Builder::new()
+        let guard = WorkerFlightGuard {
+            state: Arc::clone(&state),
+            server_slot,
+        };
+
+        let spawn_result = thread::Builder::new()
             .name("mdfile-watch-init".into())
             .spawn(move || {
+                let flight = guard;
                 let mut builder = DirWatcher::builder(folder);
                 if options.periodic_reconcile {
                     if let Some(entries) = options.initial_entries {
@@ -170,21 +245,27 @@ impl FolderWatcher for RealFolderWatcher {
 
                 let result = builder.start(move || event_wake());
                 let should_wake = {
-                    let mut guard = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.cancelled {
-                        drop(guard);
+                    let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.cancelled {
+                        drop(st);
                         // Drop the stale watcher on the worker thread instead of publishing it.
                         drop(result);
                         false
                     } else {
-                        guard.result = Some(result);
+                        st.result = Some(result);
                         true
                     }
                 };
+                // Release in-flight state and per-server slot before waking the caller.
+                drop(flight);
                 if should_wake {
                     ready_wake();
                 }
-            })?;
+            });
+
+        // If spawning failed, `guard` was moved into the closure and dropped inside `spawn`,
+        // automatically releasing `in_flight` and the per-server slot.
+        spawn_result?;
 
         Ok(RealPendingWatch { state })
     }
