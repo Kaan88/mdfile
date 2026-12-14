@@ -65,6 +65,9 @@ pub const WATCH_START_TIMEOUT: Duration = Duration::from_secs(15);
 /// Delay before automatically retrying a failed watcher registration.
 pub const WATCH_RETRY_DELAY: Duration = Duration::from_secs(5);
 
+/// Delay between re-checking a busy per-server watcher registration slot when deferred.
+pub const WATCH_SLOT_POLL_DELAY: Duration = Duration::from_secs(1);
+
 /// Maximum total watcher registration attempts (initial + retries) before surfacing permanent failure.
 pub const MAX_WATCH_START_ATTEMPTS: u32 = 3;
 
@@ -214,19 +217,33 @@ pub trait PendingWatch {
     fn cancel(&mut self);
 }
 
+/// Outcome of initiating a background folder watcher registration.
+pub enum WatchInit<P> {
+    /// Background registration started on a worker thread.
+    Started(P),
+    /// Deferred because another registration for the same remote server is already in
+    /// flight ([`MAX_PENDING_WATCHES_PER_SERVER`]). Does not count as a failed attempt.
+    ServerBusy,
+}
+
 /// Factory for starting background folder watcher registrations without blocking the UI thread.
+///
+/// Panes in the same process must share clones of one [`real::RealFolderWatcher`] so the
+/// per-server registration cap applies across panes.
 pub trait FolderWatcher {
     type Watch: WatchHandle;
     type Pending: PendingWatch<Watch = Self::Watch>;
 
     /// Initiates watcher registration for `path` off the calling thread.
     ///
-    /// Must return immediately without touching the filesystem or blocking on OS registration.
+    /// Returns [`Ok(WatchInit::ServerBusy)`] without spawning a thread when another
+    /// registration for `options.remote_key` is already in flight. Must return
+    /// immediately without touching the filesystem or blocking on OS registration.
     fn start_watch(
         &mut self,
         path: &FolderPath,
         options: WatchOptions,
-    ) -> io::Result<Self::Pending>;
+    ) -> io::Result<WatchInit<Self::Pending>>;
 }
 
 /// Seam for network classification and reachability caching (M1 tasks 9–10).
@@ -294,12 +311,21 @@ impl Reachability for AlwaysReachable {
 pub enum WatchStatus {
     /// No watch is active (pane is not [`PanePhase::Ready`]).
     Inactive,
+    /// Deferred waiting for another in-flight registration on the same remote server to
+    /// finish before starting this pane's registration.
+    ///
+    /// Slot contention does not consume the retry budget (`next_attempt` is unchanged);
+    /// [`PaneListing::poll`] retries as soon as the slot frees and [`PaneListing::tick`]
+    /// re-checks at `next_check_at`.
+    WaitingForSlot {
+        next_attempt: u32,
+        next_check_at: Instant,
+    },
     /// Watcher registration is running off the UI thread.
     Pending { attempt: u32, started_at: Instant },
     /// Watcher is registered and delivering live changes.
     Active,
-    /// Watcher registration failed or is blocked by an existing stuck registration for
-    /// the same remote server.
+    /// Watcher registration failed after a real start error or local timeout.
     ///
     /// When `next_retry_at` is `Some`, [`PaneListing::poll`] / [`PaneListing::tick`]
     /// will automatically retry (checking [`Reachability::check`] and the per-server cap)
@@ -349,41 +375,46 @@ pub struct ListingError {
 }
 
 impl ListingError {
-    /// Builds an error page state from an OS I/O error.
+    /// Builds an error page state from an OS I/O error (inspecting wrapped inner errors).
     pub fn from_io(location: Location, err: &io::Error, is_remote: bool) -> Self {
         let display = location.display_path();
-        let (kind, summary, offer_network_settings, offer_open_in_explorer) = match err.kind() {
-            io::ErrorKind::NotFound => (
-                ListingErrorKind::NotFound,
-                format!("Couldn't find {display}."),
-                is_remote,
-                false,
-            ),
-            io::ErrorKind::PermissionDenied => (
-                ListingErrorKind::PermissionDenied,
-                format!("You don't have permission to open {display}."),
-                false,
-                true,
-            ),
-            io::ErrorKind::TimedOut => (
-                ListingErrorKind::TimedOut,
-                format!("Timed out waiting for {display}."),
-                true,
-                false,
-            ),
-            kind if is_network_unreachable_kind(kind) => (
-                ListingErrorKind::Unreachable,
-                format!("Couldn't reach {display}."),
-                true,
-                false,
-            ),
-            _ => (
-                ListingErrorKind::Io,
-                format!("Couldn't open {display}."),
-                is_remote,
-                false,
-            ),
-        };
+        let (kind, summary, offer_network_settings, offer_open_in_explorer) =
+            if is_timeout_io_error(err) {
+                (
+                    ListingErrorKind::TimedOut,
+                    format!("Timed out waiting for {display}."),
+                    true,
+                    false,
+                )
+            } else if is_network_unreachable_io_error(err) {
+                (
+                    ListingErrorKind::Unreachable,
+                    format!("Couldn't reach {display}."),
+                    true,
+                    false,
+                )
+            } else {
+                match effective_io_kind(err) {
+                    io::ErrorKind::NotFound => (
+                        ListingErrorKind::NotFound,
+                        format!("Couldn't find {display}."),
+                        is_remote,
+                        false,
+                    ),
+                    io::ErrorKind::PermissionDenied => (
+                        ListingErrorKind::PermissionDenied,
+                        format!("You don't have permission to open {display}."),
+                        false,
+                        true,
+                    ),
+                    _ => (
+                        ListingErrorKind::Io,
+                        format!("Couldn't open {display}."),
+                        is_remote,
+                        false,
+                    ),
+                }
+            };
         Self {
             location,
             kind,
@@ -446,8 +477,126 @@ fn is_network_unreachable_kind(kind: io::ErrorKind) -> bool {
     )
 }
 
+#[cfg(windows)]
+fn is_windows_timeout_code(code: i32) -> bool {
+    matches!(
+        code,
+        121     // ERROR_SEM_TIMEOUT
+        | 10060 // WSAETIMEDOUT
+    )
+}
+
+#[cfg(not(windows))]
+fn is_windows_timeout_code(_code: i32) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn is_windows_network_error_code(code: i32) -> bool {
+    matches!(
+        code,
+        53      // ERROR_BAD_NETPATH
+        | 55    // ERROR_DEV_NOT_EXIST
+        | 59    // ERROR_UNEXP_NET_ERR
+        | 64    // ERROR_NETNAME_DELETED
+        | 67    // ERROR_BAD_NET_NAME
+        | 1203  // ERROR_NO_NET_OR_BAD_PATH
+        | 1222  // ERROR_NO_NETWORK
+        | 1231  // ERROR_NETWORK_UNREACHABLE
+        | 1232  // ERROR_HOST_UNREACHABLE
+        | 1236  // ERROR_CONNECTION_ABORTED
+        | 10050 // WSAENETDOWN
+        | 10051 // WSAENETUNREACH
+        | 10052 // WSAENETRESET
+        | 10053 // WSAECONNABORTED
+        | 10054 // WSAECONNRESET
+        | 10057 // WSAENOTCONN
+        | 10061 // WSAECONNREFUSED
+        | 10064 // WSAEHOSTDOWN
+        | 10065 // WSAEHOSTUNREACH
+    )
+}
+
+#[cfg(not(windows))]
+fn is_windows_network_error_code(_code: i32) -> bool {
+    false
+}
+
+/// Walks `err` and any inner `io::Error` reachable through `io::Error::get_ref` and
+/// `std::error::Error::source` (for example `dirwatch` wrapping `notify::Error::Io`
+/// inside `io::Error::other`).
+fn matches_io_chain(err: &io::Error, pred: impl Fn(&io::Error) -> bool) -> bool {
+    if pred(err) {
+        return true;
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = err
+        .get_ref()
+        .map(|e| e as &(dyn std::error::Error + 'static));
+    let mut depth = 0usize;
+    while let Some(source) = current {
+        if depth >= 16 {
+            break;
+        }
+        depth += 1;
+        if let Some(inner_io) = source.downcast_ref::<io::Error>() {
+            if pred(inner_io) {
+                return true;
+            }
+            if let Some(inner_ref) = inner_io.get_ref() {
+                current = Some(inner_ref as &(dyn std::error::Error + 'static));
+                continue;
+            }
+        }
+        current = source.source();
+    }
+    false
+}
+
+fn effective_io_kind(err: &io::Error) -> io::ErrorKind {
+    if err.kind() != io::ErrorKind::Other {
+        return err.kind();
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = err
+        .get_ref()
+        .map(|e| e as &(dyn std::error::Error + 'static));
+    let mut depth = 0usize;
+    while let Some(source) = current {
+        if depth >= 16 {
+            break;
+        }
+        depth += 1;
+        if let Some(inner_io) = source.downcast_ref::<io::Error>() {
+            if inner_io.kind() != io::ErrorKind::Other {
+                return inner_io.kind();
+            }
+            if let Some(inner_ref) = inner_io.get_ref() {
+                current = Some(inner_ref as &(dyn std::error::Error + 'static));
+                continue;
+            }
+        }
+        current = source.source();
+    }
+    err.kind()
+}
+
+fn is_timeout_io_error(err: &io::Error) -> bool {
+    matches_io_chain(err, |io_err| {
+        io_err.kind() == io::ErrorKind::TimedOut
+            || io_err.raw_os_error().is_some_and(is_windows_timeout_code)
+    })
+}
+
+fn is_network_unreachable_io_error(err: &io::Error) -> bool {
+    matches_io_chain(err, |io_err| {
+        is_network_unreachable_kind(io_err.kind())
+            || io_err
+                .raw_os_error()
+                .is_some_and(is_windows_network_error_code)
+    })
+}
+
 fn is_timeout_or_unreachable_io(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::TimedOut || is_network_unreachable_kind(err.kind())
+    is_timeout_io_error(err) || is_network_unreachable_io_error(err)
 }
 
 /// Current phase of a pane's listing state machine.
@@ -1196,6 +1345,7 @@ where
         };
 
         let watch_deadline = match &self.watch_status {
+            WatchStatus::WaitingForSlot { next_check_at, .. } => Some(*next_check_at),
             WatchStatus::Pending { started_at, .. } => started_at.checked_add(WATCH_START_TIMEOUT),
             WatchStatus::Failed { next_retry_at, .. } => *next_retry_at,
             WatchStatus::Inactive | WatchStatus::Active => None,
@@ -1313,6 +1463,8 @@ where
         let mut remaps = Vec::new();
         let mut provisional_remap = None;
 
+        let was_waiting_for_slot = matches!(self.watch_status, WatchStatus::WaitingForSlot { .. });
+
         // 1. Drain events from the active read.
         if self.active_read.is_some() {
             let (read_changed, mut read_remaps, prov) = self.poll_read(now);
@@ -1323,9 +1475,21 @@ where
             }
         }
 
-        // 2. Poll any in-flight background watcher registration.
+        // 2. Poll any in-flight background watcher registration, or try acquiring a deferred
+        //    per-server watch slot (e.g. right after another pane wakes us on slot release).
         if self.pending_watch.is_some() && self.poll_pending_watch(now) {
             changed = true;
+        } else if was_waiting_for_slot
+            && let PanePhase::Ready { location } = &self.phase
+            && let WatchStatus::WaitingForSlot {
+                next_attempt,
+                next_check_at,
+            } = self.watch_status
+        {
+            let location = location.clone();
+            if self.try_acquire_deferred_watch_slot(&location, now, next_attempt, next_check_at) {
+                changed = true;
+            }
         }
 
         // 3. Drain events from the active watcher (only when Ready).
@@ -1844,15 +2008,11 @@ where
         }
 
         // Enforce per-server bound on in-flight (including abandoned) watch registrations
-        // so a hung remote server cannot spawn unbounded init/registration threads.
+        // without consuming the retry budget: defer in WaitingForSlot until the slot frees.
         if let Some(key) = &server_key
             && self.in_flight_watches_for_server(key) >= MAX_PENDING_WATCHES_PER_SERVER
         {
-            self.record_watch_failure(
-                "A previous watcher registration for this server is still in flight.".to_string(),
-                attempt,
-                now,
-            );
+            self.defer_watch_for_busy_slot(attempt, now);
             return;
         }
 
@@ -1869,7 +2029,7 @@ where
             remote_key: server_key.clone(),
         };
         match self.watcher.start_watch(folder_path, options) {
-            Ok(handle) => {
+            Ok(WatchInit::Started(handle)) => {
                 self.pending_watch = Some(PendingWatchSlot {
                     generation: self.generation,
                     location: location.clone(),
@@ -1883,9 +2043,43 @@ where
                     started_at: now,
                 };
             }
+            Ok(WatchInit::ServerBusy) => {
+                self.defer_watch_for_busy_slot(attempt, now);
+            }
             Err(err) => {
                 self.handle_watch_registration_error(location, &err, attempt, now);
             }
+        }
+    }
+
+    fn defer_watch_for_busy_slot(&mut self, next_attempt: u32, now: Instant) {
+        let next_check_at = now.checked_add(WATCH_SLOT_POLL_DELAY).unwrap_or(now);
+        self.watch_status = WatchStatus::WaitingForSlot {
+            next_attempt,
+            next_check_at,
+        };
+    }
+
+    /// Re-attempts acquiring a deferred per-server watch slot without consuming an attempt.
+    /// Returns `true` if phase or watch status meaningfully changed (left `WaitingForSlot`).
+    fn try_acquire_deferred_watch_slot(
+        &mut self,
+        location: &Location,
+        now: Instant,
+        next_attempt: u32,
+        prev_check_at: Instant,
+    ) -> bool {
+        self.begin_watch_registration(location, now, next_attempt);
+        match &mut self.watch_status {
+            WatchStatus::WaitingForSlot { next_check_at, .. } => {
+                if now < prev_check_at {
+                    // Keep the existing scheduled deadline on early polls so calling poll()
+                    // does not endlessly push out next_check_at or report spurious changes.
+                    *next_check_at = prev_check_at;
+                }
+                false
+            }
+            _ => true,
         }
     }
 
@@ -2047,19 +2241,35 @@ where
             }
         }
 
-        // 3. Bounded retry for failed watcher registration while still Ready.
-        if let PanePhase::Ready { location } = &self.phase
-            && let WatchStatus::Failed {
-                attempts,
-                next_retry_at: Some(retry_at),
-                ..
-            } = &self.watch_status
-            && now >= *retry_at
-        {
-            let location = location.clone();
-            let next_attempt = *attempts + 1;
-            self.begin_watch_registration(&location, now, next_attempt);
-            changed = true;
+        // 3. Deferred slot re-checks and bounded retries for failed watch registrations.
+        if let PanePhase::Ready { location } = &self.phase {
+            match self.watch_status {
+                WatchStatus::WaitingForSlot {
+                    next_attempt,
+                    next_check_at,
+                } if now >= next_check_at => {
+                    let location = location.clone();
+                    if self.try_acquire_deferred_watch_slot(
+                        &location,
+                        now,
+                        next_attempt,
+                        next_check_at,
+                    ) {
+                        changed = true;
+                    }
+                }
+                WatchStatus::Failed {
+                    attempts,
+                    next_retry_at: Some(retry_at),
+                    ..
+                } if now >= retry_at => {
+                    let location = location.clone();
+                    let next_attempt = attempts + 1;
+                    self.begin_watch_registration(&location, now, next_attempt);
+                    changed = true;
+                }
+                _ => {}
+            }
         }
 
         changed

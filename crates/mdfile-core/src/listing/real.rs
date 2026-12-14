@@ -9,7 +9,7 @@
 
 use super::{
     FolderReader, FolderWatcher, MAX_PENDING_WATCHES_PER_SERVER, PendingWatch, ReadHandle,
-    ReaderEvent, ReaderId, WatchHandle, WatchOptions, WatchStart,
+    ReaderEvent, ReaderId, WatchHandle, WatchInit, WatchOptions, WatchStart,
 };
 use crate::location::FolderPath;
 use mdshared_app::dirlist::{BatchOptions, Entry, FolderRead, ReadEvent};
@@ -90,6 +90,10 @@ impl ReadHandle for RealReadHandle {
 
 /// Production [`FolderWatcher`] backed by [`DirWatcher::builder`], registering off the UI thread
 /// with a per-server in-flight cap shared across clones.
+///
+/// Panes and tabs in the same process must share clones of one [`RealFolderWatcher`]
+/// instance so the per-server registration cap (`MAX_PENDING_WATCHES_PER_SERVER`) applies
+/// across panes and waking on slot release lets deferred panes proceed.
 #[derive(Clone)]
 pub struct RealFolderWatcher {
     wake: WakeFn,
@@ -200,7 +204,7 @@ impl FolderWatcher for RealFolderWatcher {
         &mut self,
         path: &FolderPath,
         options: WatchOptions,
-    ) -> io::Result<Self::Pending> {
+    ) -> io::Result<WatchInit<Self::Pending>> {
         let server_slot = if let Some(key) = options.remote_key {
             let mut counts = self
                 .inflight_by_server
@@ -208,10 +212,7 @@ impl FolderWatcher for RealFolderWatcher {
                 .unwrap_or_else(|e| e.into_inner());
             let entry = counts.entry(key.clone()).or_insert(0);
             if *entry >= MAX_PENDING_WATCHES_PER_SERVER {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "A watcher registration for this server is already in flight.",
-                ));
+                return Ok(WatchInit::ServerBusy);
             }
             *entry += 1;
             Some((Arc::clone(&self.inflight_by_server), key))
@@ -225,6 +226,7 @@ impl FolderWatcher for RealFolderWatcher {
         let ready_wake = Arc::clone(&self.wake);
         let event_wake = Arc::clone(&self.wake);
 
+        let had_remote_slot = server_slot.is_some();
         let guard = WorkerFlightGuard {
             state: Arc::clone(&state),
             server_slot,
@@ -258,7 +260,7 @@ impl FolderWatcher for RealFolderWatcher {
                 };
                 // Release in-flight state and per-server slot before waking the caller.
                 drop(flight);
-                if should_wake {
+                if should_wake || had_remote_slot {
                     ready_wake();
                 }
             });
@@ -267,7 +269,7 @@ impl FolderWatcher for RealFolderWatcher {
         // automatically releasing `in_flight` and the per-server slot.
         spawn_result?;
 
-        Ok(RealPendingWatch { state })
+        Ok(WatchInit::Started(RealPendingWatch { state }))
     }
 }
 

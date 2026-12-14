@@ -113,9 +113,9 @@ impl FakeReadController {
         let msg = error.to_string();
         self.push_event(ReaderEvent::Error {
             id: self.id,
-            error: io::Error::new(kind, msg.clone()),
+            error: io::Error::new(kind, msg),
         });
-        self.state.borrow_mut().result = Some(Err(io::Error::new(kind, msg)));
+        self.state.borrow_mut().result = Some(Err(error));
         self.push_event(ReaderEvent::Complete {
             id: self.id,
             total: 0,
@@ -361,7 +361,7 @@ impl FolderWatcher for FakeWatcher {
         &mut self,
         path: &FolderPath,
         options: WatchOptions,
-    ) -> io::Result<Self::Pending> {
+    ) -> io::Result<WatchInit<Self::Pending>> {
         if let Some(err) = self.fail_next_start.pop_front() {
             return Err(err);
         }
@@ -376,7 +376,7 @@ impl FolderWatcher for FakeWatcher {
             watch,
         };
         self.started.push((path.clone(), controller));
-        Ok(FakePendingWatch { state: pending })
+        Ok(WatchInit::Started(FakePendingWatch { state: pending }))
     }
 }
 
@@ -820,30 +820,30 @@ fn rereview1_per_server_watch_cap_bounds_stuck_registrations_and_respects_reacha
             location: nas_b.clone()
         }
     );
-    // MUST NOT spawn a second watch registration thread for "unc:nas"!
+    // MUST NOT spawn a second watch registration thread for "unc:nas"; defers in WaitingForSlot
+    // without consuming a retry attempt!
     assert_eq!(pane.watcher().start_count(), 1);
-    assert!(matches!(
+    assert_eq!(
         pane.watch_status(),
-        WatchStatus::Failed {
-            attempts: 1,
-            next_retry_at: Some(_),
-            ..
+        &WatchStatus::WaitingForSlot {
+            next_attempt: 1,
+            next_check_at: at_ms(1_020) + WATCH_SLOT_POLL_DELAY,
         }
-    ));
+    );
 
-    // 3. Automatic retries also respect the per-server bound and spawn ZERO new threads.
-    pane.poll(at_ms(1_020) + WATCH_RETRY_DELAY);
-    assert_eq!(pane.watcher().start_count(), 1);
-    pane.poll(at_ms(1_020) + WATCH_RETRY_DELAY * 2);
-    assert_eq!(pane.watcher().start_count(), 1);
-    assert!(matches!(
-        pane.watch_status(),
-        WatchStatus::Failed {
-            attempts: MAX_WATCH_START_ATTEMPTS,
-            next_retry_at: None,
-            ..
-        }
-    ));
+    // 3. Repeated slot re-checks respect the per-server bound, spawn ZERO new threads,
+    //    and never burn the retry budget while the abandoned worker is still stuck.
+    for step in 1..=5 {
+        pane.poll(at_ms(1_020) + WATCH_SLOT_POLL_DELAY * step);
+        assert_eq!(pane.watcher().start_count(), 1);
+        assert!(matches!(
+            pane.watch_status(),
+            WatchStatus::WaitingForSlot {
+                next_attempt: 1,
+                ..
+            }
+        ));
+    }
 
     // 4. Local folders are NOT blocked by the stuck NAS server.
     pane.navigate(local.clone(), at_secs(20));
@@ -1806,5 +1806,351 @@ fn streaming_stalled_past_timeout_is_abandoned() {
             kind: ListingErrorKind::TimedOut,
             ..
         })
+    ));
+}
+
+// --- Final re-review regression tests ---------------------------------------
+
+#[derive(Debug)]
+struct NotifyLikeWrapper(io::Error);
+
+impl std::fmt::Display for NotifyLikeWrapper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "notify error: {}", self.0)
+    }
+}
+
+impl std::error::Error for NotifyLikeWrapper {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+#[test]
+fn final_rereview1_wrapped_dirwatch_errors_disconnect_remote_and_record_timeout() {
+    let mut pane = PaneListing::with_reachability(
+        FakeReader::new(),
+        FakeWatcher::manual(),
+        FakeReachability::default(),
+    );
+    let nas = unc_folder("nas", "media", &[]);
+
+    // Toolkit's dirwatch wraps errors with io::Error::other (outer ErrorKind::Other).
+    pane.navigate(nas.clone(), at_secs(0));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&nas, "track.flac", Kind::File)]);
+    pane.poll(at_ms(20));
+
+    let wrapped_kind = io::Error::other(NotifyLikeWrapper(io::Error::new(
+        io::ErrorKind::NetworkUnreachable,
+        "unreachable via notify",
+    )));
+    assert_eq!(wrapped_kind.kind(), io::ErrorKind::Other);
+    pane.watcher().latest().finish_err(wrapped_kind);
+    pane.poll(at_ms(50));
+
+    assert_eq!(pane.reachability().timeout_calls, 1);
+    assert_eq!(
+        pane.phase(),
+        &PanePhase::Disconnected {
+            location: nas,
+            since: at_ms(50),
+        }
+    );
+    assert_eq!(pane.watch_status(), &WatchStatus::Inactive);
+}
+
+#[cfg(windows)]
+#[test]
+fn final_rereview1_windows_wrapped_raw_os_network_codes_classify_watches_and_reads() {
+    // 1. Exact toolkit pattern: io::Error::other wrapping io::Error::from_raw_os_error(64)
+    //    (ERROR_NETNAME_DELETED) on watcher registration -> Disconnected + record_timeout.
+    let mut pane = PaneListing::with_reachability(
+        FakeReader::new(),
+        FakeWatcher::manual(),
+        FakeReachability::default(),
+    );
+    let nas = unc_folder("nas", "vanished", &[]);
+    pane.navigate(nas.clone(), at_secs(0));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&nas, "file.bin", Kind::File)]);
+    pane.poll(at_ms(10));
+
+    let err_64 = io::Error::other(io::Error::from_raw_os_error(64));
+    assert_eq!(err_64.kind(), io::ErrorKind::Other);
+    pane.watcher().latest().finish_err(err_64);
+    pane.poll(at_ms(25));
+
+    assert_eq!(pane.reachability().timeout_calls, 1);
+    assert_eq!(
+        pane.phase(),
+        &PanePhase::Disconnected {
+            location: nas,
+            since: at_ms(25),
+        }
+    );
+    assert_eq!(pane.watch_status(), &WatchStatus::Inactive);
+
+    // 2. Double-wrapped notify-style error (io::Error::other(NotifyLikeWrapper(raw 53)))
+    //    also disconnects immediately on a remote share.
+    let nas2 = unc_folder("nas2", "vanished", &[]);
+    pane.navigate(nas2.clone(), at_secs(40));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&nas2, "other.bin", Kind::File)]);
+    pane.poll(at_ms(40_010));
+    pane.watcher()
+        .latest()
+        .finish_err(io::Error::other(NotifyLikeWrapper(
+            io::Error::from_raw_os_error(53), // ERROR_BAD_NETPATH
+        )));
+    pane.poll(at_ms(40_020));
+    assert_eq!(pane.reachability().timeout_calls, 2);
+    assert!(matches!(pane.phase(), PanePhase::Disconnected { .. }));
+
+    // 3. Same classifier applies to folder reads for Windows network and timeout codes.
+    let network_codes = [
+        (53, ListingErrorKind::Unreachable),    // ERROR_BAD_NETPATH
+        (59, ListingErrorKind::Unreachable),    // ERROR_UNEXP_NET_ERR
+        (64, ListingErrorKind::Unreachable),    // ERROR_NETNAME_DELETED
+        (67, ListingErrorKind::Unreachable),    // ERROR_BAD_NET_NAME
+        (121, ListingErrorKind::TimedOut),      // ERROR_SEM_TIMEOUT
+        (1231, ListingErrorKind::Unreachable),  // ERROR_NETWORK_UNREACHABLE
+        (1232, ListingErrorKind::Unreachable),  // ERROR_HOST_UNREACHABLE
+        (1236, ListingErrorKind::Unreachable),  // ERROR_CONNECTION_ABORTED
+        (10054, ListingErrorKind::Unreachable), // WSAECONNRESET
+        (10060, ListingErrorKind::TimedOut),    // WSAETIMEDOUT
+    ];
+    for (idx, (code, expected_kind)) in network_codes.into_iter().enumerate() {
+        let mut read_pane = PaneListing::with_reachability(
+            FakeReader::new(),
+            FakeWatcher::new(),
+            FakeReachability::default(),
+        );
+        let target = unc_folder(&format!("srv{idx}"), "share", &[]);
+        read_pane.navigate(target, at_secs(idx as u64));
+        read_pane
+            .reader()
+            .latest()
+            .complete_err(io::Error::other(io::Error::from_raw_os_error(code)));
+        read_pane.poll(at_secs(idx as u64) + Duration::from_millis(10));
+
+        assert_eq!(
+            read_pane.reachability().timeout_calls,
+            1,
+            "code {code} must record_timeout"
+        );
+        match read_pane.phase() {
+            PanePhase::Failed(err) => {
+                assert_eq!(err.kind, expected_kind, "wrong kind for code {code}");
+                assert!(err.offer_network_settings);
+            }
+            other => panic!("code {code}: expected Failed, got {other:?}"),
+        }
+    }
+}
+
+/// Shared fake watcher mimicking cloned `RealFolderWatcher` across two panes.
+#[derive(Default)]
+struct SharedFakeWatcherState {
+    inflight_by_server: HashMap<String, usize>,
+    started: Vec<(FolderPath, FakeWatchController)>,
+    fail_next_start: VecDeque<io::Error>,
+}
+
+#[derive(Clone, Default)]
+struct SharedFakeWatcher {
+    inner: Rc<RefCell<SharedFakeWatcherState>>,
+}
+
+impl SharedFakeWatcher {
+    fn latest(&self) -> FakeWatchController {
+        self.inner
+            .borrow()
+            .started
+            .last()
+            .expect("watch started")
+            .1
+            .clone()
+    }
+
+    fn start_count(&self) -> usize {
+        self.inner.borrow().started.len()
+    }
+
+    fn finish_ok(&self, controller: &FakeWatchController) {
+        controller.finish_ok();
+        if let Some(key) = &controller.options.remote_key {
+            let mut st = self.inner.borrow_mut();
+            if let Some(count) = st.inflight_by_server.get_mut(key) {
+                if *count <= 1 {
+                    st.inflight_by_server.remove(key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+
+    fn push_fail(&self, err: io::Error) {
+        self.inner.borrow_mut().fail_next_start.push_back(err);
+    }
+}
+
+impl FolderWatcher for SharedFakeWatcher {
+    type Watch = FakeWatchHandle;
+    type Pending = FakePendingWatch;
+
+    fn start_watch(
+        &mut self,
+        path: &FolderPath,
+        options: WatchOptions,
+    ) -> io::Result<WatchInit<Self::Pending>> {
+        let mut st = self.inner.borrow_mut();
+        if let Some(key) = &options.remote_key {
+            let count = st.inflight_by_server.get(key).copied().unwrap_or(0);
+            if count >= MAX_PENDING_WATCHES_PER_SERVER {
+                return Ok(WatchInit::ServerBusy);
+            }
+        }
+        if let Some(err) = st.fail_next_start.pop_front() {
+            return Err(err);
+        }
+        if let Some(key) = &options.remote_key {
+            *st.inflight_by_server.entry(key.clone()).or_insert(0) += 1;
+        }
+        let watch = Rc::new(RefCell::new(FakeWatchState::default()));
+        let pending = Rc::new(RefCell::new(FakePendingState::new(true)));
+        let controller = FakeWatchController {
+            options,
+            pending: Rc::clone(&pending),
+            watch,
+        };
+        st.started.push((path.clone(), controller));
+        Ok(WatchInit::Started(FakePendingWatch { state: pending }))
+    }
+}
+
+#[test]
+fn final_rereview2_shared_watcher_slot_contention_defers_without_burning_retry_budget() {
+    let shared_watcher = SharedFakeWatcher::default();
+    let mut pane_a = PaneListing::new(FakeReader::new(), shared_watcher.clone());
+    let mut pane_b = PaneListing::new(FakeReader::new(), shared_watcher.clone());
+
+    let share_a = unc_folder("nas", "shareA", &[]);
+    let share_b = unc_folder("nas", "shareB", &[]);
+
+    // At t = 0: Pane A completes and starts a slow 12 s watch registration on "unc:nas".
+    pane_a.navigate(share_a.clone(), at_secs(0));
+    pane_a
+        .reader()
+        .latest()
+        .complete_ok(vec![make_entry(&share_a, "a.txt", Kind::File)]);
+    pane_a.poll(at_secs(0));
+    assert_eq!(
+        pane_a.watch_status(),
+        &WatchStatus::Pending {
+            attempt: 1,
+            started_at: at_secs(0),
+        }
+    );
+    let watch_a = shared_watcher.latest();
+    assert_eq!(shared_watcher.start_count(), 1);
+
+    // At t = 0: Pane B completes on the same server -> deferred in WaitingForSlot (0 attempts used).
+    pane_b.navigate(share_b.clone(), at_secs(0));
+    pane_b
+        .reader()
+        .latest()
+        .complete_ok(vec![make_entry(&share_b, "b.txt", Kind::File)]);
+    pane_b.poll(at_secs(0));
+    assert_eq!(shared_watcher.start_count(), 1);
+    assert_eq!(
+        pane_b.watch_status(),
+        &WatchStatus::WaitingForSlot {
+            next_attempt: 1,
+            next_check_at: at_secs(0) + WATCH_SLOT_POLL_DELAY,
+        }
+    );
+
+    // At t = 1..=11 s (including 5 s and 10 s): slot stays busy -> Pane B keeps deferring
+    // without exhausting its 3-attempt budget!
+    for sec in 1..=11 {
+        pane_b.tick(at_secs(sec));
+        assert_eq!(shared_watcher.start_count(), 1);
+        assert!(
+            matches!(
+                pane_b.watch_status(),
+                WatchStatus::WaitingForSlot {
+                    next_attempt: 1,
+                    ..
+                }
+            ),
+            "at t={sec}s Pane B must stay WaitingForSlot with next_attempt=1, got {:?}",
+            pane_b.watch_status()
+        );
+    }
+
+    // At t = 12 s: Pane A's registration finishes and frees the "unc:nas" slot.
+    shared_watcher.finish_ok(&watch_a);
+    pane_a.poll(at_secs(12));
+    assert_eq!(pane_a.watch_status(), &WatchStatus::Active);
+
+    // Pane B immediately acquires the freed slot on poll(12 s) with attempt 1!
+    let u = pane_b.poll(at_secs(12));
+    assert!(u.changed);
+    assert_eq!(shared_watcher.start_count(), 2);
+    assert_eq!(
+        pane_b.watch_status(),
+        &WatchStatus::Pending {
+            attempt: 1,
+            started_at: at_secs(12),
+        }
+    );
+    let watch_b = shared_watcher.latest();
+    shared_watcher.finish_ok(&watch_b);
+    pane_b.poll(at_ms(12_050));
+    assert_eq!(pane_b.watch_status(), &WatchStatus::Active);
+
+    // Verify real start failures STILL count against MAX_WATCH_START_ATTEMPTS.
+    let share_c = unc_folder("nas", "shareC", &[]);
+    shared_watcher.push_fail(io::Error::new(io::ErrorKind::PermissionDenied, "denied 1"));
+    shared_watcher.push_fail(io::Error::new(io::ErrorKind::PermissionDenied, "denied 2"));
+    shared_watcher.push_fail(io::Error::new(io::ErrorKind::PermissionDenied, "denied 3"));
+
+    let mut pane_c = PaneListing::new(FakeReader::new(), shared_watcher.clone());
+    pane_c.navigate(share_c.clone(), at_secs(20));
+    pane_c
+        .reader()
+        .latest()
+        .complete_ok(vec![make_entry(&share_c, "c.txt", Kind::File)]);
+    pane_c.poll(at_secs(20));
+    assert!(matches!(
+        pane_c.watch_status(),
+        WatchStatus::Failed {
+            attempts: 1,
+            next_retry_at: Some(_),
+            ..
+        }
+    ));
+    pane_c.poll(at_secs(25));
+    assert!(matches!(
+        pane_c.watch_status(),
+        WatchStatus::Failed {
+            attempts: 2,
+            next_retry_at: Some(_),
+            ..
+        }
+    ));
+    pane_c.poll(at_secs(30));
+    assert!(matches!(
+        pane_c.watch_status(),
+        WatchStatus::Failed {
+            attempts: MAX_WATCH_START_ATTEMPTS,
+            next_retry_at: None,
+            ..
+        }
     ));
 }
