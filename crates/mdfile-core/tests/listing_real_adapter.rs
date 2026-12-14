@@ -4,14 +4,18 @@
 //! completely disk-free and wall-clock-free.
 
 use mdfile_core::address::{NoEnv, parse_address};
-use mdfile_core::listing::real::real_pane_listing;
-use mdfile_core::listing::{PanePhase, WatchStatus};
+use mdfile_core::listing::real::{RealFolderReader, real_pane_listing};
+use mdfile_core::listing::{FolderReader, PanePhase, ReadHandle, ReaderEvent, WatchStatus};
 use mdfile_core::location::PathRoot;
-use mdfile_core::net::{MappedDriveTable, NetServices, ServerKey};
-use mdshared_app::dirlist::Kind;
+use mdfile_core::net::{
+    CancelIoOutcome, MappedDriveTable, NetConfig, NetServices, ServerKey, SyncIoCanceller,
+    ThreadIoCancel,
+};
+use mdshared_app::dirlist::{BatchOptions, Kind};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -121,4 +125,306 @@ fn remote_classified_drive_streams_via_net_worker_and_releases_permits() {
         assert_eq!(net.limiter().in_flight_ops(&server), 0);
         assert_eq!(net.limiter().in_flight_watches(&server), 0);
     }
+}
+
+#[derive(Clone, Default)]
+struct RecordingCanceller {
+    captured_threads: Arc<Mutex<Vec<ThreadId>>>,
+    cancelled_threads: Arc<Mutex<Vec<ThreadId>>>,
+    dropped_threads: Arc<Mutex<Vec<ThreadId>>>,
+    cancels: Arc<AtomicUsize>,
+}
+
+struct RecordingHandle {
+    owner_tid: ThreadId,
+    cancelled_threads: Arc<Mutex<Vec<ThreadId>>>,
+    dropped_threads: Arc<Mutex<Vec<ThreadId>>>,
+    cancels: Arc<AtomicUsize>,
+}
+
+impl ThreadIoCancel for RecordingHandle {
+    fn cancel_synchronous_io(&self) -> CancelIoOutcome {
+        self.cancels.fetch_add(1, Ordering::SeqCst);
+        self.cancelled_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(self.owner_tid);
+        CancelIoOutcome::Cancelled
+    }
+}
+
+impl Drop for RecordingHandle {
+    fn drop(&mut self) {
+        self.dropped_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(thread::current().id());
+    }
+}
+
+impl SyncIoCanceller for RecordingCanceller {
+    fn capture_current_thread(&self) -> Option<Box<dyn ThreadIoCancel>> {
+        let tid = thread::current().id();
+        self.captured_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tid);
+        Some(Box::new(RecordingHandle {
+            owner_tid: tid,
+            cancelled_threads: Arc::clone(&self.cancelled_threads),
+            dropped_threads: Arc::clone(&self.dropped_threads),
+            cancels: Arc::clone(&self.cancels),
+        }))
+    }
+}
+
+#[test]
+fn remote_read_respects_batch_options_and_backpressure_and_holds_permit_until_worker_exits() {
+    let unique = format!(
+        "mdfile-remote-backpressure-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    );
+    let temp_dir: PathBuf = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    const FILE_COUNT: usize = 20;
+    for i in 0..FILE_COUNT {
+        std::fs::write(temp_dir.join(format!("item_{i:02}.txt")), b"x").expect("write file");
+    }
+
+    let location =
+        parse_address(&temp_dir.to_string_lossy(), None, &NoEnv).expect("parse temp dir");
+    let folder = location.as_folder().expect("folder").clone();
+
+    let PathRoot::Drive(letter) = *folder.root() else {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        return;
+    };
+
+    let drives = MappedDriveTable::new();
+    drives.set_mapped_unc(letter, "backpressure-nas");
+    let server = ServerKey::unc("backpressure-nas");
+    let canceller = RecordingCanceller::default();
+    let net = NetServices::new(
+        NetConfig::default(),
+        Arc::new(drives),
+        Arc::new(canceller.clone()),
+    );
+
+    let woken = Arc::new(AtomicBool::new(false));
+    let w = Arc::clone(&woken);
+    let mut reader = RealFolderReader::with_net(net.clone(), move || {
+        w.store(true, Ordering::Release);
+    });
+
+    // Strict BatchOptions: at most 2 entries per batch and at most 1 undrained batch in flight.
+    let options = BatchOptions::new()
+        .with_max_entries(2)
+        .with_max_wait(None)
+        .with_max_pending_batches(1);
+
+    let caller_tid = thread::current().id();
+    let mut handle = reader
+        .start_read(&folder, options)
+        .expect("remote read admitted");
+
+    // Wait until the worker has queued its first batch and paused on backpressure.
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !woken.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        woken.load(Ordering::Acquire),
+        "worker should wake on batch 1"
+    );
+
+    // Give the worker a brief moment to hit the max_pending_batches=1 backpressure wait.
+    thread::sleep(Duration::from_millis(20));
+
+    // While paused on backpressure: permit MUST still be held and cancel guard MUST be live
+    // on the worker thread (not the caller thread).
+    assert_eq!(net.limiter().in_flight_ops(&server), 1);
+    let captured = canceller
+        .captured_threads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(captured.len(), 1);
+    let worker_tid = captured[0];
+    assert_ne!(worker_tid, caller_tid);
+    assert!(
+        canceller
+            .dropped_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "worker guard must stay alive while worker is paused on backpressure"
+    );
+
+    // First drain must respect max_pending_batches=1 and max_entries=2 (not all 20 entries!).
+    let first_events = handle.take_events();
+    let mut batches = 0usize;
+    let mut streamed_entries = 0usize;
+    let mut complete_total = None;
+    assert_eq!(
+        first_events.len(),
+        1,
+        "backpressure (max_pending_batches=1) must hold queue to 1 batch before drain, got {first_events:?}"
+    );
+    for event in first_events {
+        match event {
+            ReaderEvent::Batch { entries, .. } => {
+                assert!(!entries.is_empty() && entries.len() <= 2);
+                batches += 1;
+                streamed_entries += entries.len();
+            }
+            ReaderEvent::Complete { total, .. } => complete_total = Some(total),
+            ReaderEvent::Error { error, .. } => panic!("unexpected entry error: {error}"),
+        }
+    }
+    assert!(complete_total.is_none());
+
+    // Drain remaining batches until Complete arrives.
+    let done_deadline = Instant::now() + Duration::from_secs(5);
+    while complete_total.is_none() && Instant::now() < done_deadline {
+        let events = handle.take_events();
+        if events.is_empty() {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        for event in events {
+            match event {
+                ReaderEvent::Batch { entries, .. } => {
+                    assert!(
+                        !entries.is_empty() && entries.len() <= 2,
+                        "batch size {} exceeded BatchOptions::max_entries(2)",
+                        entries.len()
+                    );
+                    batches += 1;
+                    streamed_entries += entries.len();
+                }
+                ReaderEvent::Complete { total, .. } => {
+                    complete_total = Some(total);
+                }
+                ReaderEvent::Error { error, .. } => panic!("unexpected entry error: {error}"),
+            }
+        }
+    }
+
+    assert_eq!(complete_total, Some(FILE_COUNT));
+    assert_eq!(streamed_entries, FILE_COUNT);
+    assert_eq!(batches, FILE_COUNT / 2);
+
+    // Toolkit guarantees the worker guard dropped BEFORE Complete was published.
+    assert_eq!(net.limiter().in_flight_ops(&server), 0);
+    let dropped = canceller
+        .dropped_threads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(dropped, vec![worker_tid]);
+
+    let final_entries = handle
+        .take_checked()
+        .expect("final result ready")
+        .expect("read ok");
+    assert_eq!(final_entries.len(), FILE_COUNT);
+
+    drop(handle);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn remote_read_cancel_during_backpressure_triggers_cancel_io_and_releases_permit_on_exit() {
+    let unique = format!(
+        "mdfile-remote-cancel-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    );
+    let temp_dir: PathBuf = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    for i in 0..20 {
+        std::fs::write(temp_dir.join(format!("file_{i:02}.txt")), b"y").expect("write file");
+    }
+
+    let location =
+        parse_address(&temp_dir.to_string_lossy(), None, &NoEnv).expect("parse temp dir");
+    let folder = location.as_folder().expect("folder").clone();
+
+    let PathRoot::Drive(letter) = *folder.root() else {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        return;
+    };
+
+    let drives = MappedDriveTable::new();
+    drives.set_mapped_unc(letter, "cancel-nas");
+    let server = ServerKey::unc("cancel-nas");
+    let canceller = RecordingCanceller::default();
+    let net = NetServices::new(
+        NetConfig::default(),
+        Arc::new(drives),
+        Arc::new(canceller.clone()),
+    );
+
+    let woken = Arc::new(AtomicBool::new(false));
+    let w = Arc::clone(&woken);
+    let mut reader = RealFolderReader::with_net(net.clone(), move || {
+        w.store(true, Ordering::Release);
+    });
+
+    let options = BatchOptions::new()
+        .with_max_entries(1)
+        .with_max_wait(None)
+        .with_max_pending_batches(1);
+
+    let mut handle = reader
+        .start_read(&folder, options)
+        .expect("remote read admitted");
+
+    // Wait until worker is paused on backpressure holding permit + cancel guard.
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !woken.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(woken.load(Ordering::Acquire));
+    thread::sleep(Duration::from_millis(20));
+
+    assert_eq!(net.limiter().in_flight_ops(&server), 1);
+    assert_eq!(net.limiter().abandoned_ops(&server), 0);
+    let worker_tid = canceller
+        .captured_threads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())[0];
+
+    // Cancel while paused on backpressure: triggers CancelSynchronousIo on worker_tid and
+    // unblocks the worker so it drops its guard and releases the server permit on exit.
+    handle.cancel();
+    assert_eq!(canceller.cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *canceller
+            .cancelled_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+        vec![worker_tid]
+    );
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    while net.limiter().in_flight_ops(&server) > 0 && Instant::now() < exit_deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    assert_eq!(net.limiter().in_flight_ops(&server), 0);
+    assert_eq!(net.limiter().abandoned_ops(&server), 0);
+    assert_eq!(
+        *canceller
+            .dropped_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+        vec![worker_tid]
+    );
+    assert!(handle.take_events().is_empty());
+    assert!(handle.take_checked().is_none());
+
+    drop(handle);
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

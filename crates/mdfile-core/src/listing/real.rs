@@ -4,10 +4,14 @@
 //! - Production panes are constructed with [`real_pane_listing`] (returning [`RealPaneListing`]),
 //!   which replaces [`AlwaysReachable`](super::AlwaysReachable) with the process-wide
 //!   [`ReachabilityCache`].
-//! - Local folder reads delegate directly to [`FolderRead::start_streaming`].
-//! - Remote folder reads (UNC shares and mapped network drives classified by [`NetServices`]) run
-//!   on per-server-capped workers guarded by [`ServerPermit`](crate::net::ServerPermit) and
-//!   [`CancelSignal`] (invoking Win32 `CancelSynchronousIo` via `mdfile-win` when abandoned).
+//! - Both local and remote folder reads use [`FolderRead::start_streaming`] /
+//!   [`FolderRead::start_streaming_with`] with the caller's [`BatchOptions`] and bounded
+//!   backpressure. For remote folders (UNC shares and mapped network drives classified by
+//!   [`NetServices`]), a per-server [`ServerPermit`] is acquired on the caller before spawning
+//!   (failing fast with `WouldBlock` / [`ServerBusyError`](crate::net::ServerBusyError) when full)
+//!   and moved into [`StreamHooks::on_worker_start`] alongside a thread-bound [`CancelScopeGuard`],
+//!   so the slot stays held until the worker actually exits and `CancelSynchronousIo` targets
+//!   that worker thread.
 //! - Watcher registrations run on short-lived worker threads governed by the same process-wide
 //!   [`ServerLimiter`](crate::net::ServerLimiter) and [`CancelSignal`].
 
@@ -17,27 +21,16 @@ use super::{
 };
 use crate::location::FolderPath;
 use crate::net::{
-    CancelSignal, NetServices, OpKind, PermitHandle, ReachabilityCache, ServerKey, ServerPermit,
+    CancelScopeGuard, CancelSignal, NetServices, OpKind, PermitHandle, ReachabilityCache,
+    ServerKey, ServerPermit,
 };
-use mdshared_app::dirlist::{BatchOptions, Entry, FolderRead, Kind, ReadEvent};
+use mdshared_app::dirlist::{BatchOptions, Entry, FolderRead, ReadEvent, StreamHooks};
 use mdshared_app::dirwatch::{DirWatcher, Signal};
 use std::io;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
 
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
-
-/// High bit separating remote-worker [`ReaderId`]s from [`FolderRead::id`] values.
-const REMOTE_READ_ID_BASE: u64 = 1u64 << 63;
-
-/// Streaming flush intervals for remote folder reads (PLAN §5.3).
-const REMOTE_FIRST_BATCH_AFTER: Duration = Duration::from_millis(30);
-const REMOTE_NEXT_BATCH_AFTER: Duration = Duration::from_millis(100);
-const REMOTE_FIRST_BATCH_CAP: usize = 256;
-const REMOTE_NEXT_BATCH_CAP: usize = 1_024;
 
 /// Production [`PaneListing`] wired to [`RealFolderReader`], [`RealFolderWatcher`], and the
 /// process-wide [`ReachabilityCache`].
@@ -60,13 +53,13 @@ pub fn real_pane_listing(
     PaneListing::with_reachability(reader, watcher, net.reachability().clone())
 }
 
-/// Production [`FolderReader`] backed by [`FolderRead::start_streaming`] for local folders and
-/// per-server-capped, cancellable streaming workers for remote shares.
+/// Production [`FolderReader`] backed by [`FolderRead::start_streaming`] (local) and
+/// [`FolderRead::start_streaming_with`] (remote, with per-server concurrency permit and
+/// worker-thread [`CancelScopeGuard`]).
 #[derive(Clone)]
 pub struct RealFolderReader {
     net: NetServices,
     wake: WakeFn,
-    next_remote_id: Arc<AtomicU64>,
 }
 
 impl RealFolderReader {
@@ -83,7 +76,6 @@ impl RealFolderReader {
         Self {
             net,
             wake: Arc::new(wake),
-            next_remote_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -95,6 +87,7 @@ impl RealFolderReader {
     fn start_remote_read(
         &self,
         path: &FolderPath,
+        options: BatchOptions,
         server_key: ServerKey,
     ) -> io::Result<RealReadHandle> {
         let (permit, permit_handle) = self
@@ -103,40 +96,39 @@ impl RealFolderReader {
             .try_acquire(Some(server_key), OpKind::FolderRead)
             .map_err(|busy| io::Error::new(io::ErrorKind::WouldBlock, busy))?;
 
-        let seq = self.next_remote_id.fetch_add(1, Ordering::Relaxed);
-        let id = ReaderId::new(REMOTE_READ_ID_BASE | seq);
         let cancel = CancelSignal::new();
-        let shared = Arc::new(Mutex::new(RemoteReadShared::new()));
-
-        let worker_shared = Arc::clone(&shared);
         let worker_cancel = cancel.clone();
         let canceller = Arc::clone(self.net.canceller());
-        let wake = Arc::clone(&self.wake);
-        let folder = path.to_path_buf();
+        let stream_wake = Arc::clone(&self.wake);
+        let slot_wake = Arc::clone(&self.wake);
 
-        let guard = RemoteReadWorkerGuard {
-            permit: Some(permit),
-            wake: Some(Arc::clone(&self.wake)),
-        };
+        // The hook closure runs on FolderRead's worker thread before any filesystem call,
+        // and the returned !Send guard drops on that same worker thread on every exit path
+        // (completion, error, cancel, drop, panic) before completion is published.
+        // If spawning the worker thread fails, the closure (and its ServerPermit) drops
+        // synchronously on the calling thread without running.
+        let hooks = StreamHooks::new().on_worker_start(move || {
+            let cancel_scope = worker_cancel.enter_scope(&*canceller);
+            RemoteReadWorkerGuard {
+                cancel_scope,
+                permit: Some(permit),
+                wake: Some(slot_wake),
+            }
+        });
 
-        thread::Builder::new()
-            .name("mdfile-remote-read".into())
-            .spawn(move || {
-                let _guard = guard;
-                let Some(scope) = worker_cancel.enter_scope(&*canceller) else {
-                    return;
-                };
-                run_remote_folder_read(id, folder, &worker_cancel, &worker_shared, &wake);
-                drop(scope);
-            })?;
+        let read = FolderRead::start_streaming_with(
+            path.to_path_buf(),
+            options,
+            move || stream_wake(),
+            hooks,
+        )?;
 
         Ok(RealReadHandle {
-            inner: RealReadInner::Remote(RemoteReadHandle {
-                id,
+            read,
+            remote: Some(RemoteReadControl {
                 cancel,
                 permit_handle,
-                shared,
-                cancelled_or_done: false,
+                done_or_cancelled: false,
             }),
         })
     }
@@ -147,41 +139,29 @@ impl FolderReader for RealFolderReader {
 
     fn start_read(&mut self, path: &FolderPath, options: BatchOptions) -> io::Result<Self::Read> {
         if let Some(server_key) = self.net.reachability().server_key_for_folder(path) {
-            return self.start_remote_read(path, server_key);
+            return self.start_remote_read(path, options, server_key);
         }
         let wake = Arc::clone(&self.wake);
         let read = FolderRead::start_streaming(path.to_path_buf(), options, move || wake())?;
-        Ok(RealReadHandle {
-            inner: RealReadInner::Local(read),
-        })
+        Ok(RealReadHandle { read, remote: None })
     }
 }
 
-struct RemoteReadShared {
-    events: Vec<ReaderEvent>,
-    final_result: Option<io::Result<Vec<Entry>>>,
-    cancelled: bool,
-}
-
-impl RemoteReadShared {
-    fn new() -> Self {
-        Self {
-            events: Vec::new(),
-            final_result: None,
-            cancelled: false,
-        }
-    }
-}
-
-/// RAII guard releasing the remote read [`ServerPermit`] and waking deferred callers when
-/// the worker thread actually exits (including on cancellation or panic unwind).
+/// Thread-bound (`!Send`) guard returned by [`StreamHooks::on_worker_start`] for remote reads.
+///
+/// Drops in explicit order on the worker thread on every exit path:
+/// 1. [`CancelScopeGuard`] closes the thread cancel handle on the registering thread.
+/// 2. [`ServerPermit`] releases the per-server concurrency slot.
+/// 3. `wake` notifies callers that a remote server slot freed.
 struct RemoteReadWorkerGuard {
+    cancel_scope: Option<CancelScopeGuard>,
     permit: Option<ServerPermit>,
     wake: Option<WakeFn>,
 }
 
 impl Drop for RemoteReadWorkerGuard {
     fn drop(&mut self) {
+        drop(self.cancel_scope.take());
         drop(self.permit.take());
         if let Some(wake) = self.wake.take() {
             wake();
@@ -189,292 +169,92 @@ impl Drop for RemoteReadWorkerGuard {
     }
 }
 
-struct RemoteReadHandle {
-    id: ReaderId,
+struct RemoteReadControl {
     cancel: CancelSignal,
     permit_handle: PermitHandle,
-    shared: Arc<Mutex<RemoteReadShared>>,
-    cancelled_or_done: bool,
+    done_or_cancelled: bool,
 }
 
-impl RemoteReadHandle {
-    fn cancel_inner(&mut self) {
-        if self.cancelled_or_done {
-            return;
-        }
-        self.cancelled_or_done = true;
-        // Move permit from active -> abandoned while keeping the slot counted until worker exit.
-        self.permit_handle.mark_abandoned();
-        // Trigger non-blocking CancelSynchronousIo on Windows where supported.
-        let _ = self.cancel.cancel();
-        let dropped = {
-            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            st.cancelled = true;
-            st.events.clear();
-            st.final_result.take()
-        };
-        drop(dropped);
-    }
-}
-
-impl Drop for RemoteReadHandle {
-    fn drop(&mut self) {
-        self.cancel_inner();
-    }
-}
-
-enum RealReadInner {
-    Local(FolderRead),
-    Remote(RemoteReadHandle),
-}
-
-/// Active streaming folder read handle (local `FolderRead` or remote net-guarded worker).
+/// Active streaming [`FolderRead`] handle (local or net-guarded remote).
 pub struct RealReadHandle {
-    inner: RealReadInner,
+    read: FolderRead,
+    remote: Option<RemoteReadControl>,
+}
+
+impl RealReadHandle {
+    fn cancel_inner(&mut self) {
+        if let Some(remote) = self.remote.as_mut() {
+            if remote.done_or_cancelled {
+                self.read.cancel();
+                return;
+            }
+            remote.done_or_cancelled = true;
+            // 1. Move permit from active -> abandoned while keeping the cap slot held until worker exit.
+            remote.permit_handle.mark_abandoned();
+            // 2. Mark FolderRead cancelled and unblock any backpressure wait before interrupting OS I/O
+            //    so the worker immediately observes cancellation on syscall abort.
+            self.read.cancel();
+            // 3. Request non-blocking CancelSynchronousIo on Windows where supported.
+            let _ = remote.cancel.cancel();
+        } else {
+            self.read.cancel();
+        }
+    }
+}
+
+impl Drop for RealReadHandle {
+    fn drop(&mut self) {
+        if let Some(remote) = self.remote.as_mut()
+            && !remote.done_or_cancelled
+        {
+            remote.done_or_cancelled = true;
+            remote.permit_handle.mark_abandoned();
+            self.read.cancel();
+            let _ = remote.cancel.cancel();
+        }
+    }
 }
 
 impl ReadHandle for RealReadHandle {
     fn id(&self) -> ReaderId {
-        match &self.inner {
-            RealReadInner::Local(read) => read.id().into(),
-            RealReadInner::Remote(remote) => remote.id,
-        }
+        self.read.id().into()
     }
 
     fn take_events(&mut self) -> Vec<ReaderEvent> {
-        match &mut self.inner {
-            RealReadInner::Local(read) => read
-                .take_events()
-                .into_iter()
-                .filter_map(|event| match event {
-                    ReadEvent::Batch { id, entries } => Some(ReaderEvent::Batch {
-                        id: id.into(),
-                        entries,
-                    }),
-                    ReadEvent::Error { id, error } => Some(ReaderEvent::Error {
-                        id: id.into(),
-                        error,
-                    }),
-                    ReadEvent::Complete { id, total } => Some(ReaderEvent::Complete {
-                        id: id.into(),
-                        total,
-                    }),
-                    _ => None,
-                })
-                .collect(),
-            RealReadInner::Remote(remote) => {
-                let mut st = remote.shared.lock().unwrap_or_else(|e| e.into_inner());
-                if st.cancelled {
-                    st.events.clear();
-                    return Vec::new();
-                }
-                std::mem::take(&mut st.events)
-            }
-        }
+        self.read
+            .take_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                ReadEvent::Batch { id, entries } => Some(ReaderEvent::Batch {
+                    id: id.into(),
+                    entries,
+                }),
+                ReadEvent::Error { id, error } => Some(ReaderEvent::Error {
+                    id: id.into(),
+                    error,
+                }),
+                ReadEvent::Complete { id, total } => Some(ReaderEvent::Complete {
+                    id: id.into(),
+                    total,
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     fn take_checked(&mut self) -> Option<io::Result<Vec<Entry>>> {
-        match &mut self.inner {
-            RealReadInner::Local(read) => read.take_checked().map(|(_, result)| result),
-            RealReadInner::Remote(remote) => {
-                let mut st = remote.shared.lock().unwrap_or_else(|e| e.into_inner());
-                if st.cancelled {
-                    st.final_result = None;
-                    return None;
-                }
-                let result = st.final_result.take();
-                if result.is_some() {
-                    remote.cancelled_or_done = true;
-                }
-                result
-            }
+        let result = self.read.take_checked().map(|(_, result)| result);
+        if result.is_some()
+            && let Some(remote) = self.remote.as_mut()
+        {
+            remote.done_or_cancelled = true;
         }
+        result
     }
 
     fn cancel(&mut self) {
-        match &mut self.inner {
-            RealReadInner::Local(read) => read.cancel(),
-            RealReadInner::Remote(remote) => remote.cancel_inner(),
-        }
+        self.cancel_inner();
     }
-}
-
-fn run_remote_folder_read(
-    id: ReaderId,
-    folder: PathBuf,
-    cancel: &CancelSignal,
-    shared: &Arc<Mutex<RemoteReadShared>>,
-    wake: &WakeFn,
-) {
-    stream_remote_entries(
-        id,
-        || {
-            let iter = std::fs::read_dir(&folder)?;
-            Ok(iter.map(|item| item.map(|dir_entry| dir_entry_to_listing_entry(&dir_entry))))
-        },
-        REMOTE_FIRST_BATCH_CAP,
-        REMOTE_NEXT_BATCH_CAP,
-        cancel,
-        shared,
-        wake,
-    );
-}
-
-fn stream_remote_entries<I>(
-    id: ReaderId,
-    open_dir: impl FnOnce() -> io::Result<I>,
-    first_batch_cap: usize,
-    next_batch_cap: usize,
-    cancel: &CancelSignal,
-    shared: &Arc<Mutex<RemoteReadShared>>,
-    wake: &WakeFn,
-) where
-    I: Iterator<Item = io::Result<Entry>>,
-{
-    if cancel.is_cancelled() {
-        return;
-    }
-
-    let mut dir_iter = match open_dir() {
-        Ok(iter) => iter,
-        Err(err) => {
-            if cancel.is_cancelled() {
-                return;
-            }
-            let summary_err = io::Error::new(err.kind(), err.to_string());
-            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.cancelled {
-                st.events.push(ReaderEvent::Error {
-                    id,
-                    error: summary_err,
-                });
-                st.final_result = Some(Err(err));
-                st.events.push(ReaderEvent::Complete { id, total: 0 });
-                drop(st);
-                wake();
-            }
-            return;
-        }
-    };
-
-    let mut all_entries = Vec::new();
-    let mut pending_batch = Vec::new();
-    let mut sent_first_batch = false;
-    let mut last_flush = Instant::now();
-
-    loop {
-        if cancel.is_cancelled() {
-            return;
-        }
-        let Some(item) = dir_iter.next() else {
-            break;
-        };
-        if cancel.is_cancelled() {
-            return;
-        }
-        match item {
-            Ok(entry) => {
-                all_entries.push(entry.clone());
-                pending_batch.push(entry);
-
-                let (batch_interval, batch_cap) = if sent_first_batch {
-                    (REMOTE_NEXT_BATCH_AFTER, next_batch_cap)
-                } else {
-                    (REMOTE_FIRST_BATCH_AFTER, first_batch_cap)
-                };
-                if pending_batch.len() >= batch_cap || last_flush.elapsed() >= batch_interval {
-                    let batch = std::mem::take(&mut pending_batch);
-                    if !push_remote_event(shared, ReaderEvent::Batch { id, entries: batch }) {
-                        return;
-                    }
-                    sent_first_batch = true;
-                    last_flush = Instant::now();
-                    wake();
-                }
-            }
-            Err(error) => {
-                if cancel.is_cancelled() {
-                    return;
-                }
-                if !push_remote_event(shared, ReaderEvent::Error { id, error }) {
-                    return;
-                }
-                wake();
-            }
-        }
-    }
-
-    if cancel.is_cancelled() {
-        return;
-    }
-
-    let total = all_entries.len();
-    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-    if st.cancelled {
-        return;
-    }
-    if !pending_batch.is_empty() {
-        st.events.push(ReaderEvent::Batch {
-            id,
-            entries: pending_batch,
-        });
-    }
-    st.final_result = Some(Ok(all_entries));
-    st.events.push(ReaderEvent::Complete { id, total });
-    drop(st);
-    wake();
-}
-
-fn push_remote_event(shared: &Arc<Mutex<RemoteReadShared>>, event: ReaderEvent) -> bool {
-    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-    if st.cancelled {
-        return false;
-    }
-    st.events.push(event);
-    true
-}
-
-fn dir_entry_to_listing_entry(dir_entry: &std::fs::DirEntry) -> Entry {
-    let path = dir_entry.path();
-    let name = dir_entry.file_name().to_string_lossy().into_owned();
-    // DirEntry::file_type and DirEntry::metadata do not follow symlinks (and reuse cached
-    // WIN32_FIND_DATAW on Windows without extra network round-trips).
-    let kind = match dir_entry.file_type() {
-        Ok(ft) if ft.is_dir() => Kind::Folder,
-        Ok(ft) if ft.is_file() => Kind::File,
-        _ => Kind::Other,
-    };
-    let meta = dir_entry.metadata().ok();
-    let size = if kind == Kind::File {
-        meta.as_ref().map_or(0, std::fs::Metadata::len)
-    } else {
-        0
-    };
-    let modified = meta.as_ref().and_then(|m| m.modified().ok());
-    let created = meta.as_ref().and_then(|m| m.created().ok());
-    let hidden = is_entry_hidden(&name, meta.as_ref());
-
-    Entry {
-        path,
-        name,
-        kind,
-        size,
-        modified,
-        created,
-        hidden,
-    }
-}
-
-#[cfg(windows)]
-fn is_entry_hidden(_name: &str, meta: Option<&std::fs::Metadata>) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-    meta.is_some_and(|m| (m.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0)
-}
-
-#[cfg(not(windows))]
-fn is_entry_hidden(name: &str, _meta: Option<&std::fs::Metadata>) -> bool {
-    name.starts_with('.')
 }
 
 /// Production [`FolderWatcher`] backed by [`DirWatcher::builder`], registering off the UI thread
@@ -696,103 +476,5 @@ impl WatchHandle for RealWatchHandle {
         // Acknowledge before taking per DirWatcher's wake contract.
         self.watcher.woken();
         self.watcher.take_with_snapshot()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-
-    fn sample_entry(name: &str) -> Entry {
-        Entry {
-            path: PathBuf::from(format!(r"\\nas\share\{name}")),
-            name: name.to_owned(),
-            kind: Kind::File,
-            size: 16,
-            modified: None,
-            created: None,
-            hidden: false,
-        }
-    }
-
-    struct CountingIter {
-        items: std::vec::IntoIter<io::Result<Entry>>,
-        next_calls: Arc<AtomicUsize>,
-    }
-
-    impl Iterator for CountingIter {
-        type Item = io::Result<Entry>;
-
-        fn next(&mut self) -> Option<Self::Item> {
-            self.next_calls.fetch_add(1, Ordering::SeqCst);
-            self.items.next()
-        }
-    }
-
-    #[test]
-    fn remote_stream_skips_open_when_cancelled_before_start() {
-        let cancel = CancelSignal::new();
-        let _ = cancel.cancel();
-        let shared = Arc::new(Mutex::new(RemoteReadShared::new()));
-        let open_calls = Arc::new(AtomicUsize::new(0));
-        let open_calls_inner = Arc::clone(&open_calls);
-        let wake: WakeFn = Arc::new(|| {});
-
-        stream_remote_entries(
-            ReaderId::new(1),
-            move || {
-                open_calls_inner.fetch_add(1, Ordering::SeqCst);
-                Ok(std::iter::empty::<io::Result<Entry>>())
-            },
-            1,
-            1,
-            &cancel,
-            &shared,
-            &wake,
-        );
-
-        assert_eq!(open_calls.load(Ordering::SeqCst), 0);
-        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(st.events.is_empty());
-        assert!(st.final_result.is_none());
-    }
-
-    #[test]
-    fn remote_stream_checks_cancellation_before_each_next_after_batch_wake() {
-        let cancel = CancelSignal::new();
-        let shared = Arc::new(Mutex::new(RemoteReadShared::new()));
-        let next_calls = Arc::new(AtomicUsize::new(0));
-
-        // Cancel immediately when the first batch wake fires (before the loop can call next() again).
-        let wake_cancel = cancel.clone();
-        let wake: WakeFn = Arc::new(move || {
-            let _ = wake_cancel.cancel();
-        });
-
-        let iter = CountingIter {
-            items: vec![
-                Ok(sample_entry("first.txt")),
-                Ok(sample_entry("second.txt")),
-                Ok(sample_entry("third.txt")),
-            ]
-            .into_iter(),
-            next_calls: Arc::clone(&next_calls),
-        };
-
-        stream_remote_entries(
-            ReaderId::new(2),
-            move || Ok(iter),
-            1, // flush first batch after 1 entry
-            1,
-            &cancel,
-            &shared,
-            &wake,
-        );
-
-        // Must have advanced exactly once (for "first.txt") and stopped BEFORE calling next() for "second.txt".
-        assert_eq!(next_calls.load(Ordering::SeqCst), 1);
-        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(st.final_result.is_none());
     }
 }
