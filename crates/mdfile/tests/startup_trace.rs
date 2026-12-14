@@ -99,9 +99,16 @@ fn unwritable_trace_file_exits_nonzero() {
         dir.as_os_str(),
         "--exit-after-first-frame".as_ref(),
     ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit code 1 when writing trace to directory {}, got {:?}; stderr={stderr}",
+        dir.display(),
+        output.status.code()
+    );
     assert!(
-        !output.status.success(),
-        "expected nonzero exit when writing trace to directory {}, got success",
-        dir.display()
+        stderr.contains("failed to write startup trace"),
+        "expected stderr to name the trace-write failure, got: {stderr:?}"
     );
 }

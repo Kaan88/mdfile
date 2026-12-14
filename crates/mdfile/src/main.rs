@@ -56,7 +56,7 @@ fn parse_options(
             "--startup-trace-file" => {
                 let path = it
                     .next()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
                     .ok_or_else(|| "--startup-trace-file requires a path".to_owned())?;
                 opts.trace_output = TraceOutput::File(PathBuf::from(path));
             }
@@ -90,7 +90,8 @@ fn main() {
 
     let skin = Skin::look_a();
     let dark = mdshared_ui::platform::system_is_dark();
-    let exit_code = Arc::new(AtomicI32::new(0));
+    let initial_exit_code = i32::from(opts.trace_output != TraceOutput::None);
+    let exit_code = Arc::new(AtomicI32::new(initial_exit_code));
     let app = MdfileApp::new(skin, dark, trace, opts, Arc::clone(&exit_code));
 
     let config = Config::new("mdfile")
@@ -144,8 +145,19 @@ mod tests {
         );
         assert!(opts.exit_after_first_frame);
 
-        // Missing path after --startup-trace-file is rejected.
+        // Missing path or another flag after --startup-trace-file is rejected.
         assert!(parse_options(["--startup-trace-file".to_owned()], None, now).is_err());
+        assert!(
+            parse_options(
+                [
+                    "--startup-trace-file".to_owned(),
+                    "--exit-after-first-frame".to_owned(),
+                ],
+                None,
+                now,
+            )
+            .is_err()
+        );
 
         // Bare --startup-trace writes to stdout and never consumes a following positional arg.
         let opts = parse_options(

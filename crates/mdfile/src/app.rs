@@ -164,6 +164,7 @@ impl MdfileApp {
             cx.exit();
             return;
         }
+        self.exit_code.store(0, Ordering::SeqCst);
 
         if self.opts.exit_after_first_frame {
             cx.exit();
