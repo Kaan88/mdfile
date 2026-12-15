@@ -80,6 +80,23 @@ impl Sidebar {
         self.sections.scroll = self.sections.reveal(i);
     }
 
+    fn focus_visible(&mut self) {
+        // Avoid scrolling back to a heading above the viewport. In a very
+        // short window even the best candidate may be partially clipped.
+        let mut clipped = None;
+        for i in self.sections.visible() {
+            let r = self.rect(i);
+            if r.y >= self.view.y && r.bottom() <= self.view.bottom() {
+                self.input.focus = self.sections.entry(i);
+                return;
+            }
+            if clipped.is_none() && r.bottom() > self.view.y && r.y < self.view.bottom() {
+                clipped = self.sections.entry(i);
+            }
+        }
+        self.input.focus = clipped;
+    }
+
     /// Returns (handled, action). Only the host decides when to change directories.
     pub fn input(&mut self, event: &Event) -> (bool, Option<Action>) {
         let old = self.input.pointer;
@@ -107,6 +124,7 @@ impl Sidebar {
                         self.sections.content() as f32,
                         self.view.h,
                     ));
+                    self.focus_visible();
                 } else if !self.captures_pointer()
                     && !self.area.contains(old.0, old.1)
                     && !self.area.contains(x, y)
@@ -136,7 +154,6 @@ impl Sidebar {
                 if let Some((track, thumb)) = self.sections.thumb(self.view)
                     && track.contains(x, y)
                 {
-                    self.input.focus = self.sections.entry(0);
                     if thumb.contains(x, y) {
                         self.input.drag = Some(y - thumb.y);
                     } else {
@@ -146,6 +163,7 @@ impl Sidebar {
                             self.view.h
                         });
                     }
+                    self.focus_visible();
                 } else {
                     self.input.held = self.hit(x, y).filter(|entry| {
                         !matches!(*entry, Entry::Row { group: 1, row } if self.drives[row].unresolved)

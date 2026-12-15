@@ -135,6 +135,17 @@ chevrons and overflow support Expand/Collapse. No toolkit change is required.
 When integrating dispatcher changes, preserve these priorities and run the
 `app::navigation_tests` popup, traversal, IME and held-press regressions.
 
+**InputHost join (`0352f9b`).** Add an `a11y`-gated
+`accessibility_accepts(NodeId) -> bool` to `InputHost`. Delegate to
+`Cx::accessibility_accepts` in production and use the finalized `Tree::accepts`
+in dispatcher tests. Move the `accepts_input` guard to the start of `route_event`;
+consume rejected actions before history, navigation controls, PathBar, sidebar or
+Details can dispatch or queue them. Keep the current modal check as well: the
+host tree may still describe the frame before the menu opened. Test both a
+hidden background request and a stale request for a dismissed menu. Preserve
+`set_ime_focus(None)` on traversal and the editor's plain-Tab guard: extra-only
+prompts and cancelled compositions must permit traversal.
+
 ## Look A comparison
 
 Chrome headless, actual `docs/mockups/03-details.html?thumb=1&look=a&icons=own&theme=light`

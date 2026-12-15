@@ -31,6 +31,8 @@ fn sole_retired_visit_disables_back_and_keeps_forward_stack() {
     assert!(!app.enabled(Control::Forward));
     assert!(app.history.menu(app.skin).is_none());
     app.begin_navigation(folder(base.clone()), None, Instant::now());
+    assert!(!app.enabled(Control::Back));
+    assert!(app.history.menu(app.skin).is_none());
     finish(&mut app, &rx);
     app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
     finish(&mut app, &rx);
@@ -231,12 +233,36 @@ fn address_popups_are_rooted_and_accessible_focus_never_activates() {
     let tree = frame(&app, true);
     assert!(tree.accepts(a11y::id("AddressMenu")));
     assert!(tree.accepts(a11y::id("AddressChevron2")));
+    // A request can race publication of the newly modal tree.
+    assert!(!app.accepts_input(&action("Up", A::Click), |_| true));
+    assert!(!app.accepts_input(&action("AddressChevron2", A::Collapse), |_| false));
+    for (target, kind) in [
+        ("Back", A::Expand),
+        ("Up", A::Click),
+        ("Sidebar.Pin.Home", A::Focus),
+        ("Sidebar.Pin.Home", A::Click),
+        ("Missing", A::ScrollIntoView),
+    ] {
+        assert!(
+            !app.accepts_input(&action(target, kind), |node| tree.accepts(node)),
+            "{target}"
+        );
+    }
+    assert!(
+        app.accepts_input(&action("AddressChevron2", A::Collapse), |node| tree
+            .accepts(node))
+    );
     assert!(
         app.address
             .test_event(&action("AddressChevron2", A::Collapse))
             .0
     );
-    assert!(!frame(&app, false).accepts(a11y::id("AddressMenu")));
+    let closed = frame(&app, false);
+    assert!(!closed.accepts(a11y::id("AddressMenu")));
+    assert!(
+        !app.accepts_input(&action("AddressMenu", A::Click), |node| closed
+            .accepts(node))
+    );
     app.address.show(FolderPath::new(
         mdfile_core::location::PathRoot::Drive('D'),
         vec!["very long directory".into(); 10],

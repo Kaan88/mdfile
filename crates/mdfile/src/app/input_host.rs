@@ -4,6 +4,8 @@ use super::*;
 use mdshared_ui::cursor::Cursor;
 
 pub(super) trait InputHost {
+    #[cfg(feature = "a11y")]
+    fn accessibility_accepts(&self, node: accesskit::NodeId) -> bool;
     fn now(&self) -> Instant;
     fn size(&self) -> (f32, f32);
     fn focused(&self) -> bool;
@@ -22,6 +24,10 @@ pub(super) trait InputHost {
 }
 
 impl InputHost for Cx<'_, Msg> {
+    #[cfg(feature = "a11y")]
+    fn accessibility_accepts(&self, node: accesskit::NodeId) -> bool {
+        Cx::accessibility_accepts(self, node)
+    }
     fn now(&self) -> Instant {
         self.now()
     }

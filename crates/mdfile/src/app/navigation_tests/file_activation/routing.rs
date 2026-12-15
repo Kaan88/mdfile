@@ -3,6 +3,8 @@ use mdfile_core::session::{Store, Tab, View};
 use mdshared_ui::{cursor::Cursor, gfx::Gfx, textfield::Preedit};
 
 struct Host {
+    #[cfg(feature = "a11y")]
+    tree: a11y::Tree,
     gfx: Gfx,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
@@ -12,6 +14,10 @@ struct Host {
 }
 
 impl InputHost for Host {
+    #[cfg(feature = "a11y")]
+    fn accessibility_accepts(&self, node: accesskit::NodeId) -> bool {
+        self.tree.accepts(node)
+    }
     fn now(&self) -> Instant {
         Instant::now()
     }
@@ -48,6 +54,14 @@ impl InputHost for Host {
 }
 
 impl Host {
+    #[cfg(feature = "a11y")]
+    fn frame(app: &MdfileApp) -> a11y::Tree {
+        let mut tree = a11y::Tree::new(a11y::id("root"));
+        let focus = app.build_nodes(&mut tree, "Files", 1.);
+        tree.end(focus);
+        tree
+    }
+
     fn new(app: &mut MdfileApp) -> Self {
         app.post_first_frame_started = true;
         let (tx, rx) = mpsc::channel();
@@ -56,6 +70,8 @@ impl Host {
             let _ = sender.send(Msg::Address);
         });
         Self {
+            #[cfg(feature = "a11y")]
+            tree: Self::frame(app),
             gfx: Gfx::new(),
             tx,
             rx,
@@ -513,6 +529,55 @@ fn address_submission_and_dismissal_never_open_files() {
         assert!(!app.address.active());
         host.click(&mut app, 1, 2);
     }
+    no_launch(app, calls);
+}
+
+#[cfg(feature = "a11y")]
+#[test]
+fn dispatcher_blocks_hidden_controls_and_stale_menu_requests() {
+    use accesskit::{Action as A, ActionRequest, TreeId};
+    let (_fixture, mut app, rx, base, _) = isolated("modal-dispatch");
+    let calls = fake(&mut app);
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    app.layout_content((1280., 800.));
+    app.address.render_test();
+    let mut host = Host::new(&mut app);
+    let action = |name: &str, action| {
+        Event::Action(ActionRequest {
+            target_node: a11y::id(name),
+            action,
+            target_tree: TreeId::ROOT,
+            data: None,
+        })
+    };
+    assert!(app.enabled(Control::Up));
+    assert!(host.accessibility_accepts(a11y::id("Up")));
+    host.edit_address(&mut app);
+    host.event(
+        &mut app,
+        Event::MenuKey {
+            mods: Mods::default(),
+            repeat: false,
+        },
+    );
+    app.address.render_test();
+    assert!(app.address.modal_popup());
+    // The previous frame still exposes Up; the live modal must win.
+    host.event(&mut app, action("Up", A::Click));
+    assert_eq!(app.address.base().as_folder(), Some(&base));
+    host.tree = Host::frame(&app);
+    assert!(host.accessibility_accepts(a11y::id("AddressEditMenu")));
+    assert!(!host.accessibility_accepts(a11y::id("Sidebar.Pin.Home")));
+    host.event(&mut app, action("Sidebar.Pin.Home", A::Focus));
+    assert_eq!(app.region(), Region::Address);
+    host.event(&mut app, key(KeyName::Escape, Mods::default()));
+    app.address.render_test();
+    host.tree = Host::frame(&app);
+    assert!(!host.accessibility_accepts(a11y::id("AddressEditMenu")));
+    assert!(app.route_event(&mut host, &action("AddressEditMenu", A::Click)));
+    assert_eq!(app.region(), Region::Address);
+    assert!(!app.address.modal_popup());
     no_launch(app, calls);
 }
 
