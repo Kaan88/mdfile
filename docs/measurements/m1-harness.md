@@ -26,7 +26,8 @@ Run `prepare` once **before any measured reboot**, using a new output directory
 under an existing parent. It checks the two existing fixture directories,
 image and output location on direct fixed volumes, rejects reparse points,
 aliases and overlapping roots, then records canonical paths, a campaign UUID,
-image file identity, size and SHA-256 in `campaign.json`. It does not count
+image file identity, size, SHA-256 and preparation boot GUID in `campaign.json`.
+Preparation reads the executable, so that boot is ineligible for cold starts. It does not count
 the fixtures. Keep the volume mappings, directory tree and inputs unchanged
 throughout; start a new campaign if anything moves or the build changes.
 
@@ -69,6 +70,14 @@ markers reserve the boot before launching, even for failed attempts.
 Warm and scroll may share a boot with one another only. Cold requires a
 fresh boot for each attempt, including retries. Never remove markers or edit
 results. The guard cannot detect launches outside this output root.
+
+Cold reservations start `pending`. Flushed files are published by same-directory
+rename; the terminal marker records `accepted` or `rejected`. A report refuses
+pending attempts. The next `collect after-reboot` for that size reconciles them
+under the lock, announces recovery on stderr and preserves a published acceptance;
+otherwise it records rejection, including an interruption before directory creation.
+Markers and directories must agree in both directions. Missing terminal records
+stop collection rather than freeing a sample slot.
 
 `report` reads saved samples only; choose `warm`, `after-reboot` or `scroll`
 and the explicit size. Each run keeps `request.json`, child log, scratch
@@ -149,7 +158,7 @@ helpers. Example **invented schema data**, with the request ID echoed:
   copy the complete mark to `usable` with `kind: "complete"`. Do not invent a
   streamed frame. `streamed_ms` stays null unless all samples streamed.
 - Only `scroll` adds `scroll: {start_ms, end_ms, moved_frames, attempts_ms,
-  drawn_rows, file_rows}`.
+  drawn_rows, file_rows, min_file_rows}`.
   After complete, position on file rows. Drive wheel events internally over
   the Details body through normal `Event::Wheel` handling (pointer in body,
   three row heights per step, reverse at file bounds). Schedule the next step
@@ -160,6 +169,7 @@ helpers. Example **invented schema data**, with the request ID echoed:
   offsets on successful frames, count them in `moved_frames`. From the actual
   Details paint loop count visible entry rows drawn on successful scripted
   frames in `drawn_rows`, and those whose entry is a file in `file_rows`.
+  Record the minimum file count over successful frames in `min_file_rows`.
   Count repeated draws on different steps, not unique names. Require at
   least one row per success and 100% file rows; don't infer coverage from
   the requested scroll range. Keep all costs, including stalls. Require at

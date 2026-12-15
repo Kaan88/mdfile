@@ -50,7 +50,8 @@ def check_scroll(scroll, complete_ms):
     require((len(costs) - len(successes)) * 100 <= len(costs), "over 1% missed presents")
     drawn = positive(scroll["drawn_rows"], "drawn rows", True)
     files = positive(scroll["file_rows"], "file rows", True)
-    require(len(successes) <= drawn == files, "scroll must cover file rows only")
+    minimum = positive(scroll["min_file_rows"], "empty file frame", True)
+    require(minimum * len(successes) <= drawn == files, "scroll must cover file rows only")
     hits = sum(c <= 8 for c in successes)
     return {
         "attempts": len(costs),

@@ -67,13 +67,17 @@ class Series(unittest.TestCase):
         for row in rows:
             row["boot"] = rows[0]["boot"]
             row["app"]["scroll"] = dict(start_ms=1000, end_ms=4000, moved_frames=99,
-                                        drawn_rows=1980, file_rows=1980,
+                                        drawn_rows=1980, file_rows=1980, min_file_rows=20,
                                         attempts_ms=[8]*95 + [9]*4 + [None])
         rows[0]["app"]["scroll"]["attempts_ms"][0] = 8.001
         result = summarize(rows, "scroll", 100000)
         self.assertEqual(result["lowest_percent"], 94)
         self.assertEqual(result["passing_runs"], 4)
         scroll = rows[0]["app"]["scroll"]
+        scroll["min_file_rows"] = 0
+        with self.assertRaisesRegex(ValueError, "empty file frame"):
+            summarize(rows, "scroll", 100000)
+        scroll["min_file_rows"] = 20
         scroll["file_rows"] -= 1
         with self.assertRaisesRegex(ValueError, "file rows"):
             summarize(rows, "scroll", 100000)
@@ -98,7 +102,8 @@ class Campaign(unittest.TestCase):
         self.args.small.mkdir()
         self.args.big.mkdir()
         self.args.exe.write_bytes(b"synthetic")
-        measure.prepare(self.args)
+        with patch("measure.windows_sample.boot_id", return_value=str(uuid4())):
+            measure.prepare(self.args)
         measure.campaign(self.args)
         self.series = self.args.out / "after-reboot-1000"
 
@@ -156,10 +161,10 @@ class Campaign(unittest.TestCase):
                 args.exe.write_bytes(b"replacement")
             return self.fake_child(*argv, **kwargs)
 
-        def persist(path, data):
+        def persist(path, data, **kwargs):
             if path.name == "accepted.json":
                 contend()
-            original_write(path, data)
+            original_write(path, data, **kwargs)
 
         popen.side_effect = child
         with patch("measure.write", side_effect=persist), redirect_stdout(io.StringIO()):
@@ -181,6 +186,52 @@ class Campaign(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "replaced"):
             measure.launch(args.out / "swapped", args, str(uuid4()), 1)
         self.assertEqual(popen.call_count, 1)
+
+    @patch("measure.windows_sample.boot_id")
+    @patch("measure.windows_sample.sample", return_value=dict(sample_ms=3001, private_bytes=88))
+    @patch("measure.subprocess.Popen")
+    def test_interrupted_cold(self, popen, sample, boot):
+        args = self.args
+        boot.return_value = args.manifest["prepared_boot"]
+        with self.assertRaisesRegex(ValueError, "reboot after prepare"):
+            measure.collect(args, self.series)
+        popen.assert_not_called()
+        lost = str(uuid4())
+        path = args.out / f"boot-{lost}.json"
+        measure.write(path, dict(measure.marker(args, lost, 1), state="pending"))
+        with self.assertRaisesRegex(ValueError, "pending"):
+            measure.records(args, self.series)
+        boot.return_value = lost
+        with patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(FileExistsError):
+            measure.collect(args, self.series)
+        self.assertIn("as rejected", err.getvalue())
+        self.assertEqual(load(path)["state"], "rejected")
+        popen.side_effect = self.fake_child
+        boot.return_value = str(uuid4())
+        original_write = measure.write
+
+        def fail_save(path, data, **kwargs):
+            if path.name == "accepted.json":
+                raise OSError("disk full")
+            original_write(path, data, **kwargs)
+
+        with patch("measure.write", side_effect=fail_save), self.assertRaisesRegex(OSError, "disk full"):
+            measure.collect(args, self.series)
+        self.assertEqual(load(args.out / f"boot-{boot.return_value}.json")["state"], "rejected")
+        boot.return_value = str(uuid4())
+        with patch("measure.settle", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            measure.collect(args, self.series)
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(len(measure.records(args, self.series, recover=True)), 1)
+        self.assertIn("as accepted", err.getvalue())
+        saved = self.series / f"run-{boot.return_value}"
+        saved.rename(args.out / "missing")
+        with self.assertRaisesRegex(ValueError, "lost accepted"):
+            measure.records(args, self.series, recover=True)
+        (args.out / "missing").rename(saved)
+        (args.out / f"boot-{boot.return_value}.json").unlink()
+        with self.assertRaisesRegex(ValueError, "directories"):
+            measure.records(args, self.series)
 
     @patch("measure.windows_sample.boot_id")
     @patch("measure.windows_sample.sample", return_value=dict(sample_ms=3001, private_bytes=88))

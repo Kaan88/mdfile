@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 from uuid import UUID, uuid4, uuid5
 
@@ -13,10 +14,18 @@ from analysis import COUNTS, SIZES, load, require, summarize, validate
 import windows_sample
 
 
-def write(path, data):
+def write(path, data, *, replace=False):
     text = json.dumps(data, allow_nan=False)
-    with path.open("x", encoding="utf-8") as file:
+    # Collection is Windows-only: rename without replace fails on an existing destination.
+    tmp = path.with_name(f".{path.name}-{uuid4()}.tmp")
+    with tmp.open("x", encoding="utf-8") as file:
         file.write(text + "\n")
+        file.flush()
+        os.fsync(file.fileno())
+    if replace:
+        tmp.replace(path)
+    else:
+        tmp.rename(path)
 
 
 def image_info(image):
@@ -44,6 +53,7 @@ def prepare(args):
         require(not args.exe.is_relative_to(root), "image inside fixture or output")
     with windows_sample.held_file(args.exe) as image:
         manifest = dict(campaign=str(uuid4()), out=str(args.out), exe=str(args.exe),
+                        prepared_boot=windows_sample.boot_id(),
                         image_id=os.fstat(image.fileno()).st_ino,
                         fixtures={"1000": str(args.small), "100000": str(args.big)},
                         **image_info(image))
@@ -101,10 +111,10 @@ def launch(directory, args, boot, index):
         check_image(raw, args.manifest)
         raw["app"] = load(directory / "result.json")
         validate(raw, args.mode, args.expected)
+        write(directory / "accepted.json", raw)
     except Exception as error:
         write(directory / "rejected.json", dict(request, reason=ascii(error)))
         raise
-    write(directory / "accepted.json", raw)
     return raw
 
 
@@ -117,36 +127,70 @@ def marker(args, boot, index):
     require(str(UUID(boot)) == boot, "noncanonical boot")
     data = dict(campaign=args.manifest["campaign"], boot=boot)
     if args.mode == "after-reboot":
+        require(boot != args.manifest["prepared_boot"], "reboot after prepare")
         data["cold"] = request_for(args, boot, index)
     return data
 
 
-def records(args, series):
+def settle(path, data, directory):
+    """Only under collection.lock. The terminal marker never reverts to pending."""
+    request = data["cold"]
+    directory.mkdir(exist_ok=True)
+    if not (directory / "request.json").exists():
+        write(directory / "request.json", request)
+    if (directory / "accepted.json").exists():
+        state = "accepted"
+    else:
+        state = "rejected"
+        if not (directory / "rejected.json").exists():
+            write(directory / "rejected.json", dict(request, reason="interrupted collection"))
+    write(path, dict(data, state=state), replace=True)
+    return state
+
+
+def cold_slots(args, series, recover):
+    slots = []
+    other_size, = set(SIZES) - {args.expected}
+    other = args.out / f"after-reboot-{other_size}"
+    for path in args.out.glob("boot-*.json"):
+        data = load(path)
+        if "cold" not in data or data["cold"]["expected"] != args.expected:
+            continue
+        boot = data["boot"]
+        index = data["cold"]["index"]
+        require(type(index) is int and 1 <= index <= COUNTS[args.mode], "invalid cold index")
+        expected = marker(args, boot, index)
+        state = data["state"]
+        require(path.name == f"boot-{boot}.json" and data == dict(expected, state=state),
+                "wrong cold marker")
+        name = f"run-{boot}"
+        require(not (other / name).exists(), "boot reused across sizes")
+        directory = series / name
+        if state == "pending" and recover:
+            state = settle(path, data, directory)
+            print(f"Recovered interrupted boot {boot} as {state}", file=sys.stderr)
+        require(state in ("accepted", "rejected"), "pending boot: recover under collect")
+        require((directory / f"{state}.json").is_file(), f"lost {state} record for {boot}")
+        slots.append((index, name, boot))
+    return slots
+
+
+def records(args, series, *, recover=False):
     cold = args.mode == "after-reboot"
-    entries = {p.name for p in series.iterdir()}
     if cold:
-        slots = []
-        other_size, = set(SIZES) - {args.expected}
-        other = args.out / f"after-reboot-{other_size}"
-        for name in entries:
-            require(name.startswith("run-"), "unexpected cold directory")
-            require(not (other / name).exists(), "boot reused across sizes")
-            boot = name.removeprefix("run-")
-            request = load(series / name / "request.json")
-            index = request["index"]
-            require(type(index) is int and 1 <= index <= COUNTS[args.mode], "invalid cold index")
-            slots.append((index, name, boot))
+        slots = cold_slots(args, series, recover)
     else:
         boot = load(series / "warmup/request.json")["boot"]
         slots = [(0, "warmup", boot)] + [
             (i, f"run-{i:02}", boot) for i in range(1, COUNTS[args.mode] + 1)]
-        require(entries == {name for _, name, _ in slots}, "wrong run directories")
+        require(load(args.out / f"boot-{UUID(boot)}.json") == marker(args, boot, 0),
+                "wrong boot marker")
+    require({p.name for p in series.iterdir()} == {name for _, name, _ in slots},
+            "wrong run directories")
 
     rows = []
     for index, name, boot in sorted(slots):
         directory = series / name
-        expected_marker = marker(args, boot, index)
-        require(load(args.out / f"boot-{boot}.json") == expected_marker, "wrong boot marker")
         request = request_for(args, boot, index)
         require(load(directory / "request.json") == request, "wrong request")
         accepted = directory / "accepted.json"
@@ -181,12 +225,17 @@ def collect_locked(args, series):
     path = args.out / f"boot-{boot}.json"
     if cold:
         series.mkdir(exist_ok=True)
-        previous = records(args, series)
+        previous = records(args, series, recover=True)
         require(len(previous) < COUNTS[args.mode], "cold series already full")
         index = len(previous) + 1
         # Exclusive, shared across both sizes. Even a failed attempt warms the cache.
-        write(path, marker(args, boot, index))
-        launch(series / f"run-{boot}", args, boot, index)
+        data = dict(marker(args, boot, index), state="pending")
+        write(path, data)
+        directory = series / f"run-{boot}"
+        try:
+            launch(directory, args, boot, index)
+        finally:
+            settle(path, data, directory)
         print(f"Saved {index}/5. Use report after the fifth reboot.")
     else:
         expected_marker = marker(args, boot, 0)
