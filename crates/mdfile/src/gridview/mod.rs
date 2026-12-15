@@ -179,6 +179,7 @@ impl Layout {
     ) {
         p.fill(self.pane, style.pal.page);
         if self.area.w == 0. || self.area.h == 0. {
+            thumbnails.finish_visibility();
             return;
         }
         let clip = p.clip(self.area);
@@ -204,6 +205,7 @@ impl Layout {
             }
             visible.push((i, cell, entry, eligible));
         }
+        thumbnails.finish_visibility();
         for (i, cell, mut entry, eligible) in visible {
             let pal = style.pal;
             let fill = if style.hover == Some(i) {
@@ -272,6 +274,9 @@ pub enum Thumbnail<'a> {
 
 pub trait Thumbnails {
     fn mark_visible(&mut self, _entry: &CompactEntry<'_>, _pixels: u32) {}
+
+    /// Once per draw, even for an empty viewport, before the first request.
+    fn finish_visibility(&mut self) {}
 
     fn request(&mut self, index: usize, entry: &CompactEntry<'_>, pixels: u32) -> Thumbnail<'_>;
 }

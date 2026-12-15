@@ -25,6 +25,7 @@ const MAX_PATH: usize = MAX_FOLDER + 1 + MAX_NAME;
 // A cancelled read can outlive eviction on each worker. Reserve its key
 // independently of the live slots, even across repeated epoch changes.
 const BUDGET: usize = 24_000_000 - MAX_FOLDER - 2 * MAX_PATH - 96_000;
+const _: () = assert!(BUDGET + MAX_FOLDER + 2 * MAX_PATH + 96_000 <= 24_000_000);
 const SLOTS: usize = 256;
 const OUTSTANDING: usize = 16;
 const MAX_EDGE: u32 = 768;
@@ -151,7 +152,7 @@ impl Controller {
     fn remove(&mut self, i: usize) {
         let slot = self.slots.remove(i).unwrap();
         if matches!(slot.state, State::Pending) {
-            self.pool.cancel(&slot.key);
+            self.pool.cancel(|key| Arc::ptr_eq(key, &slot.key));
             self.pending -= 1;
         }
         self.retained -= slot.charge;
@@ -211,14 +212,7 @@ impl Controller {
         // limit and reserve both pixel buffers. Never evict this paint's hits.
         let charge = key.path.capacity() + 2 * key.square();
         if self.pending == OUTSTANDING {
-            let Some(i) = self
-                .slots
-                .iter()
-                .position(|s| !s.visible && matches!(s.state, State::Pending))
-            else {
-                return Thumbnail::Pending;
-            };
-            self.remove(i);
+            return Thumbnail::Pending;
         }
         while self.slots.len() == SLOTS || self.retained + charge > BUDGET {
             let Some(i) = self.slots.iter().position(|s| !s.visible) else {
@@ -308,6 +302,28 @@ impl Thumbnails for Frame<'_> {
         {
             slot.visible = true;
         }
+    }
+
+    fn finish_visibility(&mut self) {
+        let c = &mut self.controller;
+        if c.pending == 0 {
+            return;
+        }
+        // Prune the FIFO under one lock so the next free worker can go
+        // straight to visible work. Off-screen cache hits remain reusable.
+        c.pool.cancel(|key| {
+            !c.slots
+                .iter()
+                .any(|s| s.visible && Arc::ptr_eq(&s.key, key))
+        });
+        c.slots.retain(|slot| {
+            if slot.visible || !matches!(slot.state, State::Pending) {
+                return true;
+            }
+            c.pending -= 1;
+            c.retained -= slot.charge;
+            false
+        });
     }
 
     fn request(&mut self, _: usize, entry: &CompactEntry<'_>, edge: u32) -> Thumbnail<'_> {

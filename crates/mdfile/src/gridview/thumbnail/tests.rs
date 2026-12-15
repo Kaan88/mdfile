@@ -419,6 +419,104 @@ fn reverse_scroll_preserves_all_fifteen_overlapping_admissions() {
 }
 
 #[test]
+fn sparse_and_empty_viewports_cancel_obsolete_work_but_keep_ready_images() {
+    let (tx, rx) = mpsc::channel();
+    let (stopped, observed) = mpsc::channel();
+    let mut c = controller(Arc::new(move |path, _, _, _, _, stop| {
+        if !path.ends_with("ready.png") {
+            let (release, wait) = mpsc::channel::<()>();
+            tx.send((path.to_owned(), release)).unwrap();
+            let _ = wait.recv_timeout(WAIT);
+            let _ = stopped.send(stop());
+        }
+        Ok(PNG.to_vec())
+    }));
+    c.frame(1.).request(0, &file("ready.png"), 64);
+    idle(&c);
+    let mut f = c.frame(1.);
+    for i in 0..OUTSTANDING {
+        f.request(i, &file(&format!("{i}.png")), 64);
+    }
+    let (_, first) = rx.recv_timeout(WAIT).unwrap();
+    let (_, second) = rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(c.pool.counts(), (2, 14));
+
+    let mut bitmap = Bitmap::new(108, 142);
+    let mut gfx = Gfx::new();
+    let mut draw = |c: &mut Controller, width, count| {
+        Layout::new(Rect::new(0., 0., width, 142.), Size::Small, count, 0.).draw(
+            &mut Painter::new(&mut bitmap, &mut gfx, 1.),
+            &Style {
+                skin: &Skin::look_a(),
+                pal: &LIGHT,
+                selected: &Default::default(),
+                hover: None,
+            },
+            |_| Some(file("new.png")),
+            &mut c.frame(1.),
+        );
+    };
+    draw(&mut c, 108., 1);
+    assert_eq!(c.pool.counts(), (2, 1));
+    assert_eq!(c.pending, 1);
+    first.send(()).unwrap();
+    assert!(observed.recv_timeout(WAIT).unwrap());
+    let (path, new) = rx.recv_timeout(WAIT).unwrap();
+    assert!(path.ends_with("new.png"));
+    draw(&mut c, 108., 0);
+    assert_eq!(c.pending, 0);
+    draw(&mut c, 108., 1);
+    assert_eq!(c.pool.counts(), (2, 1));
+    draw(&mut c, 0., 1);
+    assert_eq!(c.pool.counts(), (2, 0));
+    assert_eq!(c.pending, 0);
+    for release in [second, new] {
+        release.send(()).unwrap();
+        assert!(observed.recv_timeout(WAIT).unwrap());
+    }
+    idle(&c);
+    assert!(!c.poll());
+    assert!(matches!(
+        c.frame(1.).request(0, &file("ready.png"), 64),
+        Thumbnail::Ready(_)
+    ));
+}
+
+#[test]
+fn spawn_failure_only_rejects_work_without_any_worker() {
+    let (tx, rx) = mpsc::channel();
+    let mut c = controller(Arc::new(move |path, _, _, _, _, _| {
+        if path.ends_with("first.png") {
+            let (release, wait) = mpsc::channel();
+            tx.send(release).unwrap();
+            wait.recv_timeout(WAIT).unwrap();
+        }
+        Ok(PNG.to_vec())
+    }));
+    c.pool.fail_spawn = true;
+    assert!(matches!(
+        c.frame(1.).request(0, &file("none.png"), 64),
+        Thumbnail::Icon
+    ));
+    assert_eq!(c.pending, 0);
+    c.pool.fail_spawn = false;
+    c.frame(1.).request(1, &file("first.png"), 64);
+    let release = rx.recv_timeout(WAIT).unwrap();
+    c.pool.fail_spawn = true;
+    assert!(matches!(
+        c.frame(1.).request(2, &file("second.png"), 64),
+        Thumbnail::Pending
+    ));
+    assert_eq!(c.pool.counts(), (1, 1));
+    release.send(()).unwrap();
+    idle(&c);
+    assert!(matches!(
+        c.frame(1.).request(2, &file("second.png"), 64),
+        Thumbnail::Ready(_)
+    ));
+}
+
+#[test]
 fn warm_idle_burst_makes_progress_while_first_read_is_blocked() {
     for _ in 0..8 {
         let (tx, rx) = mpsc::channel();

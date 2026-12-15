@@ -1,6 +1,6 @@
 # Grid thumbnail controller (test-only)
 
-`crates/mdfile/src/gridview/thumbnail.rs` is behind `cfg(test)`. The eleven
+`crates/mdfile/src/gridview/thumbnail.rs` is behind `cfg(test)`. The thirteen
 Windows tests use synthetic bytes and an injected reader. There is no app
 route, live file reader, shell fallback, disk cache or worker priority change
 in this slice.
@@ -13,7 +13,8 @@ in this slice.
   drops without joining. Unlike the pinned pool's idle check, submission
   counts running **and queued** reads, so a second worker starts even when
   an idle first worker has yet to claim a burst. Both take from one FIFO;
-  either can drain it if the other blocks. Cancellation signals the reader; it cannot interrupt
+  either can drain it if the other blocks. If starting the second thread
+  fails, the existing worker keeps the job. Cancellation signals the reader; it cannot interrupt
   a blocked OS operation or a decoder already inside a call.
 - `Controller::new` takes an `Arc` reader and a cheap nonblocking wake. The
   reader adapter should forward `(path, size, modified, created, max_bytes,
@@ -64,7 +65,9 @@ pixel bytes; long paths can reduce that count.
 
 At most 16 admissions await drain, including completed results. Grid reads
 intersecting rows once and marks every matching key before any admission.
-Only off-screen entries can be evicted, including when the oldest key is
+`finish_visibility` cancels all unmarked pending work in one queue lock,
+even for an empty or zero-area viewport. Off-screen ready images stay cached
+until eviction. Only off-screen entries can be evicted, including when the oldest key is
 still visible. When full of visible entries, additional cells wait for completions
 or show the type icon if nothing is pending. Failed reads and decodes stay
 negative until eviction, invalidation or epoch change.
@@ -108,5 +111,7 @@ undrained results, scrolling and nonjoining shutdown. Four regressions
 failed first on `b80b289`: zero of 15 overlapping admissions survived,
 five images were reread instead of one after shifting five prepared 768²
 squares, an idle-worker burst stalled, and long parent joins doubled the
-cancelled key capacities. The Grid suite also checks one row read per
+cancelled key capacities. Controlled-worker tests also cover scrolling from
+16 requests to one unrelated image, clearing the viewport, and injecting
+first- and second-worker spawn failures. The Grid suite checks one row read per
 intersecting cell on a 100k listing.

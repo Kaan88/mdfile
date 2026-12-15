@@ -40,6 +40,8 @@ struct Shared {
 pub(super) struct Workers {
     shared: Arc<Shared>,
     started: usize,
+    #[cfg(test)]
+    pub(super) fail_spawn: bool,
 }
 
 impl Workers {
@@ -52,7 +54,21 @@ impl Workers {
                 wake: Box::new(wake),
             }),
             started: 0,
+            #[cfg(test)]
+            fail_spawn: false,
         }
+    }
+
+    fn spawn(&self) -> bool {
+        #[cfg(test)]
+        if self.fail_spawn {
+            return false;
+        }
+        let shared = self.shared.clone();
+        thread::Builder::new()
+            .name("mdfile-thumbnail".into())
+            .spawn(move || shared.run())
+            .is_ok()
     }
 
     pub(super) fn submit(&mut self, key: Arc<Key>) -> bool {
@@ -60,27 +76,19 @@ impl Workers {
         // Count queued demand even before an idle worker has woken to claim
         // the first job. Cancelled reads still occupy their physical thread.
         if self.started < 2 && state.active.len() + state.queue.len() >= self.started {
-            let shared = self.shared.clone();
-            if thread::Builder::new()
-                .name("mdfile-thumbnail".into())
-                .spawn(move || shared.run())
-                .is_err()
-            {
+            if self.spawn() {
+                self.started += 1;
+            } else if self.started == 0 {
                 return false;
             }
-            self.started += 1;
         }
         state.queue.push_back(key);
         self.shared.ready.notify_one();
         true
     }
 
-    pub(super) fn cancel(&self, key: &Arc<Key>) {
-        self.shared
-            .state
-            .lock()
-            .unwrap()
-            .cancel(|k| Arc::ptr_eq(k, key));
+    pub(super) fn cancel(&self, matches: impl Fn(&Arc<Key>) -> bool) {
+        self.shared.state.lock().unwrap().cancel(matches);
     }
 
     pub(super) fn clear(&self) {
