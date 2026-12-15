@@ -43,6 +43,25 @@ enum Request {
     Submit,
 }
 
+// Retained after delivery: a popup or Retry row still belongs to the same mapping.
+#[derive(Default)]
+enum Origin {
+    #[default]
+    None,
+    Drive(char),
+    Shell, // Redirected known folders have no proven root until resolution.
+}
+
+impl Origin {
+    fn query(query: &Query) -> Self {
+        let (Query::Children { folder, .. } | Query::Submit(folder)) = query;
+        match folder.root() {
+            PathRoot::Drive(c) => Self::Drive(*c),
+            _ => Self::None,
+        }
+    }
+}
+
 type Bar = PathBar<usize, String>;
 type Response = Outcome<usize, String>;
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -68,6 +87,7 @@ pub struct AddressBar {
     net: NetServices,
     wake: Option<Wake>,
     request: Option<Request>,
+    origin: Origin,
     pending: Option<(Instant, LoadStage)>,
     prompt: Option<Prompt>,
     debounce: Option<Instant>,
@@ -151,6 +171,32 @@ fn initial_folder() -> FolderPath {
 }
 
 impl AddressBar {
+    /// Called only for topology changes. Cancelling drops the slot's receiver,
+    /// including a reply already sent before the host processes its wake.
+    pub fn drives_changed(&mut self, changed: impl Fn(char) -> bool) {
+        if self.debounce.is_some() {
+            self.origin = Query::complete(self.bar.text(), &self.base, &bounded_env())
+                .as_ref()
+                .map(Origin::query)
+                .unwrap_or_default();
+        }
+        let affected = match self.origin {
+            Origin::Drive(c) => changed(c),
+            Origin::Shell => true,
+            Origin::None => {
+                !self.bar.is_editing()
+                    && matches!(self.base.as_folder().map(FolderPath::root),Some(PathRoot::Drive(c)) if changed(*c))
+            }
+        };
+        if affected {
+            self.cancel_work();
+            self.bar.cancel();
+            self.bar.replace_completions(vec![]);
+            self.bar.set_extra_row(None);
+            self.bar.clear_message();
+        }
+    }
+
     pub fn new(skin: Skin, net: NetServices) -> Self {
         let mut sizes = Sizes::DEFAULT;
         sizes.text = skin.font_size;
@@ -169,6 +215,7 @@ impl AddressBar {
             net,
             wake: None,
             request: None,
+            origin: Origin::None,
             pending: None,
             prompt: None,
             debounce: None,
@@ -229,6 +276,7 @@ impl AddressBar {
     }
 
     fn cancel_work(&mut self) {
+        self.origin = Origin::None;
         self.pending = None;
         self.prompt = None;
         self.debounce = None;
@@ -310,6 +358,7 @@ impl AddressBar {
     }
 
     fn launch(&mut self, request: Request, query: Query, now: Instant) {
+        self.origin = Origin::query(&query);
         let Some(wake) = self.wake.clone() else {
             return;
         };
@@ -385,6 +434,7 @@ impl AddressBar {
         now: Instant,
         work: impl FnOnce(&mdfile_core::net::CancelSignal) -> ShellReply + Send + 'static,
     ) {
+        self.origin = Origin::Shell;
         let Some(wake) = self.wake.clone() else {
             return;
         };
@@ -574,6 +624,10 @@ impl AddressBar {
             }
         }
         let result = self.lookup.poll(now)?;
+        self.finish_lookup(result)
+    }
+
+    fn finish_lookup(&mut self, result: io::Result<Reply>) -> Option<Action> {
         let request = self.request.take()?;
         self.receive(request, result)
     }

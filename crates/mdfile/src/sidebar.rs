@@ -43,6 +43,7 @@ pub enum Action {
 }
 
 struct Drive {
+    unresolved: bool,
     letter: char,
     icon: &'static str,
     label: String,
@@ -84,6 +85,7 @@ impl Drive {
             _ => space.map_or_else(String::new, |s| free_text(s.available)),
         };
         Some(Self {
+            unresolved: false,
             letter,
             icon,
             label: label.to_owned(),
@@ -254,7 +256,8 @@ impl Sidebar {
                 Some(Action::Changed(self.prefs))
             }
             Entry::Row { group: 0, row } => Some(Action::Open(Target::Known(PINS[row].0))),
-            Entry::Row { row, .. } => Some(Action::Open(Target::Drive(self.drives[row].letter))),
+            Entry::Row { row, .. } => (!self.drives[row].unresolved)
+                .then_some(Action::Open(Target::Drive(self.drives[row].letter))),
         }
     }
 

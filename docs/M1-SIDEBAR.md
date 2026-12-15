@@ -49,6 +49,22 @@ file-manager glyphs and marquee/header APIs. The host starts with winit's drop t
 
 ## Navigation and selection handoff
 
+Drain the published feed before input, timer work and worker replies, and recheck
+before dispatch. The drive wake can be queued behind an address wake. Retire
+`queued_visit` by **destination** root (including a pending file reveal), independently
+of the active pane. Preserve the destination's generation through any additional
+queue; never replay its selection, hidden flag or history entry on another mapping.
+Sibling menus, completions and Retry also retain that dependency after delivery.
+An unresolved shell alias may redirect anywhere, so any topology change cancels it.
+
+A confirmed GUID conflict or kind change in a probe retires the old root just like
+a watcher replacement. First metadata enrichment does not. Rootless network events
+invalidate remote and unknown rows; unmatched UNC events spare proven other mappings.
+Without live enumeration, or without a root or network hint, assume all possible
+affected drives. Retained uncertain drive rows are disabled. Ambiguous notifications
+can interrupt work but never authorize reopening. `DriveChanged` failures wait for
+explicit F5/navigation or a confirmed matching network arrival, even across focus gain.
+
 After `Places::poll` installs a `DriveUpdate`, pass it to `PaneListing::drives_changed`
 in each pane before polling workers. This includes panes navigating to another
 drive: cancel must never restore a previous snapshot of a retired mapping. A true

@@ -389,6 +389,8 @@ pub enum LoadStage {
 /// Classification of a folder load failure for the error page (PLAN §3.10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListingErrorKind {
+    /// The path may now name another device. Never retry on activation.
+    DriveChanged,
     NotFound,
     PermissionDenied,
     TimedOut,
@@ -1216,7 +1218,7 @@ where
             self.listing = None;
             self.phase = PanePhase::Failed(ListingError {
                 location: target,
-                kind: ListingErrorKind::Unreachable,
+                kind: ListingErrorKind::DriveChanged,
                 summary: "Drive changed or disconnected. Press F5 to reopen.".into(),
                 system_message: None,
                 offer_network_settings: false,
@@ -1242,7 +1244,11 @@ where
     ///
     /// The old index survives until completion for lazy selection and scroll remapping.
     pub fn refresh(&mut self, now: Instant) -> ListingUpdate {
-        let Some(target) = self.target_location().cloned() else {
+        let Some(target) = self
+            .target_location()
+            .filter(|_| !self.drive_changed())
+            .cloned()
+        else {
             return ListingUpdate {
                 changed: false,
                 remaps: Vec::new(),
@@ -1253,8 +1259,11 @@ where
         self.navigate(target, now)
     }
 
-    /// Retries loading the current location (from [`PanePhase::Failed`],
-    /// [`PanePhase::Disconnected`], or any non-idle state).
+    fn drive_changed(&self) -> bool {
+        matches!(&self.phase, PanePhase::Failed(e) if e.kind == ListingErrorKind::DriveChanged)
+    }
+
+    /// Retry never implicitly opens a replacement. F5 uses `refresh_visible`.
     pub fn retry(&mut self, now: Instant) -> ListingUpdate {
         self.refresh(now)
     }

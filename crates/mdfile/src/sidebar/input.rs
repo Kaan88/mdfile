@@ -261,7 +261,7 @@ impl Sidebar {
                         &format!("{}{} {}", d.label, d.suffix, d.detail),
                         &author,
                         r,
-                        false,
+                        d.unresolved,
                     );
                     n.set_selected(selected == Some(Target::Drive(d.letter)));
                     n

@@ -1,6 +1,77 @@
 use super::*;
 
 #[test]
+fn ambiguous_events_retire_uncertain_roots_without_claiming_reconnect() {
+    let inbox = Inbox::default();
+    let mut feed = Snapshot::default();
+    let rows = vec![
+        Volume::fast(r"C:\".into(), Kind::Fixed),
+        mapping(),
+        Volume::fast(r"Y:\".into(), Kind::Network),
+    ];
+    let rootless = VolumeEvent::Arrived {
+        root: None,
+        network: true,
+        media: false,
+    };
+    feed.invalidate(std::slice::from_ref(&rootless));
+    feed.publish(&inbox);
+    assert!(inbox.latest.lock().unwrap().take().unwrap().changed('Y'));
+    feed.enumerate(rows.clone()).unwrap();
+    feed.publish(&inbox);
+    inbox.latest.lock().unwrap().take();
+    for event in [
+        VolumeEvent::Removed {
+            root: Some(r"\\other\share".into()),
+            network: true,
+            media: false,
+        },
+        rootless,
+    ] {
+        let all_remote = matches!(event, VolumeEvent::Arrived { .. });
+        feed.invalidate(&[event]);
+        feed.publish(&inbox);
+        let update = inbox.latest.lock().unwrap().take().unwrap();
+        assert!(update.changed('Y') && update.unresolved('Y') && !update.arrived('Y'));
+        assert_eq!(update.changed('Z'), all_remote);
+        assert!(!update.changed('C'));
+        feed.enumerate(rows.clone()).unwrap();
+        feed.publish(&inbox);
+        inbox.latest.lock().unwrap().take();
+    }
+}
+
+#[test]
+fn probe_identity_changes_publish_only_after_enrichment() {
+    let inbox = Inbox::default();
+    let mut feed = Snapshot::default();
+    let mut v = Volume::fast(r"E:\".into(), Kind::Fixed);
+    feed.enumerate(vec![v.clone()]).unwrap();
+    for (kind, guid, expected) in [
+        (Kind::Fixed, "one", false),
+        (Kind::Fixed, "ONE", false),
+        (Kind::Fixed, "two", true),
+        (Kind::Removable, "two", true),
+    ] {
+        v.identity_confirmed = true;
+        v.kind = kind;
+        v.guid = Some(guid.into());
+        feed.drain(|| vec![v.clone()], || true);
+        feed.publish(&inbox);
+        assert_eq!(
+            inbox
+                .latest
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .topology_changed(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn replacement_publications_retire_gestures_on_both_edges_and_silent_kind_change() {
     let inbox = Inbox::default();
     let mut feed = Snapshot::default();

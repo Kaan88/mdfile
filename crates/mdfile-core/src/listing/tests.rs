@@ -1857,6 +1857,37 @@ fn remap_retires_stream_refresh_pending_and_active_watch_before_old_outcomes() {
 }
 
 #[test]
+fn replaced_drive_requires_explicit_open_or_confirmed_arrival() {
+    use crate::sidebar::DriveUpdate;
+    for arrival in [false, true] {
+        let mut pane = PaneListing::with_reachability(
+            FakeReader::new(),
+            FakeWatcher::manual(),
+            FakeReachability::default().with_remote_drive('Z'),
+        );
+        let z = drive_folder('Z', &["media"]);
+        pane.navigate(z.clone(), at_ms(0));
+        pane.drives_changed(&DriveUpdate::replacement('Z', false), at_ms(1));
+        pane.recover_remote(at_secs(1));
+        pane.retry(at_secs(2));
+        pane.poll(at_secs(60));
+        pane.drives_changed(&DriveUpdate::replacement('X', true), at_secs(61));
+        assert_eq!(pane.reader().start_count(), 1);
+        assert!(matches!(pane.phase(), PanePhase::Failed(_)));
+        if arrival {
+            pane.drives_changed(&DriveUpdate::replacement('Z', true), at_secs(62));
+        } else {
+            pane.refresh_visible(at_secs(62));
+        }
+        assert_eq!(pane.reader().start_count(), 2);
+        pane.cancel(at_secs(63));
+        pane.recover_remote(at_secs(64));
+        assert_eq!(pane.reader().start_count(), 2);
+        assert!(matches!(pane.phase(), PanePhase::Idle));
+    }
+}
+
+#[test]
 fn split_remap_cancels_old_registration_before_rediscovery_and_reloads_once() {
     use crate::sidebar::DriveUpdate;
     let z = drive_folder('Z', &["media"]);

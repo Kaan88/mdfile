@@ -147,6 +147,10 @@ fn owned_moves_stay_exclusive_and_geometry_changes_cancel_drag() {
 fn held_drive_is_cancelled_on_topology_change_and_narrow_layout() {
     use mdshared_ui::host::{Button, Event};
     let mut s = Sidebar::new(Skin::look_a(), Preferences::default(), &fixtures());
+    s.layout(window());
+    s.drives[0].unresolved = true;
+    assert_eq!(s.activate(40., 360.), None);
+    s.drives[0].unresolved = false;
     let down = Event::Press {
         x: 40.,
         y: 360.,

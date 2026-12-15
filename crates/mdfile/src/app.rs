@@ -308,7 +308,32 @@ impl MdfileApp {
         }
     }
 
+    // The coalesced feed is authoritative, not the ordering of independent host wakes.
+    fn drain_drives(&mut self, cx: &mut Cx<'_, Msg>) -> Option<mdfile_core::sidebar::DriveUpdate> {
+        let update = self.places.poll_drives(&mut self.sidebar)?;
+        if update.topology_changed() {
+            self.address.drives_changed(|c| update.changed(c));
+            self.address.schedule(cx);
+            if let Some(pane) = &mut self.pane
+                && pane.drives_changed(&update, cx.now())
+            {
+                self.select_name = None;
+                self.selected_row = None;
+                self.schedule_listing(cx);
+            }
+        }
+        cx.request_redraw_all();
+        Some(update)
+    }
+
     fn address_action(&mut self, cx: &mut Cx<'_, Msg>, action: Action) {
+        if let Some(update) = self.drain_drives(cx)
+            && let Action::Navigate(dest) = &action
+            && let mdfile_core::location::PathRoot::Drive(c) = dest.folder.root()
+            && update.changed(*c)
+        {
+            return;
+        }
         match action {
             Action::Navigate(dest) => self.navigate(cx, dest),
             Action::Explorer => {
@@ -419,6 +444,7 @@ impl App for MdfileApp {
             self.let_go(cx);
         }
         if self.post_first_frame_started {
+            self.drain_drives(cx);
             let (width, height) = cx.size();
             let area = self.sidebar.layout(Rect::new(0., 0., width, height));
             if let Event::Key(key) = &event
@@ -535,16 +561,10 @@ impl App for MdfileApp {
     }
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
+        self.drain_drives(cx);
         match message {
             Msg::Places => {
-                if let Some(update) = self.places.poll(&mut self.sidebar)
-                    && let Some(pane) = &mut self.pane
-                    && pane.drives_changed(&update, cx.now())
-                {
-                    self.select_name = None;
-                    self.selected_row = None;
-                    self.schedule_listing(cx);
-                }
+                self.places.poll(&mut self.sidebar);
                 cx.request_redraw_all();
             }
             Msg::Address => {
@@ -577,6 +597,7 @@ impl App for MdfileApp {
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         match name {
             "address" => {
+                self.drain_drives(cx);
                 self.address.tick(cx);
                 self.message(cx, Msg::Address);
             }

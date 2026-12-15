@@ -103,6 +103,14 @@ pub struct DriveUpdate {
 }
 
 impl DriveUpdate {
+    pub fn changed(&self, letter: char) -> bool {
+        letter.is_ascii_uppercase() && self.changed_roots & bit(letter) != 0
+    }
+
+    pub fn unresolved(&self, letter: char) -> bool {
+        letter.is_ascii_uppercase() && self.unresolved & bit(letter) != 0
+    }
+
     pub fn replaced(&self, location: &crate::location::Location) -> bool {
         matches!(location.as_folder().map(FolderPath::root),Some(PathRoot::Drive(c))
             if c.is_ascii_uppercase() && self.changed_roots & bit(*c)!=0)
@@ -313,7 +321,9 @@ impl Snapshot {
     fn invalidate(&mut self, events: &[VolumeEvent]) -> bool {
         let mut topology = false;
         for event in events {
-            if let VolumeEvent::Removed { root, .. } | VolumeEvent::Arrived { root, .. } = event {
+            if let VolumeEvent::Removed { root, network, .. }
+            | VolumeEvent::Arrived { root, network, .. } = event
+            {
                 topology = true;
                 if let Some(letter) = root.as_deref().and_then(volumes::drive_letter_of) {
                     self.invalid |= bit(letter);
@@ -325,9 +335,17 @@ impl Snapshot {
                 } else {
                     // A share notification may give a UNC path instead of a letter.
                     // Keep unrelated confirmed mappings; discard ambiguous ones.
+                    // Before first enumeration even a letter absent from cache can
+                    // own a pending lookup. A rootless event cannot exclude it.
+                    if !self.live {
+                        self.invalid = (1 << 26) - 1;
+                        self.changed_roots |= self.invalid;
+                        self.arrivals = 0;
+                        continue;
+                    }
                     for v in &self.rows {
                         let affected = match (root, v.remote_target.as_deref()) {
-                            (None, _) => true,
+                            (None, _) => !network || v.is_remote() || v.kind == Kind::Unknown,
                             (Some(path), Some(target)) if v.identity_confirmed => {
                                 let share = path.to_string_lossy();
                                 let share = share.trim_end_matches('\\');
@@ -338,7 +356,7 @@ impl Snapshot {
                                         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(share))
                                         && target.as_bytes().get(share.len()) == Some(&b'\\')
                             }
-                            _ => v.is_remote(),
+                            _ => v.is_remote() || v.kind == Kind::Unknown,
                         };
                         if affected && let Some(c) = v.letter {
                             self.invalid |= bit(c);
@@ -445,6 +463,18 @@ impl Snapshot {
         let mut changed = false;
         for mut result in results {
             if let Some(row) = self.rows.iter_mut().find(|v| v.root == result.root) {
+                let conflict = |before: &Option<String>, after: &Option<String>| matches!((before,after),(Some(a),Some(b)) if !a.eq_ignore_ascii_case(b));
+                if let Some(letter) = row.letter
+                    && (row.kind != result.kind
+                        || row.identity_confirmed
+                            && result.identity_confirmed
+                            && (conflict(&row.guid, &result.guid)
+                                || conflict(&row.remote_target, &result.remote_target)))
+                {
+                    self.changed_roots |= bit(letter);
+                    self.replaced |= bit(letter);
+                    self.arrivals &= !bit(letter);
+                }
                 result.label = result
                     .label
                     .as_deref()

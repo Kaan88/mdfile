@@ -414,6 +414,125 @@ fn repeated_query_rejects_stale_reply_and_missing_target_offers_explicit_search(
 }
 
 #[test]
+fn topology_rejects_late_z_file_completion_and_menu_replies() {
+    let mut a = address();
+    let now = Instant::now();
+    let z = FolderPath::new(PathRoot::Drive('Z'), vec!["folder".into()]);
+    a.show(FolderPath::new(PathRoot::Drive('C'), vec![]));
+    a.bar.begin_edit_with(r"Z:\folder\file.txt");
+    key(&mut a, KeyName::Enter);
+    a.started(Request::Submit, now);
+    a.drives_changed(|c| c == 'C');
+    assert!(a.pending.is_some());
+    a.drives_changed(|c| c == 'Z');
+    assert!(
+        a.finish_lookup(Ok(Reply::Navigate(Destination {
+            folder: z.clone(),
+            select: Some(mdfile_core::completion::FileTarget {
+                name: "file.txt".into(),
+                hidden: true
+            })
+        })))
+        .is_none()
+    );
+    assert!(a.pending.is_none());
+    a.bar.begin_edit_with(r"Z:\folder\f");
+    a.complete(now);
+    a.started(Request::Complete(a.bar.completion_request().unwrap()), now);
+    a.drives_changed(|c| c == 'Z');
+    let children = || {
+        Ok(Reply::Children {
+            folder: z.clone(),
+            names: vec!["former".into()],
+        })
+    };
+    a.finish_lookup(children());
+    assert!(a.bar.completions().is_empty());
+    a.blur();
+    a.show(z.clone());
+    render(&mut a);
+    let r = a.layout.chevron_rect(1).unwrap();
+    let response = a.bar.press(&a.layout, r.cx(), r.cy());
+    a.handle(response, now);
+    a.started(Request::Menu(a.bar.pending_menu_request().unwrap()), now);
+    a.drives_changed(|c| c == 'Z');
+    a.finish_lookup(children());
+    assert!(!a.bar.is_popup_open());
+}
+
+#[test]
+fn topology_retires_queued_file_success_even_before_its_wake() {
+    let mut a = address();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.start(move || {
+        let _ = tx.send(());
+    });
+    let root = parse_address(env!("CARGO_MANIFEST_DIR"), None, &env).unwrap();
+    let PathRoot::Drive(letter) = root.as_folder().unwrap().root() else {
+        return;
+    };
+    let path = root
+        .as_folder()
+        .unwrap()
+        .join_segment("Cargo.toml")
+        .edit_text();
+    for replace in [false, true] {
+        a.bar.begin_edit_with(&path);
+        key(&mut a, KeyName::Enter);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        a.drives_changed(|c| (c == *letter) == replace);
+        let action = a.poll(Instant::now());
+        assert_eq!(
+            matches!(
+                action,
+                Some(Action::Navigate(Destination {
+                    select: Some(_),
+                    ..
+                }))
+            ),
+            !replace
+        );
+        a.blur();
+    }
+}
+
+#[test]
+fn topology_closes_delivered_menu_suggestions_and_retry() {
+    let mut a = address();
+    render(&mut a);
+    let r = a.layout.chevron_rect(2).unwrap();
+    let response = a.bar.press(&a.layout, r.cx(), r.cy());
+    let Event::ChevronOpened(_, id) = response.clone().event().unwrap() else {
+        panic!()
+    };
+    a.handle(response, Instant::now());
+    a.receive(
+        Request::Menu(id),
+        Ok(Reply::Children {
+            folder: a.segment(1).unwrap(),
+            names: vec!["old".into()],
+        }),
+    );
+    a.drives_changed(|c| c == 'Z');
+    assert!(a.bar.is_popup_open());
+    a.drives_changed(|c| c == 'D');
+    assert!(!a.bar.is_popup_open());
+    a.bar.begin_edit_with(r"Z:\folder\f");
+    a.complete(Instant::now());
+    suggestions(&mut a);
+    a.drives_changed(|c| c == 'D');
+    assert!(!a.bar.completions().is_empty());
+    a.drives_changed(|c| c == 'Z');
+    assert!(a.bar.completions().is_empty());
+    a.bar.begin_edit_with(r"Z:\folder\file.txt");
+    key(&mut a, KeyName::Enter);
+    a.fail(Request::Submit, "Retry");
+    a.drives_changed(|c| c == 'Z');
+    assert!(a.bar.extra_row().is_none());
+    assert!(a.prompt.is_none());
+}
+
+#[test]
 fn sibling_and_collapsed_segments_keep_absolute_depth() {
     let mut a = address();
     render(&mut a);

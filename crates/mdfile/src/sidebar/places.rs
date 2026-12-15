@@ -54,7 +54,7 @@ impl Places {
     }
 
     /// Install once, then fan out to every pane (including pending destinations).
-    pub fn poll(&mut self, sidebar: &mut Sidebar) -> Option<DriveUpdate> {
+    pub fn poll(&mut self, sidebar: &mut Sidebar) {
         if let Some((prefs, cache)) = self.store.take() {
             if prefs != sidebar.prefs {
                 sidebar.blur();
@@ -63,6 +63,9 @@ impl Places {
             }
             if !self.received_rows {
                 sidebar.set_drives(&cache);
+                for drive in &mut sidebar.drives {
+                    drive.unresolved = true;
+                }
             }
             if let Some(feed) = &self.feed {
                 feed.seed(cache);
@@ -74,6 +77,9 @@ impl Places {
             self.pins = pins;
             self.resolving = None;
         }
+    }
+
+    pub fn poll_drives(&mut self, sidebar: &mut Sidebar) -> Option<DriveUpdate> {
         let update = self.feed.as_ref()?.take()?;
         self.classifier.install(&update);
         self.received_rows = true;
@@ -81,6 +87,9 @@ impl Places {
             sidebar.input.clear_drives();
         }
         sidebar.set_drives(&update.rows);
+        for drive in &mut sidebar.drives {
+            drive.unresolved = update.unresolved(drive.letter);
+        }
         Some(update)
     }
 

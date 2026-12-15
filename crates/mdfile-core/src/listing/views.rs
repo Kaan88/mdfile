@@ -53,9 +53,10 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
     /// Shared by focus gain, remote watch activation (including reconnect)
     /// and explicit reconnect notifications. No polling of idle shares.
     pub fn recover_remote(&mut self, now: Instant) {
-        if self
-            .target_location()
-            .is_some_and(|loc| self.reachability.is_remote(loc))
+        if !self.drive_changed()
+            && self
+                .target_location()
+                .is_some_and(|loc| self.reachability.is_remote(loc))
         {
             self.refresh_visible(now);
         }
@@ -67,7 +68,7 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
         match &self.phase {
             PanePhase::Ready { .. } | PanePhase::Disconnected { .. } => self.invalidate(now),
             PanePhase::Failed(error) if self.reachability.check(&error.location, now).is_none() => {
-                self.retry(now);
+                self.navigate(error.location.clone(), now);
             }
             _ => {}
         }
