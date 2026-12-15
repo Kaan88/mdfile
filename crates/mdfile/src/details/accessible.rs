@@ -104,7 +104,11 @@ impl Details {
         } else {
             self.rows.count
         };
-        let mut visible = self.rows.visible();
+        let mut visible = self
+            .grid
+            .shown
+            .as_ref()
+            .map_or_else(|| self.rows.visible(), |g| g.visible_range());
         visible.end = visible.end.min(count);
         let extra = self
             .selection()
@@ -117,7 +121,9 @@ impl Details {
         let list = self.id(LIST);
         let mut focus = list;
         let mut children = vec![];
-        for (k, author) in HEADERS.iter().enumerate() {
+        let grid = self.grid.shown.as_ref();
+        let body = grid.map_or(self.body, |g| g.area());
+        for (k, author) in HEADERS.iter().enumerate().filter(|_| grid.is_none()) {
             let id = self.id(author);
             let col = &self.table.columns()[k];
             let mut label = col.title.clone();
@@ -151,7 +157,8 @@ impl Details {
             if let Some(entry) = pane.and_then(|p| p.row(i)) {
                 row.set_label(entry.name.to_string_lossy().as_ref());
             }
-            if let Some(r) = a11y::clip(self.rows.rect(self.body, i), self.body) {
+            let rect = grid.map_or_else(|| self.rows.rect(self.body, i), |g| g.cell(i));
+            if let Some(r) = a11y::clip(rect, body) {
                 row.set_bounds(a11y::bounds(r));
             }
             row.set_position_in_set(i);
@@ -168,7 +175,7 @@ impl Details {
         let mut node = Node::new(Role::ListBox);
         node.set_label(format!("{} items", self.rows.count));
         node.set_author_id(LIST);
-        node.set_bounds(a11y::bounds(self.body));
+        node.set_bounds(a11y::bounds(body));
         node.set_multiselectable();
         node.set_size_of_set(self.rows.count);
         if self.dimmed {
@@ -210,11 +217,15 @@ impl Details {
             h: self.body.bottom() - self.header.y,
             ..self.header
         };
-        tree.add(container, a11y::group("Details", "Details", area, children));
+        let label = if grid.is_some() { "Grid" } else { "Details" };
+        tree.add(container, a11y::group(label, "Details", area, children));
         (container, focus)
     }
 
     pub(super) fn accepts(&self, pane: &RealPaneListing, target: NodeId, action: Action) -> bool {
+        if self.grid_transition(pane) || (self.grid.shown.is_some() && self.is_header(target)) {
+            return false;
+        }
         if let Some(direction) = self.paging(target) {
             return self.dimmed
                 && action == Action::Click
@@ -272,6 +283,7 @@ impl Details {
                 return false;
             };
             self.rows.scroll = self.rows.reveal(i);
+            self.reveal_grid(i);
             if action == Action::ScrollIntoView {
                 return true;
             }

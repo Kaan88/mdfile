@@ -1191,6 +1191,13 @@ impl MdfileApp {
         rows_active: bool,
     ) -> Option<crate::details::InputEffect> {
         let previous = self.details.input_revision();
+        let view = self.details.view();
+        if self
+            .details
+            .grid_blocks_selection(self.pane.as_ref()?, event)
+        {
+            self.details_disarmed = true;
+        }
         let mut effect = self.details.route_owned_input(
             self.pane.as_mut()?,
             event,
@@ -1200,6 +1207,9 @@ impl MdfileApp {
         );
         if rows_active && self.details.input_revision() != previous {
             self.details_disarmed = false;
+        }
+        if self.details.view() != view {
+            self.commit_tab(true);
         }
         // An outside press can both dismiss PathBar and select a row. It
         // must not count as either half of a file double-click.

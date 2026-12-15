@@ -155,6 +155,7 @@ fn restored_strip_commits_installed_sorts_reorder_reopen_and_final_tab() {
         let calls = fake(&mut app);
         let mut host = Host::new(&mut app);
         let child = base.join_segment("child");
+        fs::write(fixture.0.join("child").join("visible.txt"), []).unwrap();
         let mut visit = Tab {
             folder: child.clone(),
             view,
@@ -170,6 +171,7 @@ fn restored_strip_commits_installed_sorts_reorder_reopen_and_final_tab() {
         app.pane = None;
         app.start_visit(&mut host);
         host.drain_until(&mut app, ready);
+        assert_eq!(app.details.view(), view);
         assert_eq!(
             app.window()
                 .tabs()
@@ -183,6 +185,15 @@ fn restored_strip_commits_installed_sorts_reorder_reopen_and_final_tab() {
             assert_eq!(store.session().tabs(), tabs);
             assert_eq!(store.session().active_index(), active);
         };
+        if view == View::Grid {
+            for (key, expected) in [('1', View::Details), ('2', View::Grid)] {
+                host.paint_rows(&mut app);
+                ctrl(&mut host, &mut app, KeyName::Char(key), true);
+                assert_eq!(app.details.view(), expected);
+                visit.view = expected;
+                check(&mut app, &[Home, Folder(visit.clone()), other.clone()], 1);
+            }
+        }
         let sort = Sort {
             column: Column::Size,
             descending: true,
@@ -190,7 +201,13 @@ fn restored_strip_commits_installed_sorts_reorder_reopen_and_final_tab() {
         app.pane.as_mut().unwrap().set_sort(sort, Instant::now());
         app.resolve_selection();
         check(&mut app, &[Home, Folder(visit.clone()), other.clone()], 1);
-        host.drain_until(&mut app, |a| !a.pane.as_ref().unwrap().view_pending());
+        // A watch catch-up can already be scanning in the requested sort
+        // while the displayed snapshot still has the previous one.
+        host.drain_until(&mut app, |a| {
+            let pane = a.pane.as_ref().unwrap();
+            assert!(pane.view_error().is_none());
+            pane.displayed_view().is_some_and(|v| v.sort == sort)
+        });
         visit.sort = sort;
         check(&mut app, &[Home, Folder(visit.clone()), other.clone()], 1);
         app.navigate(&mut host, folder(child.join_segment("missing")));
@@ -205,6 +222,7 @@ fn restored_strip_commits_installed_sorts_reorder_reopen_and_final_tab() {
         check(&mut app, &[Home, other.clone()], 0);
         ctrl(&mut host, &mut app, KeyName::Char('t'), true);
         host.drain_until(&mut app, ready);
+        assert_eq!(app.details.view(), view);
         check(&mut app, &[Home, other, Folder(visit.clone())], 2);
         let keep = if view == View::Tree { 0 } else { 2 };
         let id = app.window().tabs()[keep].id();

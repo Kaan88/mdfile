@@ -28,8 +28,9 @@ pub struct Preferences {
     pub open_in: OpenIn,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum View {
+    #[default]
     Details,
     Grid,
     Tree,

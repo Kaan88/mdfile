@@ -3,7 +3,7 @@
 use super::*;
 use mdfile_core::{
     location::{FolderPath, PathRoot},
-    session::{Tab, View},
+    session::Tab,
     sidebar::DriveUpdate,
     state::{CloseOutcome, OpenMode, PaneState, ResidencyId, TabDescriptor, TabId, WindowState},
 };
@@ -177,7 +177,7 @@ impl MdfileApp {
         }
         let tab = Tab {
             folder: dest.folder.clone(),
-            view: View::Details,
+            view: self.details.view(),
             sort: pane.sort(),
         };
         let window = self.window_mut();
@@ -210,6 +210,7 @@ impl MdfileApp {
         now: Instant,
     ) {
         self.session.trace_listing(tab);
+        self.details.set_view(tab.view);
         let send = cx.sender();
         let mut pane = real_pane_listing(&self.state.process.caches.net, move || {
             send(Msg::Resident(id))
@@ -242,21 +243,22 @@ impl MdfileApp {
             return;
         };
         let ready = matches!(pane.phase(), PanePhase::Ready { .. });
-        let changed = previous.folder != *folder || previous.sort != view.sort;
+        let changed = previous.folder != *folder
+            || previous.sort != view.sort
+            || previous.view != self.details.view();
         if (!bookmark || self.details.pending()) && !changed {
             if ready {
                 self.session.ready(window, false);
             }
             return;
         }
-        let preferred_view = previous.view;
         if !ready && changed {
             window.defer_active_visit();
         }
         let tab = Tab {
             folder: folder.clone(),
             sort: view.sort,
-            view: preferred_view,
+            view: self.details.view(),
         };
         let mut state = if bookmark && !self.details.pending() {
             self.details.tab_state(pane, tab)
@@ -528,7 +530,7 @@ impl MdfileApp {
                     let tab = Tab {
                         folder: folder.clone(),
                         sort: view.sort,
-                        view: View::Details,
+                        view: r.details.view(),
                     };
                     window.update_hidden_bookmark(id, r.details.tab_state(&r.pane, tab));
                 }

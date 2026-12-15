@@ -32,8 +32,8 @@ Home. Reopen adds the restored descriptor under its new identity. Core's
 `LastTab` closes the window with its last tab still present for restart.
 Closed-tab history and runtime identities never go to disk.
 
-Ready commits use the displayed sort and the tab's existing view. Grid
-and Tree currently render through Details but keep their descriptors.
+Ready commits use the displayed sort and the tab's selected view. Grid
+renders drawn icons. Tree retains its descriptor and renders through Details.
 Pending sorts and failed navigation leave the previous visit intact.
 When a disconnected visit owns interactive rows, a window-local override keeps
 the last good descriptor until Ready, even during a reorder. Home departures
