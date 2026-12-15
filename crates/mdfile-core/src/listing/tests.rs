@@ -1840,9 +1840,10 @@ fn review_periodic_local_renewal_replaces_silent_watch_despite_recent_changes() 
     pane.poll(at_secs(32));
     assert_eq!(pane.watcher().start_count(), 2);
     assert!(silent.is_dropped());
-    if pane.active_read_id().is_some() {
+    for now in [at_ms(32_500), at_secs(33)] {
+        assert!(pane.active_read_id().is_some());
         pane.reader().latest().complete_ok(vec![]);
-        pane.poll(at_secs(33));
+        pane.poll(now);
     }
     let before = pane.reader().start_count();
     pane.watcher().latest().push_signal(Signal::Rescan);
@@ -1853,6 +1854,121 @@ fn review_periodic_local_renewal_replaces_silent_watch_despite_recent_changes() 
         .complete_ok(vec![make_entry(&dir, "new", Kind::File)]);
     pane.poll(at_secs(35));
     assert_eq!(visible_names(&pane), ["new"]);
+}
+
+#[test]
+fn renewal_catches_mutation_queued_on_retiring_watch_after_scan() {
+    let dir = local_folder(&["renew"]);
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::manual());
+    pane.navigate(dir.clone(), at_secs(0));
+    pane.reader().latest().complete_ok(vec![]);
+    pane.poll(at_ms(1));
+    let old = pane.watcher().latest();
+    old.finish_ok();
+    pane.poll(at_secs(1));
+    pane.tick(at_secs(31));
+    pane.reader().latest().complete_ok(vec![]);
+    pane.poll(at_secs(32));
+    let before = pane.reader().start_count();
+    old.push_signal(Signal::Rescan);
+    pane.watcher().latest().finish_ok();
+    pane.poll(at_secs(33));
+    assert!(old.is_dropped());
+    assert_eq!(pane.reader().start_count(), before + 1);
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "arrived", Kind::File)]);
+    pane.poll(at_secs(34));
+    assert_eq!(visible_names(&pane), ["arrived"]);
+    assert_eq!(pane.watcher().start_count(), 2);
+}
+
+#[test]
+fn immediate_watch_losses_after_successful_catchups_do_not_poll_remote_forever() {
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    pane.navigate(unc_folder("nas", "music", &[]), at_secs(0));
+    for start in [0, 32] {
+        pane.reader().latest().complete_ok(vec![]);
+        pane.poll(at_secs(start + 1));
+        pane.reader().latest().complete_ok(vec![]);
+        pane.watcher().latest().push_signal(Signal::Lost);
+        pane.poll(at_secs(start + 2));
+        assert!(matches!(pane.phase(), PanePhase::Disconnected { .. }));
+        if start == 0 {
+            assert_eq!(pane.next_deadline(), Some(at_secs(32)));
+            pane.tick(at_secs(32));
+        }
+    }
+    assert_eq!(pane.next_deadline(), None);
+    for at in [64, 96, 128] {
+        pane.poll(at_secs(at));
+    }
+    assert_eq!(pane.reader().start_count(), 4);
+    assert_eq!(pane.watcher().start_count(), 2);
+
+    // Manual recovery with an actually stable native watch earns another
+    // one-shot attempt, even if the pane is idle the entire time.
+    pane.recover_remote(at_secs(130));
+    pane.reader().latest().complete_ok(vec![]);
+    pane.poll(at_secs(131));
+    pane.reader().latest().complete_ok(vec![]);
+    pane.poll(at_secs(132));
+    assert_eq!(pane.next_deadline(), None);
+    pane.watcher().latest().push_signal(Signal::Lost);
+    pane.poll(at_secs(162));
+    assert_eq!(pane.next_deadline(), Some(at_secs(192)));
+}
+
+#[test]
+fn cancel_restores_original_reconnect_deadline_and_spent_attempt() {
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    let share = unc_folder("nas", "music", &[]);
+    let other = local_folder(&["other"]);
+    pane.navigate(share.clone(), at_secs(0));
+    pane.reader().latest().complete_ok(vec![]);
+    pane.poll(at_ms(1));
+    pane.watcher().latest().push_signal(Signal::Lost);
+    pane.poll(at_secs(1));
+    let due = at_secs(31);
+    assert_eq!(pane.next_deadline(), Some(due));
+
+    pane.navigate(other.clone(), at_secs(10));
+    pane.tick(at_secs(12));
+    assert_eq!(pane.cancel(at_secs(13)).next_deadline, Some(due));
+    assert_eq!(
+        pane.phase(),
+        &PanePhase::Disconnected {
+            location: share,
+            since: at_secs(1),
+        }
+    );
+    let before = pane.reader().start_count();
+    pane.tick(at_ms(30_999));
+    assert_eq!(pane.reader().start_count(), before);
+    pane.tick(due);
+    pane.tick(due);
+    assert_eq!(pane.reader().start_count(), before + 1);
+    pane.reader()
+        .latest()
+        .complete_err(io::ErrorKind::TimedOut.into());
+    pane.poll(at_secs(32));
+
+    pane.navigate(other, at_secs(34));
+    assert_eq!(pane.cancel(at_secs(35)).next_deadline, None);
+    pane.tick(at_secs(80));
+    assert_eq!(pane.reader().start_count(), before + 2);
+    // A manual reconnect whose watch fails before activation must not
+    // regenerate the spent automatic attempt.
+    pane.recover_remote(at_secs(81));
+    pane.watcher_mut()
+        .fail_next_start
+        .push_back(io::ErrorKind::HostUnreachable.into());
+    pane.reader().latest().complete_ok(vec![]);
+    pane.poll(at_secs(82));
+    assert!(matches!(pane.phase(), PanePhase::Disconnected { .. }));
+    assert_eq!(pane.next_deadline(), None);
+    pane.tick(at_secs(120));
+    assert_eq!(pane.reader().start_count(), before + 3);
 }
 
 #[test]

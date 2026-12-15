@@ -343,8 +343,10 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
                             self.previous = None;
                             self.committed_view = read.view;
                             self.install(next, &mut remaps);
-                            if read.background && self.watch_status == WatchStatus::Active {
-                                self.reconnect_used = false;
+                            if read.background
+                                && let Some(watch) = &mut self.active_watch
+                            {
+                                watch.caught_up_at.get_or_insert(now);
                             }
                             if !read.background
                                 || matches!(self.phase, PanePhase::Disconnected { .. })

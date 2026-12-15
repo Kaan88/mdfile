@@ -34,10 +34,13 @@ indices. `get` maps a single anchor. Move the remap and large selections to a wo
 worker results on selection or view changes, not just navigation. Renames invalidate the old path.
 
 Background refresh pressure keeps the last rows and watch, retries at 100/200/400 ms, then
-reports `refresh_error()` until the next successful scan. Local watches renew every 30 s.
+reports `refresh_error()` until the next successful scan. Local watches renew every 30 s
+and refresh after replacement to cover changes missed by the retiring watch.
 Remote watches reconcile once on activation; there is no periodic share read. Focus gain calls
 `recover_remote(now)` and plain F5 calls `refresh_visible(now)` after PathBar handling. A lost
-connection gets one recovery attempt after 30 s, subject to shared quarantine. Task 10 can
+connection gets one recovery attempt after 30 s, subject to shared quarantine. Cancellation
+restores that deadline and attempt state. A recovered watch must stay up for 30 s after
+catch-up to earn a new attempt; the pane checks its age only on disconnect. Task 10 can
 also call `recover_remote` on an explicit reconnect from the volume feed; the current host
 has no OS network-change event. Reschedule the pane deadline after either call.
 

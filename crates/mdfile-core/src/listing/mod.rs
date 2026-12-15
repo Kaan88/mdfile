@@ -754,7 +754,12 @@ enum PreviousContent {
     /// Complete listing held in `self.listing`.
     Ready { location: Location },
     /// Last complete listing of a dropped remote share held in `self.listing`.
-    Disconnected { location: Location, since: Instant },
+    Disconnected {
+        location: Location,
+        since: Instant,
+        reconnect_at: Option<Instant>,
+        reconnect_used: bool,
+    },
     /// Partial streamed rows from an unfinished load (never valid as `Ready`).
     Incomplete {
         location: Location,
@@ -804,6 +809,9 @@ struct AbandonedWatch<P> {
 struct ActiveWatch<W> {
     generation: Generation,
     handle: W,
+    /// First successful background scan on this registration. No timer or
+    /// share probe is needed to establish its age at the next disconnect.
+    caught_up_at: Option<Instant>,
 }
 
 /// A pane's listing model combining `dirlist::CompactListing`, linear-time batch streaming,
@@ -1214,8 +1222,15 @@ where
                 };
                 self.begin_watch_registration(&location, now, 1);
             }
-            Some(PreviousContent::Disconnected { location, since }) => {
+            Some(PreviousContent::Disconnected {
+                location,
+                since,
+                reconnect_at,
+                reconnect_used,
+            }) => {
                 self.phase = PanePhase::Disconnected { location, since };
+                self.reconnect_at = reconnect_at;
+                self.reconnect_used = reconnect_used;
             }
             Some(PreviousContent::Incomplete { location, view, .. }) => {
                 self.target_view = view;
@@ -1376,6 +1391,8 @@ where
             PanePhase::Disconnected { location, since } => Some(PreviousContent::Disconnected {
                 location: location.clone(),
                 since: *since,
+                reconnect_at: self.reconnect_at,
+                reconnect_used: self.reconnect_used,
             }),
             PanePhase::Streaming { target, .. } => {
                 let location = target.clone();
@@ -1645,9 +1662,11 @@ where
                     self.dropped_stale_events += 1;
                     return false;
                 }
+                let replacing = self.active_watch.is_some();
                 self.active_watch = Some(ActiveWatch {
                     generation: pending.generation,
                     handle,
+                    caught_up_at: None,
                 });
                 self.watch_status = WatchStatus::Active;
                 if self.reachability.is_remote(&pending.location) {
@@ -1656,6 +1675,11 @@ where
                     self.recover_remote(now);
                 } else {
                     self.schedule_reconcile(now);
+                    if replacing {
+                        // The retiring backend may have queued or silently
+                        // missed mutations after the periodic scan started.
+                        self.invalidate(now);
+                    }
                 }
                 true
             }
@@ -1692,7 +1716,15 @@ where
     }
 
     fn disconnect_remote(&mut self, location: Location, now: Instant) {
-        let reconnect_used = self.reconnect_used;
+        // A successful scan can race a queued Lost on the very same poll.
+        // Only a watch that stayed up for a full quarantine interval earns
+        // a fresh recovery attempt.
+        let stable = self
+            .active_watch
+            .as_ref()
+            .and_then(|watch| watch.caught_up_at)
+            .is_some_and(|at| now.saturating_duration_since(at) >= crate::net::UNREACHABLE_TTL);
+        let reconnect_used = self.reconnect_used && !stable;
         self.cancel_active_read();
         self.clear_watch();
         self.reconnect_used = reconnect_used;
