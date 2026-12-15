@@ -1680,9 +1680,14 @@ impl Details {
                     && self.pointer.1 >= self.header.y
                     && self.pointer.1 < self.status.y =>
             {
+                let before = (self.rows.scroll, self.across);
                 self.rows.scroll = self.rows.clamp_scroll(self.rows.scroll - dy);
                 self.scroll_x(self.across - dx);
-                if pane.is_provisional() && !pane.is_showing_previous() {
+                // A hidden-child reveal can outlive the provisional rows.
+                if !pane.is_showing_previous()
+                    && (pane.is_provisional() || self.stream_scroll.is_some())
+                    && before != (self.rows.scroll, self.across)
+                {
                     self.stream_scroll = Some(self.save_scroll(pane));
                 }
                 self.drag_band();

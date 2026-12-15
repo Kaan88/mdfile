@@ -216,6 +216,15 @@ fn pending_grid(
     label: &str,
     check: impl FnOnce(&mut Host, &mut MdfileApp, Tab, mdfile_core::state::ScrollState),
 ) {
+    pending_reveal(label, View::Grid, check);
+}
+
+#[cfg(windows)]
+fn pending_reveal(
+    label: &str,
+    view: View,
+    check: impl FnOnce(&mut Host, &mut MdfileApp, Tab, mdfile_core::state::ScrollState),
+) {
     let (fixture, mut app, rx, base, _) = isolated(label);
     let calls = fake(&mut app);
     fill(&fixture.0, 160);
@@ -256,11 +265,44 @@ fn pending_grid(
     host.drain_until(&mut app, ready);
     assert!(app.hidden_reveal.is_some() && app.details.stream_scroll.is_some());
     host.paint_rows(&mut app);
-    ctrl(&mut host, &mut app, KeyName::Char('2'), true);
-    assert_eq!(app.details.view(), View::Grid);
-    tab.view = View::Grid;
+    if view == View::Grid {
+        ctrl(&mut host, &mut app, KeyName::Char('2'), true);
+    }
+    assert_eq!(app.details.view(), view);
+    tab.view = view;
     check(&mut host, &mut app, tab, before);
     no_launch(app, calls);
+}
+
+#[test]
+#[cfg(windows)]
+fn details_wheel_replaces_stream_anchor_during_hidden_reveal() {
+    pending_reveal(
+        "details-hidden-wheel",
+        View::Details,
+        |host, app, tab, before| {
+            host.event(app, Event::PointerMove { x: 450., y: 150. });
+            host.event(
+                app,
+                Event::Wheel {
+                    dx: 0.,
+                    dy: -420.,
+                    precise: false,
+                },
+            );
+            let wanted = app
+                .details
+                .tab_state(app.pane.as_ref().unwrap(), tab.clone())
+                .scroll;
+            assert_ne!(wanted.top, before.top);
+            host.drain_until(app, |a| a.hidden_reveal.is_none());
+            host.paint_rows(app);
+            let after = app.details.tab_state(app.pane.as_ref().unwrap(), tab);
+            assert_eq!(after.selection.cursor.as_deref(), Some("child".as_ref()));
+            assert_eq!(after.scroll.top, wanted.top);
+            assert_eq!(after.scroll.offset, wanted.offset);
+        },
+    );
 }
 
 #[test]
