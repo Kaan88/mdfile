@@ -406,6 +406,118 @@ fn startup_rows_require_body_paint_before_pointer_or_keyboard_input() {
 }
 
 #[test]
+fn appended_stream_rows_wait_for_body_paint_without_blocking_the_prefix() {
+    let (fixture, mut app, rx, base, _) = isolated("appended-stream-input");
+    let calls = fake(&mut app);
+    for name in ["alpha", "beta", "gamma"] {
+        fs::write(fixture.0.join(name), []).unwrap();
+    }
+    let mut host = Host::new(&mut app);
+    let pane = app.pane.as_mut().unwrap();
+    pane.set_batch_options(
+        pane.batch_options()
+            .with_max_entries(1)
+            .with_max_pending_batches(1),
+    );
+    app.begin_navigation(folder(base), None, Instant::now());
+    let next = |host: &mut Host, app: &mut MdfileApp, count| {
+        rx.recv_timeout(STORE_WAIT).unwrap();
+        app.route_message(host, Msg::Listing);
+        let pane = app.pane.as_ref().unwrap();
+        assert!(pane.is_provisional());
+        assert_eq!(pane.row_count(), count);
+    };
+    next(&mut host, &mut app, 1);
+    host.paint_rows(&mut app);
+    next(&mut host, &mut app, 2);
+    let context = |host: &mut Host, app: &mut MdfileApp, row: usize| {
+        host.event(
+            app,
+            Event::Press {
+                x: 530.,
+                y: 130. + 28. * row as f32,
+                button: Button::Right,
+                clicks: 1,
+            },
+        );
+    };
+    #[cfg(feature = "a11y")]
+    let options = |app: &MdfileApp| {
+        let mut tree = a11y::Tree::new(a11y::id("root"));
+        let focus = app.build_nodes(&mut tree, "Files", 1.);
+        tree.end(focus)
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == a11y::id("Details.Items"))
+            .unwrap()
+            .1
+            .children()
+            .to_vec()
+    };
+    #[cfg(feature = "a11y")]
+    let select = |host: &mut Host, app: &mut MdfileApp, index: usize| {
+        host.tree = Host::frame(app);
+        host.event(
+            app,
+            Event::Action(accesskit::ActionRequest {
+                target_node: options(app)[index],
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                data: None,
+            }),
+        );
+    };
+    for partial in [false, true] {
+        if partial {
+            // Draw traverses both rows, but only the first lies in the clip.
+            let mut image = mdshared_text::Bitmap::new(1280, 800);
+            let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+            p.clip(Rect::new(0., 0., 1280., 144.));
+            app.draw_content(&mut p, host.size, true, Instant::now());
+        }
+        host.click(&mut app, 0, 1);
+        assert_eq!(app.details.activation_row(), Some(0));
+        let revision = app.details.input_revision();
+        context(&mut host, &mut app, 1);
+        assert_eq!(app.details.activation_row(), Some(0));
+        host.click(&mut app, 1, 1);
+        assert_eq!(app.details.input_revision(), revision);
+        assert_eq!(app.details.activation_row(), Some(0));
+        #[cfg(feature = "a11y")]
+        assert_eq!(options(&app).len(), 1);
+    }
+    // Keyboard navigation still uses the streamed model, not pointer hits.
+    host.event(&mut app, key(KeyName::End, Mods::default()));
+    assert_eq!(app.details.activation_row(), Some(1));
+    #[cfg(feature = "a11y")]
+    select(&mut host, &mut app, 0);
+    #[cfg(not(feature = "a11y"))]
+    host.event(&mut app, key(KeyName::Home, Mods::default()));
+    assert_eq!(app.details.activation_row(), Some(0));
+    host.click(&mut app, 1, 1);
+    assert_eq!(app.details.activation_row(), Some(0));
+    host.paint_rows(&mut app);
+    #[cfg(feature = "a11y")]
+    assert_eq!(options(&app).len(), 2);
+    // The rejected click must not count as half of a folder activation.
+    let generation = app.pane.as_ref().unwrap().generation();
+    host.click(&mut app, 1, 2);
+    assert_eq!(app.pane.as_ref().unwrap().generation(), generation);
+    assert_eq!(app.details.activation_row(), Some(1));
+    context(&mut host, &mut app, 0);
+    assert_eq!(app.details.activation_row(), Some(0));
+    context(&mut host, &mut app, 1);
+    assert_eq!(app.details.activation_row(), Some(1));
+    #[cfg(feature = "a11y")]
+    {
+        select(&mut host, &mut app, 0);
+        select(&mut host, &mut app, 1);
+        assert_eq!(app.details.activation_row(), Some(1));
+    }
+    no_launch(app, calls);
+}
+
+#[test]
 fn joined_pages_fast_commit_blocks_prior_frame_enter_and_clicks() {
     let (fixture, mut app, rx, base, _) = isolated("rapid-visit");
     fs::write(fixture.0.join("alpha"), []).unwrap();

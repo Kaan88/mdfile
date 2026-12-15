@@ -118,6 +118,9 @@ pub struct Details {
     rows: Rows,
     selected: remap::Selected,
     provisional: bool,
+    // Streaming batches append without changing the existing row identities.
+    // Keep hit testing on the last covered viewport until its replacement draws.
+    painted_stream: Option<Rows>,
     typeahead: jump::Jump,
     replay: Vec<DeferredInput>,
     pointer_epoch: u64,
@@ -160,6 +163,7 @@ impl Details {
             rows: Rows::new(skin.row_h, 0., 0),
             selected: Default::default(),
             provisional: false,
+            painted_stream: None,
             typeahead: Default::default(),
             replay: vec![],
             pointer_epoch: 0,
@@ -473,6 +477,7 @@ impl Details {
         self.replay.clear();
         self.selected.edit().reset();
         self.provisional = false;
+        self.painted_stream = None;
         self.rows.scroll = 0.;
         self.across = 0.;
         self.header_focus = None;
@@ -665,6 +670,11 @@ impl Details {
                     if epoch != self.focus_epoch {
                         self.header_focus = input.header;
                     }
+                }
+                // An earlier deferred key can scroll the stream before replay.
+                if self.unpainted_press(&input.event) {
+                    self.first = None;
+                    continue;
                 }
                 if !input.header_only || self.header_focus.is_some() {
                     let before = self.input_revision;
@@ -1081,6 +1091,10 @@ impl Details {
         if pane.is_showing_previous() {
             return Ignored;
         }
+        if self.unpainted_press(event) {
+            self.first = None;
+            return Ignored;
+        }
         if matches!(pane.phase(), PanePhase::Disconnected { .. }) {
             // Read-only snapshot: allow inspection, never header edits,
             // context menus, activation or other command shortcuts.
@@ -1190,6 +1204,23 @@ impl Details {
         } else {
             Ignored
         }
+    }
+
+    fn unpainted_press(&self, event: &Event) -> bool {
+        if !self.provisional {
+            return false;
+        }
+        let Event::Press {
+            button: Button::Left | Button::Right,
+            x,
+            y,
+            ..
+        } = *event
+        else {
+            return false;
+        };
+        let area = self.band_area();
+        self.rows.row_at(area, x, y) != self.painted_stream.and_then(|rows| rows.row_at(area, x, y))
     }
 
     // Bind presses before coalescing motion or replaying a deferred gesture:

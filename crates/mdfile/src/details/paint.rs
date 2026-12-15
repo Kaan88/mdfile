@@ -207,6 +207,21 @@ impl Details {
         }
     }
 
+    pub fn record_body_paint(&mut self, p: &mut Painter) -> bool {
+        let body = self.body;
+        if body.w <= 0. || body.h < self.rows.row_h {
+            return false;
+        }
+        let clip = p.clip(body);
+        p.restore(clip);
+        let (x0, y0, x1, y1) = p.dev_rect(body);
+        let covered = clip.0 <= x0 && clip.1 <= y0 && clip.2 >= x1 && clip.3 >= y1;
+        if covered && self.provisional {
+            self.painted_stream = Some(self.rows);
+        }
+        covered
+    }
+
     pub fn draw(
         &mut self,
         p: &mut Painter,

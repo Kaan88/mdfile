@@ -73,11 +73,18 @@ impl Details {
     }
 
     fn accessible_rows(&self) -> impl Iterator<Item = usize> {
-        let visible = self.rows.visible();
+        // Both the served tree and action validation use this same prefix.
+        let count = if self.provisional {
+            self.painted_stream.map_or(0, |rows| rows.count)
+        } else {
+            self.rows.count
+        };
+        let mut visible = self.rows.visible();
+        visible.end = visible.end.min(count);
         let extra = self
             .selection()
             .cursor()
-            .filter(|i| *i < self.rows.count && !visible.contains(i));
+            .filter(|i| *i < count && !visible.contains(i));
         visible.chain(extra)
     }
 
