@@ -108,6 +108,8 @@ class Campaign(unittest.TestCase):
         self.series = self.args.out / "after-reboot-1000"
 
     def fake_child(self, *argv, cwd, **kwargs):
+        for name in ("USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+            self.assertEqual(kwargs["env"][name], str(cwd / "profile"))
         request = load(cwd / "request.json")
         app = synthetic(request["mode"], request["expected"])["app"]
         app["id"] = request["id"]

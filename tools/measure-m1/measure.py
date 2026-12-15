@@ -85,7 +85,7 @@ def launch(directory, args, boot, index):
     request = request_for(args, boot, index)
     write(directory / "request.json", request)
     env = {key: value for key, value in os.environ.items() if not key.startswith("MDFILE_")}
-    env.update(APPDATA=str(profile), LOCALAPPDATA=str(profile),
+    env.update(APPDATA=str(profile), LOCALAPPDATA=str(profile), USERPROFILE=str(profile),
                MDFILE_M1_REQUEST=json.dumps(request))
     raw = dict(request)
     try:
@@ -216,6 +216,8 @@ def collect(args, series):
     with windows_sample.held_file(args.out / "collection.lock", lock=True):
         campaign(args)
         windows_sample.check_local(args.exe)
+        # Resolve only the drive mapping, never open the fixture before the child.
+        windows_sample.fixed_device(args.fixture)
         collect_locked(args, series)
 
 
