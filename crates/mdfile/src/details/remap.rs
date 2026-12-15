@@ -1,6 +1,6 @@
 //! One lazy FIFO per pane. The active pane retains remaps until their exact
 //! run storage is known. Bookmark jobs only own tightly packed selections.
-use mdfile_core::listing::{Remap, Snapshot};
+use mdfile_core::listing::{Remap, Snapshot, StreamRows};
 use mdshared_ui::select::Selection;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -17,6 +17,20 @@ use std::{
 };
 
 const INLINE: usize = 256;
+
+pub(super) enum SaveRows {
+    Committed(Snapshot),
+    Stream(StreamRows),
+}
+
+impl SaveRows {
+    fn name(&self, i: usize) -> Option<&std::ffi::OsStr> {
+        match self {
+            Self::Committed(rows) => rows.entry(i).map(|entry| entry.name),
+            Self::Stream(rows) => rows.name(i),
+        }
+    }
+}
 
 type Job = Box<dyn FnOnce() + Send>;
 struct Pending {
@@ -99,18 +113,18 @@ struct Size {
     bytes: usize,
 }
 impl Size {
-    fn measure(value: &Selection, rows: &Snapshot) -> Self {
+    fn measure(value: &Selection, rows: &SaveRows) -> Self {
         let mut units = 0;
         let mut count = 0;
         for i in value.iter().chain(value.cursor()).chain(value.anchor()) {
-            if let Some(entry) = rows.entry(i) {
+            if let Some(name) = rows.name(i) {
                 #[cfg(windows)]
                 {
-                    units += entry.name.encode_wide().count();
+                    units += name.encode_wide().count();
                 }
                 #[cfg(unix)]
                 {
-                    units += entry.name.as_bytes().len();
+                    units += name.as_bytes().len();
                 }
                 count += 1;
             }
@@ -131,7 +145,7 @@ pub(super) struct Names {
     _charge: Charge,
 }
 impl Names {
-    fn capture(value: Selection, rows: &Snapshot, size: Size, mut charge: Charge) -> Option<Self> {
+    fn capture(value: Selection, rows: &SaveRows, size: Size, mut charge: Charge) -> Option<Self> {
         if size.bytes > charge.bytes {
             return None;
         }
@@ -142,12 +156,12 @@ impl Names {
         let mut names = Vec::with_capacity(size.units);
         let mut offsets = Vec::with_capacity(size.count);
         for i in value.iter().chain(value.cursor()).chain(value.anchor()) {
-            if let Some(entry) = rows.entry(i) {
+            if let Some(name) = rows.name(i) {
                 let start = names.len();
                 #[cfg(windows)]
-                names.extend(entry.name.encode_wide());
+                names.extend(name.encode_wide());
                 #[cfg(unix)]
-                names.extend_from_slice(entry.name.as_bytes());
+                names.extend_from_slice(name.as_bytes());
                 offsets.push((i, start, names.len()));
             }
         }
@@ -328,20 +342,25 @@ impl Selected {
     }
 
     pub fn save(&mut self, rows: &Snapshot) -> Saved {
+        self.save_rows(SaveRows::Committed(rows.clone()))
+    }
+
+    pub(super) fn save_rows(&mut self, rows: SaveRows) -> Saved {
         debug_assert!(!self.pending());
         let slot = Saved(Arc::new(Mutex::new(None)));
         let weak = Arc::downgrade(&slot.0);
         let value = std::mem::take(&mut self.value);
-        let value = if self.tight {
+        let tighten_on_worker = !self.tight && value.ranges().len() > INLINE;
+        let value = if self.tight || tighten_on_worker {
             value
         } else {
             debug_assert!(value.ranges().len() <= INLINE);
             value.clone()
         };
         if value.iter().nth(INLINE).is_none() {
-            let size = Size::measure(&value, rows);
+            let size = Size::measure(&value, &rows);
             if let Some(charge) = self.budget.reserve(size.bytes, &weak) {
-                let names = Names::capture(value, rows, size, charge);
+                let names = Names::capture(value, &rows, size, charge);
                 *slot.0.lock().unwrap() = names.map(Payload::Small);
             }
             return slot;
@@ -349,7 +368,11 @@ impl Selected {
         let Some(mut charge) = self.budget.reserve(size_of_val(value.ranges()), &weak) else {
             return slot;
         };
-        let rows = rows.clone();
+        // Only one source snapshot per pane may wait for packing. The
+        // returned empty slot still supersedes any earlier automatic target.
+        if self.packing() {
+            return slot;
+        }
         let budget = self.budget.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         *slot.0.lock().unwrap() = Some(Payload::Large(rx));
@@ -357,6 +380,11 @@ impl Selected {
         self.packing = Arc::downgrade(&packing);
         self.submit(Box::new(move || {
             let _packing = packing;
+            let value = if tighten_on_worker {
+                value.clone()
+            } else {
+                value
+            };
             let size = Size::measure(&value, &rows);
             // Grow only by the actual packed size, not by a speculative
             // maximum that could evict the very visit we're returning to.

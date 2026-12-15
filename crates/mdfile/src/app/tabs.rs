@@ -25,6 +25,7 @@ pub(super) enum TabCommand {
 }
 
 struct Resident {
+    publish_edits: bool,
     pane: RealPaneListing,
     address: FolderPath,
     history: History,
@@ -43,9 +44,28 @@ struct Travel {
     index: Option<usize>,
     parent: bool,
     restore: bool,
+    streamed: Option<crate::details::Bookmark>,
+    retired: bool,
+}
+
+impl Travel {
+    fn retired(folder: FolderPath, index: Option<usize>) -> Self {
+        Self {
+            dest: Destination {
+                folder,
+                select: None,
+            },
+            index,
+            parent: false,
+            restore: false,
+            streamed: None,
+            retired: true,
+        }
+    }
 }
 
 struct Cold {
+    address: FolderPath,
     history: History,
     details: Details,
     restart: Option<Travel>,
@@ -80,18 +100,22 @@ impl Runtime {
 
     pub(super) fn retire(&mut self, update: &DriveUpdate, now: Instant) {
         let changed = |f: &FolderPath| matches!(f.root(), PathRoot::Drive(c) if update.changed(*c));
-        let retire = |request: &mut Option<Travel>| {
-            if request.as_ref().is_some_and(|t| changed(&t.dest.folder)) {
-                *request = None;
+        let retire = |request: &mut Option<Travel>, address: &FolderPath, origin| {
+            if let Some(t) = request {
+                if changed(&t.dest.folder) {
+                    *t = Travel::retired(t.dest.folder.clone(), t.index);
+                }
+            } else if changed(address) {
+                *request = Some(Travel::retired(address.clone(), origin));
             }
         };
         for cold in self.cold.values_mut() {
+            retire(&mut cold.restart, &cold.address, cold.history.origin());
             cold.history.retire(&changed);
-            retire(&mut cold.restart);
         }
         for r in self.parked.values_mut() {
+            retire(&mut r.restart, &r.address, r.history.origin());
             r.history.retire(&changed);
-            retire(&mut r.restart);
             let displayed = r
                 .pane
                 .content_location()
@@ -115,6 +139,7 @@ impl Runtime {
             }
             if target || displayed || changed(&r.address) {
                 r.pages.retire();
+                r.publish_edits = false;
                 r.details.navigation();
                 r.select = None;
                 r.reveal = None;
@@ -411,15 +436,39 @@ impl MdfileApp {
         if let (Some(id), Some(mut pane)) = (self.tabs.active.take(), self.pane.take()) {
             let address = self.address.base().as_folder().unwrap().clone();
             let generation = pane.generation();
-            let loading = pane.suspend_reads(cx.now());
+            let retired = matches!(pane.phase(), PanePhase::Failed(e)
+                if e.kind == mdfile_core::listing::ListingErrorKind::DriveChanged);
+            let superseded = self
+                .history
+                .selection_superseded(self.details.input_revision())
+                || self.details.queued_edits();
+            let rows = pane.suspend_with_rows(cx.now());
+            let loading = rows.is_some();
             let restart = if let Some((dest, visit)) = queued {
                 Some(Travel {
                     index: visit.and_then(|id| self.history.index_of(id)),
                     dest,
                     parent: false,
                     restore: false,
+                    streamed: None,
+                    retired: false,
                 })
-            } else if loading {
+            } else if retired {
+                Some(Travel::retired(
+                    address.clone(),
+                    self.history.pending_index(),
+                ))
+            } else if let Some(rows) = rows {
+                let streamed = if superseded {
+                    Some(self.details.depart_stream(rows, pane.show_hidden()))
+                } else {
+                    self.history.take_streamed()
+                };
+                if streamed.is_some() {
+                    self.select_name = None;
+                    self.select_parent_entry = false;
+                    self.tabs.restore = None;
+                }
                 Some(Travel {
                     dest: Destination {
                         folder: address.clone(),
@@ -433,6 +482,8 @@ impl MdfileApp {
                     index: self.history.pending_index(),
                     parent: self.select_parent_entry,
                     restore: self.tabs.restore == Some(generation),
+                    streamed,
+                    retired: false,
                 })
             } else {
                 None
@@ -445,6 +496,7 @@ impl MdfileApp {
             self.tabs.parked.insert(
                 id,
                 Resident {
+                    publish_edits: self.details.blocks_listing(),
                     pane,
                     address,
                     restart,
@@ -469,6 +521,17 @@ impl MdfileApp {
                 busy = true;
                 window.defer_eviction(id, now, now + mdshared_ui::dnd::FRAME);
             } else {
+                if std::mem::take(&mut r.publish_edits)
+                    && let Some(folder) = r.pane.content_location().and_then(|l| l.as_folder())
+                    && let Some(view) = r.pane.displayed_view()
+                {
+                    let tab = Tab {
+                        folder: folder.clone(),
+                        sort: view.sort,
+                        view: View::Details,
+                    };
+                    window.update_hidden_bookmark(id, r.details.tab_state(&r.pane, tab));
+                }
                 r.details.release_worker();
             }
         }
@@ -492,6 +555,7 @@ impl MdfileApp {
                 self.tabs.cold.insert(
                     id.tab,
                     Cold {
+                        address: r.address,
                         history: r.history,
                         details: r.details,
                         restart: r.restart,
@@ -539,6 +603,8 @@ impl MdfileApp {
                     index,
                     parent: false,
                     restore,
+                    streamed: None,
+                    retired: false,
                 }),
                 now,
             );
@@ -587,6 +653,24 @@ impl MdfileApp {
     }
 
     fn resume_travel(&mut self, cx: &mut impl InputHost, travel: Travel, now: Instant) {
+        if travel.retired {
+            self.address.show(travel.dest.folder.clone());
+            let pane = self.pane.as_mut().unwrap();
+            pane.show_retired(travel.dest.folder.clone().into());
+            self.details.navigation();
+            self.pages.observe_transition(pane, &mut self.details);
+            self.history.request(
+                pane,
+                travel.index,
+                travel.dest.folder,
+                self.details.input_revision(),
+            );
+            self.schedule_listing(cx);
+            return;
+        }
+        if let Some(saved) = travel.streamed {
+            self.history.resume_streamed(saved);
+        }
         self.prepare_visit(cx, travel.dest, travel.index, now);
         self.select_parent_entry |= travel.parent;
         self.tabs.restore = travel

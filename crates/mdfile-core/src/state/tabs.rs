@@ -262,6 +262,25 @@ impl WindowState {
         tab.panes[tab.active_pane].activation_blocked = blocked;
     }
 
+    /// Hidden replay may finish a selection edit but cannot navigate, grant
+    /// activation, or publish into a replacement residency of the same tab.
+    pub fn update_hidden_bookmark(&mut self, id: ResidencyId, saved: PaneState) -> bool {
+        let Some(index) = self.index(id.tab) else {
+            return false;
+        };
+        let tab = &mut self.tabs[index];
+        if tab.id == self.active || tab.listing.as_ref().map(|l| l.id) != Some(id) {
+            return false;
+        }
+        let pane = &mut tab.panes[tab.active_pane];
+        if pane.descriptor != saved.descriptor || pane.descriptor == TabDescriptor::Home {
+            return false;
+        }
+        pane.selection = saved.selection;
+        pane.scroll = saved.scroll;
+        true
+    }
+
     /// Keep the path available for explicit travel, but never apply old
     /// native identities to a new volume, including after Reopen or Duplicate.
     pub fn retire_bookmarks(&mut self, changed: impl Fn(&FolderPath) -> bool) {
