@@ -709,16 +709,6 @@ impl MdfileApp {
         self.address.start(move || {
             proxy.send(Msg::Address);
         });
-        let proxy = cx.proxy();
-        let startup = self.tabs.startup.clone();
-        let mut pane = real_pane_listing(&self.state.process.caches.net, move || {
-            if let Some(id) = startup.get() {
-                proxy.send(Msg::Resident(*id));
-            }
-        });
-        // Amortize worker wakeups and provisional paints on fast scans.
-        // Keep the 16 ms partial flush and four-batch backpressure limit.
-        pane.set_batch_options(pane.batch_options().with_max_entries(4096));
         if !self.opts.measuring() {
             let proxy = cx.proxy();
             self.places.start(move || {
@@ -726,31 +716,33 @@ impl MdfileApp {
             });
         }
         self.session.trace_bounds(cx);
-        self.start_visit(cx, pane);
+        self.start_visit(cx);
         // Settle initial placement even when no move or resize event reaches us.
         self.session.moved(cx);
     }
 
-    fn start_visit(&mut self, cx: &mut impl InputHost, pane: RealPaneListing) {
+    fn start_visit(&mut self, cx: &mut impl InputHost) {
         // The first presentation can still carry the host's pre-start tick.
         // Anchor navigation to fresh time, independently of the frame report.
-        self.start_visit_with_clock(cx, pane, Instant::now);
+        self.start_visit_with_clock(cx, Instant::now);
     }
 
-    fn start_visit_with_clock(
-        &mut self,
-        cx: &mut impl InputHost,
-        mut pane: RealPaneListing,
-        now: impl Fn() -> Instant,
-    ) {
-        let folder = self.session.start_folder(
+    fn start_visit_with_clock(&mut self, cx: &mut impl InputHost, now: impl Fn() -> Instant) {
+        let window = self.state.window_mut(self.window_key).unwrap();
+        let restored = self.session.restore(
+            window,
             self.opts.start_folder.as_deref(),
             self.address.base(),
-            &mut pane,
-            now(),
         );
-        self.pane = Some(pane);
-        if let Some(folder) = folder {
+        let at = now();
+        if let Some((id, tab)) = window.take_listing_changes(at).load {
+            if let Some(pane) = &mut self.pane {
+                // Test hosts can supply a reader with controlled backpressure.
+                pane.set_sort(tab.sort, at);
+                self.tabs.active = Some(id);
+            } else {
+                self.install_pane(cx, id, &tab, at);
+            }
             let started = now();
             // Allow one reader flush interval for the sorted snapshot to
             // follow a fast partial batch. Ready and failure paint immediately.
@@ -758,7 +750,7 @@ impl MdfileApp {
             self.prepare_visit(
                 cx,
                 Destination {
-                    folder,
+                    folder: tab.folder,
                     select: None,
                 },
                 None,
@@ -776,7 +768,11 @@ impl MdfileApp {
                 cx.request_redraw_all();
             }
         } else {
-            self.toast = Some("Cannot represent this start folder".into());
+            self.pane = None;
+            self.address.show_home();
+            if restored.is_err() {
+                self.toast = Some("Cannot represent this start folder".into());
+            }
             cx.request_redraw_all();
         }
     }

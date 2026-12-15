@@ -330,7 +330,8 @@ fn startup_rows_require_body_paint_before_pointer_or_keyboard_input() {
                 .with_max_entries(1)
                 .with_max_pending_batches(1),
         );
-        app.start_visit(&mut host, pane);
+        app.pane = Some(pane);
+        app.start_visit(&mut host);
         let mut image = mdshared_text::Bitmap::new(1280, 800);
         if ready {
             // An input-driven redraw may have painted the quiet header alone.
@@ -1466,8 +1467,7 @@ fn startup_files_fail_as_folders_without_dispatch_or_replacing_the_saved_visit()
         };
         fs::write(&target, b"not a directory").unwrap();
         *app.session.test_store() = Some(open_store(&fixture));
-        let pane = app.pane.take().unwrap();
-        app.start_visit(&mut host, pane);
+        app.start_visit(&mut host);
         assert_eq!(
             app.address.base().as_folder().unwrap().to_path_buf(),
             target

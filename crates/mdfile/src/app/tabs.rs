@@ -7,7 +7,7 @@ use mdfile_core::{
     sidebar::DriveUpdate,
     state::{CloseOutcome, OpenMode, PaneState, ResidencyId, TabDescriptor, TabId, WindowState},
 };
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::collections::BTreeMap;
 
 #[allow(dead_code)] // Mouse/menu commands are consumed by the title strip.
 pub(super) enum TabCommand {
@@ -38,7 +38,6 @@ struct Resident {
 
 #[derive(Default)]
 pub(super) struct Runtime {
-    pub(super) startup: Arc<OnceLock<ResidencyId>>,
     pub(super) active: Option<ResidencyId>,
     pub(super) awaiting_paint: bool,
     parked: BTreeMap<ResidencyId, Resident>,
@@ -121,6 +120,8 @@ impl MdfileApp {
             view: View::Details,
             sort: pane.sort(),
         };
+        self.session
+            .defer(self.state.window(self.window_key).unwrap());
         let window = self.window_mut();
         window.open_from_home(window.active_tab().id(), tab);
         let (id, _) = window
@@ -128,13 +129,14 @@ impl MdfileApp {
             .load
             .expect("startup listing");
         self.tabs.active = Some(id);
-        let _ = self.tabs.startup.set(id);
     }
 
     pub(super) fn load_from_home(&mut self, cx: &impl InputHost, dest: &Destination, now: Instant) {
         let TabDescriptor::Folder(tab) = TabDescriptor::folder(dest.folder.clone()) else {
             unreachable!()
         };
+        self.session
+            .defer(self.state.window(self.window_key).unwrap());
         let window = self.window_mut();
         window.open_from_home(window.active_tab().id(), tab);
         let changes = window.take_listing_changes(now);
@@ -143,7 +145,14 @@ impl MdfileApp {
         self.install_pane(cx, id, &tab, now);
     }
 
-    fn install_pane(&mut self, cx: &impl InputHost, id: ResidencyId, tab: &Tab, now: Instant) {
+    pub(super) fn install_pane(
+        &mut self,
+        cx: &impl InputHost,
+        id: ResidencyId,
+        tab: &Tab,
+        now: Instant,
+    ) {
+        self.session.trace_listing(tab);
         let send = cx.sender();
         let mut pane = real_pane_listing(&self.state.process.caches.net, move || {
             send(Msg::Resident(id))
@@ -166,18 +175,30 @@ impl MdfileApp {
         let (Some(folder), Some(view)) = (location.as_folder(), pane.displayed_view()) else {
             return;
         };
-        if (!bookmark || self.details.pending())
-            && matches!(
-                self.window().active_tab().active_pane().map(|p| &p.descriptor),
-                Some(TabDescriptor::Folder(t)) if t.folder == *folder && t.sort == view.sort
-            )
-        {
+        let window = self.state.window(self.window_key).unwrap();
+        if !window.is_active_residency(id) {
             return;
+        }
+        let TabDescriptor::Folder(previous) =
+            &window.active_tab().active_pane().unwrap().descriptor
+        else {
+            return;
+        };
+        let ready = matches!(pane.phase(), PanePhase::Ready { .. });
+        let changed = previous.folder != *folder || previous.sort != view.sort;
+        if (!bookmark || self.details.pending()) && !changed {
+            if ready {
+                self.session.ready(window, false);
+            }
+            return;
+        }
+        if !ready && changed {
+            self.session.defer(window);
         }
         let tab = Tab {
             folder: folder.clone(),
             sort: view.sort,
-            view: View::Details,
+            view: previous.view,
         };
         let state = if bookmark && !self.details.pending() {
             self.details.tab_state(pane, tab)
@@ -188,6 +209,10 @@ impl MdfileApp {
             }
         };
         self.window_mut().commit_active_pane(id, state);
+        if ready {
+            self.session
+                .ready(self.state.window(self.window_key).unwrap(), changed);
+        }
     }
 
     pub(super) fn restore_tab_bookmark(&mut self) {
@@ -302,6 +327,8 @@ impl MdfileApp {
             TabCommand::CloseRight(id) => window.close_right(id, now),
         }
         let changed = old != window.active_tab().id();
+        self.session
+            .capture(self.state.window(self.window_key).unwrap());
         if changed {
             self.hide_tab(cx);
         }

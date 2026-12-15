@@ -20,6 +20,89 @@ fn ready(app: &MdfileApp) -> bool {
 }
 
 #[test]
+fn restored_strip_commits_installed_sorts_reorder_reopen_and_final_tab() {
+    use mdfile_core::{
+        listing::{Column, Sort},
+        state::TabDescriptor::{self, Folder, Home},
+    };
+    for view in [View::Grid, View::Tree] {
+        let (fixture, mut app, _, base, _) = isolated(&format!("strip-{view:?}"));
+        let calls = fake(&mut app);
+        let mut host = Host::new(&mut app);
+        let child = base.join_segment("child");
+        let mut visit = Tab {
+            folder: child.clone(),
+            view,
+            sort: Sort::DEFAULT,
+        };
+        let other = TabDescriptor::folder(base.clone());
+        let mut store = open_store(&fixture);
+        store
+            .set_tabs(&[Home, Folder(visit.clone()), other.clone()], 1)
+            .unwrap();
+        store.shutdown(STORE_WAIT).unwrap();
+        *app.session.test_store() = Some(open_store(&fixture));
+        app.pane = None;
+        app.start_visit(&mut host);
+        host.drain_until(&mut app, ready);
+        assert_eq!(
+            app.window()
+                .tabs()
+                .iter()
+                .filter(|t| t.is_resident())
+                .count(),
+            1
+        );
+        let check = |app: &mut MdfileApp, tabs: &[TabDescriptor], active| {
+            let store = app.session.test_store().as_ref().unwrap();
+            assert_eq!(store.session().tabs(), tabs);
+            assert_eq!(store.session().active_index(), active);
+        };
+        let sort = Sort {
+            column: Column::Size,
+            descending: true,
+        };
+        app.pane.as_mut().unwrap().set_sort(sort, Instant::now());
+        app.resolve_selection();
+        check(&mut app, &[Home, Folder(visit.clone()), other.clone()], 1);
+        host.drain_until(&mut app, |a| !a.pane.as_ref().unwrap().view_pending());
+        visit.sort = sort;
+        check(&mut app, &[Home, Folder(visit.clone()), other.clone()], 1);
+        app.navigate(&mut host, folder(child.join_segment("missing")));
+        host.drain_until(&mut app, |a| {
+            matches!(a.pane.as_ref().unwrap().phase(), PanePhase::Failed(_))
+        });
+        let id = app.window().active_tab().id();
+        app.tab_command(&mut host, TabCommand::Reorder(id, 0));
+        check(&mut app, &[Folder(visit.clone()), Home, other.clone()], 0);
+        ctrl(&mut host, &mut app, KeyName::Char('w'), false);
+        assert!(app.home());
+        check(&mut app, &[Home, other.clone()], 0);
+        ctrl(&mut host, &mut app, KeyName::Char('t'), true);
+        host.drain_until(&mut app, ready);
+        check(&mut app, &[Home, other, Folder(visit.clone())], 2);
+        let keep = if view == View::Tree { 0 } else { 2 };
+        let id = app.window().tabs()[keep].id();
+        app.tab_command(&mut host, TabCommand::CloseOthers(id));
+        ctrl(&mut host, &mut app, KeyName::Char('w'), false);
+        app.session
+            .test_store()
+            .take()
+            .unwrap()
+            .shutdown(STORE_WAIT)
+            .unwrap();
+        no_launch(app, calls);
+        let reopened = open_store(&fixture);
+        assert_eq!(
+            reopened.session().tabs(),
+            &[if keep == 0 { Home } else { Folder(visit) }]
+        );
+        assert_eq!(reopened.session().active_index(), 0);
+        reopened.shutdown(STORE_WAIT).unwrap();
+    }
+}
+
+#[test]
 fn background_is_lazy_and_reopen_and_eviction_restore_names() {
     let (fixture, mut app, rx, base, _) = isolated("tabs-lazy");
     let calls = fake(&mut app);
@@ -37,7 +120,7 @@ fn background_is_lazy_and_reopen_and_eviction_restore_names() {
     assert_eq!(app.window().tabs().len(), 2);
     assert!(!app.window().tabs()[1].is_resident());
     host.click(&mut app, 1, 1);
-    let old = *app.tabs.startup.get().unwrap();
+    let old = app.tabs.active.unwrap();
     ctrl(&mut host, &mut app, KeyName::Tab, false);
     assert_eq!(
         app.address.base().as_folder(),
