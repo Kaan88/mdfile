@@ -375,7 +375,7 @@ impl MdfileApp {
             }
             if let Some(pane) = &mut self.pane {
                 pane.refresh_visible(cx.now());
-                self.pages.observe(pane);
+                self.pages.observe_transition(pane, &mut self.details);
                 self.history.retry(pane);
                 self.schedule_listing(cx);
                 cx.request_redraw_all();
@@ -390,6 +390,7 @@ impl MdfileApp {
     fn cancel_navigation(&mut self, now: Instant, size: (f32, f32)) {
         self.pages.cancel();
         let Some(pane) = &mut self.pane else { return };
+        let retry_origin = self.history.retry_origin(pane);
         let update = pane.cancel(now);
         self.history.clear_request();
         self.hidden_reveal = None;
@@ -397,6 +398,12 @@ impl MdfileApp {
         self.details.navigation();
         self.details.update(pane, update);
         self.details.layout(size, pane.row_count());
+        if let Some(i) = retry_origin
+            && matches!(pane.phase(), PanePhase::Idle)
+        {
+            self.begin_navigation(self.history.destination(i), Some(i), now);
+            return;
+        }
         if let Some(i) = self.history.origin() {
             let dest = self.history.destination(i);
             self.address.show(dest.folder.clone());
@@ -581,7 +588,15 @@ impl MdfileApp {
             if update.changed {
                 self.pages.observe(pane);
                 self.details.update(pane, update);
-                self.details.layout(cx.size(), pane.row_count());
+                self.details.layout_below(
+                    cx.size(),
+                    pane.row_count(),
+                    if matches!(pane.phase(), PanePhase::Disconnected { .. }) {
+                        self.skin.page_banner
+                    } else {
+                        0.
+                    },
+                );
                 self.resolve_selection();
                 if self.toast.is_some() {
                     cx.timer_at("toast", cx.now() + Duration::from_secs(3));
@@ -693,10 +708,7 @@ impl MdfileApp {
             return nodes.active.unwrap_or(nodes.popup);
         }
         let nodes = self.address.nodes(tree);
-        let (details, focus) = self
-            .pages
-            .nodes(tree)
-            .unwrap_or_else(|| self.details.nodes(tree, self.pane.as_ref()));
+        let (details, focus) = self.pane_nodes(tree);
         let mut children = vec![];
         for control in CONTROLS {
             let label = control.label();
@@ -827,7 +839,7 @@ impl App for MdfileApp {
             }
             // A Cancel may restore a selected row synchronously. Never replay
             // its Enter or Release into the newly exposed list.
-            if self.page_blocks_details() {
+            if (captured || !(taken || address_key)) && !self.route_to_details(&event) {
                 if !taken && !address_key && self.pressed.held().is_none() {
                     self.page_input(cx, &event);
                 }
@@ -936,7 +948,7 @@ impl App for MdfileApp {
             Event::Focus(true) => {
                 if let Some(pane) = &mut self.pane {
                     pane.recover_remote(cx.now());
-                    self.pages.observe(pane);
+                    self.pages.observe_transition(pane, &mut self.details);
                     self.history.retry(pane);
                 }
                 self.schedule_listing(cx);

@@ -37,8 +37,18 @@ impl MdfileApp {
                     _ => {}
                 }
             }
-            if kind == Kind::Lost && pane.active_read_id().is_some() {
+            if self.pages.worker.is_pending() {
+                page.status = "Opening…".into();
+            } else if kind == Kind::Lost && pane.active_read_id().is_some() {
                 page.status.push_str(" · Reconnecting…");
+            } else if matches!(kind, Kind::Failed | Kind::Lost)
+                && pane.target_location().is_some_and(|l| {
+                    pane.reachability()
+                        .check_location(l, Instant::now())
+                        .is_some()
+                })
+            {
+                page.status.push_str(" · Retry temporarily unavailable");
             }
             Some((pane.generation(), page))
         });
@@ -48,7 +58,12 @@ impl MdfileApp {
             .is_some_and(|pane| self.pages.matches(pane))
         {
             self.pages.blur();
+            if page.is_some() {
+                self.details.blur();
+                self.details.clear_hover();
+            }
         }
+        self.pages.barrier = false;
         self.pages.painted = page;
         let count = self.pane.as_ref().map_or(0, RealPaneListing::row_count);
         let status = self
@@ -72,7 +87,9 @@ impl MdfileApp {
             p,
             &self.pal,
             self.pane.as_ref(),
-            focus && self.pages.painted.is_none(),
+            focus
+                && (self.pages.painted.is_none()
+                    || (current == Some(Kind::Lost) && self.pages.focused.is_none())),
             self.toast.as_deref().or(status),
         );
         self.pages
@@ -181,6 +198,26 @@ impl Pages {
             );
             if focus && self.focused == Some(cmd) {
                 p.outline(rect.inset(-s.page_progress), s.radius, pal.accent);
+            }
+            if cmd == Explorer {
+                let mut line = Rect::new(
+                    r.x + s.page_gap,
+                    rect.bottom() + s.page_gap,
+                    (r.w - 2. * s.page_gap).max(0.),
+                    s.secondary_size * 1.25,
+                );
+                let mut text = String::new();
+                for word in EXPLORER_LIMITS.split_whitespace() {
+                    let next = format!("{text} {word}");
+                    if !text.is_empty() && p.measure(Face::Ui, s.secondary_size, &next) > line.w {
+                        p.text_center(Face::Ui, s.secondary_size, line, &text, pal.muted);
+                        line.y += line.h;
+                        text = word.to_owned();
+                    } else {
+                        text = next.trim_start().into();
+                    }
+                }
+                p.text_center(Face::Ui, s.secondary_size, line, &text, pal.muted);
             }
         }
         p.restore(clip);

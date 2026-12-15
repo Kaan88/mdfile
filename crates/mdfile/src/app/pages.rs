@@ -21,6 +21,8 @@ enum Command {
     Explorer,
 }
 use Command::*;
+const EXPLORER_LIMITS: &str =
+    "Explorer must verify the folder. No commas, %, reserved names or trailing dots/spaces.";
 
 impl Command {
     fn label(self) -> &'static str {
@@ -171,9 +173,19 @@ pub(super) struct Pages {
     pressed: Option<Command>,
     scan: Option<(Instant, SystemTime)>,
     worker: OpSlot<io::Result<()>>,
+    barrier: bool,
 }
 
 impl Pages {
+    // Refresh and focus recovery can fail synchronously without a poll update.
+    pub(super) fn observe_transition(&mut self, pane: &RealPaneListing, details: &mut Details) {
+        if kind(pane).is_some() && !self.matches(pane) {
+            details.blur();
+            details.clear_hover();
+        }
+        self.observe(pane);
+    }
+
     pub(super) fn observe(&mut self, pane: &RealPaneListing) {
         if let Some(at) = pane.scanned_at()
             && self.scan.map(|s| s.0) != Some(at)
@@ -201,6 +213,7 @@ impl Pages {
     }
     pub(super) fn cancel(&mut self) {
         self.blur();
+        self.barrier |= self.painted.is_some();
         self.painted = None;
         self.previous = None;
         self.worker.cancel();
@@ -208,6 +221,7 @@ impl Pages {
 
     pub(super) fn depart(&mut self) {
         self.blur();
+        self.barrier |= self.painted.is_some();
         self.worker.cancel();
         if let Some((_, page)) = self.painted.take()
             && page.kind != Kind::Quiet
@@ -240,6 +254,15 @@ impl Pages {
             move |cancel| dispatch(request, cancel, deadline),
         )?;
         Ok(deadline)
+    }
+
+    fn recovery_result(&mut self, now: Instant) -> Option<String> {
+        match self.worker.poll_io(now) {
+            SlotPoll::Ready(_, Ok(())) => Some("Open request sent.".into()),
+            SlotPoll::Ready(_, Err(e)) => Some(format!("Could not open: {e}")),
+            SlotPoll::TimedOut { .. } => Some("Opening timed out.".into()),
+            _ => None,
+        }
     }
 
     fn input(&mut self, event: &Event) -> Option<Command> {
@@ -286,12 +309,16 @@ impl Pages {
                             page.buttons
                                 .first()
                                 .map(|b| b.0)
-                                .filter(|a| matches!(a, Cancel | Retry))
+                                .filter(|a| page.kind != Kind::Lost && matches!(a, Cancel | Retry))
                         });
                     }
                     _ => return None,
                 }
                 let n = page.buttons.len();
+                if page.kind == Kind::Lost && self.focused.is_some() {
+                    self.focused = None;
+                    return None;
+                }
                 let reverse = k.mods.shift || k.name == Some(KeyName::Left);
                 let i = page.buttons.iter().position(|b| Some(b.0) == self.focused);
                 let next = if reverse {
@@ -337,7 +364,11 @@ impl Pages {
         let mut children = vec![];
         for &(cmd, rect) in &page.buttons {
             let id = button_id(*generation, page.kind, cmd);
-            tree.add(id, a11y::button(cmd.label(), cmd.label(), rect, false));
+            let mut button = a11y::button(cmd.label(), cmd.label(), rect, false);
+            if cmd == Explorer {
+                button.set_description(EXPLORER_LIMITS);
+            }
+            tree.add(id, button);
             children.push(id);
             if self.focused == Some(cmd) {
                 focus = id;
@@ -356,7 +387,92 @@ fn button_id(generation: Generation, kind: Kind, action: Command) -> accesskit::
 
 impl MdfileApp {
     pub(super) fn page_blocks_details(&self) -> bool {
-        self.pages.painted.is_some() || self.pane.as_ref().and_then(kind).is_some()
+        self.pages.barrier
+            || self.pages.painted.is_some()
+            || self.pane.as_ref().and_then(kind).is_some()
+    }
+
+    // The banner and the snapshot share the pane. Decide ownership once,
+    // against the painted generation, before any command can change it.
+    fn inspect_lost(&self, event: &Event) -> bool {
+        if self.pages.barrier
+            || self.pages.pressed.is_some()
+            || !self
+                .pane
+                .as_ref()
+                .is_some_and(|p| kind(p) == Some(Kind::Lost) && self.pages.matches(p))
+        {
+            return false;
+        }
+        match event {
+            Event::Key(k) => matches!(
+                k.name,
+                Some(
+                    KeyName::Up
+                        | KeyName::Down
+                        | KeyName::Home
+                        | KeyName::End
+                        | KeyName::PageUp
+                        | KeyName::PageDown
+                        | KeyName::Escape
+                )
+            ),
+            Event::Press { y, .. } => *y >= self.skin.bar_rect(0.).bottom() + self.skin.page_banner,
+            Event::Release { .. }
+            | Event::Wheel { .. }
+            | Event::PointerMove { .. }
+            | Event::PointerLeave => true,
+            #[cfg(feature = "a11y")]
+            Event::Action(req) => self
+                .pages
+                .painted
+                .as_ref()
+                .is_some_and(|(g, p)| button_id(*g, p.kind, Retry) != req.target_node),
+            _ => false,
+        }
+    }
+
+    pub(super) fn route_to_details(&mut self, event: &Event) -> bool {
+        if !self.page_blocks_details() {
+            return true;
+        }
+        if !self.inspect_lost(event) {
+            return false;
+        }
+        match event {
+            Event::PointerMove { .. } | Event::PointerLeave => {
+                self.pages.input(event);
+            }
+            Event::Wheel { .. } => {}
+            _ => self.pages.blur(),
+        }
+        true
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(super) fn pane_nodes(
+        &self,
+        tree: &mut a11y::Tree,
+    ) -> (accesskit::NodeId, accesskit::NodeId) {
+        let Some((root, focus)) = self.pages.nodes(tree) else {
+            return self.details.nodes(tree, self.pane.as_ref());
+        };
+        let (_, page) = self.pages.painted.as_ref().unwrap();
+        let mut active = focus;
+        if page.kind == Kind::Lost {
+            let (list, rows) = self.details.nodes(tree, self.pane.as_ref());
+            tree.get_mut(root).unwrap().push_child(list);
+            if self.pages.focused.is_none() {
+                active = rows;
+            }
+        }
+        let id = a11y::id("Listing.RecoveryStatus");
+        let mut status = accesskit::Node::new(accesskit::Role::Status);
+        status.set_label(self.toast.as_deref().unwrap_or(&page.status));
+        status.set_live(accesskit::Live::Polite);
+        tree.add(id, status);
+        tree.get_mut(root).unwrap().push_child(id);
+        (root, active)
     }
 
     pub(super) fn page_input(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) {
@@ -385,14 +501,10 @@ impl MdfileApp {
             }
             Back => self.control(cx, Control::Back),
             Retry => {
-                if let Some(entry) = pane.target_location().and_then(|loc| {
-                    self.state
-                        .process
-                        .caches
-                        .net
-                        .reachability()
-                        .check_location(loc, cx.now())
-                }) {
+                if let Some(entry) = pane
+                    .target_location()
+                    .and_then(|loc| pane.reachability().check_location(loc, cx.now()))
+                {
                     let seconds = entry.remaining(cx.now()).as_millis().div_ceil(1000);
                     self.page_notice(
                         cx,
@@ -401,6 +513,7 @@ impl MdfileApp {
                         ),
                     );
                 } else if pane.active_read_id().is_none() {
+                    self.toast = None;
                     self.control(cx, Control::Refresh);
                 }
             }
@@ -425,7 +538,10 @@ impl MdfileApp {
                         proxy.send(Msg::Recovery);
                     },
                 ) {
-                    Ok(deadline) => cx.timer_at("recovery", deadline),
+                    Ok(deadline) => {
+                        self.toast = None;
+                        cx.timer_at("recovery", deadline)
+                    }
                     Err(e) => self.page_notice(cx, e.to_string()),
                 }
             }
@@ -440,10 +556,8 @@ impl MdfileApp {
     }
 
     pub(super) fn poll_recovery(&mut self, cx: &mut Cx<'_, Msg>) {
-        match self.pages.worker.poll_io(cx.now()) {
-            SlotPoll::Ready(_, Err(e)) => self.page_notice(cx, format!("Could not open: {e}")),
-            SlotPoll::TimedOut { .. } => self.page_notice(cx, "Opening timed out.".into()),
-            _ => {}
+        if let Some(result) = self.pages.recovery_result(cx.now()) {
+            self.page_notice(cx, result);
         }
     }
 }

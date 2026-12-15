@@ -92,6 +92,7 @@ struct Visit {
 }
 struct Pending {
     failed: bool,
+    retrying: bool,
     generation: Generation,
     index: Option<usize>,
     folder: FolderPath,
@@ -204,6 +205,7 @@ impl History {
     }
     pub fn request(&mut self, pane: &RealPaneListing, index: Option<usize>, folder: FolderPath) {
         self.pending = Some(Pending {
+            retrying: false,
             generation: pane.generation(),
             index,
             folder,
@@ -218,7 +220,18 @@ impl History {
         {
             pending.generation = pane.generation();
             pending.failed = false;
+            pending.retrying = true;
         }
+    }
+    // A failed scan discarded the previous snapshot. Only retry cancellation
+    // may need to reload the origin; cancelling that return must stop reading.
+    pub fn retry_origin(&self, pane: &RealPaneListing) -> Option<usize> {
+        let pending = self.pending.as_ref()?;
+        let i = self.current?;
+        (pending.retrying
+            && pending.generation == pane.generation()
+            && pending.folder != self.visits[i].folder)
+            .then_some(i)
     }
     pub fn clear_request(&mut self) {
         self.pending = None;

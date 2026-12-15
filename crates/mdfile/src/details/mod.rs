@@ -366,9 +366,16 @@ impl Details {
             self.rows.scroll = 0.;
             self.across = 0.;
         }
-        if matches!(pane.phase(), PanePhase::Disconnected { .. }) {
+        // The page owns subsequent releases. End any header or scrollbar
+        // capture here, while preserving drags across ordinary row refreshes.
+        if (matches!(pane.phase(), PanePhase::Disconnected { .. }) && !self.dimmed)
+            || (matches!(pane.phase(), PanePhase::Ready { .. })
+                && pane.row_count() == 0
+                && !pane.view_pending())
+        {
             self.blur();
             self.clear_hover();
+            self.header_focus = None;
         }
         let maps = if self.provisional {
             update.provisional_remap.into_iter().collect()
@@ -821,8 +828,42 @@ impl Details {
             self.blur();
             return true;
         }
-        if pane.is_showing_previous() || matches!(pane.phase(), PanePhase::Disconnected { .. }) {
+        if pane.is_showing_previous() {
             return false;
+        }
+        if matches!(pane.phase(), PanePhase::Disconnected { .. }) {
+            // Read-only snapshot: allow inspection, never header edits,
+            // context menus, activation or other command shortcuts.
+            match event {
+                Event::PointerMove { .. }
+                | Event::PointerLeave
+                | Event::Wheel { .. }
+                | Event::Release {
+                    button: Button::Left,
+                    ..
+                } => {}
+                Event::Press {
+                    button: Button::Left,
+                    y,
+                    ..
+                } if *y >= self.body.y => {}
+                Event::Key(k)
+                    if matches!(
+                        k.name,
+                        Some(
+                            KeyName::Up
+                                | KeyName::Down
+                                | KeyName::Home
+                                | KeyName::End
+                                | KeyName::PageUp
+                                | KeyName::PageDown
+                                | KeyName::Escape
+                        )
+                    ) => {}
+                #[cfg(feature = "a11y")]
+                Event::Action(_) => {}
+                _ => return false,
+            }
         }
         if matches!(event,Event::Key(k) if k.name==Some(KeyName::Escape)) {
             self.blur();

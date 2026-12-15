@@ -56,7 +56,7 @@ impl Details {
                 });
             }
             let cell = self.table.cell(self.grid(self.header), k);
-            let mut node = a11y::button(&label, author, cell, !col.sortable);
+            let mut node = a11y::button(&label, author, cell, !col.sortable || self.dimmed);
             if let Some(r) = a11y::clip(cell, self.header) {
                 node.set_bounds(a11y::bounds(r));
             } else {
@@ -95,6 +95,11 @@ impl Details {
         node.set_bounds(a11y::bounds(self.body));
         node.set_multiselectable();
         node.set_size_of_set(self.rows.count);
+        if self.dimmed {
+            node.set_read_only();
+            node.add_action(Action::ScrollUp);
+            node.add_action(Action::ScrollDown);
+        }
         node.add_action(Action::Focus);
         node.set_children(ids);
         tree.add(list, node);
@@ -110,10 +115,12 @@ impl Details {
 
     pub(super) fn accepts(&self, pane: &RealPaneListing, target: NodeId, action: Action) -> bool {
         if target == a11y::id(LIST) {
-            return action == Action::Focus;
+            return action == Action::Focus
+                || (self.dimmed && matches!(action, Action::ScrollUp | Action::ScrollDown));
         }
         if let Some(k) = HEADERS.iter().position(|s| a11y::id(s) == target) {
-            return self.table.columns()[k].sortable
+            return !self.dimmed
+                && self.table.columns()[k].sortable
                 && matches!(action, Action::Click | Action::Focus);
         }
         matches!(
@@ -140,6 +147,18 @@ impl Details {
                 pane.toggle_sort(SORT[k], now);
             }
         } else if target == a11y::id(LIST) {
+            if matches!(action, Action::ScrollUp | Action::ScrollDown) {
+                let delta = (self.rows.view - self.rows.row_h).max(self.rows.row_h);
+                self.rows.scroll = self.rows.clamp_scroll(
+                    self.rows.scroll
+                        + if action == Action::ScrollDown {
+                            delta
+                        } else {
+                            -delta
+                        },
+                );
+                return true;
+            }
             self.focus_rows();
         } else {
             let Some(i) = self

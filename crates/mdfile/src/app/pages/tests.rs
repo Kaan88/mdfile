@@ -50,10 +50,10 @@ fn explicit_recovery_uses_worker_deadline_and_shared_quarantine() {
         })
         .unwrap();
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    let SlotPoll::Ready(_, Err(fake)) = pages.worker.poll_io(now) else {
-        panic!("missing dispatch")
-    };
-    assert_eq!(fake.to_string(), format!("fake: Explorer({folder:?})"));
+    assert_eq!(
+        pages.recovery_result(now).unwrap(),
+        format!("Could not open: fake: Explorer({folder:?})")
+    );
 }
 
 struct Reader(Option<io::Error>);
@@ -97,7 +97,9 @@ fn key(name: KeyName) -> Event {
 fn dropped_share_keeps_scan_stamp_and_blocks_row_activation() {
     use mdfile_core::net::MappedDriveTable;
     let root = Fixture::new("page-watch");
-    fs::create_dir(root.0.join("visible")).unwrap();
+    for i in 0..64 {
+        fs::create_dir(root.0.join(format!("visible-{i}"))).unwrap();
+    }
     let folder = navigation::start_folder(&root.0).unwrap();
     let PathRoot::Drive(letter) = *folder.root() else {
         panic!("local fixture required")
@@ -140,20 +142,139 @@ fn dropped_share_keeps_scan_stamp_and_blocks_row_activation() {
     assert_eq!(app.pages.scan, Some(stamp));
     assert!(!queued.matches(&pane, Some(0)));
     assert_eq!(kind(&pane), Some(Kind::Lost));
-    assert_eq!(pane.row_count(), 1);
+    assert_eq!(pane.row_count(), 64);
     app.pane = Some(pane);
     let mut image = Bitmap::new(640, 420);
     let mut gfx = Gfx::new();
     let mut p = Painter::new(&mut image, &mut gfx, 1.);
     app.draw_page(&mut p, (640., 420.), true);
     let page = &app.pages.painted.as_ref().unwrap().1;
-    assert!(page.status.starts_with("1 item · as of "));
+    assert!(page.status.starts_with("64 items · as of "));
     let (command, rect) = page.buttons[0];
     assert_eq!(command, Retry);
     assert!(rect.x >= s.sidebar_w && rect.right() <= 640.);
     assert_eq!(app.details.pane_rect((640., 420.)).x, s.sidebar_w);
     assert!(app.page_blocks_details());
+    assert!(!app.route_to_details(&key(KeyName::Enter)));
+    assert_eq!(app.pages.input(&key(KeyName::Enter)), None);
+    app.pages.input(&key(KeyName::Tab));
     assert_eq!(app.pages.input(&key(KeyName::Enter)), Some(Retry));
+    let inspect = |app: &mut MdfileApp, event: Event| {
+        assert!(app.route_to_details(&event));
+        app.details.route_input(
+            app.pane.as_mut().unwrap(),
+            &event,
+            Mods::default(),
+            Instant::now(),
+        );
+    };
+    inspect(&mut app, Event::PointerMove { x: 450., y: 180. });
+    inspect(
+        &mut app,
+        Event::Wheel {
+            dx: 0.,
+            dy: -280.,
+            precise: false,
+        },
+    );
+    inspect(&mut app, key(KeyName::End));
+    assert_eq!(app.details.selection().cursor(), Some(63));
+    inspect(&mut app, key(KeyName::Home));
+    assert_eq!(app.details.selection().cursor(), Some(0));
+    inspect(
+        &mut app,
+        Event::Press {
+            x: 630.,
+            y: 163.,
+            button: Button::Left,
+            clicks: 1,
+        },
+    );
+    assert!(app.details.captured());
+    inspect(&mut app, Event::PointerMove { x: 630., y: 345. });
+    inspect(
+        &mut app,
+        Event::Release {
+            x: 630.,
+            y: 345.,
+            button: Button::Left,
+        },
+    );
+    assert!(!app.details.captured());
+    inspect(
+        &mut app,
+        Event::Press {
+            x: 420.,
+            y: 180.,
+            button: Button::Left,
+            clicks: 2,
+        },
+    );
+    inspect(
+        &mut app,
+        Event::Release {
+            x: 420.,
+            y: 180.,
+            button: Button::Left,
+        },
+    );
+    assert!(app.details.take_open().is_none());
+    #[cfg(feature = "a11y")]
+    {
+        let list = a11y::id("Details.Items");
+        let nodes = |app: &MdfileApp| {
+            let mut tree = a11y::Tree::new(a11y::id("window"));
+            tree.begin();
+            let focus = app.build_nodes(&mut tree, "fixture", 1.);
+            let update = tree.end(focus);
+            let items = &update.nodes.iter().find(|n| n.0 == list).unwrap().1;
+            assert_eq!(items.size_of_set(), Some(64));
+            assert!(items.children().len() < 16);
+            let status = &update
+                .nodes
+                .iter()
+                .find(|n| n.0 == a11y::id("Listing.RecoveryStatus"))
+                .unwrap()
+                .1;
+            assert_eq!(status.live(), Some(accesskit::Live::Polite));
+            (
+                items.children().to_vec(),
+                status.label().unwrap().to_string(),
+            )
+        };
+        let before = nodes(&app).0;
+        let action = |target_node, action| {
+            Event::Action(accesskit::ActionRequest {
+                target_tree: accesskit::TreeId::ROOT,
+                target_node,
+                action,
+                data: None,
+            })
+        };
+        inspect(&mut app, action(list, accesskit::Action::ScrollUp));
+        let after = nodes(&app).0;
+        assert_ne!(before, after);
+        inspect(&mut app, action(after[0], accesskit::Action::Focus));
+        assert!(app.details.take_open().is_none());
+        app.toast = Some("Could not open: test".into());
+        assert_eq!(nodes(&app).1, "Could not open: test");
+        app.toast = None;
+    }
+    let pane = app.pane.as_mut().unwrap();
+    pane.refresh_visible(Instant::now());
+    app.draw_page(&mut p, (640., 420.), true);
+    assert!(
+        app.pages
+            .painted
+            .as_ref()
+            .unwrap()
+            .1
+            .status
+            .ends_with("Reconnecting…")
+    );
+    finish(&mut app.details, app.pane.as_mut().unwrap(), &rx);
+    app.draw_page(&mut p, (640., 420.), true);
+    assert!(!app.page_blocks_details());
 }
 
 #[test]
@@ -163,7 +284,11 @@ fn deadlines_and_denial_use_the_live_listing_model() {
         RealFolderWatcher::new(|| panic!("unexpected watcher")),
     );
     let start = Instant::now();
-    pane.navigate(share(), start);
+    let mut address = AddressBar::new(Skin::look_a(), NetServices::default());
+    let Some(Action::Navigate(dest)) = address.submit_for_test(r"\\nas\media") else {
+        panic!("share root must bypass stat")
+    };
+    pane.navigate(dest.folder.into(), start);
     for (ms, expected) in [
         (149, Kind::Quiet),
         (150, Kind::Progress),
@@ -186,10 +311,11 @@ fn deadlines_and_denial_use_the_live_listing_model() {
         "Permission refused by fixture",
     ));
     let later = start + Duration::from_secs(60);
-    pane.navigate(
-        FolderPath::new(PathRoot::Drive('C'), vec!["fixture".into()]).into(),
-        later,
-    );
+    address.blur();
+    let Some(Action::Navigate(dest)) = address.submit_for_test(r"C:\fixture\") else {
+        panic!("directory must bypass stat")
+    };
+    pane.navigate(dest.folder.into(), later);
     pane.poll(later);
     let denied = Page::new(pane.phase(), Kind::Failed, 0, "", false, false);
     assert_eq!(denied.system, "Permission refused by fixture");

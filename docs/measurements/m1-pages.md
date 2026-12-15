@@ -1,13 +1,16 @@
 # M1 task 14 — folder pages, 2026-12-15
 
 Windows build 26300, toolkit `cd17c64e`, headless Chrome 158.0.8127.108.
-`test.ps1` passed format, Clippy, no-default-features and 178 reported tests
+`test.ps1` passed format, Clippy, no-default-features and 182 reported tests
 (the black-hole test returns early under `MDFILE_SKIP_NET_TESTS=1`).
 
 `app/pages/tests.rs` drives the production listing with a fake reader and clock at
 149/150, 1,999/2,000 and 14,999/15,000 ms and supplies a permission error. The
 disconnection test reclassifies a temporary local folder in memory, injects watch
 loss, and checks the last scan, a queued activation, Retry and the narrow pane.
+It inspects a 64-row snapshot with wheel, thumb, Home/End and AccessKit
+scroll/focus actions before reconnecting. The accessible list reports 64 items
+but only materializes the viewport and an optional off-screen cursor.
 The recovery worker uses a fake dispatcher in unit tests; the platform tests only
 validate arguments and check local directory/file metadata. No ACL changes, remote
 reads, Explorer/Settings launches or association changes. Physical input, screen
@@ -29,8 +32,8 @@ counting blank background: connecting (620,350)–(900,510), offline
 | Connecting | Dark | 99.434 / 93.806 | 99.427 / 93.726 | 99.504 / 94.730 |
 | Offline | Light | 99.011 / 91.442 | 99.145 / 92.630 | 99.186 / 92.985 |
 | Offline | Dark | 99.007 / 91.405 | 99.144 / 92.619 | 99.185 / 92.975 |
-| Lost | Light | 97.983 / 94.349 | 98.223 / 95.025 | 97.906 / 94.100 |
-| Lost | Dark | 97.978 / 94.333 | 98.211 / 94.987 | 97.898 / 94.075 |
+| Lost | Light | 97.977 / 94.333 | 98.215 / 95.001 | 97.896 / 94.071 |
+| Lost | Dark | 97.973 / 94.318 | 98.203 / 94.963 | 97.888 / 94.046 |
 
 At 1× the connecting globe ink (743–776, 362–395), Cancel (728–791,
 473–500), offline button group (608–911, 485–512) and lost header rule
@@ -73,12 +76,24 @@ The fixture creates the mockup's 418,204 KiB placeholder only when exporting.
   with task 11. `layout_below` reserves the warning bar above the header.
 - Keep `pages.observe` after polling, refresh and remote recovery; `scanned_at`
   advances on successful scans only. Retry uses the existing refresh and
-  history path. Back is offered when a visit exists. The list stays inert
-  during Quiet and disconnection. Retain `Activation::matches` before task 12
-  dispatches any file or folder.
+  history path. Back is offered when a visit exists. Quiet stays inert;
+  disconnection allows read-only inspection under the banner. Tab focuses
+  Retry; Enter on a stale row cannot activate it. Retain `Activation::matches`
+  before task 12 dispatches any file or folder.
+- Ctrl+L submissions of parsed roots and paths ending in a separator use
+  the listing directly. The tests submit a UNC root under injected quarantine,
+  a stalled fake read and an explicit directory with a fake permission error.
+  Ambiguous addresses keep the stat worker, inline errors and file selection.
+- The review regressions first reproduced an idle pane after Retry → Cancel
+  and a stuck resize after a background scan emptied a folder. Cancelling
+  a retry of another folder now reloads the bookmarked origin once; Escape
+  during that return still stops the read. The painted page blocks subsequent
+  input until redraw. Empty transitions cancel resize and thumb captures.
 - Page actions use the last painted rectangles, current generation and phase,
   behind history/address input. Tab, Shift+Tab and arrows move focus; Enter
   or Space invokes. Shell actions require explicit selection. The worker uses
   the shared stat deadline and quarantine. Explorer requires a validated,
   stat-able directory; ambiguous paths (including commas and percent signs)
-  and unverified targets fail closed with status feedback.
+  and unverified targets fail closed. A note below the buttons and an accessible
+  description state the limitations before invocation. `Listing.RecoveryStatus`
+  announces quarantine, pending reconnect/open and worker feedback politely.

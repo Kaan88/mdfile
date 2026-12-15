@@ -1316,6 +1316,37 @@ fn interleave_live_text_then_down_navigates_from_match() {
 }
 
 #[test]
+fn page_review_empty_refresh_cancels_resize_and_scroll_capture() {
+    for pointer in [(846., 97.), (1270., 120.)] {
+        let root = Fixture::new("empty-capture");
+        for i in 0..32 {
+            fs::write(root.0.join(i.to_string()), []).unwrap();
+        }
+        let (mut pane, rx) = root.pane();
+        let mut d = Details::new(Skin::look_a());
+        finish(&mut d, &mut pane, &rx);
+        d.pointer = pointer;
+        d.press(Button::Left, 1, Mods::default());
+        assert!(d.captured());
+        for i in 0..32 {
+            fs::remove_file(root.0.join(i.to_string())).unwrap();
+        }
+        pane.refresh_visible(Instant::now());
+        let end = Instant::now() + Duration::from_secs(5);
+        while pane.row_count() != 0 {
+            assert!(Instant::now() < end);
+            let update = pane.poll(Instant::now());
+            if update.changed {
+                d.update(&pane, update);
+            }
+            std::thread::yield_now();
+        }
+        assert!(matches!(pane.phase(), PanePhase::Ready { .. }));
+        assert!(!d.captured(), "page took over at {pointer:?}");
+    }
+}
+
+#[test]
 fn review_refresh_keeps_header_drag_and_type_prefix() {
     let root = Fixture::new("background");
     for s in ["aa", "ab", "b"] {
