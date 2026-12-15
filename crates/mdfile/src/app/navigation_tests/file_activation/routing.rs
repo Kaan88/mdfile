@@ -96,6 +96,13 @@ impl Host {
         app.route_event(self, &event);
     }
 
+    fn paint_rows(&mut self, app: &mut MdfileApp) {
+        let mut image = mdshared_text::Bitmap::new(self.size.0 as _, self.size.1 as _);
+        let mut p = Painter::new(&mut image, &mut self.gfx, 1.);
+        app.draw_content(&mut p, self.size, true, Instant::now());
+        assert!(!app.page_blocks_details());
+    }
+
     fn click(&mut self, app: &mut MdfileApp, row: usize, clicks: u32) {
         let (x, y, button) = (530., 130. + 28. * row as f32, Button::Left);
         self.event(
@@ -300,6 +307,102 @@ fn joined_pages_close_retires_file_preflight_before_persistence() {
         io::ErrorKind::Interrupted
     );
     no_launch(app, calls);
+}
+
+#[test]
+fn startup_rows_require_body_paint_before_pointer_or_keyboard_input() {
+    for ready in [false, true] {
+        let (fixture, mut app, rx, _, _) = isolated(if ready {
+            "startup-ready-input"
+        } else {
+            "startup-stream-input"
+        });
+        let calls = fake(&mut app);
+        for name in ["alpha", "beta", "gamma", "delta"] {
+            fs::write(fixture.0.join(name), []).unwrap();
+        }
+        app.opts.start_folder = Some(fixture.0.clone());
+        let mut host = Host::new(&mut app);
+        let mut pane = app.pane.take().unwrap();
+        pane.set_batch_options(
+            pane.batch_options()
+                .with_max_entries(1)
+                .with_max_pending_batches(1),
+        );
+        app.start_visit(&mut host, pane);
+        let mut image = mdshared_text::Bitmap::new(1280, 800);
+        if ready {
+            // An input-driven redraw may have painted the quiet header alone.
+            let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+            app.draw_content(&mut p, host.size, true, Instant::now());
+        }
+        rx.recv_timeout(STORE_WAIT).unwrap();
+        app.route_message(&mut host, Msg::Listing);
+        assert!(app.pane.as_ref().unwrap().is_provisional());
+        let blocked = |app: &mut MdfileApp, host: &mut Host| {
+            let revision = app.details.input_revision();
+            for button in [Button::Right, Button::Left] {
+                host.event(
+                    app,
+                    Event::Press {
+                        x: 530.,
+                        y: 130.,
+                        button,
+                        clicks: 1,
+                    },
+                );
+                assert!(!app.details.captured());
+                host.event(
+                    app,
+                    Event::Release {
+                        x: 530.,
+                        y: 130.,
+                        button,
+                    },
+                );
+                assert!(app.details.selection().is_empty(), "{button:?}");
+            }
+            host.event(app, key(KeyName::Home, Mods::default()));
+            host.event(app, enter());
+            host.event(app, preedit());
+            let first = app.pane.as_ref().unwrap().row(0).unwrap();
+            host.event(app, Event::Text(first.name.to_string_lossy().into_owned()));
+            assert_eq!(app.details.input_revision(), revision);
+            assert!(app.details.selection().is_empty());
+        };
+        blocked(&mut app, &mut host);
+        if ready {
+            host.drain_until(&mut app, |a| {
+                matches!(a.pane.as_ref().unwrap().phase(), PanePhase::Ready { .. })
+            });
+        } else {
+            app.initial_paint_due(&mut host);
+            assert!(app.pane.as_ref().unwrap().is_provisional());
+        }
+        blocked(&mut app, &mut host);
+        if !ready {
+            let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+            p.clip(app.skin.title_rect(1280.));
+            app.draw_content(&mut p, host.size, true, Instant::now());
+            blocked(&mut app, &mut host);
+        }
+        #[cfg(feature = "a11y")]
+        assert!(!Host::frame(&app).accepts(a11y::id("Details.Items")));
+        host.event(&mut app, traversal(KeyName::Tab, false));
+        assert_eq!(app.region(), Region::Header);
+        host.event(&mut app, traversal(KeyName::Tab, true));
+        assert_eq!(app.region(), Region::Rows);
+        host.event(&mut app, preedit());
+        host.paint_rows(&mut app);
+        #[cfg(feature = "a11y")]
+        assert!(Host::frame(&app).accepts(a11y::id("Details.Items")));
+        host.click(&mut app, 0, 1);
+        assert_eq!(app.details.selection().single(), Some(0));
+        assert_eq!(app.details.activation_row(), None);
+        host.event(&mut app, Event::ImeDisabled);
+        assert_eq!(app.details.activation_row(), Some(0));
+        no_launch(app, calls);
+    }
 }
 
 #[test]
@@ -898,6 +1001,7 @@ fn composition_cancel_blur_and_navigation_restore_plain_enter() {
     app.begin_navigation(folder(base.clone()), None, Instant::now());
     finish(&mut app, &rx);
     let mut host = Host::new(&mut app);
+    host.paint_rows(&mut app);
     host.click(&mut app, 1, 1);
     for cancel in [
         Event::Preedit(None),
@@ -924,6 +1028,7 @@ fn composition_cancel_blur_and_navigation_restore_plain_enter() {
     host.event(&mut app, preedit());
     app.navigate(&mut host, folder(base));
     finish(&mut app, &rx);
+    host.paint_rows(&mut app);
     host.click(&mut app, 1, 1);
     host.event(&mut app, enter());
     host.failed_open(&mut app);
@@ -1269,6 +1374,7 @@ fn streamed_selection(back: bool) {
         })
         .unwrap();
     let selected = pane.path_at(row).unwrap();
+    host.paint_rows(&mut app);
     host.click(&mut app, row, 1);
     assert_eq!(app.details.activation_row(), Some(row));
     host.drain_until(&mut app, |a| {
@@ -1287,6 +1393,7 @@ fn streamed_selection(back: bool) {
         base
     );
     reopened.shutdown(STORE_WAIT).unwrap();
+    host.paint_rows(&mut app);
     host.event(&mut app, enter());
     host.failed_open(&mut app);
     assert_eq!(calls.try_recv().unwrap(), selected);

@@ -488,6 +488,12 @@ impl MdfileApp {
     }
 
     fn dispatch_details(&mut self, cx: &mut impl InputHost, event: &Event, rows_active: bool) {
+        // A commit ends preedit, but must not type-select an unpainted row.
+        let event = if self.awaiting_first_rows() && matches!(event, Event::Text(_)) {
+            &Event::ImeDisabled
+        } else {
+            event
+        };
         if !self.route_to_details(event) {
             if self.pressed.held().is_none()
                 && (rows_active || !matches!(event, Event::Press { .. }))
@@ -541,7 +547,7 @@ impl MdfileApp {
         now: Instant,
     ) -> (Option<Rect>, Option<Instant>) {
         self.layout_content(size);
-        let expires = self.draw_page(
+        let expires = self.draw_pane(
             p,
             size,
             focused

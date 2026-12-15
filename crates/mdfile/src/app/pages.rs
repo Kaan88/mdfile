@@ -288,6 +288,11 @@ impl Pages {
     }
 
     pub(super) fn observe(&mut self, pane: &RealPaneListing) {
+        // Startup has no outgoing frame to invalidate. Both the first batch
+        // and a direct Ready install can precede the first draw of these rows.
+        if pane.row_count() > 0 && self.rows_visible.is_none() && kind(pane).is_none() {
+            self.barrier = true;
+        }
         if let Some(at) = pane.scanned_at()
             && self.scan.map(|s| s.0) != Some(at)
         {
@@ -533,10 +538,52 @@ fn button_id(generation: Generation, kind: Kind, action: Command) -> accesskit::
 }
 
 impl MdfileApp {
+    pub(super) fn draw_pane(
+        &mut self,
+        p: &mut Painter,
+        size: (f32, f32),
+        focus: bool,
+        now: Instant,
+    ) -> Option<Instant> {
+        let blocked = self.page_blocks_details();
+        let visible = self.pages.rows_visible;
+        let expires = self.draw_page(p, size, focus, now);
+        // The host clips even a full draw pass to its damage. Building row hit
+        // boxes during a title-only redraw doesn't make the rows visible.
+        if blocked && !self.page_blocks_details() && !self.covers_rows(p, size) {
+            self.pages.rows_visible = visible;
+            self.pages.barrier = true;
+        }
+        expires
+    }
+
+    fn covers_rows(&self, p: &mut Painter, size: (f32, f32)) -> bool {
+        let pane = self.details.pane_rect(size);
+        let s = self.skin;
+        let y = pane.y + s.header_h + s.rows_pad;
+        let body = Rect::new(
+            pane.x + s.row_inset,
+            y,
+            pane.w - 2. * s.row_inset,
+            pane.bottom() - s.rows_pad - y,
+        );
+        if body.w <= 0. || body.h < s.row_h {
+            return false;
+        }
+        let clip = p.clip(body);
+        p.restore(clip);
+        let (x0, y0, x1, y1) = p.dev_rect(body);
+        clip.0 <= x0 && clip.1 <= y0 && clip.2 >= x1 && clip.3 >= y1
+    }
+
     pub(super) fn page_blocks_details(&self) -> bool {
         self.pages.barrier
             || self.pages.painted.is_some()
             || self.pane.as_ref().and_then(kind).is_some()
+    }
+
+    pub(super) fn awaiting_first_rows(&self) -> bool {
+        self.pages.barrier && self.pages.rows_visible.is_none()
     }
 
     // The banner and the snapshot share the pane. Decide ownership once,
@@ -582,16 +629,21 @@ impl MdfileApp {
     }
 
     pub(super) fn route_to_details(&self, event: &Event) -> bool {
-        // A live reflow changes hit geometry, not composition ownership.
-        // Never pass a late IME event through a visit or page transition.
+        // A live reflow or first batch changes hit geometry, not composition
+        // ownership. A quiet header can already be visible for this visit.
         if self.pages.barrier
-            && self.pages.painted.is_none()
             && matches!(
                 event,
                 Event::ImeEnabled | Event::Preedit(_) | Event::ImeDisabled | Event::Text(_)
             )
             && self.pane.as_ref().is_some_and(|p| {
-                self.pages.rows_visible == Some(p.generation()) && kind(p).is_none()
+                kind(p).is_none()
+                    && self.pages.rows_visible.is_none_or(|g| g == p.generation())
+                    && self
+                        .pages
+                        .painted
+                        .as_ref()
+                        .is_none_or(|(g, page)| *g == p.generation() && page.kind == Kind::Quiet)
             })
         {
             return true;
