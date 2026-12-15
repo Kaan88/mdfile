@@ -343,7 +343,8 @@ impl MdfileApp {
             self.queued_visit = None;
             return true;
         }
-        let next = match (self.region(), k.mods.shift) {
+        let previous = self.region();
+        let next = match (previous, k.mods.shift) {
             (Address, false) | (Rows, true) if visible => Sidebar,
             (Header, true) if !tab => {
                 if visible {
@@ -353,7 +354,11 @@ impl MdfileApp {
                 }
             }
             (Address, false) | (Sidebar, false) | (Header, true) => Rows,
-            (Rows, false) | (Address, true) if tab && !page && !self.home() => Header,
+            (Rows, false) | (Address, true)
+                if tab && !page && !self.home() && !self.details.grid_view() =>
+            {
+                Header
+            }
             (Address, true) => Rows,
             _ => Address,
         };
@@ -368,13 +373,24 @@ impl MdfileApp {
             }
             Address => self.address.focus_trail(),
             _ if page => {
-                self.details_disarmed = false;
-                self.pages.tab(k.mods.shift, true);
+                self.details_disarmed = !self.pages.tab(k.mods.shift, true);
             }
             r => {
-                self.details_disarmed = false;
                 self.details.focus(r == Header);
+                if previous != r
+                    && self.region() == r
+                    && !self.page_blocks_details()
+                    && !self
+                        .pane
+                        .as_ref()
+                        .is_some_and(|pane| self.details.grid_transition(pane))
+                {
+                    self.details_disarmed = false;
+                }
             }
+        }
+        if (!page || matches!(next, Address | Sidebar)) && self.region() != next {
+            self.details_disarmed = true;
         }
         true
     }
@@ -502,6 +518,9 @@ impl MdfileApp {
             event
         };
         if !self.route_to_details(event) {
+            if matches!(event, Event::Press { .. }) {
+                self.details.disarm_file_click();
+            }
             if self.pressed.held().is_none() {
                 self.page_input(cx, event, rows_active);
             }

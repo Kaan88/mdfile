@@ -46,7 +46,7 @@ enum InputOutcome {
 
 pub struct Bookmark {
     pub show_hidden: bool,
-    grid_scroll: f64,
+    grid: Option<mdfile_core::state::ScrollState>,
     top: Option<std::path::PathBuf>,
     scroll: f32,
     offset: f32,
@@ -164,6 +164,7 @@ impl Details {
     ) -> Option<mdfile_core::location::FolderPath> {
         if self.captured()
             || self.blocks_listing()
+            || self.grid_transition(pane)
             || pane.view_pending()
             || !matches!(pane.phase(), PanePhase::Ready { .. })
         {
@@ -238,12 +239,12 @@ impl Details {
                 cursor: selection.cursor().and_then(name),
                 anchor: selection.anchor().and_then(name),
             },
-            scroll: ScrollState {
+            scroll: self.grid_position(pane).unwrap_or_else(|| ScrollState {
                 top: name(top),
                 offset: self.rows.scroll - top as f32 * self.rows.row_h,
                 vertical: self.rows.scroll,
                 horizontal: self.across,
-            },
+            }),
         }
     }
 
@@ -255,15 +256,16 @@ impl Details {
         let path = folder.to_path_buf();
         let row = |name: &std::ffi::OsString| rows.row_of(&path.join(name));
         let scroll = &saved.scroll;
-        let y = scroll
-            .top
-            .as_ref()
-            .and_then(row)
-            .map_or(scroll.vertical, |i| {
+        let top = scroll.top.as_ref().and_then(row);
+        if self.grid_view() {
+            self.restore_grid(scroll, top);
+        } else {
+            let y = top.map_or(scroll.vertical, |i| {
                 i as f32 * self.rows.row_h + scroll.offset
             });
-        self.rows.scroll = self.rows.clamp_scroll(y);
-        self.scroll_x(scroll.horizontal);
+            self.rows.scroll = self.rows.clamp_scroll(y);
+            self.scroll_x(scroll.horizontal);
+        }
         let s = &saved.selection;
         let selection = self.selected.edit();
         selection.reset();
@@ -416,7 +418,7 @@ impl Details {
 
     pub fn focus(&mut self, header: bool) {
         self.keyboard = true;
-        if header && self.grid.shown.is_none() {
+        if header && !self.grid_view() {
             self.focus_column(0)
         } else {
             self.focus_rows()
@@ -555,7 +557,7 @@ impl Details {
         let top = self.rows.visible().start;
         Some(Bookmark {
             show_hidden: pane.show_hidden(),
-            grid_scroll: self.grid.scroll,
+            grid: self.grid_position(pane),
             top: rows.path_at(top),
             scroll: self.rows.scroll,
             offset: self.rows.scroll - top as f32 * self.rows.row_h,
@@ -577,7 +579,7 @@ impl Details {
         }
         Bookmark {
             show_hidden,
-            grid_scroll: self.grid.scroll,
+            grid: None,
             top: rows.path_at(top),
             scroll: self.rows.scroll,
             offset: self.rows.scroll - top as f32 * self.rows.row_h,
@@ -593,15 +595,25 @@ impl Details {
         let Some(folder) = pane.content_location().and_then(|l| l.as_folder()) else {
             return;
         };
-        let scroll = saved
-            .top
-            .and_then(|p| rows.row_of(&p))
-            .map_or(saved.scroll, |top| {
-                top as f32 * self.rows.row_h + saved.offset
-            });
+        let top = saved.top.and_then(|p| rows.row_of(&p));
+        let scroll = top.map_or(saved.scroll, |top| {
+            top as f32 * self.rows.row_h + saved.offset
+        });
         self.rows.scroll = self.rows.clamp_scroll(scroll);
         self.scroll_x(saved.across);
-        self.grid.scroll = saved.grid_scroll;
+        if let Some(grid) = saved.grid {
+            let index = grid
+                .top
+                .as_ref()
+                .and_then(|name| rows.row_of(&folder.to_path_buf().join(name)));
+            self.restore_grid(&grid, index);
+        } else if self.grid_view()
+            && let Some(index) = top
+        {
+            // Streamed rows and visits originally in Details have no Grid
+            // geometry. Carry their named top into the first Grid frame.
+            self.restore_grid(&Default::default(), Some(index));
+        }
         if let Some(column) = self.header_focus {
             self.focus_column(column);
         }
@@ -644,7 +656,7 @@ impl Details {
     pub fn navigation(&mut self) {
         self.grid.valid = false;
         self.grid.shown = None;
-        self.grid.scroll = 0.;
+        self.grid.layout = None;
         self.previous_viewport = false;
         self.reveal_pending = false;
         self.blur();
@@ -714,6 +726,9 @@ impl Details {
             if let Some(next) = maps.iter().try_fold(top, |row, map| map.get(row)) {
                 self.rows.scroll = next as f32 * self.rows.row_h + offset;
             }
+            self.remap_grid(pane.row_count(), |i| {
+                maps.iter().try_fold(i, |row, map| map.get(row))
+            });
             self.selected.remap(maps);
             self.hits.clear();
         } else if self.provisional != pane.is_provisional()

@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::tabs::TabCommand;
+mod grid;
 mod lifetime;
 mod review;
 

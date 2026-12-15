@@ -1,0 +1,210 @@
+use super::*;
+use crate::gridview::Size;
+use mdfile_core::{
+    listing::{Column, Sort},
+    state::{ScrollState, TabDescriptor},
+};
+
+fn start(label: &str, count: usize) -> (Fixture, MdfileApp, Host, mpsc::Receiver<PathBuf>) {
+    let (fixture, mut app, rx, base, drives) = isolated(label);
+    app.state.process.caches.net = NetServices::with_classifier(drives);
+    let calls = fake(&mut app);
+    for n in 0..count {
+        fs::write(fixture.0.join(format!("row{n:03}")), []).unwrap();
+    }
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.paint_rows(&mut app);
+    if count > 256 {
+        ctrl(&mut host, &mut app, KeyName::Char('a'), false);
+    }
+    ctrl(&mut host, &mut app, KeyName::Char('2'), true);
+    host.paint_rows(&mut app);
+    host.event(&mut app, Event::PointerMove { x: 300., y: 155. });
+    (fixture, app, host, calls)
+}
+
+fn position(app: &MdfileApp) -> ScrollState {
+    let TabDescriptor::Folder(tab) = &app.window().active_tab().active_pane().unwrap().descriptor
+    else {
+        panic!()
+    };
+    assert_eq!(tab.view, View::Grid);
+    app.details
+        .tab_state(app.pane.as_ref().unwrap(), tab.clone())
+        .scroll
+}
+
+fn wheel(host: &mut Host, app: &mut MdfileApp, dy: f32, zoom: bool) {
+    host.mods.ctrl = zoom;
+    app.route_event(
+        host,
+        &Event::Wheel {
+            dx: 0.,
+            dy,
+            precise: false,
+        },
+    );
+}
+
+fn press(host: &mut Host, app: &mut MdfileApp, x: f32, clicks: u32) {
+    let y = 155.;
+    let button = Button::Left;
+    host.event(
+        app,
+        Event::Press {
+            button,
+            clicks,
+            x,
+            y,
+        },
+    );
+    host.event(app, Event::Release { button, x, y });
+}
+
+#[test]
+fn grid_bursts_accumulate_and_reflows_keep_the_original_anchor() {
+    let (_fixture, mut app, mut host, calls) = start("grid-burst", 160);
+    for _ in 0..4 {
+        host.event(&mut app, key(KeyName::Right, Mods::default()));
+    }
+    assert_eq!(app.details.activation_row(), Some(3));
+    press(&mut host, &mut app, 300., 1);
+    assert_eq!(app.details.activation_row(), Some(3));
+    host.paint_rows(&mut app);
+    host.event(&mut app, enter());
+    assert!(app.details_disarmed);
+    for _ in 0..3 {
+        wheel(&mut host, &mut app, -531., false);
+    }
+    host.paint_rows(&mut app);
+    let original = position(&app);
+    assert_eq!(original.vertical, 1593.);
+    assert_eq!(original.top.as_deref(), Some("row079".as_ref()));
+    for _ in 0..2 {
+        wheel(&mut host, &mut app, 1., true);
+    }
+    assert_eq!(app.details.grid_size(), Size::Huge);
+    host.paint_rows(&mut app);
+    for _ in 0..2 {
+        wheel(&mut host, &mut app, -1., true);
+        host.paint_rows(&mut app);
+    }
+    assert_eq!(position(&app), original);
+    for w in [1140., 1280.] {
+        host.size.0 = w;
+        host.event(&mut app, Event::Resize { w, h: 800. });
+        host.paint_rows(&mut app);
+    }
+    assert_eq!(position(&app), original);
+    press(&mut host, &mut app, 300., 1);
+    assert_eq!(app.details.activation_row(), Some(80));
+    no_launch(app, calls);
+}
+
+#[test]
+fn grid_rejected_reflow_press_cannot_complete_double_click_or_arm_enter() {
+    for (sidebar, double) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (_fixture, mut app, mut host, calls) =
+            start(&format!("grid-drop-{sidebar}-{double}"), 6);
+        press(&mut host, &mut app, 400., 1);
+        assert_eq!(app.details.activation_row(), Some(1));
+        if sidebar {
+            ctrl(&mut host, &mut app, KeyName::Char('b'), false);
+        } else {
+            host.size.0 = 1140.;
+            host.event(&mut app, Event::Resize { w: 1140., h: 800. });
+        }
+        title_only(&mut app, &mut host);
+        let file_x = if sidebar { 150. } else { 400. };
+        press(&mut host, &mut app, if double { file_x } else { 300. }, 1);
+        assert!(app.details_disarmed);
+        host.paint_rows(&mut app);
+        assert_eq!(app.details.activation_row(), Some(1));
+        // The rejected press is neither a new first click nor permission
+        // to invoke the file that was selected before the reflow.
+        if double {
+            press(&mut host, &mut app, file_x, 2);
+        } else {
+            host.event(&mut app, enter());
+            assert!(app.details_disarmed);
+        }
+        assert_eq!(app.details.activation_row(), Some(1));
+        assert!(!app.tabs.file_pending);
+        host.event(&mut app, Event::PointerMove { x: file_x, y: 155. });
+        wheel(&mut host, &mut app, 1., true);
+        assert_eq!(app.details.grid_size(), Size::Large);
+        press(&mut host, &mut app, 300., 1);
+        assert!(app.details_disarmed);
+        host.event(&mut app, traversal(KeyName::Tab, false));
+        assert_eq!(app.region(), Region::Address);
+        assert!(app.details_disarmed);
+        host.event(&mut app, traversal(KeyName::Tab, true));
+        assert_eq!(app.region(), Region::Rows);
+        assert!(!app.details.header_active());
+        host.paint_rows(&mut app);
+        host.event(&mut app, enter());
+        assert!(app.details_disarmed);
+        assert!(!app.tabs.file_pending);
+        no_launch(app, calls);
+    }
+}
+
+#[test]
+fn grid_hidden_sort_remaps_anchor_before_duplicate_reopen_and_eviction() {
+    let (fixture, mut app, mut host, calls) = start("grid-hidden-sort", 320);
+    assert_eq!(app.details.selection().len(), 321);
+    wheel(&mut host, &mut app, -1593., false);
+    host.paint_rows(&mut app);
+    let original = position(&app);
+    let id = app.window().active_tab().id();
+    let resume = app.details.pause_worker();
+    let sort = Sort {
+        column: Column::Name,
+        descending: true,
+    };
+    app.pane.as_mut().unwrap().set_sort(sort, Instant::now());
+    host.drain_until(&mut app, |a| a.details.pending());
+    ctrl(&mut host, &mut app, KeyName::Char('t'), false);
+    resume.send(()).unwrap();
+    let until = Instant::now() + STORE_WAIT;
+    while app.tabs.has_hidden_worker() {
+        assert!(Instant::now() < until);
+        app.sync_tabs(&mut host, Instant::now(), false);
+        std::thread::yield_now();
+    }
+    app.tab_command(&mut host, TabCommand::Duplicate(id));
+    host.drain_until(&mut app, ready);
+    host.paint_rows(&mut app);
+    let remapped = position(&app);
+    assert_eq!(remapped.top, original.top);
+    assert_eq!(remapped.offset, original.offset);
+    assert_eq!(remapped.vertical, 30. * 158. + 13.);
+    let copy = app.window().active_tab().id();
+    app.tab_command(&mut host, TabCommand::Close(copy));
+    app.tab_command(&mut host, TabCommand::Reopen);
+    host.drain_until(&mut app, ready);
+    host.paint_rows(&mut app);
+    assert_eq!(position(&app), remapped);
+    let deadline = app.window().next_eviction().unwrap();
+    app.sync_tabs(&mut host, deadline, false);
+    assert!(!app.window().tabs()[0].is_resident());
+    for i in 0..8 {
+        fs::write(fixture.0.join(format!("zzz{i}")), []).unwrap();
+    }
+    app.tab_command(&mut host, TabCommand::Activate(id));
+    host.drain_until(&mut app, ready);
+    while app.details.pending() {
+        assert!(Instant::now() < until);
+        app.schedule_details(&mut host);
+        std::thread::yield_now();
+    }
+    host.paint_rows(&mut app);
+    let restored = position(&app);
+    assert_eq!(restored.top, original.top);
+    assert_eq!(restored.offset, original.offset);
+    assert_eq!(restored.vertical, remapped.vertical + 158.);
+    assert_eq!(app.details.selection().len(), 321);
+    no_launch(app, calls);
+}
