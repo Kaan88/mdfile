@@ -187,16 +187,27 @@ impl Details {
     pub fn suspend(&mut self) {
         self.blur();
         self.clear_hover();
-        self.replay.clear();
         self.hits.clear();
         self.header_focus = None;
         self.replay_claimed_rows = false;
         self.selected.prepare_save();
     }
 
-    pub fn ready_to_evict(&mut self) -> bool {
-        // A pending remap may have completed while this tab was parked.
-        self.selected.poll() && self.selected.prepare_save()
+    pub fn settle_hidden(&mut self, pane: &mut RealPaneListing, now: Instant) -> bool {
+        // blur removed Enter, double clicks and incomplete gestures. Finish
+        // completed edits in their old focus epoch on the original snapshot.
+        self.tick(pane, now);
+        self.open = None;
+        !self.defer_departure()
+    }
+
+    pub fn release_worker(&mut self) -> bool {
+        self.selected.release_worker()
+    }
+
+    #[cfg(test)]
+    pub fn has_worker(&self) -> bool {
+        self.selected.has_worker()
     }
 
     // Bound synchronous copies for duplicate/reopen. Live tabs use the full
@@ -217,6 +228,7 @@ impl Details {
         };
         PaneState {
             descriptor: TabDescriptor::Folder(tab),
+            activation_blocked: false,
             selection: SelectionState {
                 selected,
                 cursor: selection.cursor().and_then(name),

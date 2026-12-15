@@ -2464,6 +2464,40 @@ fn reachability_seam_records_timeout_and_short_circuits_retry() {
 }
 
 #[test]
+fn hidden_stream_and_refresh_release_reads_without_quarantine() {
+    let mut pane = PaneListing::with_reachability(
+        FakeReader::new(),
+        FakeWatcher::new(),
+        FakeReachability::default(),
+    );
+    let share = unc_folder("nas", "huge", &[]);
+    pane.navigate(share.clone(), at_secs(0));
+    let stream = pane.reader().latest();
+    stream.push_batch(vec![make_entry(&share, "part", Kind::File)]);
+    pane.poll(at_ms(5));
+    assert!(matches!(pane.phase(), PanePhase::Streaming { .. }));
+    assert!(pane.suspend_reads(at_ms(10)));
+    assert!(stream.is_cancelled());
+    assert!(pane.active_read_id().is_none());
+    pane.poll(at_secs(30));
+    assert_eq!(pane.reachability().timeout_calls, 0);
+    pane.navigate(share.clone(), at_secs(30));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&share, "all", Kind::File)]);
+    pane.poll(at_ms(30_010));
+    pane.refresh_visible(at_ms(30_020));
+    let refresh = pane.reader().latest();
+    assert!(!pane.suspend_reads(at_ms(30_030)));
+    assert!(refresh.is_cancelled());
+    assert!(pane.active_read_id().is_none());
+    assert_eq!(pane.row_count(), 1);
+    pane.poll(at_secs(60));
+    assert!(pane.active_read_id().is_some());
+    assert_eq!(pane.reachability().timeout_calls, 0);
+}
+
+#[test]
 fn streaming_stalled_past_timeout_is_abandoned() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let share = unc_folder("nas", "huge", &[]);
