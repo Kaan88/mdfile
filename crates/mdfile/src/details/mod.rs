@@ -669,8 +669,18 @@ impl Details {
                     self.apply_input(pane, &input.event, input.mods, input.at, input.double);
                     // Older focus epochs may finish selection edits, but cannot
                     // reclaim activation from a subsequent focus transfer.
-                    if epoch == self.focus_epoch && before != self.input_revision {
+                    if epoch == self.focus_epoch
+                        && before != self.input_revision
+                        && !self.replay_claimed_rows
+                    {
                         self.replay_claimed_rows = true;
+                        // Only later Enter events in this epoch inherit the
+                        // takeover, even when type search splits replay across ticks.
+                        for later in events.as_mut_slice() {
+                            if later.focus_epoch == epoch {
+                                later.header_only = false;
+                            }
+                        }
                     }
                 }
                 // Deferred input may navigate folders, never dispatch files.

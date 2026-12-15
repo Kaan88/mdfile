@@ -95,7 +95,7 @@ fn joined_pages_ime_end_survives_live_barrier() {
 #[test]
 fn joined_pages_retirement_waits_for_deliberate_refresh() {
     use mdfile_core::location::PathRoot;
-    let (_fixture, mut app, rx, base, _) = isolated("drive-confirmation");
+    let (_fixture, mut app, rx, base, drives) = isolated("drive-confirmation");
     let PathRoot::Drive(letter) = *base.root() else {
         panic!()
     };
@@ -104,6 +104,8 @@ fn joined_pages_retirement_waits_for_deliberate_refresh() {
     finish(&mut app, &rx);
     let mut host = Host::new(&mut app);
     paint(&mut app, &mut host);
+    // Make Focus(true) eligible for remote recovery except for retirement.
+    drives.set_remote_unknown(letter);
     app.places.fixture_update = DriveUpdate::disconnected(letter);
     app.route_message(&mut host, Msg::Places);
     let generation = app.pane.as_ref().unwrap().generation();
@@ -123,6 +125,7 @@ fn joined_pages_retirement_waits_for_deliberate_refresh() {
         );
         assert!(pane.active_read_id().is_none());
     }
+    drives.remove_drive(letter);
     host.event(&mut app, key(KeyName::F(5), Mods::default()));
     assert_ne!(app.pane.as_ref().unwrap().generation(), generation);
     finish(&mut app, &rx);
@@ -516,6 +519,52 @@ fn queued_row_takeover_and_new_focus_epoch_classify_the_next_key_as_row_input() 
         assert!(app.details.input_revision() > revision, "{source}");
         assert_eq!(app.region(), Region::Rows);
         assert_eq!(app.details.selection().single(), Some(0));
+        no_launch(app, calls);
+    }
+}
+
+#[test]
+fn deferred_folder_enter_requires_an_earlier_row_takeover() {
+    for sequence in ["enter-first", "home-first", "type-first", "file-first"] {
+        let (fixture, mut app, rx, base, _) = isolated(sequence);
+        let calls = fake(&mut app);
+        fs::write(fixture.0.join("alpha"), []).unwrap();
+        app.begin_navigation(folder(base.clone()), None, Instant::now());
+        finish(&mut app, &rx);
+        let mut host = Host::new(&mut app);
+        host.click(&mut app, 0, 1);
+        host.event(&mut app, traversal(KeyName::F(6), true));
+        host.size = (699., 800.);
+        host.event(&mut app, Event::Resize { w: 699., h: 800. });
+        assert!(app.details_disarmed);
+        let resume = app.details.pause_worker();
+        app.details.queue_current_selection();
+        let home = key(KeyName::Home, Mods::default());
+        let pair = match sequence {
+            "enter-first" => [enter(), home],
+            "home-first" => [home, enter()],
+            "type-first" => [Event::Text("ch".into()), enter()],
+            _ => [key(KeyName::End, Mods::default()), enter()],
+        };
+        for event in pair {
+            host.event(&mut app, event);
+        }
+        resume.send(()).unwrap();
+        let deadline = Instant::now() + STORE_WAIT;
+        while app.details.blocks_listing() {
+            assert!(Instant::now() < deadline);
+            app.schedule_details(&mut host);
+        }
+        let expected = if matches!(sequence, "home-first" | "type-first") {
+            base.join_segment("child")
+        } else {
+            base
+        };
+        assert_eq!(
+            app.address.base().as_folder(),
+            Some(&expected),
+            "{sequence}"
+        );
         no_launch(app, calls);
     }
 }
