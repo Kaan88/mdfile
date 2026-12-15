@@ -16,6 +16,7 @@ use mdfile_core::listing::{
     real::{RealPaneListing, real_pane_listing},
 };
 use mdfile_core::net::NetServices;
+use mdfile_core::session::View;
 use mdfile_core::state::{AppState, WindowKey};
 use mdfile_core::trace::{FIRST_FRAME, StartupTrace};
 use mdfile_win::open::OpenController;
@@ -38,6 +39,7 @@ use crate::skin::Skin;
 
 mod input_host;
 mod pages;
+mod status;
 mod tab_ui;
 mod tabs;
 use input_host::InputHost;
@@ -132,6 +134,7 @@ fn listing_refresh_key(event: &Event) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
     Nav(Control),
+    View(View),
     Title,
     Caption(WinButton),
 }
@@ -210,6 +213,7 @@ pub struct MdfileApp {
     // TODO(W1b): move hover and armed-button state into window-local state keyed by WindowKey.
     hover: Option<Target>,
     pressed: Armed<Target>,
+    painted_views: Option<status::PaintedViews>,
     trace: StartupTrace,
     post_first_frame_started: bool,
     opts: RunOptions,
@@ -447,6 +451,7 @@ impl MdfileApp {
             pal: if dark { DARK } else { LIGHT },
             hover: None,
             pressed: Armed::new(),
+            painted_views: None,
             trace,
             post_first_frame_started: false,
             opts,
@@ -633,6 +638,7 @@ impl MdfileApp {
                 now,
             )
         };
+        self.draw_view_buttons(p, size);
         self.sidebar
             .draw(p, &self.pal, self.sidebar.pointer(), self.selected_place());
         let ime = self.address.draw(
@@ -691,6 +697,8 @@ impl MdfileApp {
             cx.request_redraw(self.caption_rect(w, b));
         } else if let Some(Target::Nav(control)) = t {
             cx.request_redraw(self.skin.nav_rect(control as usize));
+        } else if let Some(Target::View(_)) = t {
+            cx.request_redraw(self.skin.status_views(cx.size()));
         }
     }
 
@@ -886,6 +894,7 @@ impl MdfileApp {
     }
 
     fn begin_navigation(&mut self, dest: Destination, index: Option<usize>, now: Instant) {
+        self.invalidate_view_buttons();
         self.details_disarmed = false;
         self.sidebar.blur();
         self.address.blur();
@@ -1594,6 +1603,7 @@ impl MdfileApp {
             .sidebar
             .nodes(tree, &mut children, self.selected_place());
         children.push(details);
+        self.view_button_nodes(tree, &mut children);
         tree.add(root, a11y::window(title, scale, children));
         match self.region() {
             Region::Address => nodes.focus,
@@ -1691,6 +1701,9 @@ impl MdfileApp {
         if !self.accepts_input(event, |node| cx.accessibility_accepts(node)) {
             return true;
         }
+        if self.interrupt_view_press(cx, event) {
+            return true;
+        }
         if self.title_barrier(cx, event) {
             if matches!(event, Event::Press { .. }) {
                 cx.forget_click();
@@ -1698,6 +1711,7 @@ impl MdfileApp {
             return true;
         }
         if press::is_lost(event) {
+            self.invalidate_view_buttons();
             if matches!(event, Event::Focus(false)) {
                 self.pages.blur();
             } else {
@@ -1732,6 +1746,10 @@ impl MdfileApp {
                 return true;
             }
             if matches!(event, Event::Resize { .. }) {
+                self.invalidate_view_buttons();
+                if matches!(self.pressed.held(), Some(Target::View(_))) {
+                    self.release_press(cx);
+                }
                 self.pages.geometry_changed();
             }
             if self.history_input(cx, event) {
@@ -1784,6 +1802,9 @@ impl MdfileApp {
                     return true;
                 }
                 None => {}
+            }
+            if self.view_button_input(cx, event) {
+                return true;
             }
             if matches!(event, Event::Press { .. }) && self.sidebar.has_focus() {
                 self.details_disarmed = true;
@@ -1919,7 +1940,9 @@ impl MdfileApp {
         let w = cx.size().0;
         match event {
             Event::PointerMove { x, y } => {
-                let t = self.target(w, x, y);
+                let t = self
+                    .view_hover_at(cx.size(), x, y)
+                    .or_else(|| self.target(w, x, y));
                 if t != self.hover {
                     self.redraw_target(cx, self.hover);
                     self.redraw_target(cx, t);
@@ -1972,7 +1995,7 @@ impl MdfileApp {
                     Target::Caption(WinButton::Close) => self.close(cx),
                     Target::Caption(WinButton::Max) => cx.toggle_maximize(),
                     Target::Caption(WinButton::Min) => cx.minimize(),
-                    Target::Title => {}
+                    Target::Title | Target::View(_) => {}
                 }
             }
             Event::Theme { dark } => {

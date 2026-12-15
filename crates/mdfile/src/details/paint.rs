@@ -297,11 +297,7 @@ impl Details {
         let status = notice
             .map(str::to_owned)
             .unwrap_or_else(|| self.status_text(pane));
-        let status = if grid {
-            format!("Grid preview   ·   F1 Details   ·   Ctrl+wheel Size     |     {status}")
-        } else {
-            format!("F2 Grid     |     {status}")
-        };
+        let right = s.status_views((r.w, r.bottom())).x - s.status_view_gap;
         p.text(
             Face::Ui,
             s.secondary_size,
@@ -309,7 +305,7 @@ impl Details {
             r.cy(),
             &status,
             pal.muted,
-            r.w - 2. * s.secondary_size,
+            (right - s.secondary_size).max(0.),
         );
     }
 

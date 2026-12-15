@@ -553,7 +553,7 @@ impl Details {
         });
     }
 
-    fn focus_rows(&mut self) {
+    pub(crate) fn focus_rows(&mut self) {
         self.header_focus = None;
         self.scroll_x(0.);
     }
