@@ -1,4 +1,5 @@
-use super::{Preferences, Snapshot, Tab, codec};
+use super::{Preferences, Snapshot, Tab, TabSession, codec};
+use crate::state::TabDescriptor;
 use mdshared_app::settings;
 use std::{
     fs::{self, File},
@@ -72,12 +73,12 @@ fn wait<T>(rx: &Receiver<io::Result<T>>, budget: Duration) -> io::Result<T> {
     })?
 }
 
-/// One process-owned writer for the M1 window. The worker holds the
+/// One process-owned writer for the window. The worker holds the
 /// mailbox lock only to take a snapshot, never during file operations.
 pub struct Store {
-    current: Snapshot,
+    current: TabSession,
     validate: fn(&str) -> bool,
-    pending: Arc<Mutex<Option<Snapshot>>>,
+    pending: Arc<Mutex<Option<TabSession>>>,
     wake: SyncSender<()>,
     done: Receiver<io::Result<()>>,
 }
@@ -109,7 +110,7 @@ impl Store {
             .spawn(move || {
                 let initial = load(&path).and_then(|raw| {
                     let snapshot = match &raw {
-                        None => Snapshot::default(),
+                        None => TabSession::default(),
                         Some(text) => {
                             codec::decode(text, validate).ok_or(ErrorKind::InvalidData)?
                         }
@@ -159,14 +160,29 @@ impl Store {
     }
 
     pub fn snapshot(&self) -> &Snapshot {
+        self.current.snapshot()
+    }
+
+    pub fn session(&self) -> &TabSession {
         &self.current
     }
 
-    pub fn set_preferences(&mut self, preferences: Preferences) -> io::Result<()> {
-        if self.current.preferences == preferences {
+    pub fn set_tabs(&mut self, tabs: &[TabDescriptor], active_index: usize) -> io::Result<()> {
+        if !tabs.is_empty()
+            && active_index == self.current.active_index
+            && tabs == self.current.tabs
+        {
             return Ok(());
         }
-        self.current.preferences = preferences;
+        self.current.set_tabs(tabs, active_index)?;
+        self.queue()
+    }
+
+    pub fn set_preferences(&mut self, preferences: Preferences) -> io::Result<()> {
+        if self.snapshot().preferences == preferences {
+            return Ok(());
+        }
+        self.current.snapshot.preferences = preferences;
         self.queue()
     }
 
@@ -174,24 +190,18 @@ impl Store {
         if !codec::valid_placement(&placement, self.validate) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        if self.current.window.placement.as_ref() == Some(&placement) {
+        if self.snapshot().window.placement.as_ref() == Some(&placement) {
             return Ok(());
         }
-        self.current.window.placement = Some(placement);
+        self.current.snapshot.window.placement = Some(placement);
         self.queue()
     }
 
-    /// `None` (no Ready listing) preserves the last good visit.
+    /// `None` (no Ready listing) preserves the last good strip. A legacy
+    /// commit replaces the full strip even if the active folder is equal.
     pub fn set_committed(&mut self, tab: Option<Tab>) -> io::Result<()> {
         let Some(tab) = tab else { return Ok(()) };
-        if self.current.window.tab.as_ref() == Some(&tab) {
-            return Ok(());
-        }
-        if !codec::valid_tab(&tab) {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        self.current.window.tab = Some(tab);
-        self.queue()
+        self.set_tabs(&[TabDescriptor::Folder(tab)], 0)
     }
 
     fn queue(&self) -> io::Result<()> {
