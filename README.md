@@ -27,7 +27,8 @@ Windows default action. File opening skips remote files, reparse points and offl
 Ctrl+B toggles Pinned and Drives. F6 moves between the address, sidebar and file list;
 Tab also visits the column headers. Hold Shift to go backwards.
 
-**M2 Grid preview.** With the file list focused, Ctrl+Shift+1 selects Details and
+**M2 Grid preview.** The status bar has Details and Grid buttons. With the file
+list focused, Ctrl+Shift+1 selects Details and
 Ctrl+Shift+2 selects Grid. In Grid, Ctrl+wheel over the pane cycles through four
 icon sizes, remembered separately for each live tab. F1 and F2 are preview-only
 aliases for Details and Grid; they are reserved for the command palette and

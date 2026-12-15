@@ -63,6 +63,152 @@ fn press(host: &mut Host, app: &mut MdfileApp, x: f32, clicks: u32) {
     host.event(app, Event::Release { button, x, y });
 }
 
+fn view_button(host: &mut Host, app: &mut MdfileApp, index: usize, down: bool) {
+    let r = app
+        .skin
+        .status_view(app.skin.status_views(host.size), index);
+    let (x, y, button) = (r.cx(), r.cy(), Button::Left);
+    let event = if down {
+        Event::Press {
+            x,
+            y,
+            button,
+            clicks: 1,
+        }
+    } else {
+        Event::Release { x, y, button }
+    };
+    host.event(app, event);
+}
+
+#[test]
+fn status_view_switch_requires_a_current_paint_and_complete_click() {
+    let (_fixture, mut app, mut host, calls) = start("status-view-switch", 6);
+    press(&mut host, &mut app, 400., 1);
+    assert_eq!(app.details.activation_row(), Some(1));
+    view_button(&mut host, &mut app, 0, true);
+    host.event(&mut app, enter());
+    view_button(&mut host, &mut app, 0, false);
+    assert_eq!(app.details.view(), View::Grid);
+    assert!(!app.tabs.file_pending);
+
+    view_button(&mut host, &mut app, 0, true);
+    host.size.0 = 1140.;
+    host.event(&mut app, Event::Resize { w: 1140., h: 800. });
+    title_only(&mut app, &mut host);
+    view_button(&mut host, &mut app, 0, false);
+    view_button(&mut host, &mut app, 0, true);
+    host.paint_rows(&mut app);
+    view_button(&mut host, &mut app, 0, false);
+    assert_eq!(app.details.view(), View::Grid);
+
+    for (index, view) in [(0, View::Details), (1, View::Grid)] {
+        view_button(&mut host, &mut app, index, true);
+        assert_ne!(app.details.view(), view);
+        view_button(&mut host, &mut app, index, false);
+        assert_eq!(app.details.view(), view);
+        let saved = &app.window().active_tab().active_pane().unwrap().descriptor;
+        assert!(matches!(saved, TabDescriptor::Folder(tab) if tab.view == view));
+    }
+    host.paint_rows(&mut app);
+    host.event(&mut app, enter());
+    assert!(!app.tabs.file_pending);
+    no_launch(app, calls);
+}
+
+#[cfg(feature = "a11y")]
+#[test]
+fn accessible_status_controls_preserve_modal_ownership_and_reject_old_targets() {
+    use accesskit::{Action, ActionRequest, TreeId};
+    let (fixture, mut app, mut host, calls) = start("status-view-ui", 6);
+    fs::write(fixture.0.join("child/item"), []).unwrap();
+    let child = app
+        .address
+        .base()
+        .as_folder()
+        .unwrap()
+        .join_segment("child");
+    app.navigate(&mut host, folder(child));
+    host.drain_until(&mut app, ready);
+    host.paint_rows(&mut app);
+    let click = |target_node| {
+        Event::Action(ActionRequest {
+            target_node,
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            data: None,
+        })
+    };
+    let details = tabs_a11y::painted_target(&mut host, &mut app, "Details view");
+    let old_tree = Host::frame(&app);
+    let row = tabs_a11y::painted_target(&mut host, &mut app, "item");
+    view_button(&mut host, &mut app, 0, true);
+    host.event(
+        &mut app,
+        Event::Action(ActionRequest {
+            target_node: row,
+            action: Action::Focus,
+            target_tree: TreeId::ROOT,
+            data: None,
+        }),
+    );
+    view_button(&mut host, &mut app, 0, false);
+    assert_eq!(app.details.view(), View::Grid);
+
+    app.open_history(&mut host);
+    host.event(&mut app, click(details));
+    assert_eq!(app.details.view(), View::Grid);
+    assert!(app.history_menu.is_some());
+    host.event(&mut app, key(KeyName::Escape, Mods::default()));
+    host.event(&mut app, click(details));
+    assert_eq!(app.details.view(), View::Details);
+    let grid = tabs_a11y::painted_target(&mut host, &mut app, "Grid view");
+    host.event(&mut app, click(grid));
+    assert_eq!(app.details.view(), View::Grid);
+    // The host can still serve the earlier tree for a frame.
+    host.tree = old_tree;
+    assert!(host.tree.accepts(details));
+    host.event(&mut app, click(details));
+    assert_eq!(app.details.view(), View::Grid);
+    no_launch(app, calls);
+}
+
+#[test]
+fn status_view_buttons_use_look_a_geometry_at_supported_scales() {
+    use mdshared_ui::theme::{DARK, LIGHT};
+    let (_fixture, mut app, mut host, _calls) = start("status-view-render", 6);
+    let buttons = app.skin.status_views(host.size);
+    assert_eq!(buttons, Rect::new(1214., 777.5, 58., 20.));
+    for (name, pal) in [("light", LIGHT), ("dark", DARK)] {
+        app.pal = pal;
+        for (view, index) in [(View::Details, 0), (View::Grid, 1)] {
+            app.details.set_view(view);
+            for (percent, scale) in [(100, 1.), (125, 1.25), (150, 1.5)] {
+                let (w, h) = host.size;
+                let mut image = mdshared_text::Bitmap::new((w * scale) as _, (h * scale) as _);
+                let mut p = Painter::new(&mut image, &mut host.gfx, scale);
+                app.draw_content(&mut p, host.size, true, Instant::now());
+                let selected = app.skin.status_view(buttons, index);
+                let x = ((selected.x + 4.) * scale).round() as usize;
+                let y = (selected.cy() * scale).round() as usize;
+                let i = 4 * (y * image.width as usize + x);
+                assert_eq!(
+                    [image.pixels[i + 2], image.pixels[i + 1], image.pixels[i]],
+                    pal.on
+                );
+                if let Some(path) = std::env::var_os("MDFILE_STATUS_RENDERS") {
+                    image
+                        .write_png(
+                            &PathBuf::from(path)
+                                .join(format!("status-{view:?}-{name}-{percent}.png")),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn rejected_grid_navigation_cannot_open_pre_reflow_file() {
     for (view, key_name) in [(View::Grid, KeyName::Right), (View::Details, KeyName::Down)] {
