@@ -25,8 +25,11 @@ title. A content-only clip or an accessibility layout cannot release it.
 Right-click opens the six-row context menu. Move to new window is disabled.
 Both menus are placed and clipped below the title. Overflow lists **all**
 tabs under a non-selectable count heading. The heading scrolls with the
-list so the active tab can be shown initially. Wheel scrolling clears the highlight until a fresh pointer
-or keyboard selection. Use the mouse, wheel, Up/Down, Enter or Escape. Both menus
+list so the active tab can be shown initially. Wheel scrolling clears the
+highlight. After scrolling or requesting a keyboard or accessible reveal,
+hover and pointer selection wait for a paint covering the entire popup.
+A clipped draw can reposition the rows but cannot enable a stale click.
+Use the mouse, wheel, Up/Down, Enter or Escape. Both menus
 retain stable IDs and recheck choices against live state. They dismiss
 composition, block pane commands and take the accessible tree until closed.
 
@@ -54,7 +57,7 @@ cargo check --locked --offline -p mdfile --no-default-features
 cargo clippy --locked --offline -p mdfile --bin mdfile --tests --no-deps -- -D warnings
 ```
 
-230 default and 241 measurement-enabled tests passed. `routing::title`
+232 default and 243 measurement-enabled tests passed. `routing::title`
 uses the production title and content painters, event router, AccessKit tree
 and a headless host. Cases include a drag over a selected local file with
 fake dispatch, disabled and enabled menu clicks, stale popup actions, late
