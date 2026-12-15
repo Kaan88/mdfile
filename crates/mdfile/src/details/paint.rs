@@ -158,33 +158,8 @@ impl Details {
             s.icon_size,
             s.icon_size,
         );
-        // Generic drawn file/folder slots until the icon source in task 12.
+        crate::icons::icon_for(&entry).draw(p, icon, pal, &s);
         let folder = entry.kind == Kind::Folder;
-        if folder {
-            let color = ink(if pal.dark {
-                s.folder_dark
-            } else {
-                s.folder_light
-            });
-            p.rbox(
-                Rect::new(icon.cx() - 6.5, icon.cy() - 3.5, 13., 8.5),
-                1.,
-                color,
-            );
-            p.rbox(
-                Rect::new(icon.cx() - 6.5, icon.cy() - 5., 5., 4.),
-                1.,
-                color,
-            );
-        } else {
-            p.icon(
-                "M3.5 1.5h5l4 4v9h-9zM8.5 1.5v4h4",
-                s.icon_size,
-                icon.cx(),
-                icon.cy(),
-                ink(pal.muted),
-            );
-        }
         // Align the UI baseline with Look A's 1.25 line-height.
         let text_y = row.cy() - 0.5 * p.px();
         let x = icon.right() + s.name_pad;

@@ -5,6 +5,7 @@
 
 mod app;
 mod details;
+mod icons;
 mod pathbar;
 mod skin;
 
