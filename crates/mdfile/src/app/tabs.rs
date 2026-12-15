@@ -586,20 +586,31 @@ impl MdfileApp {
             // A retired visit has lost its rollback rights. In particular,
             // don't fall back to the core copy of its old selection.
             let mut restore = true;
-            let restart = if let Some(cold) = self.tabs.cold.remove(&id.tab) {
-                restore = cold.history.origin().is_some();
-                self.history = cold.history;
-                self.details.exchange_tab(cold.details);
-                cold.restart
-            } else {
-                // Never-activated folders have neither a parked runtime nor
-                // cold history. The descriptor owns their retirement barrier.
-                self.window()
-                    .active_tab()
-                    .active_pane()
-                    .filter(|p| p.requires_refresh)
-                    .map(|_| Travel::retired(tab.folder.clone(), None))
-            };
+            let restart = self
+                .tabs
+                .cold
+                .remove(&id.tab)
+                .and_then(|cold| {
+                    restore = cold.history.origin().is_some();
+                    self.history = cold.history;
+                    self.details.exchange_tab(cold.details);
+                    cold.restart
+                })
+                .or_else(|| {
+                    // An evicted failure can have a different address from the
+                    // committed descriptor. Check the path we're about to load,
+                    // just as for a never-activated background tab.
+                    self.window()
+                        .active_tab()
+                        .active_pane()
+                        .filter(|p| p.requires_refresh)
+                        .map(|_| {
+                            Travel::retired(
+                                tab.folder.clone(),
+                                self.history.target_index(&tab.folder),
+                            )
+                        })
+                });
             self.install_pane(cx, id, &tab, now);
             let index = self
                 .history
