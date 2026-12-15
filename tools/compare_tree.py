@@ -39,14 +39,17 @@ def compare(reference, specimen, scale):
         return f"{xs.min()},{ys.min()}..{xs.max()},{ys.max()}" if xs.size else "empty"
 
     region(240, 84, 1280, 774, True)   # Tree header and rows
-    region(847, 116, 995, 774, False)  # Fixture timestamps
+    for row in range(23):
+        if row != 15:                  # Keep Loading row 15 and empty rows below row 22 compared
+            y = 116 + row * 28
+            region(847, y, 995, y + 28, False)  # Fixture timestamps on entry rows only
     pane = diff[mask]
     header = crop(240, 84, 1280, 114)
     names = crop(240, 116, 846, 774)
     tail = crop(996, 116, 1280, 774)
     hovered = crop(244, 228, 846, 256)
     selected = crop(244, 452, 846, 480)
-    loading = crop(244, 536, 846, 564)
+    loading = crop(244, 536, 1276, 564)
     ref_load = bounds(expected, 244, 536, 846, 564)
     act_load = bounds(actual, 244, 536, 846, 564)
     print(f"{specimen.stem}: pane {(pane == 0).mean():.3%} >16 {(pane > 16).mean():.3%}, "

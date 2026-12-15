@@ -11,11 +11,39 @@ use mdshared_ui::{
     select,
     theme::Palette,
 };
+#[cfg(test)]
+use std::cell::Cell;
 use std::{cell::RefCell, path::Path};
 
 thread_local! {
     #[allow(dead_code)] // Used by the headless Tree slice until live Tree wiring lands.
     static ITALIC: RefCell<RichLayouts> = RefCell::default();
+}
+
+#[cfg(test)]
+thread_local! {
+    static TREE_NAME_SHAPES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_tree_name_shapes() -> usize {
+    TREE_NAME_SHAPES.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
+fn note_tree_name_shape() {
+    TREE_NAME_SHAPES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_tree_name_shape() {}
+
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
 #[allow(dead_code)]
@@ -88,12 +116,28 @@ struct TreeLead {
     expanded: bool,
 }
 
-#[allow(dead_code)] // Headless Tree slice geometry shared with the Tree render fixture.
+#[allow(dead_code)] // Headless Tree slice geometry shared with the Tree render fixture and future disclosure hits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TreeRowGeometry {
+    /// Unclipped Name column cell (padding box) in horizontally scrolled grid coordinates.
+    pub cell0: Rect,
+    /// Visible portion of `cell0` inside `self.body` for painting, or `None`
+    /// when the Name cell is completely outside the body viewport.
+    pub paint_clip: Option<Rect>,
+    /// Visible interactive portion of `cell0` inside `band_area()` (the body
+    /// viewport excluding any overlay vertical scrollbar), or `None` when no
+    /// interactive portion of the Name cell is visible.
+    pub hit_clip: Option<Rect>,
+    /// Unclipped disclosure chevron glyph box in scrolled grid coordinates.
     pub chevron: Rect,
+    /// Disclosure hit box intersected with `hit_clip`, or `None` when clipped
+    /// out horizontally, vertically, or behind the overlay vertical scrollbar.
+    pub chevron_hit: Option<Rect>,
+    /// Unclipped entry or warning icon box in scrolled grid coordinates.
     pub icon: Rect,
+    /// Unclipped start x of entry name or failed status text.
     pub name_x: f32,
+    /// Unclipped start x of inline `Loading…` status text.
     pub status_x: f32,
 }
 
@@ -219,24 +263,47 @@ impl Details {
         p.restore(clip);
     }
 
+    fn tree_hit_area(&self) -> Rect {
+        let area = self.band_area();
+        Rect::new(area.x, area.y, area.w.max(0.), area.h.max(0.))
+    }
+
+    /// Compute Tree Name-column geometry for row index `i` at `depth`.
+    ///
+    /// Takes the row index directly and derives the scrolled grid rectangle
+    /// from the unscrolled `self.rows.rect(self.body, i)` once so callers
+    /// cannot double-apply or omit horizontal scroll. Both `paint_clip` and
+    /// `hit_clip` use the Name cell's padding box (`cell0.x..cell0.right()`),
+    /// matching CSS `overflow: hidden` with `padding: 0 10px` on `.row>div`,
+    /// while text elision subtracts `s.cell_pad` for the inner content box.
     #[allow(dead_code)]
-    pub(crate) fn tree_row_geometry(&self, row: Rect, depth: usize) -> TreeRowGeometry {
+    pub(crate) fn tree_row_geometry(&self, i: usize, depth: usize) -> TreeRowGeometry {
         let s = self.skin;
-        let chevron_x = row.x + s.name_pad + depth as f32 * s.tree_indent;
+        let row = self.rows.rect(self.body, i);
+        let grid_row = self.grid(row);
+        let cell0 = self.table.cell(grid_row, 0);
+        let chevron_x = grid_row.x + s.name_pad + depth as f32 * s.tree_indent;
         let chevron = Rect::new(
             chevron_x,
-            row.cy() - s.tree_chevron / 2.,
+            grid_row.cy() - s.tree_chevron / 2.,
             s.tree_chevron,
             s.tree_chevron,
         );
         let icon = Rect::new(
             chevron.right() + s.tree_chevron_gap,
-            row.cy() - s.icon_size / 2.,
+            grid_row.cy() - s.icon_size / 2.,
             s.icon_size,
             s.icon_size,
         );
+        let paint_clip = intersect_rect(cell0, self.body);
+        let hit_clip = intersect_rect(cell0, self.tree_hit_area());
+        let chevron_hit = hit_clip.and_then(|clip| intersect_rect(chevron, clip));
         TreeRowGeometry {
+            cell0,
+            paint_clip,
+            hit_clip,
             chevron,
+            chevron_hit,
             icon,
             name_x: icon.right() + s.name_pad,
             status_x: chevron_x + s.tree_status_offset,
@@ -272,58 +339,94 @@ impl Details {
             }
         };
         let folder = entry.kind == Kind::Folder;
-        let cell0 = self.table.cell(row, 0);
-        let name_clip = p.clip(Rect::new(cell0.x, row.y, cell0.w, row.h));
-        let (icon, x) = match tree {
+        // Align the UI baseline with Look A's 1.25 line-height.
+        let text_y = row.cy() - 0.5 * p.px();
+        match tree {
             None => {
+                // Preserve exact Details Name-column painting and hit boxes.
                 let icon = Rect::new(
                     row.x + s.name_pad,
                     row.cy() - s.icon_size / 2.,
                     s.icon_size,
                     s.icon_size,
                 );
-                (icon, icon.right() + s.name_pad)
+                crate::icons::icon_for(&entry).draw(p, icon, pal, &s);
+                let x = icon.right() + s.name_pad;
+                let w = p.text(
+                    Face::Ui,
+                    s.font_size,
+                    x,
+                    text_y,
+                    &entry.name.to_string_lossy(),
+                    ink(pal.text),
+                    self.table.cell(row, 0).right() - s.cell_pad - x,
+                );
+                self.hits.push((i, icon, Rect::new(x, icon.y, w, icon.h)));
             }
             Some(lead) => {
-                let geo = self.tree_row_geometry(row, lead.depth);
-                if folder && geo.chevron.x < cell0.right() {
-                    p.icon(
-                        if lead.expanded {
-                            glyph::DOWN
-                        } else {
-                            glyph::RIGHT
-                        },
-                        s.tree_chevron,
-                        geo.chevron.cx(),
-                        row.cy(),
-                        ink(pal.faint),
-                    );
+                let geo = self.tree_row_geometry(i, lead.depth);
+                if let Some(paint_clip) = geo.paint_clip {
+                    // Clip to the Name cell's visible padding box (matching CSS
+                    // overflow: hidden with padding: 0 10px on .row>div), while
+                    // eliding text against the inner content box.
+                    let name_clip = p.clip(paint_clip);
+                    if folder && intersect_rect(geo.chevron, paint_clip).is_some() {
+                        p.icon(
+                            if lead.expanded {
+                                glyph::DOWN
+                            } else {
+                                glyph::RIGHT
+                            },
+                            s.tree_chevron,
+                            geo.chevron.cx(),
+                            row.cy(),
+                            ink(pal.faint),
+                        );
+                    }
+                    if intersect_rect(geo.icon, paint_clip).is_some() {
+                        crate::icons::icon_for(&entry).draw(p, geo.icon, pal, &s);
+                    }
+                    let room = (geo.cell0.right() - s.cell_pad - geo.name_x).max(0.);
+                    let w = if room > 0.
+                        && geo.name_x < paint_clip.right()
+                        && geo.name_x + room > paint_clip.x
+                    {
+                        note_tree_name_shape();
+                        p.text(
+                            Face::Ui,
+                            s.font_size,
+                            geo.name_x,
+                            text_y,
+                            &entry.name.to_string_lossy(),
+                            ink(pal.text),
+                            room,
+                        )
+                    } else {
+                        0.
+                    };
+                    p.restore(name_clip);
+                    if let Some(hit_clip) = geo.hit_clip {
+                        let icon_hit = intersect_rect(geo.icon, hit_clip);
+                        let label_hit = (w > 0.)
+                            .then(|| {
+                                intersect_rect(
+                                    Rect::new(geo.name_x, geo.icon.y, w, geo.icon.h),
+                                    hit_clip,
+                                )
+                            })
+                            .flatten();
+                        if icon_hit.is_some() || label_hit.is_some() {
+                            let empty = Rect::new(hit_clip.x, hit_clip.y, 0., 0.);
+                            self.hits.push((
+                                i,
+                                icon_hit.unwrap_or(empty),
+                                label_hit.unwrap_or(empty),
+                            ));
+                        }
+                    }
                 }
-                (geo.icon, geo.name_x)
             }
-        };
-        if icon.x < cell0.right() {
-            crate::icons::icon_for(&entry).draw(p, icon, pal, &s);
         }
-        // Align the UI baseline with Look A's 1.25 line-height.
-        let text_y = row.cy() - 0.5 * p.px();
-        let w = p.text(
-            Face::Ui,
-            s.font_size,
-            x,
-            text_y,
-            &entry.name.to_string_lossy(),
-            ink(pal.text),
-            (cell0.right() - s.cell_pad - x).max(0.),
-        );
-        p.restore(name_clip);
-        let clamp_x = |r: Rect| {
-            let left = r.x.clamp(cell0.x, cell0.right());
-            let right = r.right().clamp(left, cell0.right());
-            Rect::new(left, r.y, right - left, r.h)
-        };
-        self.hits
-            .push((i, clamp_x(icon), clamp_x(Rect::new(x, icon.y, w, icon.h))));
         let cells = [
             entry.modified.and_then(local_time).unwrap_or_default(),
             kind(&entry),
@@ -363,29 +466,40 @@ impl Details {
         status: treelist::Status<'_>,
     ) {
         let s = self.skin;
-        let row = self.grid(self.rows.rect(self.body, i));
-        let cell0 = self.table.cell(row, 0);
-        let geo = self.tree_row_geometry(row, depth);
-        let text_y = row.cy() - 0.5 * p.px();
-        let name_clip = p.clip(Rect::new(cell0.x, row.y, cell0.w, row.h));
+        let geo = self.tree_row_geometry(i, depth);
+        let Some(paint_clip) = geo.paint_clip else {
+            return;
+        };
+        let row_cy = geo.cell0.cy();
+        let text_y = row_cy - 0.5 * p.px();
+        // Clip to the Name cell's visible padding box (matching CSS
+        // overflow: hidden with padding: 0 10px on .row>div), while eliding
+        // status text against the inner content box.
+        let name_clip = p.clip(paint_clip);
         match status {
             treelist::Status::Loading => {
                 let x = geo.status_x;
-                let room = (cell0.right() - s.cell_pad - x).max(0.);
-                draw_italic_text(p, s.font_size, (x, text_y), "Loading…", pal.faint, room);
+                let room = (geo.cell0.right() - s.cell_pad - x).max(0.);
+                if room > 0. && x < paint_clip.right() && x + room > paint_clip.x {
+                    note_tree_name_shape();
+                    draw_italic_text(p, s.font_size, (x, text_y), "Loading…", pal.faint, room);
+                }
             }
             treelist::Status::Failed(message) => {
-                if geo.icon.x < cell0.right() {
-                    p.icon(glyph::WARN, s.icon_size, geo.icon.cx(), row.cy(), pal.warn);
+                if intersect_rect(geo.icon, paint_clip).is_some() {
+                    p.icon(glyph::WARN, s.icon_size, geo.icon.cx(), row_cy, pal.warn);
                 }
                 let x = geo.name_x;
-                let room = (cell0.right() - s.cell_pad - x).max(0.);
-                let label = if message.trim().is_empty() {
-                    "Could not read folder"
-                } else {
-                    message
-                };
-                p.text(Face::Ui, s.font_size, x, text_y, label, pal.warn, room);
+                let room = (geo.cell0.right() - s.cell_pad - x).max(0.);
+                if room > 0. && x < paint_clip.right() && x + room > paint_clip.x {
+                    let label = if message.trim().is_empty() {
+                        "Could not read folder"
+                    } else {
+                        message
+                    };
+                    note_tree_name_shape();
+                    p.text(Face::Ui, s.font_size, x, text_y, label, pal.warn, room);
+                }
             }
         }
         p.restore(name_clip);
