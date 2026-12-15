@@ -394,11 +394,16 @@ fn scroll_requests_cannot_rearm_an_exposed_selection() {
     no_launch(app, calls);
 }
 
-#[cfg(feature = "a11y")]
 #[test]
 fn header_enter_sorts_without_rearming_rows_even_when_deferred() {
     for deferred in [false, true] {
-        for source in ["pointer", "focus", "click"] {
+        for source in [
+            "pointer",
+            #[cfg(feature = "a11y")]
+            "focus",
+            #[cfg(feature = "a11y")]
+            "click",
+        ] {
             let (fixture, mut app, rx, base, _) = isolated(&format!("header-{source}-{deferred}"));
             let calls = fake(&mut app);
             fs::write(fixture.0.join("alpha"), []).unwrap();
@@ -419,7 +424,9 @@ fn header_enter_sorts_without_rearming_rows_even_when_deferred() {
             if source == "pointer" {
                 host.event(&mut app, press(40., 97.));
                 host.event(&mut app, release(40., 97.));
-            } else {
+            }
+            #[cfg(feature = "a11y")]
+            if source != "pointer" {
                 host.tree = Host::frame(&app);
                 host.event(
                     &mut app,

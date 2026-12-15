@@ -787,6 +787,7 @@ impl Details {
         self.selected.background(move |_| Some(selection));
     }
 
+    #[cfg(feature = "a11y")]
     pub(crate) fn check_full_queue(&self) {
         assert_eq!(self.replay.len(), 128);
         assert_eq!(
