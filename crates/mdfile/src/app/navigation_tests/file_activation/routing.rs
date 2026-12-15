@@ -1,6 +1,7 @@
 use super::*;
 mod ownership;
 mod page_barrier;
+mod palette;
 mod reconcile;
 #[cfg(feature = "a11y")]
 mod tabs_a11y;
@@ -39,6 +40,9 @@ impl InputHost for Host {
     }
     fn mods(&self) -> Mods {
         self.mods
+    }
+    fn gfx(&mut self) -> Option<&mut Gfx> {
+        Some(&mut self.gfx)
     }
     fn sender(&self) -> impl Fn(Msg) + Send + Sync + 'static {
         let tx = self.tx.clone();
@@ -253,7 +257,17 @@ fn grid_preview_routes_real_cells_and_switches_back() {
     host.event(&mut app, key(KeyName::Left, Mods::default()));
     assert_eq!(app.details.activation_row(), Some(0));
     host.paint_rows(&mut app);
-    host.event(&mut app, key(KeyName::F(1), Mods::default()));
+    host.event(
+        &mut app,
+        key(
+            KeyName::Char('1'),
+            Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        ),
+    );
     host.paint_rows(&mut app);
     host.click(&mut app, 1, 1);
     assert_eq!(app.details.activation_row(), Some(1));

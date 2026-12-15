@@ -2,6 +2,7 @@
 //! the host; the production coordinator owns focus, routing and dispatch.
 use super::*;
 use mdshared_ui::cursor::Cursor;
+use mdshared_ui::gfx::Gfx;
 
 pub(super) trait InputHost {
     #[cfg(feature = "a11y")]
@@ -10,6 +11,9 @@ pub(super) trait InputHost {
     fn size(&self) -> (f32, f32);
     fn focused(&self) -> bool;
     fn mods(&self) -> Mods;
+    fn gfx(&mut self) -> Option<&mut Gfx> {
+        None
+    }
     fn sender(&self) -> impl Fn(Msg) + Send + Sync + 'static;
     fn address_input(&mut self, address: &mut AddressBar, event: &Event) -> (bool, Option<Action>);
     fn schedule_address(&mut self, address: &AddressBar);
@@ -40,6 +44,9 @@ impl InputHost for Cx<'_, Msg> {
     }
     fn mods(&self) -> Mods {
         self.mods()
+    }
+    fn gfx(&mut self) -> Option<&mut Gfx> {
+        Cx::gfx(self)
     }
     fn sender(&self) -> impl Fn(Msg) + Send + Sync + 'static {
         let proxy = self.proxy();
