@@ -98,6 +98,13 @@ fn status_view_switch_requires_a_current_paint_and_complete_click() {
     assert_eq!(app.details.activation_row(), Some(1));
 
     view_button(&mut host, &mut app, 0, true);
+    host.event(&mut app, preedit());
+    assert!(app.details.composing());
+    view_button(&mut host, &mut app, 0, false);
+    assert_eq!(app.details.view(), View::Grid);
+    host.event(&mut app, Event::ImeDisabled);
+
+    view_button(&mut host, &mut app, 0, true);
     host.size.0 = 1140.;
     host.event(&mut app, Event::Resize { w: 1140., h: 800. });
     title_only(&mut app, &mut host);

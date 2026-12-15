@@ -23,18 +23,14 @@ impl MdfileApp {
         }
         let consume = match event {
             Event::Key(k) => matches!(k.name, Some(KeyName::Enter | KeyName::Escape)),
-            Event::MenuKey { .. }
-            | Event::Text(_)
-            | Event::ImeEnabled
-            | Event::ImeDisabled
-            | Event::Preedit(_)
-            | Event::Press { .. }
-            | Event::Wheel { .. } => true,
+            Event::MenuKey { .. } | Event::Text(_) | Event::Press { .. } | Event::Wheel { .. } => {
+                true
+            }
             _ => false,
         };
         let takes_over = consume
             || match event {
-                Event::Key(_) => true,
+                Event::Key(_) | Event::ImeEnabled | Event::ImeDisabled | Event::Preedit(_) => true,
                 #[cfg(feature = "a11y")]
                 Event::Action(req) => matches!(
                     req.action,
@@ -242,7 +238,7 @@ impl MdfileApp {
             self.details.set_view(view);
             self.commit_tab(true);
         } else {
-            self.details.focus(false);
+            self.details.focus_rows();
         }
         cx.cancel_ime_composition();
         cx.clear_ime_focus();
