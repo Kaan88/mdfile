@@ -5,8 +5,13 @@ wraps `mdshared_ui::grid::Grid` at the existing `cd17c64e` pin. Construct it
 from the pane rectangle, size, displayed count and scroll. Pass the current
 listing's `row(i)` as a closure and borrow its owner's `Selection` in `Style`.
 `hit` and `navigate` return displayed indices; `navigate` also reveals the
-target. The owner applies modifiers and selection changes. `resize` preserves
-the first visible item, including when the top edge falls in a gap.
+target. The owner applies modifiers and selection changes. Consecutive
+`resize` calls retain the original first visible item (including a gap
+offset) until `scroll_to` or reveal/navigation establishes a new position.
+If the viewport is shorter than one cell, reveal always aligns its top.
+Absolute scroll uses f64; the toolkit handles hits and visible rows relative
+to the first intersected pitch. A narrow Huge regression checks row 80,000
+at y=95, the single visible pixel of the next row and the final reveal.
 
 Mockup 04's rendered CSS wins over its 140 px note. Medium uses a 96 px
 square slot in a **112 × 150** cell, 8 px gaps, horizontal/vertical pane
@@ -21,6 +26,9 @@ gets a transient index, borrowed entry and target device edge. It can lend
 a `Picture`, report pending (45% icon), or fall back to the drawn type icon
 on failure or unsupported type. The fake builds one scene at a time from
 `kit.js` geometry and colors. No file reads or decoding for thumbnails.
+The one-device-pixel outline leaves transparent interiors clear. A separate
+transparent RGBA fixture checks page, selection and selected-plus-hover
+backgrounds; hover takes precedence as in `kit.css`.
 
 The 100,000-entry test uses a generated row callback, one select-all run,
 and counts row reads and provider calls at an intermediate offset and the
@@ -31,7 +39,7 @@ cache accounting (24 MB cap) and the 50 MB private-commit trial remain open.
 
 ## Local comparison, 2026-12-15
 
-Six Painter bitmaps against fresh headless Chrome `04-grid.html` captures,
+Six refreshed Painter bitmaps against cached headless Chrome `04-grid.html` captures,
 Look A, drawn icons, 1280 × 800 logical px. The temporary reference page
 omits **only the View popup** (`over:menu`); this exposes every cell for
 comparison. Chrome uses a new disposable profile per capture. No chrome,
@@ -44,19 +52,22 @@ whose largest absolute channel difference exceeds 16).
 
 | Theme / scale | Pane | >16 | Cells | Pictures | Labels | Pending | Failed |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Light 100% | 97.762 | 0.989 | 95.219 | 96.989 | 87.216 | 87.872 | 96.596 |
-| Light 125% | 97.441 | 1.292 | 94.528 | 95.891 | 87.605 | 88.625 | 96.560 |
-| Light 150% | 97.888 | 1.059 | 95.489 | 96.523 | 90.057 | 88.976 | 97.073 |
-| Dark 100% | 97.917 | 1.115 | 95.551 | 97.541 | 87.082 | 95.945 | 97.182 |
-| Dark 125% | 97.568 | 1.174 | 94.801 | 96.372 | 87.448 | 96.810 | 96.833 |
-| Dark 150% | 98.077 | 0.846 | 95.894 | 97.202 | 89.923 | 97.698 | 98.189 |
+| Light 100% | 97.757 | 0.989 | 95.209 | 96.973 | 87.216 | 87.872 | 96.596 |
+| Light 125% | 97.438 | 1.136 | 94.524 | 95.882 | 87.605 | 88.625 | 96.560 |
+| Light 150% | 97.887 | 1.079 | 95.487 | 96.520 | 90.057 | 88.976 | 97.073 |
+| Dark 100% | 97.916 | 1.112 | 95.549 | 97.536 | 87.082 | 95.945 | 97.182 |
+| Dark 125% | 97.574 | 1.174 | 94.813 | 96.389 | 87.448 | 96.810 | 96.833 |
+| Dark 150% | 98.074 | 0.846 | 95.887 | 97.192 | 89.923 | 97.698 | 98.189 |
 
 Differences concentrate in text edges and placement (`Edited` is one device
 pixel high at 125%), SVG versus Zeno antialiasing, rounded thumbnail borders
 and opacity rounding. The pending wrapper raises the icon by two device
 pixels in Chrome; the fixture matches its ink bounds at all three scales.
-Pending mean absolute RGB channel error is 0.05–0.21 out of 255 across the
-six crops. These are headless pane comparisons, not live-window captures.
+The comparator reports inclusive device-pixel bounds relative to the pending
+band, treating pixels differing from its top-left background as ink:
+`35,17..76,74`, `44,22..95,93`, `53,27..114,112` in both themes.
+Pending mean absolute RGB channel error is 0.052–0.207 out of 255 across
+the six crops. These are headless pane comparisons, not live-window captures.
 
 ## Reproduce
 
@@ -77,5 +88,5 @@ cargo clippy --offline --locked -p mdfile --bin mdfile --tests -- -D warnings
 python -B tools/compare_grid.py $out.FullName --chrome "C:\Program Files\Google\Chrome\Application\chrome.exe"
 ```
 
-Omit `--chrome` to reuse the reference PNGs. Six tests passed and Clippy
+Omit `--chrome` to reuse the reference PNGs. Ten tests passed and Clippy
 passed with warnings denied.

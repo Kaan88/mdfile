@@ -16,7 +16,8 @@ def compare(ref, actual, scale):
                 raise ValueError(f"Unexpected frame size {image.size} for {path}")
             return np.array(image.convert("RGB"), dtype=np.int16)
 
-    diff = np.abs(load(ref) - load(actual)).max(axis=2)
+    expected, rendered = load(ref), load(actual)
+    diff = np.abs(expected - rendered).max(axis=2)
 
     def crop(x, y, w, h):
         return diff[round(y * scale):round((y + h) * scale),
@@ -27,6 +28,16 @@ def compare(ref, actual, scale):
                                     112, height) for i in indices])
 
     pane = crop(240, 84, 1040, 690)
+    # Pending image band, index 15. Top-left pixel is unobstructed page fill.
+    def pending(image):
+        return image[round(262 * scale):round(358 * scale),
+                     round(1094 * scale):round(1206 * scale)]
+
+    def bounds(band):
+        y, x = np.nonzero(np.any(band != band[0, 0], axis=2))
+        return f"{x.min()},{y.min()}..{x.max()},{y.max()}" if x.size else "empty"
+
+    before, after = pending(expected), pending(rendered)
     print(f"{actual.stem}: pane {np.mean(pane == 0):.3%} >16 {np.mean(pane > 16):.3%}",
           *[f"{name} {np.mean(region == 0):.3%}" for name, region in [
               ("cells", cells(range(20), 0, 150)),
@@ -34,7 +45,9 @@ def compare(ref, actual, scale):
               ("labels", cells(range(20), 110, 33)),
               ("pending", cells([15], 8, 96)),
               ("failed", cells([16], 8, 96)),
-          ]])
+          ]],
+          f"pending RGB MAE {np.abs(before - after).mean():.3f}",
+          f"ink ref/actual {bounds(before)} / {bounds(after)}")
 
 
 def main():
