@@ -14,6 +14,8 @@ use mdshared_ui::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod thumbnail;
 
 const GAP: f32 = 8.;
 const FONT: f32 = 12.5;

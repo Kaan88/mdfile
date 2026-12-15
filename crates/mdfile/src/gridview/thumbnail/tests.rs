@@ -1,0 +1,349 @@
+use super::*;
+use crate::{
+    gridview::{Layout, Size, Style},
+    skin::Skin,
+};
+use mdshared_app::dirlist::Attributes;
+use mdshared_text::Bitmap;
+use mdshared_ui::{
+    gfx::{Gfx, Painter, Rect},
+    theme::LIGHT,
+};
+use std::{
+    ffi::OsStr,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+
+// Synthetic opaque red 4x2 PNG and 50% grey 8x4 JPEG.
+const PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 2, 8, 6, 0,
+    0, 0, 127, 168, 125, 99, 0, 0, 0, 19, 73, 68, 65, 84, 120, 156, 99, 252, 207, 192, 240, 159, 1,
+    9, 48, 49, 160, 1, 0, 63, 39, 2, 2, 234, 156, 60, 177, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+    130,
+];
+const JPEG: &[u8] = &[
+    255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219, 0, 67, 0, 8,
+    6, 6, 7, 6, 5, 8, 7, 7, 7, 9, 9, 8, 10, 12, 20, 13, 12, 11, 11, 12, 25, 18, 19, 15, 20, 29, 26,
+    31, 30, 29, 26, 28, 28, 32, 36, 46, 39, 32, 34, 44, 35, 28, 28, 40, 55, 41, 44, 48, 49, 52, 52,
+    52, 31, 39, 57, 61, 56, 50, 60, 46, 51, 52, 50, 255, 192, 0, 11, 8, 0, 4, 0, 8, 1, 1, 17, 0,
+    255, 196, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 196, 0, 20, 16, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 218, 0, 8, 1, 1, 0, 0, 63, 0, 63, 255,
+    217,
+];
+const WAIT: Duration = Duration::from_secs(5);
+
+fn file(name: &str) -> CompactEntry<'_> {
+    CompactEntry {
+        name: OsStr::new(name),
+        kind: Kind::File,
+        size: PNG.len() as u64,
+        modified: Some(UNIX_EPOCH),
+        created: None,
+        attributes: Attributes {
+            hidden: false,
+            system: false,
+            read_only: false,
+            offline: false,
+            placeholder: false,
+            reparse: ReparseKind::None,
+        },
+    }
+}
+
+fn idle(c: &Controller) {
+    let start = Instant::now();
+    while !c.pool.is_idle() {
+        assert!(start.elapsed() < WAIT);
+        thread::yield_now();
+    }
+    assert_eq!(c.pool.lost(), 0);
+}
+
+fn controller(reader: Arc<Reader>) -> Controller {
+    let mut c = Controller::new(reader, || {});
+    c.activate(Path::new("photos"));
+    c
+}
+
+#[test]
+fn decoded_pixels_reach_grid_and_preparation_is_precharged() {
+    let (tx, rx) = mpsc::channel();
+    let mut c = Controller::new(
+        Arc::new(|path, size, modified, created, max, _| {
+            assert_eq!(modified, Some(UNIX_EPOCH));
+            assert_eq!(created, None);
+            assert_eq!(max, MAX_ENCODED);
+            let data = if path == Path::new("photos").join("red.PNG") {
+                PNG
+            } else {
+                JPEG
+            };
+            assert_eq!(data.len() as u64, size);
+            Ok(data.to_vec())
+        }),
+        move || {
+            let _ = tx.send(());
+        },
+    );
+    c.activate(Path::new("photos"));
+    let mut bitmap = Bitmap::new(475, 218);
+    let mut gfx = Gfx::new();
+    let layout = Layout::new(Rect::new(0., 0., 380., 174.), Size::Medium, 2, 0.);
+    let mut draw = |c: &mut Controller| {
+        layout.draw(
+            &mut Painter::new(&mut bitmap, &mut gfx, 1.25),
+            &Style {
+                skin: &Skin::look_a(),
+                pal: &LIGHT,
+                selected: &Default::default(),
+                hover: None,
+            },
+            |i| {
+                Some(if i == 0 {
+                    file("red.PNG")
+                } else {
+                    CompactEntry {
+                        size: JPEG.len() as u64,
+                        ..file("grey.jpeg")
+                    }
+                })
+            },
+            &mut c.frame(1.25),
+        );
+    };
+    draw(&mut c);
+    rx.recv_timeout(WAIT).unwrap();
+    idle(&c);
+    assert!(c.poll());
+    let before = c.retained;
+    assert!(before >= 2 * 120 * 120 * 4 + (8 + 32) * 4);
+    draw(&mut c);
+    assert_eq!(c.retained, before);
+    let pixel = |x: usize| {
+        let i = 4 * (85 * 475 + x);
+        [bitmap.pixels[i + 2], bitmap.pixels[i + 1], bitmap.pixels[i]]
+    };
+    assert_eq!(pixel(88), [255, 0, 0]);
+    assert_eq!(pixel(238), [128; 3]);
+}
+
+#[test]
+fn identity_uses_exact_name_stamps_scale_and_edge_not_position() {
+    let mut c = controller(Arc::new(|_, _, _, _, _, _| Ok(PNG.to_vec())));
+    let entry = file("x.png");
+    let mut f = c.frame(1.);
+    for i in 0..20 {
+        assert!(matches!(f.request(i, &entry, 2), Thumbnail::Pending));
+    }
+    idle(&c);
+    assert_eq!(c.pending, 1);
+    let mut f = c.frame(1.);
+    let Thumbnail::Ready(p) = f.request(91, &entry, 2) else {
+        panic!()
+    };
+    assert_eq!(p.size(), (2, 1));
+    for variant in [
+        file("X.png"),
+        CompactEntry {
+            created: Some(UNIX_EPOCH),
+            ..entry
+        },
+        CompactEntry {
+            modified: None,
+            ..entry
+        },
+        CompactEntry { size: 1, ..entry },
+    ] {
+        assert!(matches!(f.request(91, &variant, 2), Thumbnail::Pending));
+    }
+    assert!(matches!(f.request(91, &entry, 3), Thumbnail::Pending));
+    assert!(matches!(
+        c.frame(1.01).request(91, &entry, 2),
+        Thumbnail::Pending
+    ));
+    idle(&c);
+    c.invalidate(&Path::new("photos").join("x.png"));
+    c.poll();
+    assert_eq!(c.slots.len(), 1);
+    assert!(matches!(
+        c.frame(1.).request(0, &entry, 2),
+        Thumbnail::Pending
+    ));
+    c.retire();
+    assert!(matches!(c.frame(1.).request(0, &entry, 2), Thumbnail::Icon));
+    assert_eq!((c.retained, c.pending), (0, 0));
+}
+
+#[test]
+#[cfg(windows)]
+fn native_names_survive_lossy_display_collisions() {
+    use std::os::windows::ffi::OsStringExt;
+    let mut name = OsString::from_wide(&[0xd800]);
+    name.push(".png");
+    let display = name.to_string_lossy();
+    let mut c = controller(Arc::new(|_, _, _, _, _, _| Ok(PNG.to_vec())));
+    let mut f = c.frame(1.);
+    f.request(
+        0,
+        &CompactEntry {
+            name: &name,
+            ..file("unused.png")
+        },
+        96,
+    );
+    f.request(1, &file(&display), 96);
+    idle(&c);
+    c.invalidate(&Path::new("photos").join(display.as_ref()));
+    assert!(c.poll());
+    assert_eq!(c.slots.len(), 1);
+    assert_eq!(
+        c.slots[0].key.path,
+        Path::new("photos").join(&name).as_os_str()
+    );
+}
+
+#[test]
+fn oversized_header_and_wrong_length_fall_back_without_retry() {
+    // Valid 8193x1 monochrome PNG: over our side limit despite its tiny payload.
+    const WIDE: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 32, 1, 0, 0, 0, 1, 1,
+        0, 0, 0, 0, 177, 242, 118, 243, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 96, 24, 5, 163,
+        96, 20, 140, 92, 0, 0, 4, 2, 0, 1, 20, 133, 86, 53, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+        96, 130,
+    ];
+    assert!(image::decode(WIDE, Limits::DEFAULT).is_ok());
+    let mut c = controller(Arc::new(|path, _, _, _, _, _| {
+        Ok(if path.ends_with("wide.png") {
+            WIDE
+        } else {
+            PNG
+        }
+        .to_vec())
+    }));
+    let mut f = c.frame(1.);
+    let wide = CompactEntry {
+        size: WIDE.len() as u64,
+        ..file("wide.png")
+    };
+    let changed = CompactEntry {
+        size: 1,
+        ..file("changed.png")
+    };
+    f.request(0, &wide, 96);
+    f.request(1, &changed, 96);
+    idle(&c);
+    let mut f = c.frame(1.);
+    assert!(matches!(f.request(0, &wide, 96), Thumbnail::Icon));
+    assert!(matches!(f.request(1, &changed, 96), Thumbnail::Icon));
+    assert_eq!(c.pending, 0);
+}
+
+#[test]
+fn ineligible_rows_never_submit_and_failures_are_bounded() {
+    let mut c = controller(Arc::new(|path, _, _, _, _, _| {
+        if path.ends_with("bad.png") {
+            Ok(vec![0; PNG.len()])
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }));
+    let mut bad = file("cloud.png");
+    bad.attributes.placeholder = true;
+    for entry in [
+        bad,
+        file("a.gif"),
+        file("../a.png"),
+        file("a:b.jpg"),
+        CompactEntry {
+            size: MAX_ENCODED as u64 + 1,
+            ..file("big.png")
+        },
+    ] {
+        assert!(matches!(
+            c.frame(1.).request(0, &entry, 96),
+            Thumbnail::Icon
+        ));
+    }
+    assert!(c.slots.is_empty());
+    for i in 0..=SLOTS {
+        let name = format!("{i}.jpg");
+        c.frame(1.).request(i, &file(&name), 96);
+        idle(&c);
+    }
+    let entry = file("bad.png");
+    c.frame(1.).request(0, &entry, 96);
+    idle(&c);
+    assert!(matches!(
+        c.frame(1.).request(1, &entry, 96),
+        Thumbnail::Icon
+    ));
+    assert_eq!(c.slots.len(), SLOTS);
+    assert_eq!(c.pending, 0);
+    assert!(c.slots.iter().all(|s| matches!(s.state, State::Failed)));
+}
+
+#[test]
+fn blocked_pair_refresh_with_identical_identity_and_nonjoining_drop() {
+    let (tx, rx) = mpsc::channel();
+    let (observed, cancelled) = mpsc::channel();
+    let mut c = controller(Arc::new(move |_, _, _, _, _, stop| {
+        let (release, wait) = mpsc::channel();
+        tx.send(release).unwrap();
+        wait.recv_timeout(WAIT).unwrap();
+        observed.send(stop()).unwrap();
+        Ok(PNG.to_vec())
+    }));
+    let mut f = c.frame(1.);
+    for i in 0..1000 {
+        f.request(i, &file(&format!("{i}.png")), 96);
+    }
+    let first = rx.recv_timeout(WAIT).unwrap();
+    let second = rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(c.pool.running(), 2);
+    assert_eq!(c.pool.pending(), OUTSTANDING - 2);
+    c.activate(Path::new("photos"));
+    c.frame(1.).request(0, &file("0.png"), 96);
+    first.send(()).unwrap();
+    assert!(cancelled.recv_timeout(WAIT).unwrap());
+    let new = rx.recv_timeout(WAIT).unwrap();
+    assert!(!c.poll());
+    assert_eq!(c.pending, 1);
+    let (done, dropped) = mpsc::channel();
+    thread::spawn(move || {
+        drop(c);
+        done.send(()).unwrap();
+    });
+    dropped.recv_timeout(Duration::from_secs(2)).unwrap();
+    for release in [second, new] {
+        release.send(()).unwrap();
+        assert!(cancelled.recv_timeout(WAIT).unwrap());
+    }
+}
+
+#[test]
+fn scroll_pressure_includes_undrained_pixels_and_evicts_old_reservations() {
+    let mut c = controller(Arc::new(|_, _, _, _, _, _| Ok(PNG.to_vec())));
+    for batch in 0..50 {
+        let mut f = c.frame(2.);
+        for i in 0..100 {
+            f.request(i, &file(&format!("{batch}-{i}.png")), 384);
+        }
+        idle(&c);
+        assert!(c.pending <= OUTSTANDING);
+        assert!(c.retained <= BUDGET);
+        assert!(c.poll());
+        assert!(c.retained <= BUDGET);
+        assert_eq!(c.pending, 0);
+        assert!(c.slots.len() <= BUDGET / (384 * 384 * 4));
+    }
+    assert!(matches!(
+        c.frame(2.).request(0, &file("0-0.png"), 384),
+        Thumbnail::Pending
+    ));
+    idle(&c);
+    c.activate(Path::new("photos"));
+    assert!(!c.poll());
+    assert!(c.slots.is_empty());
+}
