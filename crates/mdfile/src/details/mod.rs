@@ -191,10 +191,12 @@ impl Details {
         }
     }
 
-    pub fn loaded(&mut self) {
-        if self.table.dragging().is_none() && self.widths.apply(&mut self.table) {
+    pub fn loaded(&mut self) -> bool {
+        let changed = self.table.dragging().is_none() && self.widths.apply(&mut self.table);
+        if changed {
             self.invalidate_coordinates();
         }
+        changed
     }
 
     // Reflow is not a focus change. Keep keyboard edits in order, including

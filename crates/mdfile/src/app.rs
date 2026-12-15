@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use mdfile_core::completion::Destination;
 use mdfile_core::listing::{
-    PanePhase,
+    Generation, PanePhase,
     real::{RealPaneListing, real_pane_listing},
 };
 use mdfile_core::net::NetServices;
@@ -191,6 +191,7 @@ pub struct MdfileApp {
     address: AddressBar,
     pane: Option<RealPaneListing>,
     listing_wake: ListingWake,
+    initial_paint: Option<(Generation, Instant)>,
     files: OpenController,
     select_name: Option<String>,
     select_parent_entry: bool,
@@ -405,6 +406,7 @@ impl MdfileApp {
             address: AddressBar::new(skin, state.process.caches.net.clone()),
             pane: None,
             listing_wake: Default::default(),
+            initial_paint: None,
             // Never install a system dispatcher for measurement or tests.
             files: if cfg!(test) || opts.measuring() {
                 OpenController::default()
@@ -703,13 +705,26 @@ impl MdfileApp {
         );
         self.pane = Some(pane);
         if let Some(folder) = folder {
-            self.navigate(
+            let deadline = cx.now() + Duration::from_millis(6);
+            self.prepare_visit(
                 cx,
                 Destination {
                     folder,
                     select: None,
                 },
+                None,
             );
+            // Only coalesce paint. Drain every batch normally, even when the
+            // bounded reader needs us to make space before it can finish.
+            if let Some(pane) = &self.pane
+                && pane.phase().is_loading()
+                && cx.now() < deadline
+            {
+                self.initial_paint = Some((pane.generation(), deadline));
+                cx.timer_at("initial-paint", deadline);
+            } else {
+                cx.request_redraw_all();
+            }
         } else {
             self.toast = Some("Cannot represent this start folder".into());
             cx.request_redraw_all();
@@ -748,6 +763,12 @@ impl MdfileApp {
     }
 
     fn visit(&mut self, cx: &mut impl InputHost, dest: Destination, index: Option<usize>) {
+        self.finish_initial_paint(cx);
+        self.prepare_visit(cx, dest, index);
+        cx.request_redraw_all();
+    }
+
+    fn prepare_visit(&mut self, cx: &mut impl InputHost, dest: Destination, index: Option<usize>) {
         cx.cancel_ime_composition();
         self.release_press(cx);
         self.history_menu = None;
@@ -756,7 +777,6 @@ impl MdfileApp {
             cx.timer_at("details", cx.now() + mdshared_ui::dnd::FRAME);
         }
         self.schedule_listing(cx);
-        cx.request_redraw_all();
     }
 
     fn begin_navigation(&mut self, dest: Destination, index: Option<usize>, now: Instant) {
@@ -1196,6 +1216,28 @@ impl MdfileApp {
         self.schedule_listing(cx);
     }
 
+    fn finish_initial_paint(&mut self, cx: &mut impl InputHost) {
+        if self.initial_paint.take().is_some() {
+            cx.cancel_timer("initial-paint");
+        }
+    }
+
+    fn initial_paint_due(&mut self, cx: &mut impl InputHost) {
+        let Some((generation, _)) = self.initial_paint else {
+            return;
+        };
+        if self.pane.as_ref().map(RealPaneListing::generation) != Some(generation) {
+            self.initial_paint = None;
+            return;
+        }
+        // Completion may already be queued behind this timer. If the poll
+        // didn't itself request paint, show what we have even on a slow read.
+        self.poll_listing(cx);
+        if self.initial_paint.take().is_some() {
+            cx.request_redraw_all();
+        }
+    }
+
     fn poll_listing(&mut self, cx: &mut impl InputHost) {
         // Backpressure: drain the listing again on remap completion, even if
         // the last wake was consumed while the worker held the old snapshots.
@@ -1231,6 +1273,16 @@ impl MdfileApp {
                     cx.timer_at("toast", cx.now() + Duration::from_secs(3));
                 }
                 self.schedule_details(cx);
+                if let Some((initial, deadline)) = self.initial_paint
+                    && cx.now() < deadline
+                    && self
+                        .pane
+                        .as_ref()
+                        .is_some_and(|p| p.generation() == initial && p.phase().is_loading())
+                {
+                    return;
+                }
+                self.finish_initial_paint(cx);
                 cx.request_redraw_all();
                 return;
             }
@@ -1780,8 +1832,9 @@ impl MdfileApp {
                 cx.request_redraw_all();
             }
             Msg::Widths => {
-                self.details.loaded();
-                cx.request_redraw_all();
+                if self.details.loaded() {
+                    cx.request_redraw_all();
+                }
             }
             Msg::Listing => self.poll_listing(cx),
             Msg::FileOpen(name) => {
@@ -1872,6 +1925,7 @@ impl App for MdfileApp {
                 self.message(cx, Msg::Address);
             }
             "listing" => self.message(cx, Msg::Listing),
+            "initial-paint" => self.initial_paint_due(cx),
             "recovery" => self.poll_recovery(cx),
             "page-status" => cx.request_redraw_all(),
             "details" => {
@@ -2012,6 +2066,8 @@ impl App for MdfileApp {
 
 #[cfg(test)]
 mod navigation_tests;
+#[cfg(test)]
+mod startup_paint_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
