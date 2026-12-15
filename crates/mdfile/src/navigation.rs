@@ -92,6 +92,7 @@ struct Visit {
     hidden: bool,
 }
 struct Pending {
+    streamed: Option<Bookmark>,
     failed: bool,
     retrying: bool,
     generation: Generation,
@@ -101,6 +102,9 @@ struct Pending {
 }
 #[derive(Default)]
 pub struct History {
+    // Set only for the synchronous restart of a suspended scan. Its visibility
+    // must be known before begin_navigation requests the incoming view.
+    resuming: Option<Bookmark>,
     last_id: u64,
     visits: Vec<Visit>,
     current: Option<usize>,
@@ -124,6 +128,11 @@ impl History {
     // Keep paths for explicit travel, never their old view state or rollback rights.
     pub fn retire(&mut self, changed: &impl Fn(&FolderPath) -> bool) -> bool {
         let mut affected = false;
+        if let Some(request) = &mut self.pending
+            && changed(&request.folder)
+        {
+            request.streamed = None;
+        }
         for visit in &mut self.visits {
             if changed(&visit.folder) {
                 affected = true;
@@ -242,7 +251,10 @@ impl History {
         }
     }
     pub fn hidden(&self, index: Option<usize>) -> bool {
-        index.is_some_and(|i| self.visits[i].hidden)
+        self.resuming.as_ref().map_or_else(
+            || index.is_some_and(|i| self.visits[i].hidden),
+            |saved| saved.show_hidden,
+        )
     }
     pub fn request(
         &mut self,
@@ -252,6 +264,7 @@ impl History {
         input_revision: u64,
     ) {
         self.pending = Some(Pending {
+            streamed: self.resuming.take(),
             retrying: false,
             generation: pane.generation(),
             input_revision,
@@ -287,6 +300,12 @@ impl History {
     }
     pub fn pending_index(&self) -> Option<usize> {
         self.pending.as_ref()?.index
+    }
+    pub fn take_streamed(&mut self) -> Option<Bookmark> {
+        self.pending.as_mut()?.streamed.take()
+    }
+    pub fn resume_streamed(&mut self, saved: Bookmark) {
+        self.resuming = Some(saved);
     }
     pub fn selection_superseded(&self, revision: u64) -> bool {
         self.pending
@@ -326,7 +345,8 @@ impl History {
         };
         self.current = Some(index);
         self.visits[index].retired = false;
-        self.visits[index].bookmark.take()
+        // Even an empty selection on a suspended stream has priority.
+        request.streamed.or(self.visits[index].bookmark.take())
     }
 }
 

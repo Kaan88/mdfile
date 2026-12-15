@@ -42,6 +42,7 @@ enum InputOutcome {
 }
 
 pub struct Bookmark {
+    pub show_hidden: bool,
     top: Option<std::path::PathBuf>,
     scroll: f32,
     offset: f32,
@@ -188,7 +189,6 @@ impl Details {
         self.hits.clear();
         self.header_focus = None;
         self.replay_claimed_rows = false;
-        self.selected.prepare_save();
     }
 
     pub fn settle_hidden(&mut self, pane: &mut RealPaneListing, now: Instant) -> bool {
@@ -546,6 +546,7 @@ impl Details {
         let rows = pane.listing()?;
         let top = self.rows.visible().start;
         Some(Bookmark {
+            show_hidden: pane.show_hidden(),
             top: rows.path_at(top),
             scroll: self.rows.scroll,
             offset: self.rows.scroll - top as f32 * self.rows.row_h,
@@ -553,6 +554,27 @@ impl Details {
             keyboard: self.keyboard,
             selected: self.selected.save(rows),
         })
+    }
+
+    pub fn depart_stream(
+        &mut self,
+        rows: mdfile_core::listing::StreamRows,
+        show_hidden: bool,
+    ) -> Bookmark {
+        let top = self.rows.visible().start;
+        // Don't substitute a pre-remap cursor for an unresolved user edit.
+        if self.blocks_listing() {
+            self.selected.edit().reset();
+        }
+        Bookmark {
+            show_hidden,
+            top: rows.path_at(top),
+            scroll: self.rows.scroll,
+            offset: self.rows.scroll - top as f32 * self.rows.row_h,
+            across: self.across,
+            keyboard: self.keyboard,
+            selected: self.selected.save_rows(remap::SaveRows::Stream(rows)),
+        }
     }
 
     pub fn restore(&mut self, pane: &RealPaneListing, saved: Bookmark) {

@@ -15,6 +15,34 @@ fn ids(win: &WindowState) -> Vec<TabId> {
 }
 
 #[test]
+fn hidden_replay_only_updates_the_parked_residency_and_preserves_disarm() {
+    let mut win = WindowState::new(WindowKey(1));
+    let now = Instant::now();
+    let home = win.active_tab().id();
+    let folder_id = win.open_tab(folder("same"), Foreground, now);
+    let (id, _) = win.take_listing_changes(now).load.unwrap();
+    let mut saved = win.active_tab().active_pane().unwrap().clone();
+    saved.selection.cursor = Some("changed".into());
+    saved.scroll.top = Some("anchor".into());
+    win.set_activation_blocked(true);
+    assert!(!win.update_hidden_bookmark(id, saved.clone()));
+    win.activate(home, now);
+    let mut wrong = saved.clone();
+    wrong.descriptor = folder("other");
+    assert!(!win.update_hidden_bookmark(id, wrong));
+    assert!(win.update_hidden_bookmark(id, saved.clone()));
+    win.activate(folder_id, now + KEEP_INACTIVE);
+    let current = win.active_tab().active_pane().unwrap();
+    assert!(current.activation_blocked);
+    assert_eq!(current.selection, saved.selection);
+    assert_eq!(current.scroll, saved.scroll);
+    let (next, _) = win.take_listing_changes(now + KEEP_INACTIVE).load.unwrap();
+    assert_ne!(id, next);
+    win.activate(home, now + KEEP_INACTIVE);
+    assert!(!win.update_hidden_bookmark(id, saved));
+}
+
+#[test]
 fn retire_only_affected_live_and_closed_bookmarks() {
     let mut win = WindowState::new(WindowKey(1));
     let now = Instant::now();

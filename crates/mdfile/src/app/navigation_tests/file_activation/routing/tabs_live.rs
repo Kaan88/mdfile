@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::tabs::TabCommand;
+mod lifetime;
 mod review;
 
 fn ctrl(host: &mut Host, app: &mut MdfileApp, name: KeyName, shift: bool) {
@@ -382,6 +383,11 @@ fn retired_parked_visit_does_not_restore_a_replacement_file() {
     let deadline = app.window().next_eviction().unwrap();
     app.sync_tabs(&mut host, deadline, false);
     ctrl(&mut host, &mut app, KeyName::Tab, false);
+    assert!(
+        matches!(app.pane.as_ref().unwrap().phase(), PanePhase::Failed(e)
+        if e.kind == mdfile_core::listing::ListingErrorKind::DriveChanged)
+    );
+    host.event(&mut app, key(KeyName::F(5), Mods::default()));
     host.drain_until(&mut app, ready);
     host.paint_rows(&mut app);
     assert!(app.details.selection().is_empty());
