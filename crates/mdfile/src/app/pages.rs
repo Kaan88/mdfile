@@ -550,30 +550,14 @@ impl MdfileApp {
         let expires = self.draw_page(p, size, focus, now);
         // The host clips even a full draw pass to its damage. Building row hit
         // boxes during a title-only redraw doesn't make the rows visible.
-        if blocked && !self.page_blocks_details() && !self.covers_rows(p, size) {
-            self.pages.rows_visible = visible;
-            self.pages.barrier = true;
+        if !self.page_blocks_details() {
+            let covered = self.details.record_body_paint(p);
+            if blocked && !covered {
+                self.pages.rows_visible = visible;
+                self.pages.barrier = true;
+            }
         }
         expires
-    }
-
-    fn covers_rows(&self, p: &mut Painter, size: (f32, f32)) -> bool {
-        let pane = self.details.pane_rect(size);
-        let s = self.skin;
-        let y = pane.y + s.header_h + s.rows_pad;
-        let body = Rect::new(
-            pane.x + s.row_inset,
-            y,
-            pane.w - 2. * s.row_inset,
-            pane.bottom() - s.rows_pad - y,
-        );
-        if body.w <= 0. || body.h < s.row_h {
-            return false;
-        }
-        let clip = p.clip(body);
-        p.restore(clip);
-        let (x0, y0, x1, y1) = p.dev_rect(body);
-        clip.0 <= x0 && clip.1 <= y0 && clip.2 >= x1 && clip.3 >= y1
     }
 
     pub(super) fn page_blocks_details(&self) -> bool {

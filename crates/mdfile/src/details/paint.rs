@@ -207,6 +207,21 @@ impl Details {
         }
     }
 
+    pub fn record_body_paint(&mut self, p: &mut Painter) -> bool {
+        let body = self.body;
+        if body.w <= 0. || body.h < self.rows.row_h {
+            return false;
+        }
+        let clip = p.clip(body);
+        p.restore(clip);
+        let (x0, y0, x1, y1) = p.dev_rect(body);
+        let covered = clip.0 <= x0 && clip.1 <= y0 && clip.2 >= x1 && clip.3 >= y1;
+        if covered && self.provisional {
+            self.painted_stream = Some(self.rows);
+        }
+        covered
+    }
+
     pub fn draw(
         &mut self,
         p: &mut Painter,
@@ -218,6 +233,11 @@ impl Details {
         let s = self.skin;
         let sort = pane.and_then(|p| p.displayed_view()).map(|v| v.sort);
         self.paint_header(p, pal, sort, focus);
+        // Refresh a stationary band before painting selected backgrounds,
+        // including the last autoscroll frame when no further tick is due.
+        if self.provisional && self.marquee.preview().is_some() && self.record_body_paint(p) {
+            self.preview_band();
+        }
         let clip = p.clip(self.body);
         self.hits.clear();
         #[cfg(feature = "measure-m1")]

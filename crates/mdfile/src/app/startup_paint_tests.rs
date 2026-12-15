@@ -135,7 +135,7 @@ fn start_with_delay(
     if !preparation.is_zero() {
         return (host, app);
     }
-    assert_eq!(host.timer, Some(started + Duration::from_millis(6)));
+    assert_eq!(host.timer, Some(started + Duration::from_millis(16)));
     app.route_message(&mut host, Msg::Widths);
     assert_eq!(host.redraws, 0);
     (host, app)
@@ -169,7 +169,7 @@ fn drains_without_postponing_and_paints_ready_or_failed_immediately() {
 
 #[test]
 fn slow_visit_preparation_redraws_without_arming_an_expired_timer() {
-    let (host, app) = start_with_delay("overdue", false, "", Duration::from_millis(9));
+    let (host, app) = start_with_delay("overdue", false, "", Duration::from_millis(16));
     assert_eq!(host.redraws, 1);
     assert!(host.timer.is_none());
     assert!(app.initial_paint.is_none());

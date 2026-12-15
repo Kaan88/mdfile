@@ -723,7 +723,9 @@ impl MdfileApp {
         self.pane = Some(pane);
         if let Some(folder) = folder {
             let started = now();
-            let deadline = started + Duration::from_millis(6);
+            // Allow one reader flush interval for the sorted snapshot to
+            // follow a fast partial batch. Ready and failure paint immediately.
+            let deadline = started + Duration::from_millis(16);
             self.prepare_visit(
                 cx,
                 Destination {

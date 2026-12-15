@@ -118,6 +118,9 @@ pub struct Details {
     rows: Rows,
     selected: remap::Selected,
     provisional: bool,
+    // Streaming batches append without changing the existing row identities.
+    // Keep hit testing on the last covered viewport until its replacement draws.
+    painted_stream: Option<Rows>,
     typeahead: jump::Jump,
     replay: Vec<DeferredInput>,
     pointer_epoch: u64,
@@ -131,6 +134,9 @@ pub struct Details {
     across: f32,
     hthumb: Option<f32>,
     marquee: Marquee,
+    additive_preview: Option<Selection>,
+    // Hover can clear on pointer leave while a captured band keeps scrolling.
+    band_pointer: (f32, f32),
     deferred: Option<(Option<usize>, Mods)>,
     // Measured icon/name rectangles for just the last painted viewport.
     hits: Vec<(usize, Rect, Rect)>,
@@ -160,6 +166,7 @@ impl Details {
             rows: Rows::new(skin.row_h, 0., 0),
             selected: Default::default(),
             provisional: false,
+            painted_stream: None,
             typeahead: Default::default(),
             replay: vec![],
             pointer_epoch: 0,
@@ -173,6 +180,8 @@ impl Details {
             across: 0.,
             hthumb: None,
             marquee: Default::default(),
+            additive_preview: None,
+            band_pointer: (-1., -1.),
             deferred: None,
             hits: vec![],
             #[cfg(feature = "measure-m1")]
@@ -473,6 +482,7 @@ impl Details {
         self.replay.clear();
         self.selected.edit().reset();
         self.provisional = false;
+        self.painted_stream = None;
         self.rows.scroll = 0.;
         self.across = 0.;
         self.header_focus = None;
@@ -590,7 +600,10 @@ impl Details {
     }
 
     pub fn selection(&self) -> &Selection {
-        self.marquee.preview().unwrap_or(&self.selected.value)
+        self.additive_preview
+            .as_ref()
+            .or_else(|| self.marquee.preview())
+            .unwrap_or(&self.selected.value)
     }
 
     pub fn pending(&self) -> bool {
@@ -666,6 +679,11 @@ impl Details {
                         self.header_focus = input.header;
                     }
                 }
+                // An earlier deferred key can scroll the stream before replay.
+                if self.unpainted_press(&input.event) {
+                    self.first = None;
+                    continue;
+                }
                 if !input.header_only || self.header_focus.is_some() {
                     let before = self.input_revision;
                     self.apply_input(pane, &input.event, input.mods, input.at, input.double);
@@ -717,7 +735,11 @@ impl Details {
         let area = self.band_area();
         let before = self.rows.scroll;
         let active = self.marquee.tick(&mut self.rows, area, now);
-        if before != self.rows.scroll {
+        if active && self.provisional {
+            // tick advances the live scroll *and* rebuilds the preview, even
+            // on its first (zero-delta) frame. Only the scroll is live.
+            self.preview_band();
+        } else if before != self.rows.scroll {
             self.preview_count = self.marquee.preview().map(Selection::len);
         }
         active || self.pending() || self.typeahead.pending() || !self.replay.is_empty()
@@ -762,11 +784,51 @@ impl Details {
     }
 
     fn drag_band(&mut self) -> bool {
+        self.band_pointer = self.pointer;
+        self.preview_band()
+    }
+
+    fn band_rows(&self) -> Rows {
+        if self.provisional {
+            self.painted_stream.unwrap_or(Rows {
+                count: 0,
+                ..self.rows
+            })
+        } else {
+            self.rows
+        }
+    }
+
+    fn preview_band(&mut self) -> bool {
         let changed = self
             .marquee
-            .drag(&self.rows, self.band_area(), self.pointer);
+            .drag(&self.band_rows(), self.band_area(), self.band_pointer);
         if changed {
-            self.preview_count = self.marquee.preview().map(Selection::len);
+            if let Some(sum) = &mut self.additive_preview
+                && let Some(band) = self.marquee.preview()
+            {
+                // The non-additive preview is one clipped run. Union it with
+                // the untouched base as ranges, even for very large bands.
+                if let ([run], Some(anchor), Some(cursor)) =
+                    (band.ranges(), band.anchor(), band.cursor())
+                {
+                    // set_band with no additional rows copies the compact
+                    // base runs without moving the new anchor.
+                    sum.select_only(anchor);
+                    sum.set_band([], Some(&self.selected.value), true);
+                    let extend = Mods {
+                        ctrl: true,
+                        shift: true,
+                        ..Mods::default()
+                    };
+                    sum.click(run.start, extend);
+                    sum.click(run.end - 1, extend);
+                    sum.set_cursor(cursor);
+                } else {
+                    sum.clone_from(&self.selected.value);
+                }
+            }
+            self.preview_count = Some(self.selection().len());
         }
         changed
     }
@@ -798,6 +860,7 @@ impl Details {
 
     fn cancel_gesture(&mut self) {
         self.marquee.cancel();
+        self.additive_preview = None;
         self.preview_count = None;
         self.deferred = None;
         self.thumb = None;
@@ -904,16 +967,29 @@ impl Details {
             .hits
             .iter()
             .any(|(i, icon, name)| Some(*i) == row && (icon.contains(x, y) || name.contains(x, y)));
+        // Marquee truncates even its Ctrl base to the supplied row count.
+        // When End has already selected beyond the paint, let the toolkit
+        // clip just the new band and keep the original selection separately.
+        let rows = self.band_rows();
+        let last = self.selected.value.ranges().last();
+        let preserve_tail =
+            mods.ctrl && self.provisional && last.is_some_and(|r| r.end > rows.count);
         if button == Button::Left
             && self.marquee.press(
-                &self.rows,
+                &rows,
                 self.band_area(),
                 self.pointer,
                 item,
-                mods,
+                Mods {
+                    ctrl: mods.ctrl && !preserve_tail,
+                    ..mods
+                },
                 &self.selected.value,
             )
         {
+            if preserve_tail {
+                self.additive_preview = Some(self.selected.value.clone());
+            }
             self.deferred = Some((row, mods));
         } else if let Some(i) = row {
             if button == Button::Right {
@@ -928,19 +1004,24 @@ impl Details {
     }
 
     fn release(&mut self, pane: &mut RealPaneListing, now: Instant) -> bool {
-        let (x, y) = self.pointer;
         if self.table.dragging().is_some() {
-            self.drag(x);
+            self.drag(self.pointer.0);
             self.cancel();
         } else if let Some(k) = self.title_down.take() {
             if self.hit() == Some(HeaderHit::Title(k)) {
                 pane.toggle_sort(SORT[k], now);
             }
         } else if let Some((row, mods)) = self.deferred.take() {
-            self.marquee.drag(&self.rows, self.band_area(), (x, y));
+            self.drag_band();
             self.preview_count = None;
+            let additive = self.additive_preview.take();
             if self.marquee.preview().is_some() {
-                self.marquee.release(self.selected.edit());
+                if let Some(sum) = additive {
+                    self.marquee.cancel();
+                    *self.selected.edit() = sum;
+                } else {
+                    self.marquee.release(self.selected.edit());
+                }
             } else {
                 self.marquee.cancel();
                 if let Some(i) = row {
@@ -1081,6 +1162,10 @@ impl Details {
         if pane.is_showing_previous() {
             return Ignored;
         }
+        if self.unpainted_press(event) {
+            self.first = None;
+            return Ignored;
+        }
         if matches!(pane.phase(), PanePhase::Disconnected { .. }) {
             // Read-only snapshot: allow inspection, never header edits,
             // context menus, activation or other command shortcuts.
@@ -1190,6 +1275,23 @@ impl Details {
         } else {
             Ignored
         }
+    }
+
+    fn unpainted_press(&self, event: &Event) -> bool {
+        if !self.provisional {
+            return false;
+        }
+        let Event::Press {
+            button: Button::Left | Button::Right,
+            x,
+            y,
+            ..
+        } = *event
+        else {
+            return false;
+        };
+        let area = self.band_area();
+        self.rows.row_at(area, x, y) != self.painted_stream.and_then(|rows| rows.row_at(area, x, y))
     }
 
     // Bind presses before coalescing motion or replaying a deferred gesture:
