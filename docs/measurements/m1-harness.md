@@ -259,7 +259,9 @@ helpers. Example **invented schema data**, with the request ID echoed:
 - Embed `StartupTrace::format_json()` from `crates/mdfile-core/src/trace.rs`.
   Use `mdfile_win::process_start()` throughout; reject the `main` fallback.
   Review the analyzer allowlist alongside any new permitted startup stages.
-  Use the same 0.01 ms precision for row marks. `first_frame` is a **frame
+  Keep row marks and scroll boundaries unrounded. Only comparisons against
+  startup trace marks allow half a 0.01 ms tick. A scroll must start at or
+  after completion and last at least 3,000 ms. `first_frame` is a **frame
   number**, not elapsed time.
 - At toolkit `cd17c64e`, `App::draw` gets damage, not a presentation report.
   Capture the actual painted Details state for the requested frame

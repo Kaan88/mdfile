@@ -1,10 +1,10 @@
 # mdfile: working notes for agents
 
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
-`m1/browse-pages` combines browsing, session restore, sidebar and folder pages.
-`798052b` passed 308 tests (one ignored), before shutdown cancellation `3ff52c8`,
-sidebar join `85cf045`, composition fixes `3617c07` and scroll-only input `49edf7a`.
-`f283fff` passed 320 tests (one ignored), toolkit `cd17c64e`.
+`m1/integrated` combines browsing, session restore, sidebar, folder pages and
+opt-in measurement. `425bbaa` passed 337 default and 349 measurement-enabled
+tests (one manual SMB probe ignored in each), toolkit `cd17c64e`. See
+[trial results](docs/measurements/m1.md) for the outstanding performance targets.
 For `test.ps1` use a temporary profile/settings,
 `MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, `MDFILE_SKIP_DISCOVERY=1`, Cargo offline.
 See README for the preview.**
@@ -31,7 +31,7 @@ See README for the preview.**
 | 10–11 | F4 drive feed, known-folder pins, Ctrl+B, collapse state, shared classification, accessible actions. | [Sidebar handoff and render checks](docs/M1-SIDEBAR.md). Details starts after the width returned by `Sidebar::layout`. |
 | 12 | `icons.rs` supplies cached drawn icons to Details. `mdfile_win::open::OpenController` dispatches one local file at a time on a worker. | M5 embedded/system pixels. |
 | 13 | Window placement, committed folder and installed sort. | [Session contract](docs/M1-SESSION.md). |
-| 14 | [Folder pages and mockup 17](docs/measurements/m1-pages.md). `app/pages.rs` shares `InputHost` with Details. | Real-window measurement remains separate. |
+| 14 | [Folder pages and mockup 17](docs/measurements/m1-pages.md). `app/pages.rs` shares `InputHost` with Details. | [Measurement protocol](docs/measurements/m1-harness.md); five accepted cold boots per size. |
 
 Page barriers keep unpainted rows inert while preserving live same-generation
 IME notifications. Page scrolling is not a focus transfer. A retired drive
@@ -86,6 +86,10 @@ channel per job. Before departure, the active pane completes any pending remap a
 replays completed modifier gestures. Cancelled or replaced receivers cannot install late results.
 The Details timer also advances bounded type-to-jump slices. `accessible.rs` creates
 nodes for the viewport and off-screen cursor; avoid `a11y::list` here (all rows).
+Deferred gestures claim selection only when executed. Only a successful row
+takeover in the current focus epoch can authorize later queued folder Enter;
+this carries across type-search ticks. Never authorize an earlier Enter or
+replay file activation. Disabled drive rows are not keyboard focus stops.
 
 2026-12-15, task 12: compared all six renders to headless Chrome `03-details.html?thumb=1&look=a`
 on Windows. The header rule, row fills, size right edge and status rule align. At 1×,

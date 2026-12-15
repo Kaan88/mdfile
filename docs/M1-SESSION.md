@@ -30,7 +30,9 @@ windows. Neither routing nor shell registration happens here.
 2. Apply valid saved placement via `Cx::restore_place`. Give `set_placement`
    the toolkit Saver's normal-bounds/maximize setting on change. Skip absent
    captures. Toolkit restore handles monitor and DPI changes. Movement and
-   resize restart the Saver's 500 ms timer. Capture once more on close after
+   resize restart the Saver's 500 ms timer. Start that timer after the
+   first presented frame even if no move arrives, so initial placement can
+   be saved while the window is open. Capture once more on close after
    presentation. First-frame-only exits never start listing or save state.
 3. Call `window.start(opts.start_folder.as_deref())`. `Explicit` wins even
    when unrepresentable: use `navigation::start_folder` and its error path.
