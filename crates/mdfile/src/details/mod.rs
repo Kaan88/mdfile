@@ -406,6 +406,9 @@ impl Details {
             });
         self.rows.scroll = self.rows.clamp_scroll(scroll);
         self.scroll_x(saved.across);
+        if let Some(column) = self.header_focus {
+            self.focus_column(column);
+        }
         self.keyboard |= saved.keyboard;
         self.selected
             .restore(saved.selected, rows, folder.to_path_buf());

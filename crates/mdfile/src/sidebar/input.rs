@@ -163,13 +163,23 @@ impl Sidebar {
                     }
                     self.focus_visible();
                 } else {
-                    self.input.held = self.hit(x, y).filter(|entry| {
-                        !matches!(*entry, Entry::Row { group: 1, row } if self.drives[row].unresolved)
-                    });
+                    let hit = self.hit(x, y);
+                    if matches!(hit, Some(Entry::Row { group: 1, row }) if self.drives[row].unresolved)
+                    {
+                        // Confirmation may arrive before either Enter or release.
+                        // Neither should inherit a cached drive's identity.
+                        self.input.focus = Some(Entry::Heading(1));
+                        self.reveal_focus();
+                        return (true, None);
+                    }
+                    self.input.held = hit;
                     // A command can cancel capture before release. It still
                     // belongs to this destination, not the file behind it.
                     self.input.focus = self.input.held;
                 }
+            }
+            Event::Press { x, y, .. } if self.area.contains(x, y) => {
+                self.input.cancel_pointer();
             }
             Event::Release {
                 x,

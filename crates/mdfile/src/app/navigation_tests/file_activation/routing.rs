@@ -1,9 +1,11 @@
 use super::*;
 mod ownership;
+mod reconcile;
 use mdfile_core::session::{Store, Tab, View};
 use mdshared_ui::{cursor::Cursor, gfx::Gfx, textfield::Preedit};
 
 struct Host {
+    size: (f32, f32),
     #[cfg(feature = "a11y")]
     tree: a11y::Tree,
     gfx: Gfx,
@@ -23,7 +25,7 @@ impl InputHost for Host {
         Instant::now()
     }
     fn size(&self) -> (f32, f32) {
-        (1280., 800.)
+        self.size
     }
     fn focused(&self) -> bool {
         self.focused
@@ -71,6 +73,7 @@ impl Host {
             let _ = sender.send(Msg::Address);
         });
         Self {
+            size: (1280., 800.),
             #[cfg(feature = "a11y")]
             tree: Self::frame(app),
             gfx: Gfx::new(),

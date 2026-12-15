@@ -216,7 +216,7 @@ impl Pages {
         self.pressed.is_some()
     }
 
-    #[cfg(all(test, windows, feature = "a11y"))]
+    #[cfg(test)]
     pub(super) fn recovery_pending(&self) -> bool {
         self.worker.is_pending()
     }
@@ -620,7 +620,7 @@ impl MdfileApp {
 
     pub(super) fn page_input(&mut self, cx: &mut impl InputHost, event: &Event) {
         self.drain_drives(cx);
-        if self.history_invalidated
+        if self.details_disarmed
             && matches!(event, Event::Key(k) if matches!(k.name,Some(KeyName::Enter|KeyName::Space)))
         {
             return;
@@ -639,7 +639,7 @@ impl MdfileApp {
         let before = (self.pages.pressed, self.pages.focused, self.pages.hover);
         let action = self.pages.input(event);
         if action.is_some() || self.pages.focused != before.1 || self.pages.pressed.is_some() {
-            self.history_invalidated = false;
+            self.details_disarmed = false;
         }
         if before != (self.pages.pressed, self.pages.focused, self.pages.hover) {
             cx.request_redraw_all();

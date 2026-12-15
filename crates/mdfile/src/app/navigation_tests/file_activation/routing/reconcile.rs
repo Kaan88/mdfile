@@ -1,0 +1,240 @@
+use super::*;
+use mdfile_core::sidebar::{DriveUpdate, Kind, SidebarStore, Volume};
+
+fn press(x: f32, y: f32) -> Event {
+    Event::Press {
+        x,
+        y,
+        button: Button::Left,
+        clicks: 1,
+    }
+}
+
+fn release(x: f32, y: f32) -> Event {
+    Event::Release {
+        x,
+        y,
+        button: Button::Left,
+    }
+}
+
+// Only the storage worker runs. Delay delivery until the window owns input.
+fn restore(app: &mut MdfileApp, host: &mut Host, fixture: &Fixture, state: &str, cache: &[Volume]) {
+    let dir = fixture.0.join("child");
+    fs::write(dir.join("sidebar.state"), state).unwrap();
+    fs::write(
+        dir.join("volumes.ini"),
+        mdshared_app::volumes::encode_cache(cache),
+    )
+    .unwrap();
+    app.places.store = SidebarStore::new(dir);
+    let (tx, rx) = mpsc::channel();
+    app.places
+        .store
+        .start(move || tx.send(Msg::Places).unwrap());
+    app.route_message(host, rx.recv_timeout(STORE_WAIT).unwrap());
+    std::mem::take(&mut app.places.store).finish();
+}
+
+#[cfg(feature = "a11y")]
+fn visible_focus(app: &MdfileApp, expected: &str, size: (f32, f32)) {
+    let mut tree = a11y::Tree::new(a11y::id("root"));
+    let focus = app.build_nodes(&mut tree, "Files", 1.);
+    assert_eq!(focus, a11y::id(expected));
+    let frame = tree.end(focus);
+    assert!(tree.accepts(focus));
+    let bounds = frame
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == focus)
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    assert!(bounds.x0 < bounds.x1 && bounds.x1 <= f64::from(size.0));
+    assert!(bounds.y0 < bounds.y1 && bounds.y1 <= f64::from(size.1));
+}
+
+#[test]
+fn joined_pages_lost_sidebar_focus_cannot_confirm_explorer_after_reflow() {
+    let (_fixture, mut app, rx, base, _) = isolated("reflow-page");
+    let calls = fake(&mut app);
+    app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    let paint = |app: &mut MdfileApp, host: &mut Host| {
+        let mut image = mdshared_text::Bitmap::new(host.size.0 as _, host.size.1 as _);
+        let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+        app.draw_content(&mut p, host.size, true, Instant::now());
+    };
+    paint(&mut app, &mut host);
+    host.event(&mut app, traversal(KeyName::Tab, false));
+    host.event(&mut app, traversal(KeyName::F(6), true));
+    assert_eq!(app.region(), Region::Sidebar);
+    host.size = (640., 420.);
+    paint(&mut app, &mut host);
+    host.event(&mut app, enter());
+    host.event(&mut app, key(KeyName::Space, Mods::default()));
+    assert!(!app.pages.recovery_pending());
+    host.event(&mut app, traversal(KeyName::Tab, false));
+    host.event(&mut app, enter());
+    assert!(app.pages.recovery_pending());
+    assert!(matches!(
+        host.rx.recv_timeout(STORE_WAIT).unwrap(),
+        Msg::Recovery
+    ));
+    no_launch(app, calls);
+}
+
+#[test]
+fn delayed_preferences_and_narrow_layout_never_redirect_a_pin_confirmation() {
+    for scenario in ["unrelated", "collapse", "hide", "narrow", "blank", "scroll"] {
+        let (fixture, mut app, rx, base, _) = isolated(&format!("late-{scenario}"));
+        let calls = fake(&mut app);
+        fs::write(fixture.0.join("alpha"), []).unwrap();
+        let child = base.join_segment("child");
+        app.places.fixture_pin(child.clone());
+        app.begin_navigation(folder(base.clone()), None, Instant::now());
+        finish(&mut app, &rx);
+        let mut host = Host::new(&mut app);
+        host.click(&mut app, 1, 1);
+        let (x, y) = match scenario {
+            "blank" => (50., 600.),
+            "scroll" => {
+                host.size = (1280., 300.);
+                (235., 100.)
+            }
+            _ => (50., 300.), // Videos, redirected to the disposable child
+        };
+        host.event(&mut app, press(x, y));
+        match scenario {
+            "unrelated" => {
+                restore(&mut app, &mut host, &fixture, "1:001\n", &[]);
+                assert!(app.sidebar.captures_pointer());
+                assert_eq!(app.region(), Region::Sidebar);
+            }
+            "collapse" => {
+                restore(&mut app, &mut host, &fixture, "1:010\n", &[]);
+                assert_eq!(app.region(), Region::Sidebar);
+                assert!(!app.sidebar.captures_pointer());
+                #[cfg(feature = "a11y")]
+                visible_focus(&app, "Sidebar.Section.0", host.size());
+            }
+            "hide" => restore(&mut app, &mut host, &fixture, "1:100\n", &[]),
+            "narrow" => {
+                host.size = (699., 800.);
+                host.event(&mut app, Event::Resize { w: 699., h: 800. });
+            }
+            "scroll" => assert!(app.sidebar.captures_pointer()),
+            _ => {}
+        }
+        host.event(&mut app, enter());
+        host.event(&mut app, release(x, y));
+        if scenario == "unrelated" {
+            assert_eq!(app.address.base().as_folder(), Some(&child));
+        } else {
+            assert_eq!(app.address.base().as_folder(), Some(&base));
+            assert_eq!(app.details.activation_row(), Some(1));
+        }
+        if matches!(scenario, "hide" | "narrow" | "blank") {
+            host.event(&mut app, enter());
+            assert!(calls.try_recv().is_err());
+            host.click(&mut app, 1, 1);
+            host.event(&mut app, enter());
+            host.failed_open(&mut app);
+            assert_eq!(calls.try_recv().unwrap(), fixture.0.join("alpha"));
+        }
+        no_launch(app, calls);
+    }
+}
+
+#[test]
+fn cached_press_stays_on_the_heading_through_confirmation_and_release() {
+    for before in [false, true] {
+        let (fixture, mut app, rx, base, _) = isolated(&format!("cache-confirm-{before}"));
+        let calls = fake(&mut app);
+        fs::write(fixture.0.join("alpha"), []).unwrap();
+        app.places.fixture_drive = Some(('Z', base.join_segment("child")));
+        app.begin_navigation(folder(base.clone()), None, Instant::now());
+        finish(&mut app, &rx);
+        let mut host = Host::new(&mut app);
+        host.click(&mut app, 1, 1);
+        let volumes = [Volume::fast(r"Z:\".into(), Kind::Fixed)];
+        restore(&mut app, &mut host, &fixture, "1:000\n", &volumes);
+        host.event(&mut app, press(50., 365.));
+        assert!(!app.sidebar.captures_pointer());
+        assert_eq!(app.region(), Region::Sidebar);
+        #[cfg(feature = "a11y")]
+        visible_focus(&app, "Sidebar.Section.1", host.size());
+        if before {
+            host.event(&mut app, enter());
+        }
+        let mut update = DriveUpdate::disconnected('X').unwrap();
+        update.rows = volumes.into();
+        app.places.fixture_update = Some(update);
+        app.route_message(&mut host, Msg::Places);
+        host.event(&mut app, release(50., 365.));
+        host.event(&mut app, enter());
+        assert_eq!(app.address.base().as_folder(), Some(&base));
+        no_launch(app, calls);
+    }
+}
+
+#[cfg(feature = "a11y")]
+#[test]
+fn reordered_drive_and_retired_heading_remain_visible() {
+    let (_fixture, mut app, _, _, _) = isolated("drive-reveal");
+    let mut host = Host::new(&mut app);
+    host.size = (1280., 300.);
+    app.sidebar
+        .set_drives(&[Volume::fast(r"Z:\".into(), Kind::Fixed)]);
+    host.event(&mut app, traversal(KeyName::F(6), true));
+    for (changed, expected) in [('X', "Sidebar.Drive.Z"), ('Z', "Sidebar.Section.1")] {
+        let mut update = DriveUpdate::disconnected(changed).unwrap();
+        update.rows = ('A'..='Z')
+            .map(|c| Volume::fast(format!("{c}:\\").into(), Kind::Fixed))
+            .collect();
+        app.places.fixture_update = Some(update);
+        app.route_message(&mut host, Msg::Places);
+        visible_focus(&app, expected, host.size());
+    }
+}
+
+#[cfg(feature = "a11y")]
+#[test]
+fn back_restore_keeps_current_header_visible_despite_saved_horizontal_scroll() {
+    let (_fixture, mut app, rx, base, _) = isolated("back-overflow");
+    let mut host = Host::new(&mut app);
+    app.details.overflow_for_test();
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    host.click(&mut app, 0, 1);
+    host.event(&mut app, traversal(KeyName::Tab, false));
+    for _ in 0..3 {
+        host.event(&mut app, key(KeyName::Right, Mods::default()));
+    }
+    visible_focus(&app, "Details.Size", host.size());
+    let mut tree = a11y::Tree::new(a11y::id("root"));
+    let focus = app.build_nodes(&mut tree, "Files", 1.);
+    assert!(
+        tree.end(focus)
+            .nodes
+            .iter()
+            .any(|(id, node)| { *id == a11y::id("Details.Name") && node.bounds().is_none() })
+    );
+    app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
+    finish(&mut app, &rx);
+    go(&mut app, Control::Back);
+    host.event(&mut app, traversal(KeyName::Tab, false));
+    visible_focus(&app, "Details.Name", host.size());
+    host.drain_until(&mut app, |a| !a.pane.as_ref().unwrap().phase().is_loading());
+    assert_eq!(app.history.origin(), Some(0));
+    let deadline = Instant::now() + STORE_WAIT;
+    while app.details.pending() {
+        assert!(Instant::now() < deadline);
+        app.schedule_details(&mut host);
+        std::thread::yield_now();
+    }
+    assert_eq!(app.details.selection().single(), Some(0));
+    visible_focus(&app, "Details.Name", host.size());
+}
