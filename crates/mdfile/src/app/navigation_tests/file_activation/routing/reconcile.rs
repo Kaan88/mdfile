@@ -18,6 +18,152 @@ fn release(x: f32, y: f32) -> Event {
     }
 }
 
+fn paint(app: &mut MdfileApp, host: &mut Host) {
+    let mut image = mdshared_text::Bitmap::new(host.size.0 as _, host.size.1 as _);
+    let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+    app.draw_content(&mut p, host.size, true, Instant::now());
+    #[cfg(feature = "a11y")]
+    {
+        host.tree = Host::frame(app);
+    }
+}
+
+fn live_barrier(app: &mut MdfileApp, host: &mut Host, remap: bool) {
+    if remap {
+        app.pane.as_mut().unwrap().set_filter("a", Instant::now());
+        host.drain_until(app, |a| {
+            !a.pane.as_ref().unwrap().view_pending() && !a.details.pending()
+        });
+    } else {
+        host.event(app, Event::Scale(1.25));
+    }
+    assert!(app.page_blocks_details());
+}
+
+#[cfg(windows)]
+#[test]
+fn joined_pages_ime_start_survives_live_barrier() {
+    for (index, start) in [Event::ImeEnabled, preedit()].into_iter().enumerate() {
+        let (fixture, mut app, rx, base, _) = isolated(&format!("barrier-start-{index}"));
+        fs::write(fixture.0.join("alpha"), []).unwrap();
+        let calls = fake(&mut app);
+        app.begin_navigation(folder(base), None, Instant::now());
+        finish(&mut app, &rx);
+        let mut host = Host::new(&mut app);
+        paint(&mut app, &mut host);
+        host.click(&mut app, 1, 1);
+        live_barrier(&mut app, &mut host, index == 1);
+        host.event(&mut app, start);
+        paint(&mut app, &mut host);
+        assert_eq!(app.details.selection().single(), Some(1 - index));
+        assert_eq!(app.details.activation_row(), None);
+        host.event(&mut app, enter());
+        no_launch(app, calls);
+    }
+}
+
+#[test]
+fn joined_pages_ime_end_survives_live_barrier() {
+    for (index, end) in [
+        Event::ImeDisabled,
+        Event::Preedit(None),
+        Event::Text("a".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (fixture, mut app, rx, base, _) = isolated(&format!("barrier-end-{index}"));
+        fs::write(fixture.0.join("alpha"), []).unwrap();
+        let calls = fake(&mut app);
+        app.begin_navigation(folder(base), None, Instant::now());
+        finish(&mut app, &rx);
+        let mut host = Host::new(&mut app);
+        paint(&mut app, &mut host);
+        host.click(&mut app, 1, 1);
+        host.event(&mut app, preedit());
+        live_barrier(&mut app, &mut host, index == 1);
+        host.event(&mut app, end);
+        paint(&mut app, &mut host);
+        host.event(&mut app, enter());
+        host.failed_open(&mut app);
+        assert_eq!(calls.try_recv().unwrap(), fixture.0.join("alpha"));
+        no_launch(app, calls);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn joined_pages_retirement_waits_for_deliberate_refresh() {
+    use mdfile_core::location::PathRoot;
+    let (_fixture, mut app, rx, base, _) = isolated("drive-confirmation");
+    let PathRoot::Drive(letter) = *base.root() else {
+        panic!()
+    };
+    let calls = fake(&mut app);
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    paint(&mut app, &mut host);
+    app.places.fixture_update = DriveUpdate::disconnected(letter);
+    app.route_message(&mut host, Msg::Places);
+    let generation = app.pane.as_ref().unwrap().generation();
+    for event in [
+        enter(),
+        enter(),
+        key(KeyName::Space, Mods::default()),
+        Event::Focus(false),
+        Event::Focus(true),
+    ] {
+        paint(&mut app, &mut host);
+        host.event(&mut app, event);
+        let pane = app.pane.as_ref().unwrap();
+        assert_eq!(pane.generation(), generation);
+        assert!(
+            matches!(pane.phase(),PanePhase::Failed(error) if error.kind==mdfile_core::listing::ListingErrorKind::DriveChanged)
+        );
+        assert!(pane.active_read_id().is_none());
+    }
+    host.event(&mut app, key(KeyName::F(5), Mods::default()));
+    assert_ne!(app.pane.as_ref().unwrap().generation(), generation);
+    finish(&mut app, &rx);
+    no_launch(app, calls);
+}
+
+#[test]
+fn joined_pages_keyboard_cancels_explorer_press_but_ime_does_not() {
+    let (_fixture, mut app, rx, base, _) = isolated("command-capture");
+    let calls = fake(&mut app);
+    app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    paint(&mut app, &mut host);
+    let (x, y) = app.pages.explorer_center();
+    for event in [
+        key(KeyName::Escape, Mods::default()),
+        key(KeyName::Right, Mods::default()),
+        Event::MenuKey {
+            mods: Mods::default(),
+            repeat: false,
+        },
+    ] {
+        host.event(&mut app, press(x, y));
+        assert!(app.pages.captured());
+        host.event(&mut app, event);
+        host.event(&mut app, release(x, y));
+        assert!(!app.pages.recovery_pending());
+    }
+    host.event(&mut app, press(x, y));
+    host.event(&mut app, Event::ImeDisabled);
+    assert!(app.pages.captured());
+    host.event(&mut app, release(x, y));
+    assert!(app.pages.recovery_pending());
+    assert!(matches!(
+        host.rx.recv_timeout(STORE_WAIT).unwrap(),
+        Msg::Recovery
+    ));
+    no_launch(app, calls);
+}
+
 // Only the storage worker runs. Delay delivery until the window owns input.
 fn restore(app: &mut MdfileApp, host: &mut Host, fixture: &Fixture, state: &str, cache: &[Volume]) {
     let dir = fixture.0.join("child");
@@ -62,11 +208,6 @@ fn joined_pages_lost_sidebar_focus_cannot_confirm_explorer_after_reflow() {
     app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
     finish(&mut app, &rx);
     let mut host = Host::new(&mut app);
-    let paint = |app: &mut MdfileApp, host: &mut Host| {
-        let mut image = mdshared_text::Bitmap::new(host.size.0 as _, host.size.1 as _);
-        let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
-        app.draw_content(&mut p, host.size, true, Instant::now());
-    };
     paint(&mut app, &mut host);
     host.event(&mut app, traversal(KeyName::Tab, false));
     host.event(&mut app, traversal(KeyName::F(6), true));

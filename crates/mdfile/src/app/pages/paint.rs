@@ -74,7 +74,11 @@ impl MdfileApp {
         self.pages.barrier = false;
         self.pages.painted = page;
         let count = self.pane.as_ref().map_or(0, RealPaneListing::row_count);
-        self.pages.rows_visible = count > 0;
+        self.pages.rows_visible = self
+            .pane
+            .as_ref()
+            .filter(|_| count > 0)
+            .map(RealPaneListing::generation);
         let status = self
             .pages
             .painted
@@ -276,7 +280,9 @@ impl Page {
         }
         width -= s.name_pad;
         let stack = width > content.w;
-        let buttons_h = if stack {
+        let buttons_h = if self.buttons.is_empty() {
+            0.
+        } else if stack {
             (s.page_button + s.name_pad) * self.buttons.len() as f32 - s.name_pad
         } else {
             s.page_button

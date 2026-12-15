@@ -1387,6 +1387,13 @@ impl MdfileApp {
             if self.history_input(cx, event) {
                 return true;
             }
+            if matches!(
+                event,
+                Event::Key(_) | Event::Text(_) | Event::MenuKey { .. }
+            ) && self.pages.cancel_pointer()
+            {
+                cx.request_redraw_all();
+            }
             if self.traverse(event, area.w > 0.) {
                 self.release_press(cx);
                 cx.cancel_ime_composition();

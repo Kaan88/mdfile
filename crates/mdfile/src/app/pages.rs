@@ -134,7 +134,9 @@ impl Page {
                         String::new()
                     }
                 });
-                add(Retry);
+                if e.kind != ListingErrorKind::DriveChanged {
+                    add(Retry);
+                }
                 if back {
                     add(Back);
                 }
@@ -175,7 +177,7 @@ pub(super) struct Pages {
     // Actions only target a painted page in the current generation.
     painted: Option<(Generation, Page)>,
     // An installed replacement must not take the prior frame's input.
-    rows_visible: bool,
+    rows_visible: Option<Generation>,
     #[cfg(test)]
     pub(super) pause_recovery: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     previous: Option<Page>,
@@ -188,6 +190,20 @@ pub(super) struct Pages {
 }
 
 impl Pages {
+    #[cfg(test)]
+    pub(super) fn explorer_center(&self) -> (f32, f32) {
+        let rect = self
+            .painted
+            .as_ref()
+            .unwrap()
+            .1
+            .buttons
+            .iter()
+            .find(|b| b.0 == Explorer)
+            .unwrap()
+            .1;
+        (rect.x + rect.w / 2., rect.y + rect.h / 2.)
+    }
     pub(super) fn has_controls(&self) -> bool {
         !self.barrier
             && self
@@ -197,7 +213,7 @@ impl Pages {
     }
 
     pub(super) fn rows_changed(&mut self) {
-        self.barrier |= self.rows_visible;
+        self.barrier |= self.rows_visible.is_some();
     }
 
     pub(super) fn retire(&mut self) {
@@ -214,6 +230,10 @@ impl Pages {
 
     pub(super) fn captured(&self) -> bool {
         self.pressed.is_some()
+    }
+
+    pub(super) fn cancel_pointer(&mut self) -> bool {
+        self.pressed.take().is_some()
     }
 
     #[cfg(test)]
@@ -550,6 +570,20 @@ impl MdfileApp {
     }
 
     pub(super) fn route_to_details(&self, event: &Event) -> bool {
+        // A live reflow changes hit geometry, not composition ownership.
+        // Never pass a late IME event through a visit or page transition.
+        if self.pages.barrier
+            && self.pages.painted.is_none()
+            && matches!(
+                event,
+                Event::ImeEnabled | Event::Preedit(_) | Event::ImeDisabled | Event::Text(_)
+            )
+            && self.pane.as_ref().is_some_and(|p| {
+                self.pages.rows_visible == Some(p.generation()) && kind(p).is_none()
+            })
+        {
+            return true;
+        }
         // A live-to-live remap can replace the rows under an existing
         // scrollbar or header drag. Finish its gesture without accepting
         // a new press against the unpainted rows.
