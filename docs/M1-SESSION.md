@@ -112,6 +112,12 @@ shrink, only the distinct-bounds assertion is skipped. One physical pixel
 of adjustment is allowed. A separate restart checks that the settled state
 is byte-identical and the writer never acquires a lock.
 
+In one parallel run at `690c210`, the seeded restore reported
+`session disabled: timed out` and listed the disposable profile by name.
+The cause was not established. The startup tests now serialize real child
+lifetimes within the test process. The 10 ms settings deadline still applies;
+the restore assertion fails on fallback without retrying.
+
 Windows run, 2026-12-15: the first CLI visit saved `saved %literal%` and a
 parseable placement. The two files listed with `a.txt` first by name. After
 measuring a 3440×1392 work area, the test seeded a 720×500 rectangle at

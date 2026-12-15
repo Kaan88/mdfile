@@ -68,7 +68,7 @@ fn run_mdfile_with_timeout(root: &Path, state: bool, args: &[&std::ffi::OsStr]) 
     } else {
         command.env("MDFILE_NO_STATE", "1");
     }
-    let mut child = command
+    command
         .current_dir(root)
         .env("LOCALAPPDATA", root.join("local"))
         .env("APPDATA", root.join("roaming"))
@@ -82,7 +82,12 @@ fn run_mdfile_with_timeout(root: &Path, state: bool, args: &[&std::ffi::OsStr]) 
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    // Only real window lifetimes are exclusive; setup and assertions can overlap.
+    static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _window = WINDOW.lock().unwrap_or_else(|error| error.into_inner());
+    let mut child = command
         .spawn()
         .unwrap_or_else(|e| panic!("failed to launch {exe}: {e}"));
 
