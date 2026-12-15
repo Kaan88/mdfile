@@ -368,8 +368,12 @@ impl MdfileApp {
     }
 
     fn close(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.session.close(cx, self.pane.is_some());
-        self.details.close();
+        if let Err(error) = self.session.close(cx, self.pane.is_some()) {
+            eprintln!("mdfile: session save not confirmed: {error}");
+        }
+        if let Err(error) = self.details.close() {
+            eprintln!("mdfile: column widths: {error}");
+        }
         self.state.close_window(self.window_key);
         cx.exit();
     }
@@ -888,8 +892,9 @@ impl MdfileApp {
                 session.first_visible(report.frame)?;
                 cx.timer_at("measure", session.idle_deadline());
                 self.on_first_frame(cx, report.at);
-                self.opts.measurement.as_mut().unwrap().generation =
-                    self.pane.as_ref().map(RealPaneListing::generation);
+                let session = self.opts.measurement.as_mut().unwrap();
+                session.workers(self.session.measured_open()?, self.details.widths_started())?;
+                session.generation = self.pane.as_ref().map(RealPaneListing::generation);
             }
             return Ok(());
         }
@@ -911,17 +916,28 @@ impl MdfileApp {
 
     fn finish_measurement(&mut self, cx: &mut Cx<'_, Msg>) {
         let session = self.opts.measurement.as_ref().unwrap();
+        let stored = self
+            .session
+            .close(cx, self.pane.is_some())
+            .map_err(|e| std::io::Error::new(e.kind(), format!("session close: {e}")));
+        let widths = self
+            .details
+            .close()
+            .map_err(|e| std::io::Error::other(format!("column widths: {e}")));
         let result = self
             .pane
             .as_ref()
             .ok_or_else(|| std::io::Error::other("missing pane"))
             .and_then(|pane| session.check(pane))
+            .and(stored)
+            .and(widths)
             .and_then(|()| session.finish(&self.trace));
         match result {
             Ok(()) => self.exit_code.store(0, Ordering::SeqCst),
             Err(error) => eprintln!("mdfile measurement: {error}"),
         }
-        self.close(cx);
+        self.state.close_window(self.window_key);
+        cx.exit();
     }
 }
 
@@ -1188,7 +1204,15 @@ impl App for MdfileApp {
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         self.trace.mark_now("window");
-        if !self.opts.measuring() {
+        #[cfg(feature = "measure-m1")]
+        let open = self
+            .opts
+            .measurement
+            .as_ref()
+            .is_none_or(|s| s.with_state());
+        #[cfg(not(feature = "measure-m1"))]
+        let open = true;
+        if open {
             self.session = Session::open(cx, &mut self.trace);
         }
         if let Some(s) = self.opts.seconds

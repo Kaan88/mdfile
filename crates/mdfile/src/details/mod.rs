@@ -162,11 +162,14 @@ impl Details {
         }
     }
 
-    pub fn close(&mut self) {
+    #[cfg(feature = "measure-m1")]
+    pub fn widths_started(&self) -> bool {
+        self.widths.started()
+    }
+
+    pub fn close(&mut self) -> std::io::Result<()> {
         self.blur();
-        if let Err(error) = self.widths.close() {
-            eprintln!("mdfile: column widths: {error}");
-        }
+        self.widths.close().map_err(std::io::Error::other)
     }
 
     pub fn layout(&mut self, (w, h): (f32, f32), count: usize) {

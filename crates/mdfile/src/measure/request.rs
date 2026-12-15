@@ -1,4 +1,4 @@
-//! Parse in memory; validate the prepared runner directory only after first present.
+//! Validate before any settings access. Fixture I/O waits for first presentation.
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -7,11 +7,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum State {
+    Disabled,
+    Empty,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
     pub id: String,
     pub mode: String,
+    pub state: State,
     pub expected: usize,
     pub fixture: String,
     campaign: String,
@@ -79,9 +87,15 @@ impl Request {
         let series = dir.parent().ok_or_else(invalid)?;
         let root = series.parent().ok_or_else(invalid)?;
         let profile = dir.join("profile");
+        let prefix = if self.state == State::Empty {
+            "empty-"
+        } else {
+            ""
+        };
         if !dir.to_str().is_some_and(local)
             || dir.file_name() != Some(slot.as_ref())
-            || series.file_name() != Some(format!("{}-{}", self.mode, self.expected).as_ref())
+            || series.file_name()
+                != Some(format!("{prefix}{}-{}", self.mode, self.expected).as_ref())
             || ["APPDATA", "LOCALAPPDATA", "USERPROFILE"]
                 .iter()
                 .any(|key| env::var_os(key).as_deref() != Some(profile.as_os_str()))
@@ -105,7 +119,17 @@ impl Request {
         let manifest = root.join("campaign.json");
         check_component(&manifest)?;
         let m: serde_json::Value = serde_json::from_slice(&fs::read(manifest)?)?;
-        if m["campaign"] != self.campaign
+        let campaign = if self.state == State::Empty {
+            if m["comparison"]["campaign"] == m["campaign"] {
+                return Err(invalid());
+            }
+            &m["comparison"]
+        } else {
+            &m
+        };
+        if m["state"] != "disabled"
+            || campaign["campaign"] != self.campaign
+            || campaign["state"] != serde_json::to_value(self.state)?
             || m["out"].as_str() != root.to_str()
             || m["fixtures"][self.expected.to_string()] != self.fixture
         {
@@ -114,7 +138,7 @@ impl Request {
         let reservation = root.join(format!("boot-{}.json", self.boot));
         check_component(&reservation)?;
         let marker: serde_json::Value = serde_json::from_slice(&fs::read(reservation)?)?;
-        let mut expected = serde_json::json!({"campaign": self.campaign, "boot": self.boot});
+        let mut expected = serde_json::json!({"campaign": m["campaign"], "boot": self.boot});
         if self.mode == "after-reboot" {
             if m["prepared_boot"]
                 .as_str()
@@ -128,6 +152,11 @@ impl Request {
         if marker != expected {
             return Err(invalid());
         }
+        Ok(dir)
+    }
+
+    pub fn check_fixture(&self, dir: &Path) -> io::Result<()> {
+        let root = dir.ancestors().nth(2).ok_or_else(invalid)?;
         // The runner checks the fixed volume mapping on this boot. Reject
         // redirected components before entering the production listing path.
         let fixture = Path::new(&self.fixture);
@@ -139,7 +168,7 @@ impl Request {
         {
             return Err(invalid());
         }
-        Ok(dir)
+        Ok(())
     }
 }
 

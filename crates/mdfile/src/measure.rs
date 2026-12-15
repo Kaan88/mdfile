@@ -9,7 +9,7 @@ use mdfile_core::{
     trace::StartupTrace,
 };
 use mdshared_ui::host::Presented;
-use request::Request;
+use request::{Request, State};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -90,6 +90,7 @@ pub struct Session {
     client: Option<Client>,
     tree_calls: usize,
     request: Request,
+    workers: (bool, bool),
     origin: Instant,
     pub dir: PathBuf,
     pub generation: Option<Generation>,
@@ -127,6 +128,17 @@ impl Session {
         {
             return Err("requires isolated Windows runner profile".into());
         }
+        if request.state == State::Empty {
+            check_profile(
+                &profile,
+                std::env::var_os("SystemRoot").map(PathBuf::from).as_deref(),
+                mdshared_app::settings::default_settings_path("mdfile").as_deref(),
+                std::env::var_os("MDFILE_NO_STATE").is_some(),
+            )?;
+            if request.directory().map_err(|e| e.to_string())? != dir {
+                return Err("wrong state directory".into());
+            }
+        }
         Ok(Self::new(request, origin, dir))
     }
 
@@ -135,6 +147,7 @@ impl Session {
             client: None,
             tree_calls: 0,
             request,
+            workers: (false, false),
             origin,
             dir,
             generation: None,
@@ -148,6 +161,20 @@ impl Session {
 
     pub fn fixture(&self) -> PathBuf {
         self.request.fixture.clone().into()
+    }
+
+    pub fn with_state(&self) -> bool {
+        self.request.state == State::Empty
+    }
+
+    pub fn workers(&mut self, session_open: bool, widths_started: bool) -> io::Result<()> {
+        self.workers = (session_open, widths_started);
+        if self.workers != (self.with_state(), self.with_state()) {
+            return Err(io::Error::other(
+                "unexpected session or Details worker state",
+            ));
+        }
+        Ok(())
     }
 
     pub fn observe_client(&mut self, client: Client) -> io::Result<()> {
@@ -166,9 +193,12 @@ impl Session {
     }
 
     pub fn first_visible(&mut self, frame: u64) -> io::Result<()> {
-        if self.draw.is_none_or(|d| d.frame != frame) || self.request.directory()? != self.dir {
+        if self.draw.is_none_or(|d| d.frame != frame)
+            || (!self.with_state() && self.request.directory()? != self.dir)
+        {
             return Err(io::Error::other("unmatched first presentation"));
         }
+        self.request.check_fixture(&self.dir)?;
         self.first = frame;
         Ok(())
     }
@@ -317,6 +347,7 @@ impl Session {
             .ok_or_else(|| io::Error::other("no usable frame"))?;
         let startup: serde_json::Value = serde_json::from_str(&trace.format_json())?;
         let mut result = json!({
+            "state":self.request.state, "session_open":self.workers.0, "widths_started":self.workers.1,
             "client": self.client.ok_or_else(|| io::Error::other("missing client conditions"))?,
             "accessibility_tree_calls":self.tree_calls,
             "schema":"mdfile-m1-v1", "status":"ok", "id":self.request.id, "mode":self.request.mode,
@@ -335,4 +366,29 @@ impl Session {
         writeln!(file, "{result}")?;
         file.flush()
     }
+}
+
+fn check_profile(
+    profile: &std::path::Path,
+    root: Option<&std::path::Path>,
+    settings: Option<&std::path::Path>,
+    disabled: bool,
+) -> Result<(), String> {
+    if disabled {
+        return Err("MDFILE_NO_STATE conflicts with empty-state measurement".into());
+    }
+    #[cfg(windows)]
+    let system = crate::session::on_system_drive(profile, root);
+    #[cfg(not(windows))]
+    let system = {
+        let _ = root;
+        false
+    };
+    if !system {
+        return Err("expected system-drive measurement profile".into());
+    }
+    if settings != Some(profile.join("mdfile/settings.ini").as_path()) {
+        return Err("unexpected settings path".into());
+    }
+    Ok(())
 }

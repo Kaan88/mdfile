@@ -5,7 +5,7 @@ fn request() -> serde_json::Value {
         "id": "00000000-0000-5000-8000-000000000001",
         "campaign": "00000000-0000-4000-8000-000000000002",
         "boot": "00000000-0000-4000-8000-000000000003",
-        "mode": "warm", "expected": 1000, "index": 1, "fixture": r"C:\generated"
+        "mode": "warm", "state": "disabled", "expected": 1000, "index": 1, "fixture": r"C:\generated"
     })
 }
 
@@ -23,6 +23,7 @@ fn strict_pair_and_local_request() {
     assert!(Request::decode(&extra, &text).is_err());
     for (field, value) in [
         ("mode", json!("scroll")),
+        ("state", json!("personal")),
         ("expected", json!(0)),
         ("fixture", json!(r"C:\other")),
         ("id", json!("bad")),
@@ -46,6 +47,32 @@ fn strict_pair_and_local_request() {
         r["fixture"] = path.into();
         assert!(Request::decode(&argv, &r.to_string()).is_err());
     }
+}
+
+#[test]
+#[cfg(windows)]
+fn empty_state_requires_private_system_profile_and_both_workers() {
+    let system = std::path::Path::new(r"C:\Windows");
+    let profile = std::path::Path::new(r"C:\run\profile");
+    let path = profile.join("mdfile/settings.ini");
+    assert!(check_profile(profile, Some(system), Some(&path), false).is_ok());
+    assert!(check_profile(profile, Some(system), Some(system), false).is_err());
+    for (path, disabled) in [
+        (r"D:\scratch\profile", false),
+        (r"C:\run\profile", true),
+        (r"\\host\shared\profile", false),
+        (r"profile", false),
+    ] {
+        let profile = std::path::Path::new(path);
+        let path = profile.join("mdfile/settings.ini");
+        assert!(check_profile(profile, Some(system), Some(&path), disabled).is_err());
+    }
+    let mut s = session();
+    assert!(s.workers(true, true).is_err());
+    s.request.state = State::Empty;
+    assert!(s.workers(false, true).is_err());
+    assert!(s.workers(true, false).is_err());
+    s.workers(true, true).unwrap();
 }
 
 fn session() -> Session {

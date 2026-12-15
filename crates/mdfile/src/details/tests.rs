@@ -1165,7 +1165,8 @@ fn review_delayed_widths_do_not_change_an_active_drag() {
     d.loaded();
     assert_eq!(d.table.spans()[0].w, before);
     assert_eq!(d.table.dragging(), Some(0));
-    d.close();
+    d.blur();
+    d.widths.drain().unwrap();
 }
 
 #[test]

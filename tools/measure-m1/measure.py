@@ -53,8 +53,16 @@ def image_info(image):
                 sha256=hashlib.file_digest(image, "sha256").hexdigest())
 
 
+def check_system_drive(path):
+    system = Path(os.environ["SystemRoot"])
+    require(system.is_absolute() and path.drive.lower() == system.drive.lower(),
+            "empty-state profiles must be on the Windows system drive")
+
+
 def prepare(args):
     require(os.name == "nt", "preparation requires Windows")
+    if args.with_state:
+        check_system_drive(args.out)
     devices = {}
     for path in (args.small, args.big, args.exe, args.out.parent):
         device = windows_sample.check_local(path, allow_root=path == args.out.parent)
@@ -72,11 +80,13 @@ def prepare(args):
                     "overlapping fixtures or output")
         require(not args.exe.is_relative_to(root), "image inside fixture or output")
     with windows_sample.held_file(args.exe) as image:
-        manifest = dict(campaign=str(uuid4()), out=str(args.out), exe=str(args.exe),
+        manifest = dict(campaign=str(uuid4()), state="disabled", out=str(args.out), exe=str(args.exe),
                         prepared_boot=windows_sample.boot_id(),
                         image_id=os.fstat(image.fileno()).st_ino,
                         fixtures={"1000": str(args.small), "100000": str(args.big)},
                         **image_info(image))
+    if args.with_state:
+        manifest["comparison"] = dict(campaign=str(uuid4()), state="empty")
     args.out.mkdir()
     windows_sample.check_local(args.out)
     write(args.out / "campaign.json", manifest)
@@ -85,15 +95,25 @@ def prepare(args):
 def campaign(args):
     manifest = load(args.out / "campaign.json")
     require(manifest["out"] == str(args.out), "use exact prepared campaign path and case")
+    require(manifest["state"] == "disabled", "wrong baseline state")
+    if args.state == "empty":
+        comparison = manifest.get("comparison", {})
+        require(comparison.get("state") == "empty" and comparison["campaign"] != manifest["campaign"],
+                "prepare with --with-state for a distinct empty-state comparison")
     args.exe = Path(manifest["exe"])
     args.fixture = Path(manifest["fixtures"][str(args.expected)])
     args.manifest = manifest
 
 
+def series_path(args, expected):
+    prefix = "empty-" if args.state == "empty" else ""
+    return args.out / f"{prefix}{args.mode}-{expected}"
+
+
 def request_for(args, boot, index):
-    campaign_id = args.manifest["campaign"]
+    campaign_id = (args.manifest["comparison"] if args.state == "empty" else args.manifest)["campaign"]
     key = f"{args.mode}/{args.expected}/{boot}/{index}"
-    return dict(id=str(uuid5(UUID(campaign_id), key)), campaign=campaign_id,
+    return dict(id=str(uuid5(UUID(campaign_id), key)), campaign=campaign_id, state=args.state,
                 mode=args.mode, expected=args.expected, fixture=str(args.fixture),
                 boot=boot, index=index)
 
@@ -102,9 +122,11 @@ def child_diagnostic(directory, code):
     reason = f"child exit {code}"
     try:
         with (directory / "log.txt").open("rb") as log:
-            for line in log.read(65536).splitlines():
-                if line.startswith(b"mdfile measurement:"):
-                    return f"{reason}: {line[:2048].decode('utf-8', errors='replace').strip()}"
+            lines = log.read(65536).splitlines()
+            for prefix in (b"mdfile measurement:", b"mdfile: "):
+                for line in lines:
+                    if line.startswith(prefix):
+                        return f"{reason}: {line[:2048].decode('utf-8', errors='replace').strip()}"
     except OSError:
         pass  # Never mask a known exit code with a secondary log failure.
     return reason
@@ -114,6 +136,7 @@ def launch(directory, args, boot, index):
     checked_directory(directory)
     profile = directory / "profile"
     checked_directory(profile)
+    require(not any(profile.iterdir()), "profile must start empty")
     request = request_for(args, boot, index)
     write(directory / "request.json", request)
     env = {key: value for key, value in os.environ.items() if not key.startswith("MDFILE_")}
@@ -198,10 +221,11 @@ def settle(path, data, directory):
 def cold_slots(args, series, recover):
     slots = []
     other_size, = set(SIZES) - {args.expected}
-    other = args.out / f"after-reboot-{other_size}"
+    other = series_path(args, other_size)
     for path in args.out.glob("boot-*.json"):
         data = load(path)
-        if "cold" not in data or data["cold"]["expected"] != args.expected:
+        if ("cold" not in data or data["cold"]["expected"] != args.expected
+                or data["cold"]["state"] != args.state):
             continue
         boot = data["boot"]
         index = data["cold"]["index"]
@@ -262,10 +286,13 @@ def records(args, series, *, recover=False, rejected=None):
 
 def collect(args, series):
     require(os.name == "nt", "collection requires Windows")
+    if args.state == "empty":
+        check_system_drive(args.out)
+        require("MDFILE_NO_STATE" not in os.environ, "unset MDFILE_NO_STATE for comparison")
     windows_sample.check_local(args.out)
     with windows_sample.held_file(args.out / "collection.lock", lock=True):
         campaign(args)
-        require(str(series) == str(args.out / f"{args.mode}-{args.expected}"),
+        require(str(series) == str(series_path(args, args.expected)),
                 "wrong campaign series spelling")
         windows_sample.check_local(args.exe)
         # Resolve only the drive mapping, never open the fixture before the child.
@@ -318,11 +345,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     setup = commands.add_parser("prepare")
+    setup.add_argument("--with-state", action="store_true",
+                       help="also prepare a separate empty-profile comparison on the system drive")
     for flag in ("--out", "--exe", "--small", "--big"):
         setup.add_argument(flag, required=True, type=Path)
     for name in ("collect", "report"):
         command = commands.add_parser(name)
         command.add_argument("mode", choices=COUNTS)
+        command.add_argument("--state", choices=("disabled", "empty"), default="disabled")
         command.add_argument("--expected", type=int, choices=SIZES, required=True)
         command.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
@@ -331,7 +361,7 @@ def main():
         if args.command == "prepare":
             prepare(args)
             return
-        series = args.out / f"{args.mode}-{args.expected}"
+        series = series_path(args, args.expected)
         require(args.mode != "scroll" or args.expected == 100000, "scroll needs 100k")
         if args.command == "collect":
             collect(args, series)

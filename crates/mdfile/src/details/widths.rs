@@ -40,6 +40,8 @@ pub(super) enum CloseError {
     Disconnected,
 }
 
+impl std::error::Error for CloseError {}
+
 impl std::fmt::Display for CloseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -86,6 +88,11 @@ pub(super) struct Widths {
 }
 
 impl Widths {
+    #[cfg(feature = "measure-m1")]
+    pub(super) fn started(&self) -> bool {
+        self.closed.is_some()
+    }
+
     pub fn start(&mut self, path: PathBuf, wake: impl FnOnce() + Send + 'static) {
         self.start_with_writer(path, wake, settings::write_atomic);
     }

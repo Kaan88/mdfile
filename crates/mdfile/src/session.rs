@@ -19,7 +19,7 @@ const CLOSE_WAIT: Duration = Duration::from_millis(200);
 /// Lexical only. Other letters could be mapped; determining that at startup
 /// would itself require a drive probe. Reject device and verbatim paths too.
 #[cfg(windows)]
-fn on_system_drive(path: &Path, system_root: Option<&Path>) -> bool {
+pub(crate) fn on_system_drive(path: &Path, system_root: Option<&Path>) -> bool {
     use std::path::{Component, Prefix};
     fn drive(path: &Path) -> Option<u8> {
         let Component::Prefix(prefix) = path.components().next()? else {
@@ -36,6 +36,8 @@ fn on_system_drive(path: &Path, system_root: Option<&Path>) -> bool {
 #[derive(Default)]
 pub struct Session {
     store: Option<Store>,
+    #[cfg(feature = "measure-m1")]
+    open_error: Option<std::io::Error>,
     awaiting_ready: Option<Generation>,
     state_enabled: bool,
     place: Saver,
@@ -82,13 +84,30 @@ impl Session {
                 }
                 session.store = Some(store);
             }
-            Err(e) => eprintln!("mdfile: session disabled: {e}"),
+            Err(e) => {
+                eprintln!("mdfile: session disabled: {e}");
+                #[cfg(feature = "measure-m1")]
+                {
+                    session.open_error = Some(e);
+                }
+            }
         }
         session
     }
 
     pub fn state_enabled(&self) -> bool {
         self.state_enabled
+    }
+
+    #[cfg(feature = "measure-m1")]
+    pub fn measured_open(&self) -> std::io::Result<bool> {
+        if let Some(e) = &self.open_error {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("session open ({STARTUP_WAIT:?} budget): {e}"),
+            ));
+        }
+        Ok(self.store.is_some())
     }
 
     pub fn trace_bounds(&self, cx: &Cx<'_, Msg>) {
@@ -185,18 +204,17 @@ impl Session {
         }
     }
 
-    pub fn close(&mut self, cx: &Cx<'_, Msg>, presented: bool) {
+    pub fn close(&mut self, cx: &Cx<'_, Msg>, presented: bool) -> std::io::Result<()> {
         if presented
             && self.store.is_some()
             && let Some(value) = self.place.capture_now(cx.window())
         {
             self.placement(value);
         }
-        if let Some(store) = self.store.take()
-            && let Err(e) = store.shutdown(CLOSE_WAIT)
-        {
-            eprintln!("mdfile: session save not confirmed: {e}");
+        if let Some(store) = self.store.take() {
+            store.shutdown(CLOSE_WAIT)?;
         }
+        Ok(())
     }
 }
 
@@ -208,6 +226,19 @@ mod tests {
         net::NetServices,
     };
     use std::{fs, sync::mpsc, time::Instant};
+
+    #[cfg(feature = "measure-m1")]
+    #[test]
+    fn measurement_preserves_open_timeout_instead_of_reporting_disabled_defaults() {
+        let s = Session {
+            state_enabled: true,
+            open_error: Some(std::io::ErrorKind::TimedOut.into()),
+            ..Default::default()
+        };
+        let err = s.measured_open().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("session open"));
+    }
 
     #[cfg(windows)]
     #[test]

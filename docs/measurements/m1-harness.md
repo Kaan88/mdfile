@@ -13,7 +13,10 @@ first-frame interval includes request parsing; row times include post-present
 directory checks. To evaluate the shipping 6 MB target, record the ordinary
 release size separately at the same revision and feature defaults. Building
 again can replace `target/release/mdfile.exe`: keep the campaign binary in its
-own fixed location before `prepare`.
+own fixed location before `prepare`. **The default `disabled` series excludes
+session and column persistence. It is a diagnostic baseline, not shipping
+startup acceptance.** The `empty` comparison includes these production workers
+but measures a fresh profile, not restoration of a returning user's session.
 
 ## Operator procedure
 
@@ -62,6 +65,40 @@ Neither series resumes or overwrites an existing directory. A rejection stops
 collection. Retain incomplete series and start a new campaign rather than
 selecting fast samples.
 
+### Paired state comparison
+
+To collect both campaigns, **instead** prepare a single new output root on
+the Windows system drive before running either. Use the same executable,
+fixtures and conditions. `--with-state` adds a separate campaign UUID for
+`empty`; omitting `--state` still selects `disabled`. Examples:
+
+```powershell
+$out = 'C:\lab\m1-paired'
+python -B $tool prepare --with-state --small $small --big $big --exe $exe --out $out
+python -B $tool collect warm --expected 1000 --out $out
+python -B $tool collect warm --state empty --expected 1000 --out $out
+python -B $tool report warm --state empty --expected 1000 --out $out
+```
+
+Repeat for 100,000 and for the separate 100,000 scroll series. Comparison
+directories start with `empty-`. Both campaigns share the lock, boot ledger,
+preparation boot and pinned image. Keep `MDFILE_NO_STATE` unset for `empty`.
+Every process gets a new, empty `profile` inside its run. Only this profile
+may receive `mdfile/settings.ini` and its lock. The normal Details worker
+looks for `details.ini`; scrolling alone does not resize a column or save it.
+No profile is reused. Retain the run directories as local evidence.
+
+The `empty` first-frame time also includes preflight checks of the run
+directory that the baseline performs after presentation. Compare the whole
+launch and `window_to_settings_ms` (window mark to completion of the session
+open attempt); the difference between launches does not isolate worker CPU
+time. The widths worker starts after first presentation. Session open (10 ms),
+session shutdown (200 ms) and widths shutdown (300 ms) keep production
+budgets. Open errors, missing workers or unconfirmed saves reject the run;
+retain timeout diagnostics, including failed cold boots, alongside results.
+
+### Manual cold schedule
+
 After a full restart, log in, wait two quiet minutes, restore the variables
 above and run **one** of these commands, once. Use five boots for the first,
 then five additional boots for the second:
@@ -70,6 +107,11 @@ then five additional boots for the second:
 python -B $tool collect after-reboot --expected 1000 --out $out
 python -B $tool collect after-reboot --expected 100000 --out $out
 ```
+
+For a paired series, alternate baseline and `--state empty` on **separate**
+boots for each size: five accepted boots per size per campaign (20 total,
+plus rejected attempts). Use `--state empty` on the corresponding `report`
+too. Never run another series, prepare, build or inspect fixtures first.
 
 No warm-up, fixture stat/count or exe content read by the runner before the
 cold launch. For every launch the runner opens the executable with read
@@ -123,13 +165,12 @@ presentation, movement and file-only coverage; it is not an acceptance run.
 
 `measure.py` directly starts `mdfile.exe --measure-m1 -- ABSOLUTE_FOLDER`
 in a fresh run directory. `MDFILE_M1_REQUEST` contains the JSON object
-`{id, campaign, boot, index, mode, expected, fixture}` (three UUID strings,
+`{id, campaign, boot, index, mode, expected, fixture, state}` (three UUID strings,
 one-based sample index or zero for warm-up, CLI mode, integer count,
-absolute path). Echo `id` and `mode` in the result. Require matching flag,
+absolute path, `disabled` or `empty`). Echo `id`, `mode` and `state` in the result. Require matching flag,
 request and positional path. Parse in
 memory; don't open the fixture or write a trace before first presentation.
-`APPDATA`, `LOCALAPPDATA` and `USERPROFILE` point at `cwd/profile`. Do not
-load or persist settings, widths, session or history. Reject startup and
+`APPDATA`, `LOCALAPPDATA` and `USERPROFILE` point at `cwd/profile`. Reject startup and
 session trace overrides. Skip real pins, drive/network probes and handoff.
 Use one normal visible Look A Details pane, Name ascending, no filter. Measure
 the production listing, drawing and input paths. Label the isolated empty
@@ -138,11 +179,13 @@ profile and excluded services in the report.
 Use only the prepared runner. It verifies the fixed drive mapping before
 launch without opening the fixture. The child uses host background mode,
 ignores external interaction except Close, and requires the isolated profile
-before creating the initial address. After the first visible presentation
-it checks the exact slot name, fresh directory (`request.json`, `log.txt`,
-empty `profile`), matching request, campaign, boot reservation and fixture
-components. Measurement skips session opening, placement restore and the
-Details width store even without `MDFILE_NO_STATE`. It installs no system
+before creating the initial address. It checks the exact slot name, fresh
+directory (`request.json`, `log.txt`, empty `profile`), matching request,
+campaign and boot reservation **before opening settings** for `empty`, or
+after first presentation for `disabled`. Both defer fixture checks until
+first presentation. Only `empty` enables the normal session and Details
+workers. Its trace requires `settings` between `window` and `first_draw`,
+and `session_open` and `widths_started` must both be true. Neither installs a system
 file dispatcher. Icon painting and wheel input use production Details. The sole result
 path is `result.json` in that run directory, opened with `create_new`.
 
@@ -156,6 +199,7 @@ helpers. Example **invented schema data**, with the request ID echoed:
 ```json
 {
   "schema": "mdfile-m1-v1", "status": "ok", "mode": "warm",
+  "state":"disabled", "session_open":false, "widths_started":false,
   "id": "00000000-0000-4000-8000-000000000001",
   "client": {"logical_size":[1280,800], "scale":1.25, "dark":false,
              "background":true, "a11y_compiled":true},

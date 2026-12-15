@@ -17,11 +17,15 @@ from analysis import load, summarize, validate
 import measure
 
 
-def synthetic(mode="warm", expected=100000):
+def synthetic(mode="warm", expected=100000, state="disabled"):
     token = str(uuid4())
     marks = [dict(stage=s, ms=t) for s, t in zip(
         ("main", "window", "first_draw", "first_frame"), (4, 30, 35, 50))]
+    enabled = state == "empty"
+    if enabled:
+        marks.insert(2, dict(stage="settings", ms=32))
     app = dict(schema="mdfile-m1-v1", id=token, status="ok", mode=mode,
+               state=state, session_open=enabled, widths_started=enabled,
                client=dict(logical_size=[1280, 800], scale=1.25, dark=False,
                            background=True, a11y_compiled=True),
                accessibility_tree_calls=0,
@@ -29,12 +33,31 @@ def synthetic(mode="warm", expected=100000):
                usable=dict(kind="streamed", frame=2, rows=8, ms=70),
                complete=dict(frame=4, rows=expected, ms=220))
     return dict(id=token, app=app, mode=mode, expected=expected, exit=0,
+                state=state, campaign="synthetic",
                 launch_ft=100, created_ft=150, returned_ft=200,
                 sample_ms=3001, private_bytes=12345, exe_bytes=300, sha256="a"*64,
                 fixture="synthetic", boot=str(uuid4()))
 
 
 class Series(unittest.TestCase):
+    def test_state_evidence(self):
+        rows = [synthetic("after-reboot", state="empty") for _ in range(5)]
+        result = summarize(rows, "after-reboot", 100000)
+        self.assertEqual(result["state"], "empty")
+        self.assertEqual(result["window_to_settings_ms"], dict(median=2, worst=2))
+        for key in ("session_open", "widths_started", "state"):
+            row = synthetic(state="empty")
+            row["app"][key] = False
+            with self.assertRaises(ValueError):
+                validate(row, "warm", 100000)
+        row = synthetic(state="empty")
+        row["app"]["startup"]["marks"].pop(2)
+        with self.assertRaisesRegex(ValueError, "startup stages"):
+            validate(row, "warm", 100000)
+        rows[0] = synthetic("after-reboot")
+        with self.assertRaisesRegex(ValueError, "mixed state"):
+            summarize(rows, "after-reboot", 100000)
+
     def test_external_clock_thresholds(self):
         rows = [synthetic("after-reboot") for _ in range(5)]
         for row, delay in zip(rows, (0, 99, 100, 250, 251)):
@@ -158,7 +181,8 @@ class Campaign(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         out = Path(temp.name)
         self.args = SimpleNamespace(exe=out / "mdfile.exe", small=out / "small", big=out / "big",
-                                    mode="after-reboot", expected=1000, out=out / "campaign")
+                                    mode="after-reboot", expected=1000, out=out / "campaign",
+                                    state="disabled", with_state=False)
         self.args.small.mkdir()
         self.args.big.mkdir()
         self.args.exe.write_bytes(b"synthetic")
@@ -171,10 +195,45 @@ class Campaign(unittest.TestCase):
         for name in ("USERPROFILE", "APPDATA", "LOCALAPPDATA"):
             self.assertEqual(kwargs["env"][name], str(cwd / "profile"))
         request = load(cwd / "request.json")
-        app = synthetic(request["mode"], request["expected"])["app"]
+        self.assertEqual(json.loads(kwargs["env"]["MDFILE_M1_REQUEST"]), request)
+        self.assertNotIn("MDFILE_NO_STATE", kwargs["env"])
+        app = synthetic(request["mode"], request["expected"], request["state"])["app"]
         app["id"] = request["id"]
         measure.write(cwd / "result.json", app)
         return Mock(pid=123, **{"wait.return_value": 0, "poll.return_value": 0})
+
+    @patch("measure.windows_sample.sample", return_value=dict(created_ft=100, sample_ms=3001, private_bytes=88))
+    @patch("measure.subprocess.Popen")
+    @patch("measure.windows_sample.boot_id")
+    def test_shared_boot_distinct_campaign(self, boot, popen, sample):
+        args = copy(self.args)
+        args.state = "empty"
+        with self.assertRaisesRegex(ValueError, "--with-state"):
+            measure.campaign(args)
+        args.out = args.out.with_name("paired")
+        args.with_state = True
+        boot.return_value = str(uuid4())
+        with patch.dict(measure.os.environ, SystemRoot=r"Z:\Windows"):
+            with self.assertRaisesRegex(ValueError, "system drive"):
+                measure.prepare(args)
+        measure.prepare(args)
+        boot.return_value = str(uuid4())
+        series = measure.series_path(args, 1000)
+        with patch.dict(measure.os.environ, MDFILE_NO_STATE="1"):
+            with self.assertRaisesRegex(ValueError, "MDFILE_NO_STATE"):
+                measure.collect(args, series)
+        self.assertFalse(series.exists())
+        popen.side_effect = self.fake_child
+        with patch.dict(measure.os.environ), redirect_stdout(io.StringIO()):
+            measure.os.environ.pop("MDFILE_NO_STATE", None)
+            measure.collect(args, series)
+            row, = measure.records(args, series)
+            self.assertEqual(row["campaign"], args.manifest["comparison"]["campaign"])
+            self.assertEqual(row["app"]["state"], "empty")
+            args.state = "disabled"
+            with self.assertRaises(FileExistsError):
+                measure.collect(args, measure.series_path(args, 1000))
+        popen.assert_called_once()
 
     def test_marker_collision_cleanup(self):
         path = self.args.out / "boot-example.json"

@@ -94,10 +94,16 @@ def validate(record, mode, expected):
     require(app["schema"] == "mdfile-m1-v1" and app["status"] == "ok"
             and app["id"] == record["id"] and app["mode"] == mode, "bad app result")
     check_client(app, mode)
+    state = record.get("state")
+    require(state in ("disabled", "empty") and app.get("state") == state, "wrong state mode")
+    enabled = state == "empty"
+    require(app.get("session_open") is enabled and app.get("widths_started") is enabled,
+            "wrong settings workers")
     trace = app["startup"]
     require(trace["origin"] == "process_start", "missing creation clock")
     marks = trace["marks"]
-    require([m["stage"] for m in marks] == ["main", "window", "first_draw", "first_frame"],
+    stages = ["main", "window"] + (["settings"] if enabled else []) + ["first_draw", "first_frame"]
+    require([m["stage"] for m in marks] == stages,
             "review startup stages")
     times = [positive(m["ms"], "startup time") for m in marks]
     require(times == sorted(times), "unordered startup")
@@ -145,15 +151,19 @@ def summarize(records, mode, expected):
     require(len({UUID(r["id"]) for r in records}) == len(records), "duplicate run")
     boots = {UUID(r["boot"]) for r in records}
     require(len(boots) == (len(records) if mode == "after-reboot" else 1), "boot count")
-    for key in ("exe_bytes", "sha256", "fixture"):
+    for key in ("exe_bytes", "sha256", "fixture", "state", "campaign"):
         require(len({r[key] for r in records}) == 1, f"mixed {key}")
     apps = [r["app"] for r in records]
     client = apps[0]["client"]
     require(all(app["client"] == client for app in apps), "mixed client conditions")
     accessibility = dict(tree_calls=callback_stats(apps))
     result = dict(mode=mode, expected=expected, samples=len(records),
+                  state=records[0]["state"], campaign=records[0]["campaign"],
                   client=client, accessibility=accessibility,
                   exe_bytes=records[0]["exe_bytes"], sha256=records[0]["sha256"])
+    if result["state"] == "empty":
+        marks = [a["startup"]["marks"] for a in apps]
+        result["window_to_settings_ms"] = stats([round(m[2]["ms"] - m[1]["ms"], 2) for m in marks])
     if mode == "scroll":
         accessibility["scroll_tree_calls"] = callback_stats(a["scroll"] for a in apps)
         result.update(runs=runs, lowest_percent=min(r["percent"] for r in runs),
