@@ -11,7 +11,16 @@ fn paint(host: &mut Host, app: &mut MdfileApp, title_only: bool) {
 
 #[test]
 fn press_after_loading_frame_disarms_restored_folder() {
-    let (fixture, mut app, rx, base, _) = isolated("page-barrier-restore");
+    restored_folder_press(false);
+}
+
+#[test]
+fn press_dismissing_address_before_repaint_disarms_restored_folder() {
+    restored_folder_press(true);
+}
+
+fn restored_folder_press(edit_address: bool) {
+    let (fixture, mut app, rx, base, _) = isolated(&format!("page-barrier-restore-{edit_address}"));
     let calls = fake(&mut app);
     fs::write(fixture.0.join("alpha"), []).unwrap();
     app.begin_navigation(folder(base.clone()), None, Instant::now());
@@ -34,8 +43,12 @@ fn press_after_loading_frame_disarms_restored_folder() {
         matches!(a.pane.as_ref().unwrap().phase(), PanePhase::Ready { .. })
     });
     assert!(app.page_blocks_details());
+    if edit_address {
+        host.edit_address(&mut app);
+    }
     assert!(!app.details_disarmed);
     host.click(&mut app, 1, 1);
+    assert!(!app.address.active());
     host.paint_rows(&mut app);
     assert_eq!(app.details.activation_row(), Some(0));
     host.event(&mut app, enter());

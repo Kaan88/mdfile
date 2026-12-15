@@ -499,10 +499,8 @@ impl MdfileApp {
             event
         };
         if !self.route_to_details(event) {
-            if self.pressed.held().is_none()
-                && (rows_active || !matches!(event, Event::Press { .. }))
-            {
-                self.page_input(cx, event);
+            if self.pressed.held().is_none() {
+                self.page_input(cx, event, rows_active);
             }
             return;
         }
