@@ -406,6 +406,86 @@ fn startup_rows_require_body_paint_before_pointer_or_keyboard_input() {
 }
 
 #[test]
+fn provisional_marquee_requires_painted_rows_for_preview_and_release() {
+    let (fixture, mut app, rx, base, _) = isolated("marquee-stream-input");
+    let calls = fake(&mut app);
+    for name in ["alpha", "beta", "gamma"] {
+        fs::write(fixture.0.join(name), []).unwrap();
+    }
+    let mut host = Host::new(&mut app);
+    // One full row plus a fraction of the next, so a second batch makes
+    // autoscroll possible while the old frame still has just one row.
+    host.size.1 = 180.;
+    let pane = app.pane.as_mut().unwrap();
+    pane.set_batch_options(
+        pane.batch_options()
+            .with_max_entries(1)
+            .with_max_pending_batches(1),
+    );
+    app.begin_navigation(folder(base), None, Instant::now());
+    for count in 1..=2 {
+        rx.recv_timeout(STORE_WAIT).unwrap();
+        app.route_message(&mut host, Msg::Listing);
+        assert_eq!(app.pane.as_ref().unwrap().row_count(), count);
+        if count == 1 {
+            host.paint_rows(&mut app);
+        }
+    }
+    let press = Event::Press {
+        x: 530.,
+        y: 130.,
+        button: Button::Left,
+        clicks: 1,
+    };
+    let motion = Event::PointerMove { x: 650., y: 158. };
+    let release = Event::Release {
+        x: 650.,
+        y: 158.,
+        button: Button::Left,
+    };
+    for ctrl in [false, true] {
+        for shift in [false, true] {
+            host.click(&mut app, 0, 1);
+            host.mods = Mods {
+                ctrl,
+                shift,
+                ..Mods::default()
+            };
+            app.route_event(&mut host, &press);
+            assert!(app.details.captured());
+            app.route_event(&mut host, &motion);
+            assert_eq!(app.details.selection().single(), Some(0));
+            let now = Instant::now();
+            assert!(app.advance_details(now));
+            assert_eq!(app.details.selection().single(), Some(0));
+            app.advance_details(now + Duration::from_millis(30));
+            assert!(app.details.scroll_offset() > 0.);
+            assert_eq!(app.details.selection().single(), Some(0));
+            app.route_event(&mut host, &release);
+            assert_eq!(app.details.selection().single(), Some(0));
+            assert!(!app.details.captured());
+            host.event(&mut app, key(KeyName::Home, Mods::default()));
+        }
+    }
+    // A coalesced move can leave release as the first threshold crossing.
+    app.route_event(&mut host, &press);
+    app.route_event(&mut host, &release);
+    assert_eq!(app.details.selection().single(), Some(0));
+    host.event(&mut app, press);
+    host.event(&mut app, motion);
+    let mut image = mdshared_text::Bitmap::new(1280, 180);
+    let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+    p.clip(Rect::new(0., 0., 1280., 144.));
+    app.draw_content(&mut p, host.size, true, Instant::now());
+    assert_eq!(app.details.selection().single(), Some(0));
+    host.paint_rows(&mut app);
+    assert_eq!(app.details.selection().len(), 2);
+    host.event(&mut app, release);
+    assert_eq!(app.details.selection().len(), 2);
+    no_launch(app, calls);
+}
+
+#[test]
 fn appended_stream_rows_wait_for_body_paint_without_blocking_the_prefix() {
     let (fixture, mut app, rx, base, _) = isolated("appended-stream-input");
     let calls = fake(&mut app);

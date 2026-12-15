@@ -233,6 +233,11 @@ impl Details {
         let s = self.skin;
         let sort = pane.and_then(|p| p.displayed_view()).map(|v| v.sort);
         self.paint_header(p, pal, sort, focus);
+        // Refresh a stationary band before painting selected backgrounds,
+        // including the last autoscroll frame when no further tick is due.
+        if self.provisional && self.marquee.preview().is_some() && self.record_body_paint(p) {
+            self.preview_band();
+        }
         let clip = p.clip(self.body);
         self.hits.clear();
         #[cfg(feature = "measure-m1")]

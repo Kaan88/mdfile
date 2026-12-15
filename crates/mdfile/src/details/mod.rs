@@ -134,6 +134,8 @@ pub struct Details {
     across: f32,
     hthumb: Option<f32>,
     marquee: Marquee,
+    // Hover can clear on pointer leave while a captured band keeps scrolling.
+    band_pointer: (f32, f32),
     deferred: Option<(Option<usize>, Mods)>,
     // Measured icon/name rectangles for just the last painted viewport.
     hits: Vec<(usize, Rect, Rect)>,
@@ -177,6 +179,7 @@ impl Details {
             across: 0.,
             hthumb: None,
             marquee: Default::default(),
+            band_pointer: (-1., -1.),
             deferred: None,
             hits: vec![],
             #[cfg(feature = "measure-m1")]
@@ -727,7 +730,11 @@ impl Details {
         let area = self.band_area();
         let before = self.rows.scroll;
         let active = self.marquee.tick(&mut self.rows, area, now);
-        if before != self.rows.scroll {
+        if active && self.provisional {
+            // tick advances the live scroll *and* rebuilds the preview, even
+            // on its first (zero-delta) frame. Only the scroll is live.
+            self.preview_band();
+        } else if before != self.rows.scroll {
             self.preview_count = self.marquee.preview().map(Selection::len);
         }
         active || self.pending() || self.typeahead.pending() || !self.replay.is_empty()
@@ -772,9 +779,25 @@ impl Details {
     }
 
     fn drag_band(&mut self) -> bool {
+        self.band_pointer = self.pointer;
+        self.preview_band()
+    }
+
+    fn band_rows(&self) -> Rows {
+        if self.provisional {
+            self.painted_stream.unwrap_or(Rows {
+                count: 0,
+                ..self.rows
+            })
+        } else {
+            self.rows
+        }
+    }
+
+    fn preview_band(&mut self) -> bool {
         let changed = self
             .marquee
-            .drag(&self.rows, self.band_area(), self.pointer);
+            .drag(&self.band_rows(), self.band_area(), self.band_pointer);
         if changed {
             self.preview_count = self.marquee.preview().map(Selection::len);
         }
@@ -916,7 +939,7 @@ impl Details {
             .any(|(i, icon, name)| Some(*i) == row && (icon.contains(x, y) || name.contains(x, y)));
         if button == Button::Left
             && self.marquee.press(
-                &self.rows,
+                &self.band_rows(),
                 self.band_area(),
                 self.pointer,
                 item,
@@ -938,16 +961,15 @@ impl Details {
     }
 
     fn release(&mut self, pane: &mut RealPaneListing, now: Instant) -> bool {
-        let (x, y) = self.pointer;
         if self.table.dragging().is_some() {
-            self.drag(x);
+            self.drag(self.pointer.0);
             self.cancel();
         } else if let Some(k) = self.title_down.take() {
             if self.hit() == Some(HeaderHit::Title(k)) {
                 pane.toggle_sort(SORT[k], now);
             }
         } else if let Some((row, mods)) = self.deferred.take() {
-            self.marquee.drag(&self.rows, self.band_area(), (x, y));
+            self.drag_band();
             self.preview_count = None;
             if self.marquee.preview().is_some() {
                 self.marquee.release(self.selected.edit());
