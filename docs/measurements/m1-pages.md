@@ -1,7 +1,10 @@
 # M1 task 14 — folder pages, 2026-12-15
 
 Windows build 26300, toolkit `cd17c64e`, headless Chrome 158.0.8127.108.
-The standalone pages gate reported 183 tests. The joined gate ignores the
+The standalone pages gate reported 183 tests. On `m1/browse-pages` at
+`798052b`, `test.ps1` passed 308 tests with one ignored. At `f283fff`, the same
+gate passed 320 tests with one ignored, including formatting, Clippy and
+no-default-features checks. The joined gate ignores the
 manual SMB test and disables discovery, persistence and network tests.
 
 `app/pages/tests.rs` drives the production listing with a fake reader and clock at
@@ -18,7 +21,8 @@ reader output and live shell/SMB behaviour remain unverified.
 
 ## Look A comparison
 
-Production Painter against [mockup 17](../mockups/17-offline-share.html), drawn
+Fresh `f283fff` Painter exports against cached Chrome references for
+[mockup 17](../mockups/17-offline-share.html), drawn
 icons, 1,280 × 800 logical pixels at 1×, 1.25× and 1.5×. The comparison script
 selects each window separately in a temporary copy in thumb mode. Each cell is
 **exact RGB agreement (%) for pane / content**. Pane includes x=240..1279,
@@ -32,15 +36,15 @@ counting blank background: connecting (620,350)–(900,510), offline
 | Connecting | Dark | 99.434 / 93.806 | 99.427 / 93.726 | 99.504 / 94.730 |
 | Offline | Light | 99.011 / 91.442 | 99.145 / 92.630 | 99.186 / 92.985 |
 | Offline | Dark | 99.007 / 91.405 | 99.144 / 92.619 | 99.185 / 92.975 |
-| Lost | Light | 97.982 / 94.348 | 98.220 / 95.016 | 97.902 / 94.089 |
-| Lost | Dark | 97.978 / 94.331 | 98.207 / 94.978 | 97.894 / 94.064 |
+| Lost | Light | 97.990 / 94.371 | 98.226 / 95.033 | 97.887 / 94.046 |
+| Lost | Dark | 97.995 / 94.382 | 98.214 / 94.995 | 97.885 / 94.038 |
 
 At 1× the connecting globe ink (743–776, 362–395), Cancel (728–791,
 473–500), offline button group (608–911, 485–512) and lost header rule
 (y=154) match. Differences include rasterization, a one-pixel horizontal
 offset in offline explanatory text, semibold versus bold in the banner,
 and device-pixel borders. Lost includes real temporary file dates (scores
-vary slightly), generic Details icons and natural sorting of Photos archive
+vary slightly), task 12 drawn Details icons and natural sorting of Photos archive
 before Series. The fixture injects the mockup's time and error text; the app
 uses the last successful scan time and actual listing error, or an explicit
 deadline explanation if the system never replied. Empty and denied PNGs are
@@ -85,6 +89,13 @@ The fixture creates the mockup's 418,204 KiB placeholder only when exporting.
   final check. The routing tests also exercise a fast visit that replaces a
   rendered file list before the next frame, with separate pre/post paint
   fake dispatchers. Windows composition Enter and Tab remain with PathBar.
+- `3ff52c8` cancels both paused preflights before shutdown persistence.
+  `85cf045` integrates `867f1b3` sidebar reconciliation. `3617c07` preserves
+  composition across same-generation reflow and remapping, cancels held
+  commands on keyboard takeover and removes implicit Retry after retirement.
+  With `49edf7a`, invoking snapshot paging does not reclaim focus, rearm a
+  disarmed selection or supersede a requested target. The regressions use
+  the shared dispatcher and fake final handoffs.
 - Keep `pages.observe` after polling, refresh and remote recovery; `scanned_at`
   advances on successful scans only. Retry uses the existing refresh and
   history path. Back is offered when a visit exists. Quiet stays inert;

@@ -1,9 +1,11 @@
 # mdfile: working notes for agents
 
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
-`m1/browse-sidebar` integrates browsing and session restore (`c673c4b`) with the sidebar
-through `cb38aaf` (join `690c210`, startup fixture serialization `95c4c5e`),
-unified toolkit main `cd17c64e`. For `test.ps1` use a temporary profile/settings,
+`m1/browse-pages` combines browsing, session restore, sidebar and folder pages.
+`798052b` passed 308 tests (one ignored), before shutdown cancellation `3ff52c8`,
+sidebar join `85cf045`, composition fixes `3617c07` and scroll-only input `49edf7a`.
+`f283fff` passed 320 tests (one ignored), toolkit `cd17c64e`.
+For `test.ps1` use a temporary profile/settings,
 `MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, `MDFILE_SKIP_DISCOVERY=1`, Cargo offline.
 See README for the preview.**
 
@@ -29,6 +31,12 @@ See README for the preview.**
 | 10–11 | F4 drive feed, known-folder pins, Ctrl+B, collapse state, shared classification, accessible actions. | [Sidebar handoff and render checks](docs/M1-SIDEBAR.md). Details starts after the width returned by `Sidebar::layout`. |
 | 12 | `icons.rs` supplies cached drawn icons to Details. `mdfile_win::open::OpenController` dispatches one local file at a time on a worker. | M5 embedded/system pixels. |
 | 13 | Window placement, committed folder and installed sort. | [Session contract](docs/M1-SESSION.md). |
+| 14 | [Folder pages and mockup 17](docs/measurements/m1-pages.md). `app/pages.rs` shares `InputHost` with Details. | Real-window measurement remains separate. |
+
+Page barriers keep unpainted rows inert while preserving live same-generation
+IME notifications. Page scrolling is not a focus transfer. A retired drive
+waits for explicit reopening. On close, cancel recovery and file preflight
+before waiting for persistence; both workers recheck before final dispatch.
 
 Task 12: the app uses `OpenController::system()` in production. App unit tests start
 disabled and inject a fake dispatcher. Only live, plain Enter on the sole selected
