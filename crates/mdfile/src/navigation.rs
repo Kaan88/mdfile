@@ -152,12 +152,17 @@ impl History {
         let Some(folder) = pane.target_location().and_then(|l| l.as_folder()) else {
             return;
         };
-        let index = self
-            .pending
-            .as_ref()
-            .map(|p| p.index)
-            .unwrap_or_else(|| self.current.filter(|&i| self.visits[i].folder == *folder));
+        let index = self.target_index(folder);
         self.request(pane, index, folder.clone(), input_revision);
+    }
+
+    // A pending new visit has no slot, even when it failed. Its origin
+    // remains a separate Back destination after retirement and F5.
+    pub fn target_index(&self, folder: &FolderPath) -> Option<usize> {
+        if let Some(pending) = &self.pending {
+            return pending.index.filter(|&i| self.visits[i].folder == *folder);
+        }
+        self.current.filter(|&i| self.visits[i].folder == *folder)
     }
 
     fn adjacent(&self, forward: bool) -> Option<usize> {
@@ -283,7 +288,12 @@ impl History {
             && pane.target_location().and_then(|l| l.as_folder()) == Some(&pending.folder)
         {
             pending.generation = pane.generation();
-            pending.input_revision = input_revision;
+            // Retry belongs to the original intent. A newer row choice may
+            // have been lost with the failed scan; it still vetoes the older
+            // explicit target, history entry and tab bookmark at commit.
+            if pending.input_revision != input_revision {
+                pending.streamed = None;
+            }
             pending.failed = false;
             pending.retrying = true;
         }
@@ -306,6 +316,9 @@ impl History {
     }
     pub fn take_streamed(&mut self) -> Option<Bookmark> {
         self.pending.as_mut()?.streamed.take()
+    }
+    pub fn has_streamed(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.streamed.is_some())
     }
     pub fn resume_streamed(&mut self, saved: Bookmark) {
         self.resuming = Some(saved);
