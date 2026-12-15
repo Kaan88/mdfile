@@ -129,6 +129,18 @@ guard. The isolated test binary and full gate subsequently passed. The
 fixture now labels each launch and prints captured stderr before checking
 open timeout, other open errors, shutdown and restored values separately.
 
+At `4af8988`, launch 3/6 restored the seeded bounds and size-descending sort.
+Launch 4/6 (settled restore) reported `session disabled: timed out (TimedOut)`
+and fell back to defaults. The log does not establish why.
+
+With `MDFILE_SESSION_TRACE=1`, a worker reply timeout now reports, for example,
+`mdfile: session disabled: timed out; last observed phase: reading (TimedOut)`.
+The path-free phase is sampled once after the 10 ms wait expires: `not started`
+(no worker marker observed), `reading` (including metadata and open), `decoding`
+(including placement validation), or `sending` (reply prepared, success or error).
+The worker can advance before the sample. This is neither a phase duration nor
+proof of a stall in that operation. There is no retry, join or extra wait.
+
 Windows run, 2026-12-15: the first CLI visit saved `saved %literal%` and a
 parseable placement. The two files listed with `a.txt` first by name. After
 measuring a 3440×1392 work area, the test seeded a 720×500 rectangle at

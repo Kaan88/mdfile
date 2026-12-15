@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread,
@@ -66,10 +67,66 @@ fn lock_writer(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn wait<T>(rx: &Receiver<io::Result<T>>, budget: Duration) -> io::Result<T> {
+// A breadcrumb only: no other worker data is published through this byte.
+#[derive(Clone, Default)]
+struct OpenTrace(Option<Arc<AtomicU8>>);
+
+impl OpenTrace {
+    const READING: u8 = 1;
+    const DECODING: u8 = 2;
+    const SENDING: u8 = 3;
+
+    fn new(enabled: bool) -> Self {
+        Self(enabled.then(|| Arc::new(AtomicU8::new(0))))
+    }
+
+    fn mark(&self, phase: u8) {
+        if let Some(last) = &self.0 {
+            last.store(phase, Ordering::Relaxed);
+        }
+    }
+
+    fn load(
+        &self,
+        load: impl FnOnce() -> io::Result<Option<String>>,
+        validate: fn(&str) -> bool,
+    ) -> io::Result<(Option<String>, TabSession)> {
+        self.mark(Self::READING);
+        let initial = load().and_then(|raw| {
+            let snapshot = match &raw {
+                None => TabSession::default(),
+                Some(text) => {
+                    self.mark(Self::DECODING);
+                    codec::decode(text, validate).ok_or(ErrorKind::InvalidData)?
+                }
+            };
+            Ok((raw, snapshot))
+        });
+        self.mark(Self::SENDING);
+        initial
+    }
+
+    fn timeout(&self) -> io::Error {
+        let Some(last) = &self.0 else {
+            return ErrorKind::TimedOut.into();
+        };
+        let phase = match last.load(Ordering::Relaxed) {
+            Self::READING => "reading",
+            Self::DECODING => "decoding",
+            Self::SENDING => "sending",
+            _ => "not started",
+        };
+        io::Error::new(
+            ErrorKind::TimedOut,
+            format!("timed out; last observed phase: {phase}"),
+        )
+    }
+}
+
+fn wait<T>(rx: &Receiver<io::Result<T>>, budget: Duration, trace: &OpenTrace) -> io::Result<T> {
     rx.recv_timeout(budget).map_err(|error| match error {
-        mpsc::RecvTimeoutError::Timeout => ErrorKind::TimedOut,
-        mpsc::RecvTimeoutError::Disconnected => ErrorKind::BrokenPipe,
+        mpsc::RecvTimeoutError::Timeout => trace.timeout(),
+        mpsc::RecvTimeoutError::Disconnected => ErrorKind::BrokenPipe.into(),
     })?
 }
 
@@ -100,6 +157,10 @@ impl Store {
         load: impl Fn(&Path) -> io::Result<Option<String>> + Send + 'static,
         save: impl Fn(&Path, &str) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
+        let trace = OpenTrace::new(
+            std::env::var_os("MDFILE_SESSION_TRACE").as_deref() == Some("1".as_ref()),
+        );
+        let worker = trace.clone();
         let (loaded, start) = mpsc::channel();
         let (wake, work) = mpsc::sync_channel(1);
         let (finish, done) = mpsc::channel();
@@ -108,15 +169,7 @@ impl Store {
         thread::Builder::new()
             .name("mdfile-settings".into())
             .spawn(move || {
-                let initial = load(&path).and_then(|raw| {
-                    let snapshot = match &raw {
-                        None => TabSession::default(),
-                        Some(text) => {
-                            codec::decode(text, validate).ok_or(ErrorKind::InvalidData)?
-                        }
-                    };
-                    Ok((raw, snapshot))
-                });
+                let initial = worker.load(|| load(&path), validate);
                 let mut previous = match initial {
                     Ok((raw, snapshot)) => {
                         if loaded.send(Ok(snapshot)).is_err() {
@@ -151,7 +204,7 @@ impl Store {
                 let _ = finish.send(result);
             })?;
         Ok(Self {
-            current: wait(&start, budget)?,
+            current: wait(&start, budget, &trace)?,
             validate,
             pending,
             wake,
@@ -225,7 +278,7 @@ impl Store {
     /// Drain the latest snapshot. Timeout detaches; an OS write may still finish.
     pub fn shutdown(self, budget: Duration) -> io::Result<()> {
         drop(self.wake);
-        wait(&self.done, budget)
+        wait(&self.done, budget, &OpenTrace::default())
     }
 }
 
@@ -236,6 +289,62 @@ mod tests {
         location::{FolderPath, PathRoot},
         session::OpenIn,
     };
+
+    #[test]
+    fn blocked_loader_reports_only_the_observed_phase_when_enabled() {
+        let guard = Duration::from_secs(5);
+        for enabled in [false, true] {
+            let trace = OpenTrace::new(enabled);
+            let worker = trace.clone();
+            let (entered, ready) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            let (loaded, start) = mpsc::channel();
+            thread::spawn(move || {
+                let result = worker.load(
+                    || {
+                        entered.send(()).unwrap();
+                        gate.recv_timeout(guard).unwrap();
+                        Ok(None)
+                    },
+                    |_| true,
+                );
+                loaded.send(result).unwrap();
+            });
+            ready.recv_timeout(guard).unwrap();
+            let error = wait(&start, Duration::ZERO, &trace).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::TimedOut);
+            let message = if enabled {
+                "timed out; last observed phase: reading"
+            } else {
+                "timed out"
+            };
+            assert_eq!(error.to_string(), message);
+            release.send(()).unwrap();
+            start.recv_timeout(guard).unwrap().unwrap();
+            if enabled {
+                assert_eq!(
+                    trace.timeout().to_string(),
+                    "timed out; last observed phase: sending"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trace_distinguishes_unscheduled_worker_from_loader_timeout() {
+        let trace = OpenTrace::new(true);
+        let (tx, rx) = mpsc::channel::<io::Result<()>>();
+        let error = wait(&rx, Duration::ZERO, &trace).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(
+            error.to_string(),
+            "timed out; last observed phase: not started"
+        );
+        tx.send(Err(io::Error::new(ErrorKind::TimedOut, "loader timeout")))
+            .unwrap();
+        let error = wait(&rx, Duration::ZERO, &trace).unwrap_err();
+        assert_eq!(error.to_string(), "loader timeout");
+    }
 
     #[test]
     fn disconnected_writer_rejects_retries_without_replacing_the_mailbox() {
