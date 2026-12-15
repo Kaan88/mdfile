@@ -20,6 +20,13 @@ windows. Neither routing nor shell registration happens here.
    Opening for restore neither creates a file nor takes a writer lock. The
    `settings` trace mark follows that wait, before placement and first draw.
    An invalid session does not disable the independent `details.ini` worker.
+   On Windows, before either worker can start, require `LOCALAPPDATA` to
+   use an ordinary drive-absolute path on the drive named by `SystemRoot`.
+   This lexical check assumes a trusted system environment; it makes no
+   drive or network probes. UNC, device and verbatim paths, missing drive
+   information and other letters disable both stores. This also excludes
+   redirected profiles on other local disks because those letters could be
+   mapped drives. This restriction applies to state storage, not tab folders.
 2. Apply valid saved placement via `Cx::restore_place`. Give `set_placement`
    the toolkit Saver's normal-bounds/maximize setting on change. Skip absent
    captures. Toolkit restore handles monitor and DPI changes. Movement and
@@ -27,6 +34,7 @@ windows. Neither routing nor shell registration happens here.
    presentation. First-frame-only exits never start listing or save state.
 3. Call `window.start(opts.start_folder.as_deref())`. `Explicit` wins even
    when unrepresentable: use `navigation::start_folder` and its error path.
+   An empty positional folder (also after `--`) is a usage error before startup.
    `Default` uses the existing address base until Home lands. `Restore`
    supplies a **folder only** and the saved Details sort; set `pane.set_sort`
    before requesting the listing. Start navigation **after presentation**,
@@ -87,15 +95,17 @@ deletion or duplication here. No extra session file before first frame.
 
 `cargo test --locked -p mdfile --test startup_trace -- --nocapture` uses
 background windows, temporary profile and app-data directories and local
-fixtures. `MDFILE_SESSION_TRACE=1` opts into one stderr line with the first
-committed folder, installed sort, row count and first visible entry name.
+fixtures. `MDFILE_SESSION_TRACE=1` prints the presented window's measured
+monitor-relative logical bounds when available, then the first committed
+folder, installed sort, row count and first visible entry name to stderr.
 This is separate from startup JSON. The integration test enables persistence
 only for isolated child processes and checks the no-state child separately.
 
 Windows run, 2026-12-15: the first CLI visit saved `saved %literal%` and a
 parseable placement. The two files listed with `a.txt` first by name. After
-changing only the fixture's sort to size descending, a no-argument restart
-reported the same folder and `z.txt` first. Settings bytes stayed identical
+seeding a distinct 768×480 rectangle at (64, 64) and size descending, a
+no-argument restart checked the measured bounds to within one physical
+pixel and reported the same folder and `z.txt` first. Settings bytes stayed identical
 and no lock was recreated. The no-state run showed `default.txt` from the
 disposable profile; an explicit second folder showed `override.txt` and
 replaced the saved visit. The host unit test separately changes sort through

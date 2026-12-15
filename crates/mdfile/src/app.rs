@@ -281,7 +281,7 @@ impl MdfileApp {
             self.opts.start_folder.as_deref(),
             self.address.base(),
             &mut pane,
-            cx.now(),
+            cx,
         );
         self.pane = Some(pane);
         if let Some(folder) = folder {

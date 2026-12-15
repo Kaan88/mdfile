@@ -74,10 +74,8 @@ fn parse_options(
                 );
                 break;
             }
-            _ if !arg.is_empty()
-                && !arg.as_encoded_bytes().starts_with(b"--")
-                && opts.start_folder.is_none() =>
-            {
+            _ if arg.is_empty() => return Err("expected a non-empty folder".into()),
+            _ if !arg.as_encoded_bytes().starts_with(b"--") && opts.start_folder.is_none() => {
                 opts.start_folder = Some(arg.into())
             }
             _ => {}
@@ -131,6 +129,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_explicit_folder_cannot_fall_back_to_restore() {
+        let now = Instant::now();
+        assert!(parse_options(["".into()], None, now).is_err());
+        assert!(parse_options(["--".into(), "".into()], None, now).is_err());
+        assert!(parse_options([], None, now).unwrap().start_folder.is_none());
+    }
 
     #[test]
     fn seconds_rejects_unrepresentable_duration() {

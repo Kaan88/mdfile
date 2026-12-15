@@ -11,13 +11,27 @@ use mdshared_ui::{
     host::Cx,
     window_state::{Saver, WindowState},
 };
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{path::Path, time::Duration};
 
 const STARTUP_WAIT: Duration = Duration::from_millis(10);
 const CLOSE_WAIT: Duration = Duration::from_millis(200);
+
+/// Lexical only. Other letters could be mapped; determining that at startup
+/// would itself require a drive probe. Reject device and verbatim paths too.
+#[cfg(windows)]
+fn on_system_drive(path: &Path, system_root: Option<&Path>) -> bool {
+    use std::path::{Component, Prefix};
+    fn drive(path: &Path) -> Option<u8> {
+        let Component::Prefix(prefix) = path.components().next()? else {
+            return None;
+        };
+        match prefix.kind() {
+            Prefix::Disk(letter) if path.is_absolute() => Some(letter),
+            _ => None,
+        }
+    }
+    drive(path).is_some_and(|letter| system_root.and_then(drive) == Some(letter))
+}
 
 #[derive(Default)]
 pub struct Session {
@@ -40,6 +54,13 @@ impl Session {
         let Some(path) = mdshared_app::settings::default_settings_path("mdfile") else {
             return session;
         };
+        #[cfg(windows)]
+        if !on_system_drive(
+            &path,
+            std::env::var_os("SystemRoot").as_deref().map(Path::new),
+        ) {
+            return session;
+        }
         session.state_enabled = true; // Details has its own file and error policy.
         let result = Store::open(
             path,
@@ -71,15 +92,21 @@ impl Session {
         explicit: Option<&Path>,
         base: &Location,
         pane: &mut RealPaneListing,
-        now: Instant,
+        cx: &Cx<'_, Msg>,
     ) -> Option<FolderPath> {
+        if self.trace_first_visit
+            && let Some(state) = mdshared_ui::window_state::capture(cx.window())
+        {
+            let r = state.rect;
+            eprintln!("mdfile: bounds {} {} {} {}", r.x, r.y, r.w, r.h);
+        }
         let empty = WindowSession::default();
         let window = self.store.as_ref().map_or(&empty, |s| &s.snapshot().window);
         match window.start(explicit) {
             Start::Explicit(path) => navigation::start_folder(path),
             Start::Default => base.as_folder().cloned(),
             Start::Restore(tab) => {
-                pane.set_sort(tab.sort, now);
+                pane.set_sort(tab.sort, cx.now());
                 Some(tab.folder.clone())
             }
         }
@@ -163,7 +190,30 @@ mod tests {
         listing::{Column, Sort, real::real_pane_listing},
         net::NetServices,
     };
-    use std::{fs, sync::mpsc};
+    use std::{fs, sync::mpsc, time::Instant};
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_only_admits_ordinary_system_drive_paths_without_probing() {
+        let root = Some(Path::new(r"C:\Windows"));
+        assert!(on_system_drive(
+            Path::new(r"c:\fixture\mdfile\settings.ini"),
+            root
+        ));
+        for path in [
+            r"\\server\share\settings.ini",
+            "//server/share/settings.ini",
+            r"\\?\UNC\server\share\settings.ini",
+            r"\\?\C:\fixture\settings.ini",
+            r"\\.\C:\fixture\settings.ini",
+            r"Z:\mapped\settings.ini",
+            r"C:relative\settings.ini",
+            r"\settings.ini",
+        ] {
+            assert!(!on_system_drive(Path::new(path), root), "{path}");
+        }
+        assert!(!on_system_drive(Path::new(r"C:\settings.ini"), None));
+    }
 
     #[test]
     fn only_installed_sorts_and_successful_visits_reach_disk() {

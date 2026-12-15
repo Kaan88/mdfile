@@ -200,12 +200,38 @@ fn window_restores_installed_sort_and_honors_explicit_folder_and_no_state() {
         .lines()
         .find_map(|s| s.strip_prefix("placement="))
         .unwrap();
-    assert!(mdshared_ui::window_state::WindowState::from_setting(place).is_some());
-    let sorted = saved.replace("sort=name:asc", "sort=size:desc");
+    // Keep the actual monitor identity and DPI, but give the window bounds
+    // distinct from the default. Seed whole physical pixels for a stable
+    // round trip even on a fractional-scale monitor.
+    let mut seeded = mdshared_ui::window_state::WindowState::from_setting(place).unwrap();
+    let scale = seeded.scale;
+    let snap = |v: f32| (v * scale).round() / scale;
+    let expected = [64., 64., 768., 480.].map(snap);
+    assert!((seeded.rect.w - expected[2]).abs() > 1.);
+    seeded.rect = mdshared_ui::gfx::Rect::new(expected[0], expected[1], expected[2], expected[3]);
+    seeded.maximized = false;
+    let sorted = saved
+        .replace("sort=name:asc", "sort=size:desc")
+        .replace(place, &seeded.to_setting());
     fs::write(&settings, &sorted).unwrap();
     fs::remove_file(&lock).unwrap();
 
     let log = run(true, None);
+    // Measured from the presented window, independent of settings contents.
+    let observed: Vec<f32> = log
+        .lines()
+        .find_map(|s| s.strip_prefix("mdfile: bounds "))
+        .unwrap()
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(observed.len(), 4);
+    for (actual, wanted) in observed.iter().zip(expected) {
+        assert!(
+            (actual - wanted).abs() * scale <= 1.,
+            "{expected:?} vs {observed:?}"
+        );
+    }
     assert!(
         log.contains(&format!(
             "folder={} sort=Size descending=true rows=2 first=Some(\"z.txt\")",
