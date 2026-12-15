@@ -442,9 +442,10 @@ impl MdfileApp {
         {
             cx.set_cursor(cursor);
         }
-        if effect.changed {
+        if effect.redraw {
             #[cfg(feature = "a11y")]
-            if matches!(event, Event::Action(request) if matches!(request.action,accesskit::Action::Focus|accesskit::Action::Click))
+            if effect.accepted
+                && matches!(event, Event::Action(request) if matches!(request.action,accesskit::Action::Focus|accesskit::Action::Click))
             {
                 self.address.blur();
                 self.sidebar.blur();
@@ -962,14 +963,14 @@ impl MdfileApp {
         now: Instant,
         rows_active: bool,
     ) -> Option<crate::details::InputEffect> {
-        if self.details_disarmed && matches!(event, Event::Key(k) if k.name == Some(KeyName::Enter))
-        {
-            return None;
-        }
         let previous = self.details.input_revision();
-        let mut effect = self
-            .details
-            .route_input(self.pane.as_mut()?, event, mods, now);
+        let mut effect = self.details.route_owned_input(
+            self.pane.as_mut()?,
+            event,
+            mods,
+            now,
+            self.details_disarmed,
+        );
         if rows_active && self.details.input_revision() != previous {
             self.details_disarmed = false;
         }

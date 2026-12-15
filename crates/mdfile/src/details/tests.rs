@@ -729,6 +729,26 @@ fn recheck_pending_sparse_selection_fits_its_own_budget() {
 }
 
 impl Details {
+    pub(crate) fn route_input(
+        &mut self,
+        pane: &mut RealPaneListing,
+        event: &Event,
+        mods: Mods,
+        now: Instant,
+    ) -> InputEffect {
+        self.route_owned_input(pane, event, mods, now, false)
+    }
+
+    fn input(
+        &mut self,
+        pane: &mut RealPaneListing,
+        event: &Event,
+        mods: Mods,
+        now: Instant,
+    ) -> bool {
+        self.process_input(pane, event, mods, now, false) == InputOutcome::Accepted
+    }
+
     #[cfg(feature = "a11y")]
     pub(crate) fn overflow_for_test(&mut self) {
         self.table.set_width(3, 1700.);
@@ -764,6 +784,15 @@ impl Details {
     pub(crate) fn queue_current_selection(&mut self) {
         let selection = self.selected.value.clone();
         self.selected.background(move |_| Some(selection));
+    }
+
+    pub(crate) fn check_full_queue(&self) {
+        assert_eq!(self.replay.len(), 128);
+        assert_eq!(
+            self.selected.error,
+            Some("Selection input queue full · Try again")
+        );
+        assert!(self.first.is_none());
     }
 }
 

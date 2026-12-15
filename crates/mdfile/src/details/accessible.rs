@@ -28,6 +28,10 @@ fn row_id(pane: Option<&RealPaneListing>, i: usize) -> NodeId {
 }
 
 impl Details {
+    pub(super) fn is_header(target: NodeId) -> bool {
+        HEADERS.iter().any(|author| a11y::id(author) == target)
+    }
+
     fn accessible_rows(&self) -> impl Iterator<Item = usize> {
         let visible = self.rows.visible();
         let extra = self

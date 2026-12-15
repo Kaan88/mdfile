@@ -221,6 +221,147 @@ fn scroll_requests_cannot_rearm_an_exposed_selection() {
 
 #[cfg(feature = "a11y")]
 #[test]
+fn header_enter_sorts_without_rearming_rows_even_when_deferred() {
+    for deferred in [false, true] {
+        for source in ["pointer", "focus", "click"] {
+            let (fixture, mut app, rx, base, _) = isolated(&format!("header-{source}-{deferred}"));
+            let calls = fake(&mut app);
+            fs::write(fixture.0.join("alpha"), []).unwrap();
+            app.begin_navigation(folder(base), None, Instant::now());
+            finish(&mut app, &rx);
+            let mut host = Host::new(&mut app);
+            host.click(&mut app, 1, 1);
+            host.event(&mut app, traversal(KeyName::F(6), true));
+            host.size = (699., 800.);
+            host.event(&mut app, Event::Resize { w: 699., h: 800. });
+            assert!(app.details_disarmed);
+            let revision = app.details.input_revision();
+            let paused = deferred.then(|| {
+                let pause = app.details.pause_worker();
+                app.details.queue_current_selection();
+                pause
+            });
+            if source == "pointer" {
+                host.event(&mut app, press(40., 97.));
+                host.event(&mut app, release(40., 97.));
+            } else {
+                host.tree = Host::frame(&app);
+                host.event(
+                    &mut app,
+                    Event::Action(accesskit::ActionRequest {
+                        action: if source == "focus" {
+                            accesskit::Action::Focus
+                        } else {
+                            accesskit::Action::Click
+                        },
+                        target_node: a11y::id("Details.Name"),
+                        target_tree: accesskit::TreeId::ROOT,
+                        data: None,
+                    }),
+                );
+            }
+            if !deferred {
+                assert_eq!(
+                    app.pane.as_ref().unwrap().sort().descending,
+                    source != "focus"
+                );
+            }
+            host.event(&mut app, enter());
+            if let Some(pause) = paused {
+                assert!(app.details.queued_edits());
+                pause.send(()).unwrap();
+                let deadline = Instant::now() + STORE_WAIT;
+                while app.details.pending() || app.details.queued_edits() {
+                    assert!(Instant::now() < deadline);
+                    app.schedule_details(&mut host);
+                    std::thread::yield_now();
+                }
+            }
+            assert_eq!(app.region(), Region::Header);
+            assert_eq!(
+                app.pane.as_ref().unwrap().sort().descending,
+                source == "focus"
+            );
+            host.event(&mut app, key(KeyName::Space, Mods::default()));
+            assert_eq!(
+                app.pane.as_ref().unwrap().sort().descending,
+                source != "focus"
+            );
+            assert!(app.details_disarmed);
+            assert_eq!(app.details.input_revision(), revision);
+            no_launch(app, calls);
+        }
+    }
+}
+
+#[cfg(feature = "a11y")]
+#[test]
+fn rejected_selection_at_capacity_cannot_rearm_or_pair_a_folder_click() {
+    let (fixture, mut app, rx, base, _) = isolated("queue-capacity");
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.click(&mut app, 1, 1);
+    host.event(&mut app, traversal(KeyName::F(6), true));
+    host.size = (699., 800.);
+    host.event(&mut app, Event::Resize { w: 699., h: 800. });
+    assert!(app.details_disarmed);
+    let revision = app.details.input_revision();
+    let release = app.details.pause_worker();
+    app.details.queue_current_selection();
+    let scroll = scroll_to(&app, &mut host, "alpha");
+    for _ in 0..128 {
+        host.event(&mut app, scroll.clone());
+    }
+    host.event(&mut app, key(KeyName::Home, Mods::default()));
+    assert_eq!(app.details.input_revision(), revision);
+    assert!(app.details_disarmed);
+    host.click(&mut app, 0, 1);
+    app.details.check_full_queue();
+    release.send(()).unwrap();
+    let deadline = Instant::now() + STORE_WAIT;
+    while app.details.pending() || app.details.queued_edits() {
+        assert!(Instant::now() < deadline);
+        app.schedule_details(&mut host);
+    }
+    host.event(&mut app, enter());
+    assert_eq!(app.details.activation_row(), Some(1));
+    host.click(&mut app, 0, 2);
+    assert_eq!(app.address.base().as_folder(), Some(&base));
+    no_launch(app, calls);
+}
+
+#[cfg(all(windows, feature = "a11y"))]
+#[test]
+fn queue_overflow_does_not_supersede_pending_reveal() {
+    let (_fixture, mut app, _) = hidden_pending("full-queue-reveal");
+    let calls = fake(&mut app);
+    let mut host = Host::new(&mut app);
+    let release = app.details.pause_worker();
+    app.details.queue_current_selection();
+    let mut scroll = scroll_to(&app, &mut host, "visible");
+    for _ in 0..128 {
+        host.event(&mut app, scroll.clone());
+    }
+    if let Event::Action(req) = &mut scroll {
+        req.action = accesskit::Action::Click;
+    }
+    host.event(&mut app, scroll);
+    app.details.check_full_queue();
+    release.send(()).unwrap();
+    finish_reveal(&mut app);
+    let selected = app.details.selection().single().unwrap();
+    assert_eq!(
+        app.pane.as_ref().unwrap().row(selected).unwrap().name,
+        "child"
+    );
+    no_launch(app, calls);
+}
+
+#[cfg(feature = "a11y")]
+#[test]
 fn reordered_drive_and_retired_heading_remain_visible() {
     let (_fixture, mut app, _, _, _) = isolated("drive-reveal");
     let mut host = Host::new(&mut app);
