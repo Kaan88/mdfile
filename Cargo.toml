@@ -15,9 +15,9 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4a1f32b426e4414c842b27a49c45024749f98309" }
-mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4a1f32b426e4414c842b27a49c45024749f98309" }
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "4a1f32b426e4414c842b27a49c45024749f98309", features = ["host"] }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "cd17c64e688f657828323b0e5916266d1f011577" }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "cd17c64e688f657828323b0e5916266d1f011577" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "cd17c64e688f657828323b0e5916266d1f011577", features = ["host"] }
 notify = { version = "=9.0.0", default-features = false }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

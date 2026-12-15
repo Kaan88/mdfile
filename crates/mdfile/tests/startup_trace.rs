@@ -12,6 +12,7 @@ fn run_mdfile_with_timeout(args: &[&std::ffi::OsStr]) -> Output {
     let exe = env!("CARGO_BIN_EXE_mdfile");
     let mut child = Command::new(exe)
         .env("MDSHARED_BACKGROUND", "1")
+        .env("MDFILE_NO_STATE", "1")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

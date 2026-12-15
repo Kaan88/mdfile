@@ -1,0 +1,325 @@
+use super::*;
+
+#[test]
+fn live_classifier_shares_admission_and_quarantine_and_forgets_old_mappings() {
+    use crate::{
+        location::{FolderPath, Location, PathRoot},
+        net::{NetServices, OpKind, ServerKey, StartOpError},
+    };
+    let drives = Arc::new(DriveMap::default());
+    let net = NetServices::with_classifier(drives.clone());
+    let probes = net.address_probes();
+    let now = Instant::now();
+    let z: Location = FolderPath::new(PathRoot::Drive('Z'), vec![]).into();
+    let unc: Location = FolderPath::new(PathRoot::unc("NAS", "media"), vec![]).into();
+    let update = |v: Volume| DriveUpdate {
+        rows: vec![v],
+        arrivals: 0,
+        changed_roots: 0,
+    };
+    drives.install(&update(mapping()));
+    let one = net.acquire(&unc, OpKind::FolderRead, now).unwrap();
+    let two = probes.acquire(&z, OpKind::Stat, now).unwrap();
+    assert!(matches!(
+        net.acquire(&z, OpKind::FolderRead, now),
+        Err(StartOpError::Busy(_))
+    ));
+    drop((one, two));
+    net.reachability()
+        .record_timeout_server(&ServerKey::unc("nas"), now);
+    assert!(matches!(
+        probes.acquire(&z, OpKind::Completion, now),
+        Err(StartOpError::Unreachable(_))
+    ));
+    let mut unconfirmed = mapping();
+    unconfirmed.identity_confirmed = false;
+    drives.install(&update(unconfirmed));
+    assert_eq!(drives.classify_drive('Z'), DriveRemote::RemoteUnknownServer);
+    drives.install(&update(Volume::fast(r"Z:\".into(), Kind::Fixed)));
+    assert_eq!(drives.classify_drive('Z'), DriveRemote::Local);
+    assert!(net.acquire(&z, OpKind::FolderRead, now).is_ok());
+}
+
+#[test]
+fn only_an_explicit_matching_network_arrival_survives_coalescing_once() {
+    let mut snapshot = Snapshot::default();
+    let inbox = Inbox::default();
+    let take = || inbox.latest.lock().unwrap().take().unwrap();
+    let arrival = |network| VolumeEvent::Arrived {
+        root: Some(r"Z:\".into()),
+        network,
+        media: false,
+    };
+    let live = || vec![Volume::fast(r"Z:\".into(), Kind::Network)];
+    for event in [
+        arrival(false),
+        VolumeEvent::Changed { root: None },
+        arrival(true),
+    ] {
+        let network = matches!(event, VolumeEvent::Arrived { network: true, .. });
+        snapshot.invalidate(&[event]);
+        snapshot.enumerate(live()).unwrap();
+        snapshot.publish(&inbox);
+        snapshot.publish(&inbox);
+        let update = take();
+        assert_eq!(update.arrived('Z'), network);
+        assert!(!update.arrived('X'));
+        snapshot.publish(&inbox);
+        assert!(!take().arrived('Z'));
+    }
+    snapshot.invalidate(&[arrival(true)]);
+    snapshot.enumerate(live()).unwrap();
+    snapshot.publish(&inbox);
+    // A later replacement supersedes even an arrival not yet consumed by the host.
+    snapshot.invalidate(&[arrival(false)]);
+    snapshot.enumerate(live()).unwrap();
+    snapshot.publish(&inbox);
+    let update = take();
+    assert!(update.topology_changed());
+    assert!(!update.arrived('Z'));
+}
+
+fn fake_launch(feed: &mut Snapshot, succeed: bool) -> (Option<char>, Option<Duration>) {
+    let batch = feed
+        .enumerate(vec![Volume::fast(r"C:\".into(), Kind::Fixed)])
+        .unwrap();
+    feed.start_probe(batch, |rows| {
+        if succeed {
+            Ok(rows[0].letter.unwrap())
+        } else {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    })
+}
+
+#[test]
+fn transient_launch_failure_retries_without_watcher_and_success_resets_budget() {
+    let mut feed = Snapshot::default();
+    for ms in [250, 500] {
+        assert_eq!(
+            fake_launch(&mut feed, false),
+            (None, Some(Duration::from_millis(ms)))
+        );
+    }
+    assert_eq!(fake_launch(&mut feed, true), (Some('C'), None));
+    assert_eq!(
+        fake_launch(&mut feed, false),
+        (None, Some(Duration::from_millis(250)))
+    );
+}
+
+#[test]
+fn successful_enumerations_cannot_extend_a_failed_launch_series() {
+    let mut feed = Snapshot::default();
+    for ms in [250, 500, 1000] {
+        assert_eq!(
+            fake_launch(&mut feed, false),
+            (None, Some(Duration::from_millis(ms)))
+        );
+    }
+    assert_eq!(fake_launch(&mut feed, false), (None, None));
+    assert_eq!(feed.rows[0].letter, Some('C'));
+    // A subsequent watcher event can still recover.
+    feed.invalidate(&[VolumeEvent::Changed { root: None }]);
+    assert_eq!(fake_launch(&mut feed, true), (Some('C'), None));
+}
+
+#[test]
+fn cache_write_does_not_trigger_a_free_space_write_loop() {
+    let mut row = Volume::fast(r"C:\".into(), Kind::Fixed);
+    row.space = Some(Space {
+        total: 1 << 30,
+        available: 1 << 28,
+        free: 1 << 28,
+    });
+    let saved = [row.clone()];
+    row.space.as_mut().unwrap().available -= 4096;
+    assert!(!needs_save(&saved, std::slice::from_ref(&row)));
+    row.space.as_mut().unwrap().available -= 1 << 20;
+    assert!(needs_save(&saved, &[row]));
+    assert!(needs_save(&saved, &[]));
+}
+
+#[test]
+fn untrusted_cache_cannot_supply_probe_paths_or_identities() {
+    let mut drive = Volume::fast(r"C:\".into(), Kind::Fixed);
+    drive.label = Some("system".into());
+    drive.guid = Some("stale".into());
+    drive.remote_target = Some(r"\\untrusted\share".into());
+    drive.identity_confirmed = true;
+    let mut rows = vec![drive.clone(), drive.clone()];
+    for path in [
+        r"\\server\share",
+        r"\\?\D:\",
+        r"D:\subfolder",
+        r"D:",
+        r"E:\",
+    ] {
+        let mut bad = drive.clone();
+        bad.root = path.into();
+        bad.letter = Some('D');
+        rows.push(bad);
+    }
+    let safe = display_rows(rows);
+    assert_eq!(safe.len(), 1);
+    let c = &safe[0];
+    assert_eq!(c.label.as_deref(), Some("system"));
+    assert!(!c.identity_confirmed && c.guid.is_none() && c.remote_target.is_none());
+    assert_eq!(c.status, ProbeStatus::Cached);
+    let fast = Volume::fast(r"C:\".into(), Kind::Removable);
+    let seeded = volumes::seed_from_cache(vec![fast.clone()], &safe);
+    assert_eq!(seeded, [fast]);
+}
+
+#[test]
+fn network_unknown_and_remote_target_never_enter_the_probe_batch() {
+    let local = Volume::fast(r"C:\".into(), Kind::Fixed);
+    let mut remote = Volume::fast(r"Z:\".into(), Kind::Network);
+    remote.label = Some("cached".into());
+    let mut mapped = Volume::fast(r"Y:\".into(), Kind::Fixed);
+    mapped.remote_target = Some(r"\\server\share".into());
+    let rows = vec![
+        local.clone(),
+        remote,
+        mapped,
+        Volume::fast(r"X:\".into(), Kind::Unknown),
+    ];
+    assert_eq!(targets(&rows), [local]);
+}
+
+#[test]
+fn coalesced_completion_before_or_between_drains_cannot_strand_the_last_row() {
+    use std::cell::RefCell;
+    let c = Volume::fast(r"C:\".into(), Kind::Fixed);
+    let d = Volume::fast(r"D:\".into(), Kind::Fixed);
+    for between in [false, true] {
+        let mut feed = Snapshot::default();
+        let mut batch = feed.enumerate(vec![c.clone(), d.clone()]).unwrap();
+        for row in &mut batch {
+            row.status = ProbeStatus::Ready;
+        }
+        let last = if between { batch.pop() } else { None };
+        let ready = RefCell::new(batch);
+        let drained = feed.drain(
+            || ready.take(),
+            || {
+                assert!(ready.borrow().is_empty(), "take must rearm the wake first");
+                ready.borrow_mut().extend(last);
+                false
+            },
+        );
+        assert_eq!(drained, (true, true));
+        assert!(feed.rows.iter().all(|v| v.status == ProbeStatus::Ready));
+        assert!(ready.borrow().is_empty());
+    }
+}
+
+#[test]
+fn partial_delivery_then_final_wake_sanitizes_live_results() {
+    let mut feed = Snapshot::default();
+    let c = Volume::fast(r"C:\".into(), Kind::Fixed);
+    let d = Volume::fast(r"D:\".into(), Kind::Fixed);
+    let mut batch = feed.enumerate(vec![c, d]).unwrap();
+    let mut first = batch.remove(0);
+    first.label = Some("safe\u{2067} (X:)".into());
+    first.status = ProbeStatus::Ready;
+    assert_eq!(feed.drain(|| vec![first.clone()], || true), (true, false));
+    assert_eq!(feed.rows[0].label, None);
+    assert_eq!(feed.rows[1].status, ProbeStatus::Pending);
+    batch[0].status = ProbeStatus::NotResponding;
+    assert_eq!(
+        feed.drain(|| std::mem::take(&mut batch), || false),
+        (true, true)
+    );
+    assert_eq!(feed.rows[1].status, ProbeStatus::NotResponding);
+}
+
+fn mapping() -> Volume {
+    let mut z = Volume::fast(r"Z:\".into(), Kind::Network);
+    z.identity_confirmed = true;
+    z.remote_target = Some(r"\\nas\media".into());
+    z.status = ProbeStatus::Unavailable;
+    z
+}
+
+#[test]
+fn routine_refresh_and_unrelated_hotplug_preserve_confirmed_mapping() {
+    let z = mapping();
+    let mut feed = Snapshot {
+        rows: vec![z.clone()],
+        ..Snapshot::default()
+    };
+    let fast = Volume::fast(z.root.clone(), z.kind);
+    for event in [
+        VolumeEvent::Changed { root: None },
+        VolumeEvent::Arrived {
+            root: Some(r"E:\".into()),
+            media: true,
+            network: false,
+        },
+        VolumeEvent::Removed {
+            root: Some(r"\\nas\media2".into()),
+            media: false,
+            network: true,
+        },
+    ] {
+        feed.invalidate(&[event]);
+        assert!(feed.enumerate(vec![fast.clone()]).unwrap().is_empty());
+        assert_eq!(feed.rows[0], z);
+    }
+    feed.invalidate(&[VolumeEvent::Removed {
+        root: Some(r"\\NAS\Media\".into()),
+        media: false,
+        network: true,
+    }]);
+    feed.enumerate(vec![fast.clone()]).unwrap();
+    assert_eq!(feed.rows, [fast]);
+}
+
+#[test]
+fn failed_enumeration_keeps_rows_and_cache_but_not_identity_after_replacement() {
+    let z = mapping();
+    let mut feed = Snapshot {
+        rows: vec![z.clone()],
+        ..Snapshot::default()
+    };
+    let mut saved = Vec::new();
+    feed.invalidate(&[VolumeEvent::Removed {
+        root: Some(r"z:\".into()),
+        media: false,
+        network: true,
+    }]);
+    for ms in [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+        assert_eq!(feed.enumerate(vec![]), Err(Duration::from_millis(ms)));
+        assert_eq!(feed.rows[0], z);
+        feed.save(&mut saved, |_| panic!("failed enumeration must not write"));
+    }
+    let fast = Volume::fast(z.root, z.kind);
+    feed.enumerate(vec![fast.clone()]).unwrap();
+    assert_eq!(feed.rows, [fast]);
+    feed.save(&mut saved, |_| Err(io::ErrorKind::PermissionDenied.into()));
+    assert!(saved.is_empty());
+    feed.save(&mut saved, |_| Ok(()));
+    assert_eq!(saved.len(), 1);
+    assert_eq!(feed.enumerate(vec![]), Err(Duration::from_millis(250)));
+}
+
+#[test]
+fn codec_roundtrip_bounds_display_text_and_space() {
+    for label in ["x".repeat(129), "a\u{202e}b".into(), "line\nbreak".into()] {
+        let mut row = Volume::fast(r"D:\".into(), Kind::Fixed);
+        row.label = Some(label);
+        row.space = Some(Space {
+            total: 10,
+            available: 11,
+            free: 11,
+        });
+        let decoded = volumes::decode_cache(&volumes::encode_cache(&[row]));
+        let rows = display_rows(decoded);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].label.is_none());
+        assert!(rows[0].space.is_none());
+    }
+    let oversized = "x".repeat(volumes::MAX_CACHE_BYTES + 1);
+    assert!(volumes::decode_cache(&oversized).is_empty());
+}

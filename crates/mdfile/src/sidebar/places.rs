@@ -1,0 +1,116 @@
+//! Process data shared with the address bar and listing. No filesystem probes from input.
+use super::{Alias, PINS, Sidebar, Skin, Target, Volume};
+use mdfile_core::address::{NoEnv, parse_address};
+use mdfile_core::completion::Destination;
+use mdfile_core::location::{FolderPath, Location, PathRoot};
+use mdfile_core::sidebar::{DriveFeed, DriveMap, SidebarStore};
+use std::sync::{Arc, mpsc};
+
+#[derive(Default)]
+pub struct Places {
+    pub store: SidebarStore,
+    pub classifier: Arc<DriveMap>,
+    rows: Vec<Volume>,
+    feed: Option<DriveFeed>,
+    pins: Vec<(Alias, FolderPath)>,
+    resolving: Option<mpsc::Receiver<Vec<(Alias, FolderPath)>>>,
+}
+
+impl Places {
+    pub fn load(&mut self, skin: Skin, store: SidebarStore) -> Sidebar {
+        self.store = store;
+        let (prefs, rows) = self.store.load();
+        self.rows = rows;
+        Sidebar::new(skin, prefs, &self.rows)
+    }
+
+    pub fn start(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        let wake = Arc::new(wake);
+        if cfg!(windows) {
+            let signal = wake.clone();
+            match DriveFeed::start(
+                std::mem::take(&mut self.rows),
+                self.store.cache_path(),
+                move || signal(),
+            ) {
+                Ok(feed) => self.feed = Some(feed),
+                Err(e) => eprintln!("mdfile: cannot start drive updates: {e}"),
+            }
+        }
+        // KF_FLAG_DONT_VERIFY: redirects are locations, not permission to contact a server.
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.resolving = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("sidebar-pins".into())
+            .spawn(move || {
+                let pins = PINS
+                    .iter()
+                    .filter_map(|&(alias, _, _)| {
+                        let raw = alias.resolve().ok()??;
+                        let folder = parse_address(&raw.replace('%', "%%"), None, &NoEnv).ok()?;
+                        Some((alias, folder.as_folder()?.clone()))
+                    })
+                    .collect();
+                if tx.send(pins).is_ok() {
+                    wake();
+                }
+            });
+    }
+
+    /// Only an explicit F4 network arrival for the pane's own drive warrants recovery.
+    pub fn poll(&mut self, sidebar: &mut Sidebar, current: Option<&Location>) -> bool {
+        if let Some(rx) = &self.resolving
+            && let Ok(pins) = rx.try_recv()
+        {
+            self.pins = pins;
+            self.resolving = None;
+        }
+        let Some(update) = self.feed.as_ref().and_then(DriveFeed::take) else {
+            return false;
+        };
+        self.classifier.install(&update);
+        if update.topology_changed() {
+            sidebar.input.clear_drives();
+        }
+        let recover = matches!(current.and_then(Location::as_folder).map(FolderPath::root),
+            Some(PathRoot::Drive(c)) if update.arrived(*c));
+        sidebar.set_drives(&update.rows);
+        recover
+    }
+
+    pub fn destination(&self, target: Target) -> Option<Destination> {
+        let folder = match target {
+            Target::Known(alias) => self.pins.iter().find(|(a, _)| *a == alias)?.1.clone(),
+            Target::Drive(c) => FolderPath::new(PathRoot::drive(c)?, Vec::new()),
+        };
+        Some(Destination {
+            folder,
+            select: None,
+        })
+    }
+
+    pub fn selected(&self, location: &Location) -> Option<Target> {
+        let folder = location.as_folder()?;
+        if let Some((a, _)) = self.pins.iter().find(|(_, path)| path == folder) {
+            return Some(Target::Known(*a));
+        }
+        match folder.root() {
+            PathRoot::Drive(letter) if folder.is_root() => Some(Target::Drive(*letter)),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn redirected_pin_navigates_to_the_actual_folder_and_selects_only_exact_matches() {
+    let mut places = Places::default();
+    let folder = FolderPath::new(PathRoot::unc("fixture", "share"), vec!["docs".into()]);
+    places.pins.push((Alias::Documents, folder.clone()));
+    let pin = Target::Known(Alias::Documents);
+    assert_eq!(places.destination(pin).unwrap().folder, folder);
+    assert_eq!(places.selected(&folder.join_segment("child").into()), None);
+    assert_eq!(places.selected(&folder.into()), Some(pin));
+    let drive = Target::Drive('Z');
+    let root = places.destination(drive).unwrap().folder;
+    assert_eq!(places.selected(&root.into()), Some(drive));
+}

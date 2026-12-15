@@ -1,6 +1,6 @@
 //! Window-local controller for the address field. One draft, menu or submitted address owns
 //! the worker at a time. The pane supplies the base, and takes back a validated destination.
-//! Until task 10 provides drive classification, probes isolate unclassified drive letters.
+//! The shared classifier isolates unclassified drive letters until F4 discovery.
 
 use std::io;
 use std::sync::Arc;
@@ -400,6 +400,15 @@ impl AddressBar {
             Ok(_) => self.started(request, now),
             Err(e) => self.fail(request, &e.to_string()),
         }
+    }
+
+    /// Fallback for clicks before redirected known-folder paths have arrived.
+    pub fn open_pin(&mut self, alias: Alias, now: Instant) {
+        self.cancel_work();
+        let text = alias.address();
+        self.bar.begin_edit();
+        self.bar.set_field_text(&text);
+        self.submit(&text, now);
     }
 
     fn submit(&mut self, text: &str, now: Instant) {

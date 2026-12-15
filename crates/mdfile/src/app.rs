@@ -29,6 +29,7 @@ use mdshared_ui::press::{self, Armed};
 use mdshared_ui::theme::{DARK, LIGHT, Palette};
 
 use crate::pathbar::{Action, AddressBar};
+use crate::sidebar::{self, Places, Sidebar};
 use crate::skin::Skin;
 
 /// Messages sent from worker threads to the window loop.
@@ -37,6 +38,7 @@ pub enum Msg {
     Theme,
     Address,
     Listing,
+    Places,
 }
 
 // Only reached after the address bar has had first refusal.
@@ -73,6 +75,8 @@ pub struct RunOptions {
 }
 
 pub struct MdfileApp {
+    places: Places,
+    sidebar: Sidebar,
     address: AddressBar,
     pane: Option<RealPaneListing>,
     select_name: Option<String>,
@@ -99,10 +103,17 @@ impl MdfileApp {
         opts: RunOptions,
         exit_code: Arc<AtomicI32>,
     ) -> Self {
-        let net = NetServices::with_canceller(Arc::new(mdfile_win::WinSyncIoCanceller));
+        let places = Places::default();
+        let net = NetServices::new(
+            Default::default(),
+            places.classifier.clone(),
+            Arc::new(mdfile_win::WinSyncIoCanceller),
+        );
         let mut state = AppState::with_net(net);
         let window_key = state.open_window();
         Self {
+            places,
+            sidebar: Sidebar::new(skin, Default::default(), &[]),
             address: AddressBar::new(skin, state.process.caches.net.clone()),
             pane: None,
             select_name: None,
@@ -119,6 +130,26 @@ impl MdfileApp {
             opts,
             exit_code,
         }
+    }
+
+    pub fn load_sidebar(&mut self, store: mdfile_core::sidebar::SidebarStore) {
+        self.sidebar = self.places.load(self.skin, store);
+    }
+
+    fn sidebar_action(&mut self, cx: &mut Cx<'_, Msg>, action: sidebar::Action) {
+        match action {
+            sidebar::Action::Changed(prefs) => self.places.store.save(prefs),
+            sidebar::Action::Open(target) => {
+                if let Some(dest) = self.places.destination(target) {
+                    self.navigate(cx, dest);
+                } else if let sidebar::Target::Known(alias) = target {
+                    self.address.open_pin(alias, cx.now());
+                    self.sidebar.blur();
+                }
+                self.address.schedule(cx);
+            }
+        }
+        cx.request_redraw_all();
     }
 
     fn caption_rect(&self, w: f32, b: WinButton) -> Rect {
@@ -214,6 +245,10 @@ impl MdfileApp {
                 proxy.send(Msg::Listing);
             },
         ));
+        let proxy = cx.proxy();
+        self.places.start(move || {
+            proxy.send(Msg::Places);
+        });
     }
 
     // Task 7: route all sources through this one active-pane transition for history.
@@ -315,13 +350,13 @@ impl MdfileApp {
     }
 
     // Task 6 replaces this compact feedback with Details.
-    fn draw_destination(&self, p: &mut Painter, w: f32) {
+    fn draw_destination(&self, p: &mut Painter, w: f32, sidebar_w: f32) {
         let Some(pane) = &self.pane else { return };
         let label = self.destination_label(pane.phase());
         if label.is_empty() {
             return;
         }
-        let x = self.skin.address_x;
+        let x = sidebar_w + self.skin.radius * 2.;
         p.text(
             Face::Ui,
             self.skin.font_size,
@@ -352,11 +387,34 @@ impl App for MdfileApp {
             self.let_go(cx);
         }
         if self.post_first_frame_started {
+            let (width, height) = cx.size();
+            let area = self.sidebar.layout(Rect::new(0., 0., width, height));
+            if let Event::Key(key) = &event
+                && let Some(action) = self.sidebar.shortcut(key)
+            {
+                self.sidebar_action(cx, action);
+                return;
+            }
             let (taken, action) = self.address.input(cx, &event);
             if let Some(action) = action {
                 self.address_action(cx, action);
             }
             if taken
+                && !matches!(
+                    event,
+                    Event::PointerMove { .. } | Event::PointerLeave | Event::Release { .. }
+                )
+            {
+                self.sidebar.blur();
+                return;
+            }
+            let (handled, action) = self.sidebar.input(&event);
+            if let Some(action) = action {
+                self.sidebar_action(cx, action);
+            } else if handled {
+                cx.request_redraw(area);
+            }
+            if handled
                 && !matches!(
                     event,
                     Event::PointerMove { .. } | Event::PointerLeave | Event::Release { .. }
@@ -440,6 +498,19 @@ impl App for MdfileApp {
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
         match message {
+            Msg::Places => {
+                let current = self
+                    .pane
+                    .as_ref()
+                    .and_then(RealPaneListing::target_location);
+                if self.places.poll(&mut self.sidebar, current)
+                    && let Some(pane) = &mut self.pane
+                {
+                    pane.recover_remote(cx.now());
+                    self.schedule_listing(cx);
+                }
+                cx.request_redraw_all();
+            }
             Msg::Address => {
                 if let Some(action) = self.address.poll(cx.now()) {
                     self.address_action(cx, action);
@@ -545,7 +616,14 @@ impl App for MdfileApp {
         p.fill(bar, pal.bar);
         let px = p.px();
         p.fill(Rect::new(bar.x, bar.y + bar.h - px, bar.w, px), pal.line);
-        self.draw_destination(p, w);
+        let area = self.sidebar.layout(Rect::new(0., 0., w, cx.size().1));
+        self.sidebar.draw(
+            p,
+            &pal,
+            self.sidebar.pointer(),
+            self.places.selected(self.address.base()),
+        );
+        self.draw_destination(p, w, area.w);
         let ime = self.address.draw(
             p,
             &pal,
@@ -566,9 +644,15 @@ impl App for MdfileApp {
     fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut a11y::Tree) -> accesskit::NodeId {
         let root = tree.root();
         let nodes = self.address.nodes(tree);
-        tree.add(root, a11y::window(cx.title(), cx.scale(), vec![nodes.bar]));
+        let mut children = vec![nodes.bar];
+        let focus = self.sidebar.nodes(
+            tree,
+            &mut children,
+            self.places.selected(self.address.base()),
+        );
+        tree.add(root, a11y::window(cx.title(), cx.scale(), children));
         if nodes.focus == nodes.bar {
-            root
+            focus.unwrap_or(root)
         } else {
             nodes.focus
         }

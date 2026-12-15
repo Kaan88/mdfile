@@ -3,15 +3,11 @@
 
 //! mdfile executable entry point.
 //!
-//! # Known gaps
-//! - **OLE before first frame:** the pinned `mdshared_ui::host` creates its window with winit's
-//!   drag-and-drop enabled, so winit 0.30.13 calls `OleInitialize` during window creation
-//!   (`platform_impl/windows/window.rs:1167`) before mdfile's first frame. Resolving this needs
-//!   the toolkit host switch to disable winit's drop target (PLAN §6 item 15, M1 task 1b, from S3).
-//!   winit's plain `CoInitializeEx` for the taskbar button stays and is accepted (PLAN §1).
+//! The host's drop target is disabled before window creation (M1 task 1b).
 
 mod app;
 mod pathbar;
+mod sidebar;
 mod skin;
 
 use std::path::PathBuf;
@@ -94,16 +90,21 @@ fn main() {
     let dark = mdshared_ui::platform::system_is_dark();
     let initial_exit_code = i32::from(opts.trace_output != TraceOutput::None);
     let exit_code = Arc::new(AtomicI32::new(initial_exit_code));
-    let app = MdfileApp::new(skin, dark, trace, opts, Arc::clone(&exit_code));
+    let mut app = MdfileApp::new(skin, dark, trace, opts, Arc::clone(&exit_code));
+    let store = mdfile_core::sidebar::SidebarStore::local();
+    app.load_sidebar(store.clone());
 
     let config = Config::new("mdfile")
+        .winit_drop_target(false)
         .size(skin.window_default_w, skin.window_default_h)
         .min_size(skin.window_min_w, skin.window_min_h)
         .app_id("Kaan88.Mdfile")
         .dark(dark)
         .background_from_env();
 
-    if let Err(e) = host::run(config, app) {
+    let result = host::run(config, app);
+    store.finish();
+    if let Err(e) = result {
         eprintln!("mdfile: {e}");
         std::process::exit(1);
     }
