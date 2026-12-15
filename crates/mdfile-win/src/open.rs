@@ -8,16 +8,32 @@ use mdshared_app::dirlist::{Kind, ReparseKind};
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
 };
 
+type Dispatcher = dyn Fn(&Path) -> io::Result<()> + Send + Sync;
+
+/// Disabled by default. Shell dispatch requires explicit opt-in at construction.
 #[derive(Default)]
 pub struct OpenController {
     pending: Option<mpsc::Receiver<io::Result<()>>>,
+    dispatcher: Option<Arc<Dispatcher>>,
 }
 
 impl OpenController {
+    pub fn system() -> Self {
+        Self::with_dispatch(dispatch)
+    }
+
+    /// Substitute the worker operation, retaining row validation, admission and wakes.
+    pub fn with_dispatch(run: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static) -> Self {
+        Self {
+            dispatcher: Some(Arc::new(run)),
+            pending: None,
+        }
+    }
+
     /// Accept only a file in the current committed local listing. Never call
     /// from address parsing, startup, session restore, or selection changes.
     pub fn activate(
@@ -26,7 +42,14 @@ impl OpenController {
         row: usize,
         wake: impl FnOnce() + Send + 'static,
     ) -> io::Result<()> {
-        self.start(activation_path(pane, row)?, wake, dispatch)
+        let path = activation_path(pane, row)?;
+        let run = self.dispatcher.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "File opening is disabled in this build",
+            )
+        })?;
+        self.start(path, wake, move |path| run(path))
     }
 
     fn start(

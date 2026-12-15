@@ -27,6 +27,8 @@ const SORT: [Column; 4] = [Column::Name, Column::Modified, Column::Kind, Column:
 pub struct InputEffect {
     pub changed: bool,
     pub reschedule: bool,
+    /// Only live input can hand a file to the app. Never replay an external action.
+    pub file: Option<Activation>,
 }
 
 pub struct Bookmark {
@@ -50,6 +52,11 @@ impl Activation {
             return None;
         }
         let entry = pane.row(row?)?;
+        if entry.kind == mdshared_app::dirlist::Kind::File
+            && (!matches!(pane.phase(), PanePhase::Ready { .. }) || pane.view_pending())
+        {
+            return None;
+        }
         Some(Self {
             generation: pane.generation(),
             name: entry.name.into(),
@@ -465,6 +472,9 @@ impl Details {
             let mut events = std::mem::take(&mut self.replay).into_iter().enumerate();
             while let Some((i, (event, mods, at, double))) = events.next() {
                 self.apply_input(pane, &event, mods, at, double);
+                // A queued Enter can resolve against a different selection.
+                // Retain deferred folder travel only.
+                self.take_file();
                 if i < blurred {
                     self.open = None;
                     self.typeahead.reset();
@@ -730,6 +740,11 @@ impl Details {
         true
     }
 
+    fn take_file(&mut self) -> Option<Activation> {
+        self.open
+            .take_if(|item| item.kind == mdshared_app::dirlist::Kind::File)
+    }
+
     pub fn route_input(
         &mut self,
         pane: &mut RealPaneListing,
@@ -742,6 +757,7 @@ impl Details {
         InputEffect {
             changed,
             reschedule: changed || blocked != self.blocks_listing(),
+            file: self.take_file(),
         }
     }
 
@@ -774,6 +790,14 @@ impl Details {
         // These actions need the mapped runs, cursor or range anchor. Keep
         // their input order, coalescing motion during a pending band gesture.
         if self.pending() || self.typeahead.pending() || !self.replay.is_empty() {
+            // Don't pair a deferred first press with a later live file press.
+            if self
+                .first
+                .as_ref()
+                .is_some_and(|p| p.item.kind == mdshared_app::dirlist::Kind::File)
+            {
+                self.first = None;
+            }
             let queue = match event {
                 // Replay scrollbar and header presses too: their releases
                 // must not cross a queued selection or change its hit geometry.

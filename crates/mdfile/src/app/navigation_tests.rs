@@ -3,6 +3,8 @@ use mdfile_core::{completion::FileTarget, location::FolderPath};
 use mdshared_ui::host::KeyPress;
 use std::{fs, sync::mpsc};
 
+mod file_activation;
+
 struct Fixture(PathBuf);
 impl Drop for Fixture {
     fn drop(&mut self) {

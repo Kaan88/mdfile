@@ -18,6 +18,7 @@ use mdfile_core::listing::{
 use mdfile_core::net::NetServices;
 use mdfile_core::state::{AppState, WindowKey};
 use mdfile_core::trace::{FIRST_FRAME, StartupTrace};
+use mdfile_win::open::OpenController;
 #[cfg(feature = "a11y")]
 use mdshared_ui::a11y::{self, accesskit};
 use mdshared_ui::chrome::{self, WinButton};
@@ -39,6 +40,7 @@ pub enum Msg {
     Theme,
     Address,
     Listing,
+    FileOpen,
     Widths,
 }
 
@@ -120,6 +122,7 @@ pub struct MdfileApp {
     address: AddressBar,
     pane: Option<RealPaneListing>,
     listing_wake: ListingWake,
+    files: OpenController,
     select_name: Option<String>,
     select_parent_entry: bool,
     details: Details,
@@ -156,6 +159,8 @@ impl MdfileApp {
             address: AddressBar::new(skin, state.process.caches.net.clone()),
             pane: None,
             listing_wake: Default::default(),
+            // Enable OpenController::system() only after navigation review.
+            files: OpenController::default(),
             select_name: None,
             select_parent_entry: false,
             details: Details::new(skin),
@@ -522,6 +527,35 @@ impl MdfileApp {
         true
     }
 
+    fn activate_file(
+        &mut self,
+        intent: crate::details::Activation,
+        focused: bool,
+        send: impl FnOnce(Msg) + Send + 'static,
+    ) -> std::io::Result<()> {
+        if focused
+            && !self.address.active()
+            && self.history_menu.is_none()
+            && self.queued_visit.is_none()
+            && self.pressed.held().is_none()
+            && !self.details.captured()
+            && !self.details.blocks_listing()
+            && let Some(pane) = &self.pane
+            && let Some(row) = self.details.activation_row()
+            && intent.matches(pane, Some(row))
+        {
+            self.files
+                .activate(pane, row, move || send(Msg::FileOpen))?;
+        }
+        Ok(())
+    }
+
+    fn file_error(&mut self, cx: &mut Cx<'_, Msg>, error: std::io::Error) {
+        self.toast = Some(format!("Could not open file: {error}"));
+        cx.timer_at("toast", cx.now() + Duration::from_secs(3));
+        cx.request_redraw_all();
+    }
+
     fn schedule_details(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.advance_details(cx.now()) {
             cx.timer_at("details", cx.now() + mdshared_ui::dnd::FRAME);
@@ -805,6 +839,14 @@ impl App for MdfileApp {
                 && let Some(pane) = self.pane.as_mut()
             {
                 let effect = self.details.route_input(pane, &event, cx.mods(), cx.now());
+                if let Some(intent) = effect.file {
+                    let proxy = cx.proxy();
+                    if let Err(error) = self.activate_file(intent, cx.focused(), move |msg| {
+                        proxy.send(msg);
+                    }) {
+                        self.file_error(cx, error);
+                    }
+                }
                 if matches!(event, Event::PointerMove { .. })
                     && let Some(cursor) = self.details.cursor()
                 {
@@ -935,6 +977,13 @@ impl App for MdfileApp {
                 cx.request_redraw_all();
             }
             Msg::Listing => self.poll_listing(cx),
+            Msg::FileOpen => {
+                // A slow handler may finish after travel or during a selection
+                // remap. Neither listing generation nor listing backpressure applies.
+                if let Some(Err(error)) = self.files.poll() {
+                    self.file_error(cx, error);
+                }
+            }
             Msg::Theme => {
                 let dark = mdshared_ui::platform::system_is_dark();
                 if dark != self.pal.dark {
