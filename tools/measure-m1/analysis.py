@@ -73,7 +73,7 @@ def check_client(app, mode):
     for dimension in size:
         positive(dimension, "invalid client dimension")
     positive(client.get("scale"), "invalid client scale")
-    require(type(client.get("dark")) is bool and client.get("background") is True
+    require(client.get("dark") is False and client.get("background") is True
             and client.get("a11y_compiled") is True, "invalid client flags")
     calls = app.get("accessibility_tree_calls")
     require(type(calls) is int and calls >= 0, "invalid accessibility tree count")

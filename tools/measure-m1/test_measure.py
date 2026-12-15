@@ -135,11 +135,17 @@ class Series(unittest.TestCase):
             with self.subTest(keys=keys), self.assertRaises(ValueError):
                 validate(row, "warm", 100000)
 
+    def test_uniform_dark_series_is_not_a_light_measurement(self):
+        rows = [synthetic("after-reboot") for _ in range(5)]
+        for row in rows:
+            row["app"]["client"]["dark"] = True
+        with self.assertRaisesRegex(ValueError, "invalid client flags"):
+            summarize(rows, "after-reboot", 100000)
+
     def test_series_conditions(self):
         rows = [synthetic("after-reboot") for _ in range(5)]
         app = rows[0]["app"]
-        for key, value in (("scale", 1.5), ("logical_size", [800, 600]),
-                           ("dark", True)):
+        for key, value in (("scale", 1.5), ("logical_size", [800, 600])):
             original = app["client"][key]
             app["client"][key] = value
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "mixed client"):
