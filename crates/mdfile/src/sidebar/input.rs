@@ -78,21 +78,52 @@ impl Sidebar {
         self.sections.scroll = self.sections.reveal(i);
     }
 
+    fn focusable(&self, entry: Entry) -> bool {
+        !matches!(entry, Entry::Row { group: 1, row } if self.drives[row].unresolved)
+    }
+
+    fn navigate_focus(&mut self, nav: Nav) {
+        let current = self.input.focus.and_then(|e| self.sections.index(e));
+        let Some(target) = self.sections.nav(current, nav) else {
+            return;
+        };
+        let enabled = |&i: &usize| {
+            self.sections.is_shown(i) && self.sections.entry(i).is_some_and(|e| self.focusable(e))
+        };
+        // PageDown may land in a disabled tail. Fall back to the last
+        // enabled stop rather than skipping the whole page.
+        let i = match nav {
+            Nav::Down | Nav::PageDown | Nav::Home => (target..self.sections.len())
+                .find(enabled)
+                .or_else(|| (0..target).rev().find(enabled)),
+            Nav::Up | Nav::PageUp | Nav::End => (0..=target).rev().find(enabled),
+        };
+        if let Some(i) = i {
+            self.input.focus = self.sections.entry(i);
+            self.reveal(i);
+        }
+    }
+
     fn focus_visible(&mut self) {
         // Avoid scrolling back to a heading above the viewport. In a very
         // short window even the best candidate may be partially clipped.
         let mut clipped = None;
         for i in self.sections.visible() {
+            let Some(entry) = self.sections.entry(i).filter(|&e| self.focusable(e)) else {
+                continue;
+            };
             let r = self.rect(i);
             if r.y >= self.view.y && r.bottom() <= self.view.bottom() {
-                self.input.focus = self.sections.entry(i);
+                self.input.focus = Some(entry);
                 return;
             }
             if clipped.is_none() && r.bottom() > self.view.y && r.y < self.view.bottom() {
-                clipped = self.sections.entry(i);
+                clipped = Some(entry);
             }
         }
-        self.input.focus = clipped;
+        // A page of cached rows still belongs to the sidebar. Don't undo
+        // the user's scroll by revealing the off-screen heading here.
+        self.input.focus = clipped.or(Some(Entry::Heading(1)));
     }
 
     /// Returns (handled, action). Only the host decides when to change directories.
@@ -164,8 +195,7 @@ impl Sidebar {
                     self.focus_visible();
                 } else {
                     let hit = self.hit(x, y);
-                    if matches!(hit, Some(Entry::Row { group: 1, row }) if self.drives[row].unresolved)
-                    {
+                    if hit.is_some_and(|entry| !self.focusable(entry)) {
                         // Confirmation may arrive before either Enter or release.
                         // Neither should inherit a cached drive's identity.
                         self.input.focus = Some(Entry::Heading(1));
@@ -206,13 +236,7 @@ impl Sidebar {
                         return (true, None);
                     }
                     if self.input.focus.is_none() {
-                        let i = if k.mods.shift {
-                            self.sections.nav(None, Nav::End).unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        self.input.focus = self.sections.entry(i);
-                        self.reveal(i);
+                        self.navigate_focus(if k.mods.shift { Nav::End } else { Nav::Home });
                     } else {
                         self.blur();
                     }
@@ -240,10 +264,7 @@ impl Sidebar {
                     }
                     _ => return (false, None),
                 };
-                if let Some(i) = self.sections.nav(self.sections.index(entry), nav) {
-                    self.input.focus = self.sections.entry(i);
-                    self.reveal(i);
-                }
+                self.navigate_focus(nav);
             }
             #[cfg(feature = "a11y")]
             Event::Action(ref req) => return self.access(req),
@@ -329,26 +350,22 @@ impl Sidebar {
             if a11y::id(&self.author(entry)) != req.target_node {
                 continue;
             }
-            self.input.cancel_pointer();
-            self.reveal(i);
-            match req.action {
-                A::ScrollIntoView => return (true, None),
-                A::Focus => self.input.focus = Some(entry),
-                A::Click => {
-                    self.input.focus = Some(entry);
-                    return (true, self.invoke(entry));
+            // Tree membership alone does not imply action support.
+            let invoke = match (req.action, entry) {
+                (A::ScrollIntoView, _) => {
+                    self.reveal(i);
+                    return (true, None);
                 }
-                A::Expand | A::Collapse => {
-                    if let Entry::Heading(group) = entry {
-                        self.input.focus = Some(entry);
-                        if self.sections.is_collapsed(group) == (req.action == A::Expand) {
-                            return (true, self.invoke(entry));
-                        }
-                    }
+                (A::Focus | A::Click, _) if self.focusable(entry) => req.action == A::Click,
+                (A::Expand | A::Collapse, Entry::Heading(group)) => {
+                    self.sections.is_collapsed(group) == (req.action == A::Expand)
                 }
                 _ => return (false, None),
-            }
-            return (true, None);
+            };
+            self.input.cancel_pointer();
+            self.reveal(i);
+            self.input.focus = Some(entry);
+            return (true, if invoke { self.invoke(entry) } else { None });
         }
         (false, None)
     }

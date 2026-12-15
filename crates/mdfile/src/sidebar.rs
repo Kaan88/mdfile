@@ -149,31 +149,48 @@ impl Sidebar {
     }
 
     pub fn set_drives(&mut self, volumes: &[Volume]) {
-        self.replace_drives(volumes, |_| false);
+        self.replace_drives(volumes, |_| false, |_| false);
     }
 
-    fn replace_drives(&mut self, volumes: &[Volume], retired: impl Fn(char) -> bool) {
+    fn replace_drives(
+        &mut self,
+        volumes: &[Volume],
+        retired: impl Fn(char) -> bool,
+        unresolved: impl Fn(char) -> bool,
+    ) {
         let focused = match self.input.focus {
-            Some(Entry::Row { group: 1, row }) => Some(self.drives[row].letter),
+            Some(Entry::Row { group: 1, row }) => Some(&self.drives[row]),
             _ => None,
         };
-        let reordered = !self
+        let drives: Vec<_> = volumes
+            .iter()
+            .filter_map(Drive::new)
+            .map(|mut drive| {
+                drive.unresolved = unresolved(drive.letter);
+                drive
+            })
+            .collect();
+        let identity = |d: &Drive| (d.letter, d.unresolved);
+        let changed = !self
             .drives
             .iter()
-            .map(|d| d.letter)
-            .eq(volumes.iter().filter_map(|v| v.letter));
-        if reordered {
+            .map(identity)
+            .eq(drives.iter().map(identity));
+        let retired_focus = focused.is_some_and(|d| retired(d.letter));
+        if changed || retired_focus {
             self.input.clear_drives();
         }
-        self.drives = volumes.iter().filter_map(Drive::new).collect();
-        if let Some(letter) = focused {
+        if let Some(old) = focused {
             self.input.focus = Some(
-                self.drives
+                drives
                     .iter()
-                    .position(|drive| drive.letter == letter && !retired(letter))
+                    .position(|d| {
+                        !retired_focus && !old.unresolved && !d.unresolved && d.letter == old.letter
+                    })
                     .map_or(Entry::Heading(1), |row| Entry::Row { group: 1, row }),
             );
         }
+        self.drives = drives;
         let scroll = self.sections.scroll;
         let metrics = self.skin.sidebar_metrics();
         let mut s = Sections::new(self.view.h, metrics.row_pitch());
@@ -190,7 +207,7 @@ impl Sidebar {
         self.sections = s;
         self.sync_sections();
         self.sections.scroll = self.sections.clamp_scroll(scroll);
-        if reordered || focused.is_some_and(retired) {
+        if changed || retired_focus {
             self.reveal_focus();
         }
     }

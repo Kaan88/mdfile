@@ -87,10 +87,7 @@ impl Places {
         if let Some((prefs, cache)) = self.store.take() {
             sidebar.restore_preferences(prefs);
             if !self.received_rows {
-                sidebar.set_drives(&cache);
-                for drive in &mut sidebar.drives {
-                    drive.unresolved = true;
-                }
+                sidebar.replace_drives(&cache, |_| false, |_| true);
             }
             if let Some(feed) = &self.feed {
                 feed.seed(cache);
@@ -115,10 +112,11 @@ impl Places {
         if update.topology_changed() {
             sidebar.input.clear_drives();
         }
-        sidebar.replace_drives(&update.rows, |letter| update.changed(letter));
-        for drive in &mut sidebar.drives {
-            drive.unresolved = update.unresolved(drive.letter);
-        }
+        sidebar.replace_drives(
+            &update.rows,
+            |letter| update.changed(letter),
+            |letter| update.unresolved(letter),
+        );
         Some(update)
     }
 

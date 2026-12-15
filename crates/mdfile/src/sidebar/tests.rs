@@ -144,6 +144,91 @@ fn owned_moves_stay_exclusive_and_geometry_changes_cancel_drag() {
 }
 
 #[test]
+fn unresolved_drives_never_inherit_keyboard_focus() {
+    use mdshared_ui::host::Event;
+    let mut s = Sidebar::new(Skin::look_a(), Preferences::default(), &fixtures());
+    s.layout(window());
+    for d in &mut s.drives {
+        d.unresolved = true;
+    }
+    let key = |name, shift| {
+        Event::Key(KeyPress {
+            name: Some(name),
+            mods: Mods {
+                shift,
+                ..Default::default()
+            },
+            text: None,
+            repeat: false,
+        })
+    };
+    s.input(&key(KeyName::Tab, true));
+    for name in [KeyName::End, KeyName::Down, KeyName::PageDown] {
+        assert_eq!(s.input.focus, Some(Entry::Heading(1)));
+        s.input(&key(name, false));
+    }
+    assert_eq!(s.input.focus, Some(Entry::Heading(1)));
+    s.set_drives(&fixtures());
+    assert!(!matches!(
+        s.input(&key(KeyName::Enter, false)).1,
+        Some(Action::Open(_))
+    ));
+}
+
+#[test]
+fn mixed_drive_stops_skip_disabled_rows_and_retire_focus_before_confirmation() {
+    use mdshared_ui::host::Event;
+    let drives = fixtures();
+    let mut s = Sidebar::new(Skin::look_a(), Preferences::default(), &drives);
+    s.layout(window());
+    let key = |name| {
+        Event::Key(KeyPress {
+            name: Some(name),
+            mods: Mods::default(),
+            text: None,
+            repeat: false,
+        })
+    };
+    s.replace_drives(&drives, |_| false, |c| c == 'D');
+    s.input(&key(KeyName::Tab));
+    for (name, row) in [(KeyName::End, 2), (KeyName::Up, 0), (KeyName::Down, 2)] {
+        s.input(&key(name));
+        assert_eq!(s.input.focus, Some(Entry::Row { group: 1, row }));
+    }
+    s.replace_drives(&drives, |_| false, |c| c == 'E');
+    assert_eq!(s.input.focus, Some(Entry::Heading(1)));
+    s.set_drives(&drives);
+    assert!(matches!(
+        s.input(&key(KeyName::Enter)).1,
+        Some(Action::Changed(_))
+    ));
+}
+
+#[test]
+fn scrolling_a_cached_page_keeps_focus_off_disabled_rows() {
+    use mdshared_ui::host::{Button, Event};
+    let drives = fixtures();
+    let mut s = Sidebar::new(Skin::look_a(), Preferences::default(), &[]);
+    s.replace_drives(&drives, |_| false, |_| true);
+    s.layout(Rect {
+        h: 200.,
+        ..window()
+    });
+    s.scroll_by(9999.);
+    let (_, thumb) = s.sections.thumb(s.view).unwrap();
+    s.input(&Event::Press {
+        x: thumb.x + 1.,
+        y: thumb.cy(),
+        button: Button::Left,
+        clicks: 1,
+    });
+    assert_eq!(s.input.focus, Some(Entry::Heading(1)));
+    s.set_drives(&drives);
+    assert_eq!(s.input.focus, Some(Entry::Heading(1)));
+    assert!(!s.captures_pointer());
+}
+
+#[test]
 fn cached_press_cannot_activate_after_same_drive_is_confirmed() {
     use mdshared_ui::host::{Button, Event};
     let mut s = Sidebar::new(Skin::look_a(), Preferences::default(), &fixtures());
@@ -291,6 +376,34 @@ fn accessible_drive_ids_follow_letters_and_collapsed_children_are_inert() {
     s.nodes(&mut tree, &mut vec![], Some(Target::Drive('E')));
     assert_eq!(tree.get_mut(id).unwrap().is_selected(), Some(true));
     let click = request("Sidebar.Drive.E", A::Click);
+    for d in &mut s.drives {
+        d.unresolved = true;
+    }
+    assert_eq!(
+        s.input(&request("Sidebar.Drive.E", A::Focus)),
+        (false, None)
+    );
+    assert_eq!(s.input(&click), (false, None));
+    assert!(!s.has_focus());
+    assert_eq!(
+        s.input(&request("Sidebar.Drive.E", A::ScrollIntoView)),
+        (true, None)
+    );
+    s.set_drives(&fixtures()[1..]);
+    assert_eq!(
+        s.input(&Event::Key(KeyPress {
+            name: Some(KeyName::Enter),
+            mods: Mods::default(),
+            text: None,
+            repeat: false,
+        })),
+        (false, None)
+    );
+    assert_eq!(
+        s.input(&request("Sidebar.Drive.E", A::Expand)),
+        (false, None)
+    );
+    assert!(!s.has_focus());
     assert_eq!(s.input(&click).1, Some(Action::Open(Target::Drive('E'))));
     s.input(&request("Sidebar.Section.1", A::Collapse));
     tree.begin();
