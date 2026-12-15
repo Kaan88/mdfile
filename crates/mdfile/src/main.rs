@@ -6,6 +6,8 @@
 mod app;
 mod details;
 mod icons;
+#[cfg(feature = "measure-m1")]
+mod measure;
 mod navigation;
 mod pathbar;
 mod session;
@@ -49,6 +51,7 @@ fn parse_options(
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         match arg.to_str().unwrap_or_default() {
+            "--measure-m1" => return Err("requires the dedicated measure-m1 invocation".into()),
             "--startup-trace" => {
                 opts.trace_output = TraceOutput::Stdout;
             }
@@ -94,17 +97,35 @@ fn parse_options(
     Ok(opts)
 }
 
+fn options(entered: Instant, _origin: Option<Instant>) -> Result<RunOptions, String> {
+    let args = std::env::args_os().skip(1);
+    let trace = std::env::var_os("MDFILE_STARTUP_TRACE");
+    #[cfg(feature = "measure-m1")]
+    if let Some(request) = std::env::var_os("MDFILE_M1_REQUEST") {
+        if trace.is_some() || std::env::var_os("MDFILE_SESSION_TRACE").is_some() {
+            return Err("conflicting trace options".into());
+        }
+        let session = measure::Session::parse(
+            &args.collect::<Vec<_>>(),
+            request.to_str().ok_or("invalid request encoding")?,
+            _origin.ok_or("missing process creation clock")?,
+        )?;
+        return Ok(RunOptions {
+            start_folder: Some(session.fixture()),
+            measurement: Some(Box::new(session)),
+            ..Default::default()
+        });
+    }
+    parse_options(args, trace, entered)
+}
+
 fn main() {
     let entered = Instant::now();
     let process_start = mdfile_win::process_start();
     let mut trace = StartupTrace::new(process_start.unwrap_or(entered), process_start.is_some());
     trace.mark("main", entered);
 
-    let opts = match parse_options(
-        std::env::args_os().skip(1),
-        std::env::var_os("MDFILE_STARTUP_TRACE"),
-        entered,
-    ) {
+    let opts = match options(entered, process_start) {
         Ok(opts) => opts,
         Err(e) => {
             eprintln!("mdfile: {e}");
@@ -114,7 +135,8 @@ fn main() {
 
     let skin = Skin::look_a();
     let dark = mdshared_ui::platform::system_is_dark();
-    let initial_exit_code = i32::from(opts.trace_output != TraceOutput::None);
+    let measuring = opts.measuring();
+    let initial_exit_code = i32::from(measuring || opts.trace_output != TraceOutput::None);
     let exit_code = Arc::new(AtomicI32::new(initial_exit_code));
     let app = MdfileApp::new(skin, dark, trace, opts, Arc::clone(&exit_code));
 
@@ -125,6 +147,11 @@ fn main() {
         .app_id("Kaan88.Mdfile")
         .dark(dark)
         .background_from_env();
+    let config = if measuring {
+        config.background(true)
+    } else {
+        config
+    };
 
     if let Err(e) = host::run(config, app) {
         eprintln!("mdfile: {e}");
@@ -139,6 +166,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_cli_cannot_enable_measurement_or_consume_it_as_a_trace_path() {
+        for args in [
+            vec!["--measure-m1", "--", "fixture"],
+            vec!["--startup-trace-file", "--measure-m1"],
+            vec!["--seconds", "1", "--measure-m1"],
+        ] {
+            assert!(parse_options(args.into_iter().map(Into::into), None, Instant::now()).is_err());
+        }
+        let literal =
+            parse_options(["--".into(), "--measure-m1".into()], None, Instant::now()).unwrap();
+        assert!(!literal.measuring());
+        assert_eq!(literal.start_folder, Some("--measure-m1".into()));
+    }
 
     #[test]
     fn recheck_rejects_unknown_flags_and_empty_paths() {

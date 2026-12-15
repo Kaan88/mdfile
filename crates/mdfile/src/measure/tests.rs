@@ -1,0 +1,153 @@
+use super::*;
+
+fn request() -> serde_json::Value {
+    json!({
+        "id": "00000000-0000-5000-8000-000000000001",
+        "campaign": "00000000-0000-4000-8000-000000000002",
+        "boot": "00000000-0000-4000-8000-000000000003",
+        "mode": "warm", "expected": 1000, "index": 1, "fixture": r"C:\generated"
+    })
+}
+
+fn args() -> Vec<OsString> {
+    vec!["--measure-m1".into(), "--".into(), r"C:\generated".into()]
+}
+
+#[test]
+fn strict_pair_and_local_request() {
+    let text = request().to_string();
+    assert!(Request::decode(&args(), &text).is_ok());
+    assert!(Request::decode(&args()[1..], &text).is_err());
+    let mut extra = args();
+    extra.push("--startup-trace".into());
+    assert!(Request::decode(&extra, &text).is_err());
+    for (field, value) in [
+        ("mode", json!("scroll")),
+        ("expected", json!(0)),
+        ("fixture", json!(r"C:\other")),
+        ("id", json!("bad")),
+        ("index", json!(31)),
+        ("path", json!("result.json")),
+    ] {
+        let mut r = request();
+        r[field] = value;
+        assert!(Request::decode(&args(), &r.to_string()).is_err());
+    }
+    for path in [
+        r"\\host\share",
+        r"\\?\C:\data",
+        r"C:\one\..\two",
+        r"C:\",
+        r"C:\one:two",
+    ] {
+        let mut argv = args();
+        argv[2] = path.into();
+        let mut r = request();
+        r["fixture"] = path.into();
+        assert!(Request::decode(&argv, &r.to_string()).is_err());
+    }
+}
+
+fn session() -> Session {
+    let mut s = Session::new(
+        Request::decode(&args(), &request().to_string()).unwrap(),
+        Instant::now(),
+        PathBuf::new(),
+    );
+    s.first = 1;
+    s.observe_client(Client {
+        logical_size: (1280., 800.),
+        scale: 1.,
+        dark: false,
+        background: true,
+        a11y_compiled: cfg!(feature = "a11y"),
+    })
+    .unwrap();
+    s
+}
+
+fn paint(complete: bool) -> Paint {
+    Paint {
+        rows: if complete { 1000 } else { 100 },
+        complete,
+        offset: 0.,
+        files: 2,
+        drawn: 2,
+    }
+}
+
+#[test]
+fn hidden_and_wrong_reports_cannot_advance_marks_but_matching_repeat_can() {
+    let mut s = session();
+    let now = s.origin + Duration::from_millis(10);
+    s.drawn(2, now, Some(paint(false)));
+    s.rows_presented(2, now, false);
+    s.rows_presented(3, now, true);
+    assert!(s.usable.is_none());
+    s.rows_presented(2, now + Duration::from_millis(1), true);
+    s.rows_presented(2, now + Duration::from_millis(2), true);
+    assert_eq!(s.usable.unwrap().ms, 11.);
+    assert!(s.complete.is_none());
+    s.drawn(3, now, None);
+    s.rows_presented(3, now, true);
+    assert!(s.complete.is_none());
+    s.drawn(4, now, Some(paint(true)));
+    s.rows_presented(4, now + Duration::from_millis(5), true);
+    assert_eq!(s.complete.unwrap().frame, 4);
+    assert_eq!(s.usable.unwrap().rows, 100);
+    assert!(!s.idle_done(now));
+    assert!(s.idle_done(s.idle_deadline()));
+}
+
+#[test]
+fn coalesced_view_and_create_new_result() {
+    let mut s = session();
+    s.dir = std::env::temp_dir().join(format!("mdfile-m1-result-{}", std::process::id()));
+    std::fs::create_dir(&s.dir).unwrap();
+    let trace = StartupTrace::new(s.origin, true);
+    s.drawn(2, s.origin, Some(paint(false)));
+    s.drawn(3, s.origin, Some(paint(true)));
+    s.rows_presented(3, s.origin + Duration::from_millis(20), true);
+    s.finish(&trace).unwrap();
+    assert_eq!(
+        s.finish(&trace).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    let path = s.dir.join("result.json");
+    let result: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(result["usable"]["kind"], "complete");
+    assert_eq!(result["client"]["background"], true);
+    assert_eq!(result["client"]["logical_size"][0], 1280.);
+    let client = s.client.unwrap();
+    assert!(
+        s.observe_client(Client {
+            scale: 1.5,
+            ..client
+        })
+        .is_err()
+    );
+    assert_eq!(result["usable"]["ms"], result["complete"]["ms"]);
+    assert!(result.get("scroll").is_none());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(s.dir).unwrap();
+}
+
+#[test]
+fn scroll_misses_and_per_frame_coverage() {
+    let mut s = Scroll::default();
+    let cost = Duration::from_micros(8001);
+    s.record(None).unwrap();
+    s.record(Some((paint(true), cost))).unwrap();
+    assert_eq!(s.attempts_ms, [None, Some(8.001)]);
+    assert_eq!(s.min_file_rows, Some(2));
+    assert!(s.record(Some((paint(true), cost))).is_err());
+    for (files, drawn) in [(0, 0), (1, 2)] {
+        let frame = Paint {
+            offset: 3.,
+            files,
+            drawn,
+            ..paint(true)
+        };
+        assert!(s.record(Some((frame, cost))).is_err());
+    }
+}

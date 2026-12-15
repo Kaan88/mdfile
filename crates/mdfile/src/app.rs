@@ -141,6 +141,8 @@ pub enum TraceOutput {
 /// Launch options that affect the window lifecycle or tracing.
 #[derive(Clone, Debug, Default)]
 pub struct RunOptions {
+    #[cfg(feature = "measure-m1")]
+    pub measurement: Option<Box<crate::measure::Session>>,
     pub start_folder: Option<PathBuf>,
     /// Emit the startup trace JSON line once the first frame is presented.
     pub trace_output: TraceOutput,
@@ -148,6 +150,19 @@ pub struct RunOptions {
     pub exit_after_first_frame: bool,
     /// Optional auto-close timer in seconds.
     pub seconds: Option<u64>,
+}
+
+impl RunOptions {
+    pub fn measuring(&self) -> bool {
+        #[cfg(feature = "measure-m1")]
+        {
+            self.measurement.is_some()
+        }
+        #[cfg(not(feature = "measure-m1"))]
+        {
+            false
+        }
+    }
 }
 
 pub struct MdfileApp {
@@ -197,11 +212,12 @@ impl MdfileApp {
             address: AddressBar::new(skin, state.process.caches.net.clone()),
             pane: None,
             listing_wake: Default::default(),
-            #[cfg(not(test))]
-            files: OpenController::system(),
-            // Tests must explicitly inject a fake to admit any opens.
-            #[cfg(test)]
-            files: OpenController::default(),
+            // Never install a system dispatcher for measurement or tests.
+            files: if cfg!(test) || opts.measuring() {
+                OpenController::default()
+            } else {
+                OpenController::system()
+            },
             select_name: None,
             select_parent_entry: false,
             details: Details::new(skin),
@@ -297,7 +313,9 @@ impl MdfileApp {
             cx.exit();
             return;
         }
-        self.exit_code.store(0, Ordering::SeqCst);
+        if !self.opts.measuring() {
+            self.exit_code.store(0, Ordering::SeqCst);
+        }
 
         if self.opts.exit_after_first_frame {
             cx.exit();
@@ -849,6 +867,64 @@ impl MdfileApp {
     }
 }
 
+#[cfg(feature = "measure-m1")]
+impl MdfileApp {
+    fn measure_present(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) -> std::io::Result<()> {
+        use crate::measure::Next;
+        self.opts
+            .measurement
+            .as_mut()
+            .unwrap()
+            .observe_client(crate::measure::Client {
+                logical_size: cx.size(),
+                scale: cx.scale(),
+                dark: self.pal.dark,
+                background: cx.background(),
+                a11y_compiled: cfg!(feature = "a11y"),
+            })?;
+        if !self.post_first_frame_started {
+            if report.ok && report.on_screen {
+                let session = self.opts.measurement.as_mut().unwrap();
+                session.first_visible(report.frame)?;
+                cx.timer_at("measure", session.idle_deadline());
+                self.on_first_frame(cx, report.at);
+                self.opts.measurement.as_mut().unwrap().generation =
+                    self.pane.as_ref().map(RealPaneListing::generation);
+            }
+            return Ok(());
+        }
+        let session = self.opts.measurement.as_mut().unwrap();
+        let pane = self
+            .pane
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("missing pane"))?;
+        match session.presented(report, cx.next_frame(), pane, &mut self.details)? {
+            Next::Wait => {}
+            Next::Redraw => {
+                self.schedule_details(cx);
+                cx.request_redraw_all();
+            }
+            Next::Finish => self.finish_measurement(cx),
+        }
+        Ok(())
+    }
+
+    fn finish_measurement(&mut self, cx: &mut Cx<'_, Msg>) {
+        let session = self.opts.measurement.as_ref().unwrap();
+        let result = self
+            .pane
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("missing pane"))
+            .and_then(|pane| session.check(pane))
+            .and_then(|()| session.finish(&self.trace));
+        match result {
+            Ok(()) => self.exit_code.store(0, Ordering::SeqCst),
+            Err(error) => eprintln!("mdfile measurement: {error}"),
+        }
+        self.close(cx);
+    }
+}
+
 impl MdfileApp {
     fn route_event(&mut self, cx: &mut impl InputHost, event: &Event) -> bool {
         if press::is_lost(event) {
@@ -1112,7 +1188,9 @@ impl App for MdfileApp {
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         self.trace.mark_now("window");
-        self.session = Session::open(cx, &mut self.trace);
+        if !self.opts.measuring() {
+            self.session = Session::open(cx, &mut self.trace);
+        }
         if let Some(s) = self.opts.seconds
             && let Some(deadline) = cx.now().checked_add(Duration::from_secs(s))
         {
@@ -1121,6 +1199,12 @@ impl App for MdfileApp {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if self.opts.measuring() {
+            if matches!(event, Event::CloseRequested) {
+                self.close(cx);
+            }
+            return;
+        }
         if self.pane.is_some() && matches!(event, Event::Moved { .. } | Event::Resize { .. }) {
             self.session.moved(cx);
         }
@@ -1137,6 +1221,16 @@ impl App for MdfileApp {
         match name {
             "place" => self.session.settle(cx),
             "close" => self.close(cx),
+            #[cfg(feature = "measure-m1")]
+            "measure"
+                if self
+                    .opts
+                    .measurement
+                    .as_ref()
+                    .is_some_and(|s| s.idle_done(cx.now())) =>
+            {
+                self.finish_measurement(cx);
+            }
             "history"
                 if self.pressed.is(&Target::Nav(Control::Back))
                     && self.hover == Some(Target::Nav(Control::Back)) =>
@@ -1161,6 +1255,8 @@ impl App for MdfileApp {
     }
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
+        #[cfg(feature = "measure-m1")]
+        let started = Instant::now();
         self.trace.mark_now("first_draw");
 
         let pal = self.pal;
@@ -1245,6 +1341,15 @@ impl App for MdfileApp {
             cx.focused() && !self.address.active(),
             self.toast.as_deref(),
         );
+        #[cfg(feature = "measure-m1")]
+        if let Some(session) = &mut self.opts.measurement {
+            let paint = self
+                .pane
+                .as_ref()
+                .and_then(|p| self.details.measurement(p, damage));
+            // Host::frame has already called Presents::begin before draw.
+            session.drawn(cx.next_frame() - 1, started, paint);
+        }
         let ime = self.address.draw(
             p,
             &pal,
@@ -1265,6 +1370,14 @@ impl App for MdfileApp {
     }
 
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
+        #[cfg(feature = "measure-m1")]
+        if self.opts.measurement.is_some() {
+            if let Err(error) = self.measure_present(cx, report) {
+                eprintln!("mdfile measurement: {error}");
+                cx.exit();
+            }
+            return;
+        }
         if report.ok && report.on_screen {
             self.on_first_frame(cx, report.at);
         }
@@ -1272,6 +1385,10 @@ impl App for MdfileApp {
 
     #[cfg(feature = "a11y")]
     fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut a11y::Tree) -> accesskit::NodeId {
+        #[cfg(feature = "measure-m1")]
+        if let Some(session) = &mut self.opts.measurement {
+            session.accessibility_tree();
+        }
         self.build_nodes(tree, cx.title(), cx.scale())
     }
 }
