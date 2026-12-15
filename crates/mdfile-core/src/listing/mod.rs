@@ -994,6 +994,9 @@ where
     batch_options: BatchOptions,
     generation: Generation,
     phase: PanePhase,
+    /// The target survives a failed read (including rejection before a stream exists).
+    /// Its visibility can differ from the committed listing until completion or cancellation.
+    target_show_hidden: bool,
     /// Committed complete listing (displayed in `Ready`, `Disconnected`, and during
     /// `Loading(Quiet)` when `previous` is `Ready` or `Disconnected` and no provisional
     /// rows for the new target have been shown). Kept untouched during streaming so
@@ -1038,6 +1041,7 @@ where
             batch_options: BatchOptions::new(),
             generation: Generation(0),
             phase: PanePhase::Idle,
+            target_show_hidden: false,
             listing: Listing::new(),
             filter_needle: String::new(),
             previous: None,
@@ -1301,12 +1305,9 @@ where
         self.listing.filter()
     }
 
-    /// Returns whether hidden entries are shown.
+    /// Visibility for the current target, including a failed target awaiting retry.
     pub fn show_hidden(&self) -> bool {
-        self.active_read.as_ref().map_or_else(
-            || self.listing.show_hidden(),
-            |read| read.stream.show_hidden,
-        )
+        self.target_show_hidden
     }
 
     /// Returns a reference to the reader backend.
@@ -1370,6 +1371,7 @@ where
     /// directions as visible provisional rows appear or disappear (using `now` to compute
     /// the elapsed loading stage). Callers should re-check [`Self::next_deadline`].
     pub fn set_show_hidden(&mut self, show: bool, now: Instant) -> Remap {
+        self.target_show_hidden = show;
         let remap = self.listing.set_show_hidden(show);
         if let Some(read) = &mut self.active_read {
             read.stream.show_hidden = show;
@@ -1479,6 +1481,7 @@ where
         self.cancel_active_read();
         self.clear_watch();
         self.bump_generation();
+        self.target_show_hidden = self.listing.show_hidden();
 
         let previous = self.previous.take();
         let mut remaps = Vec::new();
@@ -1763,6 +1766,7 @@ where
         self.cancel_active_read();
         self.clear_watch();
         self.previous = previous;
+        self.target_show_hidden = show_hidden;
 
         if let Some(reason) = self.reachability.check(&location, now) {
             self.previous = None;

@@ -596,6 +596,57 @@ fn finding4_previous_content_clears_at_150ms_and_early_batch_does_not_show_progr
 }
 
 #[test]
+fn cancelling_retry_discards_the_failed_targets_visibility_exception() {
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    pane.navigate_with_hidden(local_folder(&["projects"]), true, at_ms(0));
+    pane.poll(at_secs(15));
+    assert!(matches!(pane.phase(), PanePhase::Failed(_)));
+    assert!(pane.show_hidden());
+    pane.retry(at_secs(16));
+    let retry = pane.reader().latest();
+    assert!(pane.show_hidden());
+    pane.cancel(at_secs(17));
+    assert!(retry.is_cancelled());
+    assert!(matches!(pane.phase(), PanePhase::Idle));
+    assert!(!pane.show_hidden());
+}
+
+#[test]
+fn retry_uses_failed_target_visibility_and_cancel_restores_committed_choice() {
+    for reveal in [true, false] {
+        let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+        let dir = local_folder(&["projects"]);
+        let hidden = make_hidden_entry(&dir, "secret", Kind::File);
+        pane.navigate_with_hidden(dir.clone(), !reveal, at_ms(0));
+        pane.reader().latest().complete_ok(vec![hidden.clone()]);
+        pane.poll(at_ms(10));
+
+        pane.navigate_with_hidden(dir.clone(), reveal, at_ms(20));
+        pane.reader()
+            .latest()
+            .complete_err(io::ErrorKind::PermissionDenied.into());
+        pane.poll(at_ms(30));
+        assert!(matches!(pane.phase(), PanePhase::Failed(_)));
+        pane.retry(at_ms(40));
+        let retry = pane.reader().latest();
+        retry.push_batch(vec![hidden.clone()]);
+        pane.poll(at_ms(50));
+        assert_eq!(pane.row_count(), usize::from(reveal));
+        retry.complete_ok(vec![hidden]);
+        pane.poll(at_ms(60));
+        assert!(matches!(pane.phase(), PanePhase::Ready { .. }));
+        assert_eq!(pane.show_hidden(), reveal);
+        assert_eq!(pane.row_count(), usize::from(reveal));
+
+        pane.navigate_with_hidden(dir, !reveal, at_ms(70));
+        pane.cancel(at_ms(80));
+        assert!(matches!(pane.phase(), PanePhase::Ready { .. }));
+        assert_eq!(pane.show_hidden(), reveal);
+        assert_eq!(pane.row_count(), usize::from(reveal));
+    }
+}
+
+#[test]
 fn incoming_visibility_preserves_previous_rows_through_quiet_cancel_and_commit() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let dir = local_folder(&["projects"]);
