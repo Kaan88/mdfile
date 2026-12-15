@@ -5,7 +5,10 @@ mod tests;
 
 use crate::details::Details;
 use mdfile_core::{
-    listing::{Column, Generation, PanePhase, real::RealPaneListing},
+    listing::{
+        Column, FolderWatcher, Generation, PaneListing, PanePhase, Reachability,
+        real::{RealFolderReader, RealPaneListing},
+    },
     trace::StartupTrace,
 };
 use mdshared_ui::host::Presented;
@@ -262,7 +265,10 @@ impl Session {
         self.complete.is_some() && self.scroll.is_none() && now >= self.idle_deadline()
     }
 
-    pub fn check(&self, pane: &RealPaneListing) -> io::Result<()> {
+    fn check(
+        &self,
+        pane: &PaneListing<RealFolderReader, impl FolderWatcher, impl Reachability>,
+    ) -> io::Result<()> {
         if pane.had_item_error() {
             return Err(io::Error::other("item error during measured read"));
         }
@@ -389,7 +395,11 @@ impl Session {
         Ok(Next::Redraw)
     }
 
-    pub fn finish(&self, trace: &StartupTrace, pane: &RealPaneListing) -> io::Result<()> {
+    pub fn finish(
+        &self,
+        trace: &StartupTrace,
+        pane: &PaneListing<RealFolderReader, impl FolderWatcher, impl Reachability>,
+    ) -> io::Result<()> {
         self.check(pane)?;
         if !pane.has_active_local_watch() {
             return Err(io::Error::other(format!(

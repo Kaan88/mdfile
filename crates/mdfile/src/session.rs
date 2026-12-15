@@ -87,7 +87,7 @@ impl Session {
                 session.store = Some(store);
             }
             Err(e) => {
-                eprintln!("mdfile: session disabled: {e}");
+                eprintln!("mdfile: session disabled: {e} ({:?})", e.kind());
                 #[cfg(feature = "measure-m1")]
                 {
                     session.open_error = Some(e);

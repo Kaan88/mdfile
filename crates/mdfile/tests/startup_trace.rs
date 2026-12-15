@@ -248,25 +248,39 @@ fn window_restores_installed_sort_and_honors_explicit_folder_and_no_state() {
     fs::write(profile.join("default.txt"), b"default").unwrap();
     let settings = root.join("local/mdfile/settings.ini");
     let lock = settings.with_file_name("settings.ini.lock");
-    let run = |state, arg: Option<&Path>| {
+    let run = |label: &str, state, arg: Option<&Path>| {
         let mut args = vec!["--seconds".as_ref(), "1".as_ref()];
         if let Some(path) = arg {
             args.push(path.as_os_str());
         }
+        eprintln!("session launch {label}");
+        let start = Instant::now();
         let output = run_mdfile_with_timeout(root, state, &args);
         let log = String::from_utf8(output.stderr).unwrap();
-        assert!(output.status.success(), "{log}");
-        assert!(
-            !log.contains("session disabled") && !log.contains("not confirmed"),
-            "{log}"
+        eprintln!(
+            "session launch {label}, {:?} including lock wait, {}; stderr:\n{log}",
+            start.elapsed(),
+            output.status
         );
-        eprint!("{log}");
+        assert!(output.status.success(), "{label}: child failed");
+        if let Some(line) = log.lines().find(|line| line.contains("session disabled")) {
+            if line.ends_with("(TimedOut)") {
+                panic!(
+                    "{label}: session open timeout (10 ms budget); fallback invalidates restore check"
+                );
+            }
+            panic!("{label}: session open error; fallback invalidates restore check");
+        }
+        assert!(
+            !log.contains("not confirmed"),
+            "{label}: shutdown did not confirm save"
+        );
         log
     };
-    let log = run(true, Some(&folder));
+    let log = run("1/6 initial explicit folder", true, Some(&folder));
     assert!(
         log.contains("sort=Name descending=false rows=2 first=Some(\"a.txt\")"),
-        "{log}"
+        "initial folder or sort mismatch"
     );
     let saved = fs::read_to_string(&settings).unwrap();
     assert!(saved.contains(&format!("folder={}\n", folder.display())));
@@ -286,7 +300,7 @@ fn window_restores_installed_sort_and_honors_explicit_folder_and_no_state() {
         seeded.monitor.size.1 as f32 / scale,
     );
     fs::write(&settings, saved.replace(place, &seeded.to_setting())).unwrap();
-    let work = observed_bounds(&run(true, None));
+    let work = observed_bounds(&run("2/6 monitor-sized restore", true, None));
     let expected = inset_bounds(work, scale);
     if let Some([x, y, w, h]) = expected {
         seeded.rect = mdshared_ui::gfx::Rect::new(x, y, w, h);
@@ -298,14 +312,14 @@ fn window_restores_installed_sort_and_honors_explicit_folder_and_no_state() {
         .replace(place, &seeded.to_setting());
     fs::write(&settings, &sorted).unwrap();
 
-    let log = run(true, None);
+    let log = run("3/6 seeded placement and sort", true, None);
     // Measured from the presented window, independent of settings contents.
     if let Some(expected) = expected {
         let observed = observed_bounds(&log);
         for (actual, wanted) in observed.into_iter().zip(expected) {
             assert!(
                 ((actual * scale).round() - (wanted * scale).round()).abs() <= 1.,
-                "{expected:?} vs {observed:?}"
+                "placement restore mismatch: {expected:?} vs {observed:?}"
             );
         }
     }
@@ -314,16 +328,16 @@ fn window_restores_installed_sort_and_honors_explicit_folder_and_no_state() {
             "folder={} sort=Size descending=true rows=2 first=Some(\"z.txt\")",
             folder.display()
         )),
-        "{log}"
+        "seeded folder or sort restore mismatch"
     );
     // A one-pixel adjustment may legitimately have changed the settings.
     // Only the next restart, from the actual settled placement, must be inert.
     let stable = fs::read_to_string(&settings).unwrap();
     fs::remove_file(&lock).unwrap();
-    let log = run(true, None);
+    let log = run("4/6 settled restore", true, None);
     assert!(
         log.contains("sort=Size descending=true rows=2 first=Some(\"z.txt\")"),
-        "{log}"
+        "settled sort restore mismatch"
     );
     assert_eq!(fs::read_to_string(&settings).unwrap(), stable);
     assert!(!lock.exists(), "unchanged restore started a writer");
@@ -331,7 +345,7 @@ fn window_restores_installed_sort_and_honors_explicit_folder_and_no_state() {
     // An unreadable Details entry would report an error if its worker ran.
     let widths = settings.with_file_name("details.ini");
     fs::create_dir(&widths).unwrap();
-    let log = run(false, None);
+    let log = run("5/6 no state", false, None);
     assert!(
         log.contains("default.txt") && !log.contains("column widths"),
         "{log}"
@@ -340,7 +354,7 @@ fn window_restores_installed_sort_and_honors_explicit_folder_and_no_state() {
     assert!(!lock.exists());
     fs::remove_dir(widths).unwrap();
 
-    let log = run(true, Some(&other));
+    let log = run("6/6 explicit override", true, Some(&other));
     assert!(
         log.contains("sort=Name descending=false rows=1 first=Some(\"override.txt\")"),
         "{log}"

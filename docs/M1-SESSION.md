@@ -118,6 +118,15 @@ The cause was not established. The startup tests now serialize real child
 lifetimes within the test process. The 10 ms settings deadline still applies;
 the restore assertion fails on fallback without retrying.
 
+During verification of the `d87f1f0` merge the serialized fixture again
+failed, this time at the shared log guard (`startup_trace.rs:259`). The
+child exited successfully. The filtered output retained neither stderr nor
+the launch index. The 2.62 s was the integration suite duration. The cause
+is unknown: either open fallback or unconfirmed shutdown could trip that
+guard. The isolated test binary and full gate subsequently passed. The
+fixture now labels each launch and prints captured stderr before checking
+open timeout, other open errors, shutdown and restored values separately.
+
 Windows run, 2026-12-15: the first CLI visit saved `saved %literal%` and a
 parseable placement. The two files listed with `a.txt` first by name. After
 measuring a 3440×1392 work area, the test seeded a 720×500 rectangle at

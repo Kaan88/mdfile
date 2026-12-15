@@ -152,21 +152,92 @@ fn hidden_and_wrong_reports_cannot_advance_marks_but_matching_repeat_can() {
     assert!(s.idle_done(s.idle_deadline()));
 }
 
+// Control registration independently of the real directory read. Do not
+// depend on catching a native watch between its start and its first wake.
+#[derive(Clone, Default)]
+struct WatchGate(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl FolderWatcher for WatchGate {
+    type Watch = Self;
+    type Pending = Self;
+    fn start_watch(
+        &mut self,
+        _: &mdfile_core::location::FolderPath,
+        _: mdfile_core::listing::WatchOptions,
+    ) -> io::Result<mdfile_core::listing::WatchInit<Self>> {
+        Ok(mdfile_core::listing::WatchInit::Started(self.clone()))
+    }
+}
+
+impl mdfile_core::listing::PendingWatch for WatchGate {
+    type Watch = Self;
+    fn poll_ready(&mut self) -> mdfile_core::listing::WatchStart<Self> {
+        use mdfile_core::listing::WatchStart;
+        if self.0.get() {
+            WatchStart::Ready(self.clone())
+        } else {
+            WatchStart::Pending
+        }
+    }
+    fn is_in_flight(&self) -> bool {
+        !self.0.get()
+    }
+    fn cancel(&mut self) {}
+}
+
+impl mdfile_core::listing::WatchHandle for WatchGate {
+    fn take(&mut self) -> Vec<mdshared_app::dirwatch::Signal> {
+        vec![]
+    }
+}
+
 #[test]
-fn coalesced_view_and_create_new_result() {
+fn coalesced_view_requires_active_watch_before_create_new_result() {
     let mut s = session();
     s.dir = std::env::temp_dir().join(format!("mdfile-m1-result-{}", std::process::id()));
     std::fs::create_dir(&s.dir).unwrap();
+    let fixture = s.dir.join("fixture");
+    std::fs::create_dir(&fixture).unwrap();
+    File::create_new(fixture.join("one.txt")).unwrap();
+    let gate = WatchGate::default();
+    let mut pane = PaneListing::new(RealFolderReader::new(|| {}), gate.clone());
+    pane.navigate(
+        crate::navigation::start_folder(&fixture).unwrap().into(),
+        s.origin,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !matches!(pane.phase(), PanePhase::Ready { .. }) {
+        assert!(Instant::now() < deadline, "{:?}", pane.phase());
+        std::thread::yield_now();
+        pane.poll(s.origin);
+    }
+    s.generation = Some(pane.generation());
+    s.request.expected = 1;
     let trace = StartupTrace::new(s.origin, true);
     s.drawn(2, s.origin, Some(paint(false)));
-    s.drawn(3, s.origin, Some(paint(true)));
+    s.drawn(
+        3,
+        s.origin,
+        Some(Paint {
+            rows: 1,
+            ..paint(true)
+        }),
+    );
     s.rows_presented(3, s.origin + Duration::from_millis(20), true);
-    s.write_result(&trace).unwrap();
+    let path = s.dir.join("result.json");
+    let error = s.finish(&trace, &pane).unwrap_err().to_string();
+    assert!(
+        error.contains("expected active local watch at finish, got Pending"),
+        "{error}"
+    );
+    assert!(!path.exists());
+    gate.0.set(true);
+    pane.poll(s.origin);
+    s.finish(&trace, &pane).unwrap();
     assert_eq!(
-        s.write_result(&trace).unwrap_err().kind(),
+        s.finish(&trace, &pane).unwrap_err().kind(),
         io::ErrorKind::AlreadyExists
     );
-    let path = s.dir.join("result.json");
     let result: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(result["usable"]["kind"], "complete");
     assert_eq!(result["client"]["background"], true);
@@ -187,6 +258,7 @@ fn coalesced_view_and_create_new_result() {
     assert_eq!(result["usable"]["ms"], result["complete"]["ms"]);
     assert!(result.get("scroll").is_none());
     std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(fixture).unwrap();
     std::fs::remove_dir(s.dir).unwrap();
 }
 
