@@ -86,11 +86,115 @@ fn exact_fit_scroll_and_reflow() {
     assert_eq!(layout.cell(40).y, 12. + PANE.y);
     layout.resize(Rect::new(0., 0., 259., 332.), Size::Medium);
     assert_eq!(layout.grid.columns(), 1);
-    assert_eq!(layout.hit(14., 12.), Some(36));
+    assert_eq!(layout.hit(14., 12.), Some(40));
     let mut layout = Layout::new(PANE, Size::Medium, 101, 154.);
     layout.resize(Rect::new(0., 0., 260., 332.), Size::Medium);
     assert_eq!(layout.hit(14., 15.), None);
     assert_eq!(layout.hit(14., 16.), Some(8));
+}
+
+#[test]
+fn consecutive_reflows_keep_the_original_anchor() {
+    let mut layout = Layout::new(PANE, Size::Medium, 1000, 1580.);
+    let seven = Rect::new(240., 84., 900., 690.);
+    assert_eq!(layout.hit(255., 96.), Some(80));
+    layout.resize(seven, Size::Medium);
+    assert_eq!(layout.hit(255., 96.), Some(77));
+    layout.resize(PANE, Size::Medium);
+    assert_eq!(layout.hit(255., 96.), Some(80));
+    layout.resize(seven, Size::Medium);
+    layout.scroll_to(158. * 13.);
+    layout.resize(PANE, Size::Medium);
+    assert_eq!(layout.hit(255., 96.), Some(88));
+    layout.navigate(Some(88), Nav::Home);
+    layout.resize(seven, Size::Medium);
+    assert_eq!(layout.hit(255., 96.), Some(0));
+}
+
+#[test]
+fn huge_deep_scroll_hits_exact_pixels() {
+    // One column, odd viewport origin beyond f32's consecutive integer range.
+    let pane = Rect::new(0., 83., 236., 279.);
+    let mut layout = Layout::new(pane, Size::Huge, 100_000, 80_000. * 254.);
+    assert_eq!(layout.cell(80_000).y, 95.);
+    assert_eq!(layout.hit(15., 95.), Some(80_000));
+    assert_eq!(layout.hit(15., 340.), Some(80_000));
+    assert_eq!(layout.hit(15., 341.), None);
+    assert_eq!(layout.hit(15., 349.), Some(80_001));
+    let mut bitmap = Bitmap::new(236, 362);
+    let mut gfx = Gfx::new();
+    let mut requests = Requests::default();
+    layout.draw(
+        &mut Painter::new(&mut bitmap, &mut gfx, 1.),
+        &Style {
+            skin: &Skin::look_a(),
+            pal: &LIGHT,
+            selected: &Selection::default(),
+            hover: None,
+        },
+        |_| Some(file("a.png")),
+        &mut requests,
+    );
+    assert_eq!(requests.0, [80_000, 80_001]);
+    layout.reveal(99_999);
+    assert_eq!(layout.cell(99_999).bottom(), 350.);
+    assert_eq!(layout.hit(15., 104.), Some(99_999));
+    assert_eq!(layout.hit(15., 103.), None);
+}
+
+#[test]
+fn short_pane_reveal_stays_at_row_top() {
+    let mut layout = Layout::new(Rect::new(0., 0., 260., 124.), Size::Medium, 9, 0.);
+    for i in [4, 8, 0] {
+        layout.reveal(i);
+        let y = layout.cell(i).y;
+        layout.reveal(i);
+        assert_eq!(layout.cell(i).y, y);
+        assert_eq!(y, layout.area.y);
+        assert_eq!(layout.hit(15., 13.), Some(i));
+    }
+}
+
+#[test]
+fn transparent_picture_preserves_cell_fill_inside_border() {
+    struct Transparent(Picture);
+    impl Thumbnails for Transparent {
+        fn request(&mut self, _: usize, _: &CompactEntry<'_>, _: u32) -> Thumbnail<'_> {
+            Thumbnail::Ready(&mut self.0)
+        }
+    }
+    let mut thumbnails = Transparent(Picture::new(Image::new(2, 2, vec![0; 16]).unwrap()));
+    let mut selected = Selection::default();
+    selected.select_only(1);
+    selected.move_to(2, true);
+    let layout = Layout::new(Rect::new(0., 0., 380., 174.), Size::Medium, 3, 0.);
+    let skin = Skin::look_a();
+    let mut bitmap = Bitmap::new(380, 174);
+    let mut gfx = Gfx::new();
+    layout.draw(
+        &mut Painter::new(&mut bitmap, &mut gfx, 1.),
+        &Style {
+            skin: &skin,
+            pal: &LIGHT,
+            selected: &selected,
+            hover: Some(2),
+        },
+        |_| Some(file("transparent.png")),
+        &mut thumbnails,
+    );
+    let pixel = |x: usize| {
+        let i = 4 * (68 * 380 + x);
+        [bitmap.pixels[i + 2], bitmap.pixels[i + 1], bitmap.pixels[i]]
+    };
+    for (i, fill) in [LIGHT.page, LIGHT.on, skin.row_hover[0]]
+        .into_iter()
+        .enumerate()
+    {
+        let left = 22 + i * 120;
+        assert_ne!(pixel(left - 1), fill);
+        assert_eq!(pixel(left + 48), fill);
+        assert_eq!(pixel(left), fill);
+    }
 }
 
 #[test]

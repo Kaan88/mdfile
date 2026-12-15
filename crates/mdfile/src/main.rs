@@ -7,7 +7,6 @@
 
 mod app;
 mod details;
-#[cfg(test)]
 mod gridview;
 mod icons;
 #[cfg(feature = "measure-m1")]

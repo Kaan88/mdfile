@@ -47,10 +47,29 @@ pub struct Layout {
     area: Rect,
     grid: Grid,
     size: Size,
+    scroll: f64,
+    anchor: Option<Anchor>,
+}
+
+#[derive(Clone, Copy)]
+struct Anchor {
+    index: usize,
+    // Fraction of the cell above the viewport, or negative pixels in a gap.
+    offset: f64,
 }
 
 impl Layout {
-    pub fn new(pane: Rect, size: Size, count: usize, scroll: f32) -> Self {
+    pub fn visible_item(&self, i: usize) -> bool {
+        i < self.grid.count
+            && self.cell(i).y < self.area.bottom()
+            && self.cell(i).bottom() > self.area.y
+    }
+
+    pub fn offset(&self) -> f64 {
+        self.scroll
+    }
+
+    pub fn new(pane: Rect, size: Size, count: usize, scroll: f64) -> Self {
         let area = Rect::new(
             pane.x + 14.,
             pane.y + 12.,
@@ -60,36 +79,67 @@ impl Layout {
         // CSS flex gap exists only *between* cells. Give the final virtual
         // pitch its extra gap for column fit, paging and bottom reveal.
         let edge = size.edge();
-        let mut grid = Grid::new(
+        let grid = Grid::new(
             edge + 16. + GAP,
             size.height() + GAP,
             area.w + GAP,
             area.h + GAP,
             count,
         );
-        grid.scroll = grid.clamp_scroll(scroll);
-        Self {
+        let mut layout = Self {
             pane,
             area,
             grid,
             size,
-        }
+            scroll: 0.,
+            anchor: None,
+        };
+        layout.scroll_to(scroll);
+        layout
+    }
+
+    pub fn scroll_to(&mut self, scroll: f64) {
+        let content = self.grid.row_count() as f64 * f64::from(self.grid.cell_h);
+        self.scroll = scroll.clamp(0., (content - f64::from(self.grid.view_h)).max(0.));
+        self.anchor = None;
+    }
+
+    fn row_top(&self, i: usize) -> f64 {
+        self.grid.place(i).0 as f64 * f64::from(self.grid.cell_h)
+    }
+
+    // Beyond 2^24 px, f32 cannot distinguish adjacent pixels. Let the
+    // toolkit see a grid starting at the first intersected pitch instead.
+    fn viewport(&self) -> (usize, Grid) {
+        let pitch = f64::from(self.grid.cell_h);
+        let row = (self.scroll / pitch).floor();
+        let first = row as usize * self.grid.columns();
+        let mut local = self.grid;
+        local.count -= first;
+        local.scroll = (self.scroll - row * pitch) as f32;
+        (first, local)
     }
 
     fn cell(&self, i: usize) -> Rect {
-        let pitch = self.grid.rect(self.area, i);
+        let mut pitch = self.grid.rect(self.area, self.grid.place(i).1);
+        pitch.y += (self.row_top(i) - self.scroll) as f32;
         Rect::new(pitch.x, pitch.y, pitch.w - GAP, pitch.h - GAP)
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        self.grid
+        let (first, local) = self.viewport();
+        local
             .cell_at(self.area, x, y)
+            .map(|i| first + i)
             .filter(|&i| self.cell(i).contains(x, y))
     }
 
     pub fn reveal(&mut self, i: usize) {
         if i < self.grid.count {
-            self.grid.scroll = self.grid.reveal(i);
+            let top = self.row_top(i);
+            // When a cell cannot fit, always show its top, even on repeat.
+            let travel = f64::from((self.area.h - self.size.height()).max(0.));
+            self.scroll_to(self.scroll.clamp(top - travel, top));
         }
     }
 
@@ -99,23 +149,33 @@ impl Layout {
         Some(next)
     }
 
-    /// Preserve the first visible item and its fractional row offset on reflow.
-    pub fn resize(&mut self, pane: Rect, size: Size) {
-        let pitch = self.grid.cell_h;
-        let mut row = (self.grid.scroll / pitch).floor();
-        let mut offset = self.grid.scroll - row * pitch;
-        // In a gap the previous row has already disappeared. Anchor the next
-        // row with a negative offset so rewrapping cannot skip it.
-        if offset >= pitch - GAP {
-            row += 1.;
-            offset -= pitch;
+    fn first_visible(&self) -> Anchor {
+        let (index, local) = self.viewport();
+        if local.scroll >= self.size.height() {
+            Anchor {
+                index: index + local.columns(),
+                offset: f64::from(local.scroll - local.cell_h),
+            }
         } else {
-            offset *= size.height() / (pitch - GAP);
+            Anchor {
+                index,
+                offset: f64::from(local.scroll) / f64::from(self.size.height()),
+            }
         }
-        let first = row as usize * self.grid.columns();
+    }
+
+    /// Keep the original item through successive reflows, even if a wider
+    /// row puts other items before it or the new viewport clamps to the end.
+    pub fn resize(&mut self, pane: Rect, size: Size) {
+        let anchor = self.anchor.unwrap_or_else(|| self.first_visible());
+        let offset = if anchor.offset < 0. {
+            anchor.offset
+        } else {
+            anchor.offset * f64::from(size.height())
+        };
         *self = Self::new(pane, size, self.grid.count, 0.);
-        let top = self.grid.place(first).0 as f32 * self.grid.cell_h;
-        self.grid.scroll = self.grid.clamp_scroll(top + offset);
+        self.scroll_to(self.row_top(anchor.index) + offset);
+        self.anchor = Some(anchor);
     }
 
     pub fn draw<'a>(
@@ -130,21 +190,23 @@ impl Layout {
             return;
         }
         let clip = p.clip(self.area);
-        for i in self.grid.visible() {
+        let (first, local) = self.viewport();
+        for i in local.visible().map(|i| first + i) {
             let cell = self.cell(i);
             if cell.bottom() <= self.area.y || cell.y >= self.area.bottom() {
                 continue;
             }
             let Some(mut entry) = row(i) else { continue };
             let pal = style.pal;
-            if style.selected.contains(i) {
-                p.rbox(cell, style.skin.radius, pal.on);
-            } else if style.hover == Some(i) {
-                p.rbox(
-                    cell,
-                    style.skin.radius,
-                    style.skin.row_hover[usize::from(pal.dark)],
-                );
+            let fill = if style.hover == Some(i) {
+                style.skin.row_hover[usize::from(pal.dark)]
+            } else if style.selected.contains(i) {
+                pal.on
+            } else {
+                pal.page
+            };
+            if fill != pal.page {
+                p.rbox(cell, style.skin.radius, fill);
             }
             let edge = self.size.edge();
             let slot = Rect::new(cell.x + 8., cell.y + 8., edge, edge);
@@ -162,7 +224,10 @@ impl Layout {
                 Thumbnail::Ready(pic) => {
                     let dst = fit(slot, pic.size());
                     let alpha = if attrs.hidden { 0.45 } else { 1. };
-                    p.rbox_a(dst.inset(-1.), 4., [0; 3], alpha * 34. / 255.);
+                    // CSS #00000022 over the current cell, truncating channels
+                    // like Chrome. The outline leaves transparent pixels clear.
+                    let border = fill.map(|c| (f32::from(c) * (1. - alpha * 34. / 255.)) as u8);
+                    p.outline(dst.inset(-p.px()), 3. + p.px(), border);
                     pic.draw(p, dst, 3., alpha);
                 }
                 Thumbnail::Pending | Thumbnail::Icon => {
@@ -195,6 +260,7 @@ pub struct Style<'a> {
     pub hover: Option<usize>,
 }
 
+#[allow(dead_code)]
 pub enum Thumbnail<'a> {
     Ready(&'a mut Picture),
     Pending,

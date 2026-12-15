@@ -258,12 +258,18 @@ impl Details {
                 self.hthumb.is_some() || track.contains(self.pointer.0, self.pointer.1),
             );
         }
+        let grid = self.paint_grid(p, pal, pane);
         let r = self.status;
         p.fill(r, pal.bar);
         p.fill(Rect::new(r.x, r.y, r.w, p.px()), pal.line);
         let status = notice
             .map(str::to_owned)
             .unwrap_or_else(|| self.status_text(pane));
+        let status = if grid {
+            format!("Grid preview   ·   F1 Details   ·   Ctrl+wheel Size     |     {status}")
+        } else {
+            format!("F2 Grid     |     {status}")
+        };
         p.text(
             Face::Ui,
             s.secondary_size,
