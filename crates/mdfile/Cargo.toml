@@ -14,5 +14,5 @@ mdfile-win = { path = "../mdfile-win" }
 mdshared-ui.workspace = true
 
 [dev-dependencies]
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "616ce5665631a69444cbfd5bac62b410c5079258" }
+mdshared-text.workspace = true
 serde_json = "1"

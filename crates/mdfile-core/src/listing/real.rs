@@ -1,11 +1,10 @@
-//! Production adapters over `mdshared_app::dirlist::FolderRead` and
+//! Production adapters over `mdshared_app::dirlist::CompactRead` and
 //! `mdshared_app::dirwatch::DirWatcher`, wired to the process-wide [`NetServices`].
 //!
 //! - Production panes are constructed with [`real_pane_listing`] (returning [`RealPaneListing`]),
 //!   which replaces [`AlwaysReachable`](super::AlwaysReachable) with the process-wide
 //!   [`ReachabilityCache`].
-//! - Both local and remote folder reads use [`FolderRead::start_streaming`] /
-//!   [`FolderRead::start_streaming_with`] with the caller's [`BatchOptions`] and bounded
+//! - Both local and remote folder reads use [`CompactRead::start`] with the caller's [`BatchOptions`] and bounded
 //!   backpressure. For remote folders (UNC shares and mapped network drives classified by
 //!   [`NetServices`]), a per-server [`ServerPermit`] is acquired on the caller before spawning
 //!   (failing fast with `WouldBlock` / [`ServerBusyError`](crate::net::ServerBusyError) when full)
@@ -24,7 +23,9 @@ use crate::net::{
     CancelScopeGuard, CancelSignal, NetServices, OpKind, PermitHandle, ReachabilityCache,
     ServerKey, ServerPermit,
 };
-use mdshared_app::dirlist::{BatchOptions, Entry, FolderRead, ReadEvent, StreamHooks};
+use mdshared_app::dirlist::{
+    BatchOptions, CompactEvent, CompactRead, CompactView, StreamHooks, ViewJob,
+};
 use mdshared_app::dirwatch::{DirWatcher, Signal};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -53,8 +54,8 @@ pub fn real_pane_listing(
     PaneListing::with_reachability(reader, watcher, net.reachability().clone())
 }
 
-/// Production [`FolderReader`] backed by [`FolderRead::start_streaming`] (local) and
-/// [`FolderRead::start_streaming_with`] (remote, with per-server concurrency permit and
+/// Production [`FolderReader`] backed by [`CompactRead::start`] (local) and
+/// [`CompactRead::start`] (remote, with per-server concurrency permit and
 /// worker-thread [`CancelScopeGuard`]).
 #[derive(Clone)]
 pub struct RealFolderReader {
@@ -88,6 +89,7 @@ impl RealFolderReader {
         &self,
         path: &FolderPath,
         options: BatchOptions,
+        view: CompactView,
         server_key: ServerKey,
     ) -> io::Result<RealReadHandle> {
         let (permit, permit_handle) = self
@@ -102,7 +104,7 @@ impl RealFolderReader {
         let stream_wake = Arc::clone(&self.wake);
         let slot_wake = Arc::clone(&self.wake);
 
-        // The hook closure runs on FolderRead's worker thread before any filesystem call,
+        // The hook closure runs on CompactRead's worker thread before any filesystem call,
         // and the returned !Send guard drops on that same worker thread on every exit path
         // (completion, error, cancel, drop, panic) before completion is published.
         // If spawning the worker thread fails, the closure (and its ServerPermit) drops
@@ -116,8 +118,9 @@ impl RealFolderReader {
             }
         });
 
-        let read = FolderRead::start_streaming_with(
+        let read = CompactRead::start(
             path.to_path_buf(),
+            view,
             options,
             move || stream_wake(),
             hooks,
@@ -137,12 +140,32 @@ impl RealFolderReader {
 impl FolderReader for RealFolderReader {
     type Read = RealReadHandle;
 
-    fn start_read(&mut self, path: &FolderPath, options: BatchOptions) -> io::Result<Self::Read> {
+    fn prepare(&self, rows: &super::Snapshot, view: CompactView) -> io::Result<ViewJob> {
+        let wake = self.wake.clone();
+        match rows {
+            super::Snapshot::Prepared(rows) => rows.prepare_view(view, move || wake()),
+            #[cfg(test)]
+            _ => unreachable!(),
+        }
+    }
+
+    fn start_read(
+        &mut self,
+        path: &FolderPath,
+        options: BatchOptions,
+        view: CompactView,
+    ) -> io::Result<Self::Read> {
         if let Some(server_key) = self.net.reachability().server_key_for_folder(path) {
-            return self.start_remote_read(path, options, server_key);
+            return self.start_remote_read(path, options, view, server_key);
         }
         let wake = Arc::clone(&self.wake);
-        let read = FolderRead::start_streaming(path.to_path_buf(), options, move || wake())?;
+        let read = CompactRead::start(
+            path.to_path_buf(),
+            view,
+            options,
+            move || wake(),
+            StreamHooks::new(),
+        )?;
         Ok(RealReadHandle { read, remote: None })
     }
 }
@@ -175,9 +198,9 @@ struct RemoteReadControl {
     done_or_cancelled: bool,
 }
 
-/// Active streaming [`FolderRead`] handle (local or net-guarded remote).
+/// Active streaming [`CompactRead`] handle (local or net-guarded remote).
 pub struct RealReadHandle {
-    read: FolderRead,
+    read: CompactRead,
     remote: Option<RemoteReadControl>,
 }
 
@@ -191,7 +214,7 @@ impl RealReadHandle {
             remote.done_or_cancelled = true;
             // 1. Move permit from active -> abandoned while keeping the cap slot held until worker exit.
             remote.permit_handle.mark_abandoned();
-            // 2. Mark FolderRead cancelled and unblock any backpressure wait before interrupting OS I/O
+            // 2. Mark CompactRead cancelled and unblock any backpressure wait before interrupting OS I/O
             //    so the worker immediately observes cancellation on syscall abort.
             self.read.cancel();
             // 3. Request non-blocking CancelSynchronousIo on Windows where supported.
@@ -225,31 +248,26 @@ impl ReadHandle for RealReadHandle {
             .take_events()
             .into_iter()
             .filter_map(|event| match event {
-                ReadEvent::Batch { id, entries } => Some(ReaderEvent::Batch {
+                CompactEvent::Batch(id, entries) => Some(ReaderEvent::Batch {
                     id: id.into(),
                     entries,
                 }),
-                ReadEvent::Error { id, error } => Some(ReaderEvent::Error {
+                CompactEvent::Error(id, error) => Some(ReaderEvent::Error {
                     id: id.into(),
                     error,
                 }),
-                ReadEvent::Complete { id, total } => Some(ReaderEvent::Complete {
-                    id: id.into(),
-                    total,
-                }),
+                CompactEvent::Complete(id, result) => {
+                    if let Some(remote) = &mut self.remote {
+                        remote.done_or_cancelled = true;
+                    }
+                    Some(ReaderEvent::Complete {
+                        id: id.into(),
+                        result: result.map(super::Snapshot::Prepared),
+                    })
+                }
                 _ => None,
             })
             .collect()
-    }
-
-    fn take_checked(&mut self) -> Option<io::Result<Vec<Entry>>> {
-        let result = self.read.take_checked().map(|(_, result)| result);
-        if result.is_some()
-            && let Some(remote) = self.remote.as_mut()
-        {
-            remote.done_or_cancelled = true;
-        }
-        result
     }
 
     fn cancel(&mut self) {
@@ -423,15 +441,9 @@ impl FolderWatcher for RealFolderWatcher {
                     return;
                 };
 
-                let mut builder = DirWatcher::builder(folder);
-                if options.periodic_reconcile {
-                    if let Some(entries) = options.initial_entries {
-                        builder = builder.initial_entries(entries);
-                    }
-                } else {
-                    builder = builder.reconcile_interval(None);
-                }
-
+                // The pane schedules compact recovery. A toolkit periodic baseline
+                // would retain a second, full-path copy of the whole directory.
+                let builder = DirWatcher::builder(folder).reconcile_interval(None);
                 let result = builder.start(move || event_wake());
                 drop(scope);
 
@@ -472,9 +484,9 @@ pub struct RealWatchHandle {
 }
 
 impl WatchHandle for RealWatchHandle {
-    fn take_with_snapshot(&mut self) -> (Vec<Signal>, Option<Vec<Entry>>) {
+    fn take(&mut self) -> Vec<Signal> {
         // Acknowledge before taking per DirWatcher's wake contract.
         self.watcher.woken();
-        self.watcher.take_with_snapshot()
+        self.watcher.take()
     }
 }

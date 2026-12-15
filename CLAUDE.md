@@ -1,7 +1,8 @@
 # mdfile: working notes for agents
 
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
-`m1/08-pathbar` builds on `m1/09-net`. The real window now has an editable address bar.**
+`m1/05-compact` builds on `m1/08-pathbar`. The pane now streams compact rows and installs
+worker-prepared views.**
 
 ## Read first
 
@@ -18,13 +19,25 @@ A file manager to replace Windows Explorer, built on markdown-shared-rs. **Statu
 | M1 task | On this branch | Next |
 |---|---|---|
 | 1–4, 9 | Workspace and window, parser, pane listing, streaming and network protections | Carry the common toolkit pin forward as the remaining toolkit changes merge |
+| 5 | Compact scans and views, lazy remaps, native watch invalidation and compact local reconciliation | Task 6: consume the row and remap API below. Task 14: measure Details in the real window. |
 | 8 | PathBar (#395), asynchronous folder menus/completion and typed destinations. Only a listing summary until Details lands. | Task 6: render the listing and its selected file; task 7: feed history through `navigate`. Task 10 supplies mapped-drive classification. |
+
+Task 6 handoff: use `PaneListing::row_count`, `row(i)` (borrowed `OsStr` and attributes)
+and `path_at(i)` for visible rows only. Use `listing().row_of(path)` on committed rows.
+`toggle_sort(column, now)`, `set_filter` and `set_show_hidden` request asynchronous views.
+Schedule `next_deadline()` after requests and `poll(now)` on wakes and deadlines, including
+while Ready. `displayed_view()` describes the visible rows; `view_pending()` and `view_error()`
+report progress and failure. A scan finishes in its original view, then applies the latest request.
+Use `ListingUpdate::provisional_remap` for streamed indices or `remaps` in order for committed
+indices. `get` maps a single anchor. Move the remap and large selections to a worker for
+`selection.remap(map.mapping())`, then discard the map; it holds both snapshots. Reject obsolete
+worker results on selection or view changes, not just navigation. Renames invalidate the old path.
 
 Task 8 review notes: until task 10 installs a classifier, unclassified address probes use
 independent per-letter permits without UNC quarantine. Known mappings share the server's
 UNC limits. `navigate_with_hidden` reveals a hidden target on the incoming generation while
-retaining the previous view for up to 150 ms. Search waits for a worker; never call `set_filter` from
-address input. At 1280×800, `breadcrumb::MENU_GAP` is fixed at 4 px in `616ce566`, placing
+retaining the previous view for up to 150 ms. Address fallback to search is still deferred.
+At 1280×800, `breadcrumb::MENU_GAP` is fixed at 4 px, placing
 the popup at y=82 (mockup 09: y=80). Use the toolkit placement for both paint and hit tests.
 
 Every spike is throwaway code in `spikes/<sN-name>/` with a one-page result in `docs/spikes/`.
@@ -78,7 +91,7 @@ was run and what was not, with the Windows version and the display scale. Result
   `markdown-shared-rs`, `sprawl` and `markdown-viewer-rs` (all public). For the toolkit, fetch
   and check out the pin: `git -C ref/markdown-shared-rs fetch --depth 400 origin main` then
   `git -C ref/markdown-shared-rs checkout 745a073`. Never edit, build or run cargo inside `ref/`.
-- M1 product code pins toolkit `616ce566` (#392 branch including #395); the spikes stay on `745a073`.
+- M1 product code pins toolkit `4a1f32b4` (`feat/dirlist-compact`); the spikes stay on `745a073`.
   Read the toolkit's `docs/CHANGES.md` when moving the pin.
 - Cargo: use the defaults. Never set a custom target or build directory (the user's global
   CLAUDE.md explains why).

@@ -290,10 +290,10 @@ impl MdfileApp {
                 PanePhase::Ready { .. }
                     if let Some(entry) = self.selected_row.and_then(|row| pane.row(row)) =>
                 {
-                    if entry.hidden {
-                        format!("Selected hidden file: {}", entry.name)
+                    if entry.attributes.hidden {
+                        format!("Selected hidden file: {}", entry.name.to_string_lossy())
                     } else {
-                        format!("Selected: {}", entry.name)
+                        format!("Selected: {}", entry.name.to_string_lossy())
                     }
                 }
                 PanePhase::Ready { .. } if let Some(name) = &self.select_name => {
@@ -558,6 +558,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prepared_views_remap_ranges_and_anchors_and_ignore_superseded_results() {
+        use mdfile_core::address::{NoEnv, parse_address};
+        use mdfile_core::listing::{Column, ListingUpdate};
+        use mdshared_ui::{keys::Mods, select::Selection};
+        use std::sync::mpsc;
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!("mdfile-views-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        for (name, bytes) in [("a.txt", 3), ("b.bin", 1), ("c.txt", 4), ("d.bin", 2)] {
+            std::fs::write(fixture.0.join(name), vec![0; bytes]).unwrap();
+        }
+        let location = parse_address(fixture.0.to_str().unwrap(), None, &NoEnv).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut pane = real_pane_listing(&NetServices::default(), move || {
+            let _ = tx.try_send(());
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let finish = |pane: &mut RealPaneListing| -> ListingUpdate {
+            loop {
+                let update = pane.poll(Instant::now());
+                if !pane.phase().is_loading() && !pane.view_pending() && pane.is_watching() {
+                    assert!(pane.view_error().is_none());
+                    return update;
+                }
+                let now = Instant::now();
+                assert!(now < deadline, "stalled: {:?}", pane.phase());
+                let at = update.next_deadline.unwrap_or(deadline).min(deadline);
+                let _ = rx.recv_timeout(at.saturating_duration_since(now));
+            }
+        };
+        pane.navigate(location.clone(), Instant::now());
+        finish(&mut pane);
+        let mut selection = Selection::new();
+        selection.click(0, Mods::default());
+        selection.click(
+            1,
+            Mods {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        pane.toggle_sort(Column::Size, Instant::now());
+        assert_eq!(pane.displayed_view().unwrap().sort.column, Column::Name);
+        let remap = finish(&mut pane).remaps.pop().unwrap();
+        assert_eq!(remap.get(3), Some(1), "scroll anchor follows d.bin");
+        let selection = std::thread::spawn(move || {
+            selection.remap(remap.mapping());
+            selection
+        })
+        .join()
+        .unwrap();
+        assert_eq!(selection.ranges(), &[0..1, 2..3]);
+        assert_eq!(selection.cursor(), Some(0));
+        assert_eq!(selection.anchor(), Some(2));
+
+        pane.set_filter("bin", Instant::now());
+        pane.set_filter("TXT", Instant::now());
+        let filtered = finish(&mut pane).remaps.pop().unwrap();
+        assert_eq!(filtered.get(0), None);
+        assert_eq!(filtered.get(2), Some(0));
+        assert_eq!(pane.row_count(), 2);
+        assert_eq!(pane.total_entries(), 4);
+        assert_eq!(pane.path_at(1), Some(fixture.0.join("c.txt")));
+        pane.set_filter("", Instant::now());
+        pane.navigate(location, Instant::now());
+        assert_eq!(pane.row_count(), 2, "quiet view retains the old filter");
+        pane.cancel(Instant::now());
+        finish(&mut pane);
+        assert_eq!(pane.filter(), "TXT");
+        assert_eq!(pane.row_count(), 2);
+    }
+
+    #[test]
     fn pending_selection_is_not_missing_while_streaming() {
         let mut app = MdfileApp::new(
             Skin::look_a(),
@@ -671,7 +751,7 @@ mod tests {
         );
         let pane = app.pane.as_ref().unwrap();
         assert_eq!(
-            pane.row(0).map(|e| e.name.as_str()),
+            pane.row(0).and_then(|e| e.name.to_str()),
             Some("École.txt"),
             "retain previous rows during the quiet interval"
         );

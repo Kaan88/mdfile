@@ -1,4 +1,4 @@
-//! Integration smoke test for the real `FolderRead` / `DirWatcher` adapters.
+//! Integration smoke test for the real `CompactRead` / `DirWatcher` adapters.
 //!
 //! Kept separate from `mdfile-core`'s unit tests so the unit suite remains
 //! completely disk-free and wall-clock-free.
@@ -17,6 +17,72 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
+
+#[test]
+fn stream_paths_survive_final_sort_and_a_deferred_view_then_watch_refreshes() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("mdfile-stream-view-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let fixture = TempDir(dir);
+    for name in ["a.txt", "b.txt", "c.log"] {
+        std::fs::write(fixture.0.join(name), b"abc").unwrap();
+    }
+    let location = parse_address(fixture.0.to_str().unwrap(), None, &NoEnv).unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut pane = real_pane_listing(&NetServices::default(), move || {
+        let _ = tx.try_send(());
+    });
+    pane.set_batch_options(
+        BatchOptions::new()
+            .with_max_entries(1)
+            .with_max_pending_batches(1),
+    );
+    pane.navigate(location, Instant::now());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let wait = |pane: &mdfile_core::listing::real::RealPaneListing| {
+        let now = Instant::now();
+        assert!(now < deadline, "stalled: {:?}", pane.phase());
+        let at = pane.next_deadline().unwrap_or(deadline).min(deadline);
+        let _ = rx.recv_timeout(at.saturating_duration_since(now));
+    };
+    wait(&pane);
+    pane.poll(Instant::now());
+    assert!(pane.is_provisional());
+    let first = pane.path_at(0).unwrap();
+    pane.set_filter(".txt", Instant::now());
+    assert!(pane.view_pending());
+    let mut row = None;
+    while pane.phase().is_loading() || pane.view_pending() || !pane.is_watching() {
+        wait(&pane);
+        let update = pane.poll(Instant::now());
+        if let Some(map) = update.provisional_remap {
+            row = map.get(0);
+            assert_eq!(pane.path_at(row.unwrap()).unwrap(), first);
+        } else {
+            for map in update.remaps {
+                row = row.and_then(map.mapping());
+            }
+        }
+    }
+    assert_eq!(row, pane.listing().unwrap().row_of(&first));
+    assert_eq!(pane.row_count(), 2);
+    assert_eq!(pane.total_entries(), 3);
+    std::fs::write(fixture.0.join("0.txt"), b"new").unwrap();
+    while pane.row_count() == 2 {
+        wait(&pane);
+        let update = pane.poll(Instant::now());
+        assert!(matches!(pane.phase(), PanePhase::Ready { .. }));
+        if pane.row_count() == 3 {
+            assert_eq!(update.remaps[0].get(0), Some(1));
+        }
+    }
+    assert_eq!(pane.path_at(0), Some(fixture.0.join("0.txt")));
+}
 
 #[test]
 fn real_adapter_smoke_lists_temp_dir_and_registers_watch_async() {
@@ -39,7 +105,7 @@ fn real_adapter_smoke_lists_temp_dir_and_registers_watch_async() {
     let mut pane = real_pane_listing(&net, move || w.store(true, Ordering::Release));
     pane.navigate(location.clone(), Instant::now());
 
-    // Poll until the background FolderRead completes AND the async watcher registers.
+    // Poll until the background CompactRead completes AND the async watcher registers.
     let deadline = Instant::now() + Duration::from_secs(5);
     while (pane.phase().is_loading() || matches!(pane.watch_status(), WatchStatus::Pending { .. }))
         && Instant::now() < deadline
@@ -52,7 +118,7 @@ fn real_adapter_smoke_lists_temp_dir_and_registers_watch_async() {
 
     let names: Vec<String> = pane
         .visible_entries()
-        .map(|entry| entry.name.clone())
+        .map(|entry| entry.name.to_string_lossy().into_owned())
         .collect();
     let phase = pane.phase().clone();
     let watch_status = pane.watch_status().clone();
@@ -104,7 +170,13 @@ fn remote_classified_drive_streams_via_net_worker_and_releases_permits() {
 
     let entries: Vec<(String, Kind, u64)> = pane
         .visible_entries()
-        .map(|entry| (entry.name.clone(), entry.kind, entry.size))
+        .map(|entry| {
+            (
+                entry.name.to_string_lossy().into_owned(),
+                entry.kind,
+                entry.size,
+            )
+        })
         .collect();
     let phase = pane.phase().clone();
     let watch_status = pane.watch_status().clone();
@@ -225,7 +297,7 @@ fn remote_read_respects_batch_options_and_backpressure_and_holds_permit_until_wo
 
     let caller_tid = thread::current().id();
     let mut handle = reader
-        .start_read(&folder, options)
+        .start_read(&folder, options, Default::default())
         .expect("remote read admitted");
 
     // Wait until the worker has queued its first batch and paused on backpressure.
@@ -269,7 +341,7 @@ fn remote_read_respects_batch_options_and_backpressure_and_holds_permit_until_wo
     assert_eq!(
         first_events.len(),
         1,
-        "backpressure (max_pending_batches=1) must hold queue to 1 batch before drain, got {first_events:?}"
+        "backpressure (max_pending_batches=1) must hold queue to 1 batch before drain"
     );
     for event in first_events {
         match event {
@@ -278,7 +350,7 @@ fn remote_read_respects_batch_options_and_backpressure_and_holds_permit_until_wo
                 batches += 1;
                 streamed_entries += entries.len();
             }
-            ReaderEvent::Complete { total, .. } => complete_total = Some(total),
+            ReaderEvent::Complete { result, .. } => complete_total = Some(result.unwrap().total()),
             ReaderEvent::Error { error, .. } => panic!("unexpected entry error: {error}"),
         }
     }
@@ -303,8 +375,8 @@ fn remote_read_respects_batch_options_and_backpressure_and_holds_permit_until_wo
                     batches += 1;
                     streamed_entries += entries.len();
                 }
-                ReaderEvent::Complete { total, .. } => {
-                    complete_total = Some(total);
+                ReaderEvent::Complete { result, .. } => {
+                    complete_total = Some(result.unwrap().total());
                 }
                 ReaderEvent::Error { error, .. } => panic!("unexpected entry error: {error}"),
             }
@@ -323,12 +395,6 @@ fn remote_read_respects_batch_options_and_backpressure_and_holds_permit_until_wo
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     assert_eq!(dropped, vec![worker_tid]);
-
-    let final_entries = handle
-        .take_checked()
-        .expect("final result ready")
-        .expect("read ok");
-    assert_eq!(final_entries.len(), FILE_COUNT);
 
     drop(handle);
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -378,7 +444,7 @@ fn remote_read_cancel_during_backpressure_triggers_cancel_io_and_releases_permit
         .with_max_pending_batches(1);
 
     let mut handle = reader
-        .start_read(&folder, options)
+        .start_read(&folder, options, Default::default())
         .expect("remote read admitted");
 
     // Wait until worker is paused on backpressure holding permit + cancel guard.
@@ -399,7 +465,7 @@ fn remote_read_cancel_during_backpressure_triggers_cancel_io_and_releases_permit
     // Cancel while paused on backpressure: triggers CancelSynchronousIo on worker_tid and
     // unblocks the worker so it drops its guard and releases the server permit on exit.
     handle.cancel();
-    // `FolderRead::cancel()` wakes the paused worker before `CancelSynchronousIo` is
+    // `CompactRead::cancel()` wakes the paused worker before `CancelSynchronousIo` is
     // requested, so the worker may already have left its cancel scope: zero or one cancel
     // calls are both correct here, but any call must target the worker's thread. The
     // blocked-worker tests are the ones that require the cancel call.
@@ -428,7 +494,6 @@ fn remote_read_cancel_during_backpressure_triggers_cancel_io_and_releases_permit
         vec![worker_tid]
     );
     assert!(handle.take_events().is_empty());
-    assert!(handle.take_checked().is_none());
 
     drop(handle);
     let _ = std::fs::remove_dir_all(&temp_dir);

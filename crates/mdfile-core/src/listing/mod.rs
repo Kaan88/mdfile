@@ -4,7 +4,7 @@
 //! argument — it never reads the system clock and never performs disk I/O directly.
 //! All filesystem reads and watches sit behind [`FolderReader`] and [`FolderWatcher`],
 //! with [`real::RealFolderReader`] and [`real::RealFolderWatcher`] providing the thin
-//! production adapters over `mdshared_app::dirlist::FolderRead` and
+//! production adapters over `mdshared_app::dirlist::CompactRead` and
 //! `mdshared_app::dirwatch::DirWatcher`.
 //!
 //! # Load stages (PLAN §3.10)
@@ -15,20 +15,13 @@
 //!   the thin progress line when no usable rows have arrived yet.
 //! - `2 s..15 s` ([`LoadStage::Connecting`]): show `"Connecting to <path>…"` with Cancel.
 //! - First usable batch (at least one visible row after hidden/filter rules): switch to
-//!   [`PanePhase::Streaming`] immediately and append batches in arrival order in
-//!   `O(batch.len())` time without sorting or shifting existing rows. If a filter or
-//!   hidden-items change removes the last visible provisional row while enumeration is
-//!   still in flight, the pane returns to [`PanePhase::Loading`] at the stage matching
-//!   the elapsed time (`Quiet` / `ProgressLine` / `Connecting` / `Failed(TimedOut)`).
-//! - `Complete`: install the complete sorted listing once ([`PanePhase::Ready`]),
-//!   returning both a committed-to-final [`Remap`] (preserving path-based selection on
-//!   same-folder refreshes/rescans) and a provisional-to-final [`ProvisionalRemap`]
-//!   when completing from [`PanePhase::Streaming`], then start watcher registration off
-//!   the UI thread ([`WatchStatus::Pending`]).
-//! - **Current caller-thread work on `Complete`:** sorting, lower-cased key building,
-//!   path indexing, and installing the full listing inside `Listing::set_entries` still
-//!   run on the caller thread until M1 task 5 (toolkit F1b part 2) moves listing
-//!   preparation and disposal off the UI thread.
+//!   [`PanePhase::Streaming`] immediately and append batches in folder order.
+//!   During a scan view changes are deferred until completion.
+//! - `Complete`: swap in a worker-prepared snapshot. [`ListingUpdate`] carries
+//!   lazy mappings from both streamed and committed rows. View changes reuse the
+//!   compact store. Dropping obsolete buffers hands them to toolkit disposal.
+//! - Watch reports invalidate the snapshot. Refresh in the background with the
+//!   native watch still active; fold changes during a read into one follow-up.
 //! - Failure or `15 s` timeout: abandon/cancel the read, notify [`Reachability`] on
 //!   timeout or network-unreachable I/O errors, and enter [`PanePhase::Failed`].
 //! - Remote watcher loss or network-class watcher registration failure while
@@ -43,9 +36,15 @@ pub mod real;
 mod tests;
 
 use crate::location::{FolderPath, Location, PathRoot};
-use mdshared_app::dirlist::{BatchOptions, Column, Entry, Listing, ReadId, Remap, Sort};
+use mdshared_app::dirlist::{
+    BatchOptions, CompactBatches, CompactListing, CompactPart, ReadId, ViewJob,
+};
+pub use mdshared_app::dirlist::{Column, CompactEntry, CompactView, Sort};
+mod rows;
+use rows::StreamBuffer;
+pub use rows::{Remap, Snapshot};
+mod views;
 use mdshared_app::dirwatch::Signal;
-use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -75,13 +74,6 @@ pub const MAX_WATCH_START_ATTEMPTS: u32 = 3;
 /// abandoned registrations whose worker thread has not yet returned).
 pub const MAX_PENDING_WATCHES_PER_SERVER: usize = 1;
 
-/// Maximum entry count for cloning an initial baseline into a local watcher.
-///
-/// Above this threshold we skip cloning `Listing::all()` on the UI thread to protect
-/// the 100,000-entry listing budget (PLAN §1, S8); the watcher establishes its baseline
-/// on its first recovery cycle instead.
-const WATCH_BASELINE_CAP: usize = 4_096;
-
 /// Monotonic identifier assigned to each navigation, refresh, retry, or cancel of a pane.
 ///
 /// Events from any older generation are dropped.
@@ -98,7 +90,7 @@ impl Generation {
 /// Identifier of an in-flight folder read, mapped to a [`Generation`] by [`PaneListing`].
 ///
 /// Mirrors [`mdshared_app::dirlist::ReadId`] via [`From<ReadId>`] so headless tests can
-/// construct read IDs without spawning a real `FolderRead`.
+/// construct read IDs without spawning a real `CompactRead`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ReaderId(u64);
 
@@ -122,25 +114,33 @@ impl From<ReadId> for ReaderId {
 
 /// Incremental update delivered by a [`ReadHandle`].
 ///
-/// Mirrors [`mdshared_app::dirlist::ReadEvent`] while staying constructible in
-/// headless tests without touching the filesystem.
-#[derive(Debug)]
+/// Compact parts arrive in folder order; completion owns the prepared result.
 pub enum ReaderEvent {
-    /// A non-empty batch of entries usable for display before the full listing is ready.
-    Batch { id: ReaderId, entries: Vec<Entry> },
-    /// An I/O error encountered while opening the folder or reading a single entry.
-    ///
-    /// Single unreadable entries are skipped and reading continues; a folder-open error
-    /// is followed by [`Complete`](Self::Complete) and returned by [`ReadHandle::take_checked`].
-    Error { id: ReaderId, error: io::Error },
-    /// The read finished and no further batches will arrive for this read.
-    Complete { id: ReaderId, total: usize },
+    Batch {
+        id: ReaderId,
+        entries: CompactPart,
+    },
+    #[cfg(test)]
+    FixtureBatch {
+        id: ReaderId,
+        entries: Vec<mdshared_app::dirlist::Entry>,
+    },
+    Error {
+        id: ReaderId,
+        error: io::Error,
+    },
+    Complete {
+        id: ReaderId,
+        result: io::Result<Snapshot>,
+    },
 }
 
 impl ReaderEvent {
     /// The [`ReaderId`] of the read that produced this event.
     pub fn id(&self) -> ReaderId {
         match self {
+            #[cfg(test)]
+            Self::FixtureBatch { id, .. } => *id,
             Self::Batch { id, .. } | Self::Error { id, .. } | Self::Complete { id, .. } => *id,
         }
     }
@@ -154,10 +154,6 @@ pub trait ReadHandle {
     /// Drains any streamed batches, errors, and the final [`ReaderEvent::Complete`].
     fn take_events(&mut self) -> Vec<ReaderEvent>;
 
-    /// Takes the complete listing (or folder-open error) once [`ReaderEvent::Complete`]
-    /// has been observed.
-    fn take_checked(&mut self) -> Option<io::Result<Vec<Entry>>>;
-
     /// Cancels and abandons the read without blocking.
     fn cancel(&mut self);
 }
@@ -167,18 +163,20 @@ pub trait FolderReader {
     type Read: ReadHandle;
 
     /// Starts streaming entries from `path` using `options`.
-    fn start_read(&mut self, path: &FolderPath, options: BatchOptions) -> io::Result<Self::Read>;
+    fn start_read(
+        &mut self,
+        path: &FolderPath,
+        options: BatchOptions,
+        view: CompactView,
+    ) -> io::Result<Self::Read>;
+
+    /// The callback must signal the event loop without waiting for it.
+    fn prepare(&self, rows: &Snapshot, view: CompactView) -> io::Result<ViewJob>;
 }
 
 /// Options passed when starting a folder watch.
 #[derive(Clone, Debug)]
 pub struct WatchOptions {
-    /// Whether periodic full-directory reconciliation is enabled.
-    ///
-    /// Disabled on remote/network folders (UNC and mapped network drives) per PLAN §3.10.
-    pub periodic_reconcile: bool,
-    /// Optional initial listing baseline for local reconciliation.
-    pub initial_entries: Option<Vec<Entry>>,
     /// Remote server key used to bound concurrent/stuck registrations per server, or `None`
     /// for local folders.
     pub remote_key: Option<String>,
@@ -186,8 +184,8 @@ pub struct WatchOptions {
 
 /// Handle to an active, already-registered folder watcher.
 pub trait WatchHandle {
-    /// Drains settled watcher signals and any attached full-directory snapshot.
-    fn take_with_snapshot(&mut self) -> (Vec<Signal>, Option<Vec<Entry>>);
+    /// Native changes only. Compact reconciliation is scheduled by the pane.
+    fn take(&mut self) -> Vec<Signal>;
 }
 
 /// Outcome of polling an asynchronous background watcher registration.
@@ -427,6 +425,12 @@ impl ListingError {
                 )
             } else {
                 match effective_io_kind(err) {
+                    io::ErrorKind::WouldBlock => (
+                        ListingErrorKind::Busy,
+                        "Listing resources are busy. Try again.".into(),
+                        false,
+                        false,
+                    ),
                     io::ErrorKind::NotFound => (
                         ListingErrorKind::NotFound,
                         format!("Couldn't find {display}."),
@@ -709,53 +713,8 @@ impl PanePhase {
     }
 }
 
-/// Path-based row mapping from provisional streamed rows to final sorted [`Listing`] rows
-/// when [`PanePhase::Streaming`] finishes into [`PanePhase::Ready`].
-///
-/// Mirrors [`mdshared_app::dirlist::Remap`]'s lookup interface so task 6 can carry
-/// selection and scroll anchors from provisional rows onto the final sorted list via
-/// `selection.remap(remap.mapping())`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProvisionalRemap {
-    new_of: Vec<Option<usize>>,
-}
-
-impl ProvisionalRemap {
-    fn between(stream: &StreamBuffer, final_listing: &Listing) -> Self {
-        let mut at: HashMap<&Path, usize> = HashMap::with_capacity(final_listing.len());
-        for (row, entry) in final_listing.visible().enumerate() {
-            at.insert(entry.path.as_path(), row);
-        }
-        let new_of = stream
-            .visible
-            .iter()
-            .map(|&idx| at.get(stream.entries[idx].path.as_path()).copied())
-            .collect();
-        Self { new_of }
-    }
-
-    /// Returns the new row index in the final sorted [`Listing`] for provisional row `old`,
-    /// or `None` if that entry is absent or hidden/filtered in the final listing.
-    pub fn get(&self, old: usize) -> Option<usize> {
-        self.new_of.get(old).copied().flatten()
-    }
-
-    /// Number of provisional visible rows this remap covers.
-    pub fn len(&self) -> usize {
-        self.new_of.len()
-    }
-
-    /// Returns `true` if there were no provisional visible rows.
-    pub fn is_empty(&self) -> bool {
-        self.new_of.is_empty()
-    }
-
-    /// Returns a mapping closure matching [`mdshared_app::dirlist::Remap::mapping`],
-    /// for `selection.remap(remap.mapping())`.
-    pub fn mapping(&self) -> impl Fn(usize) -> Option<usize> + '_ {
-        |old| self.get(old)
-    }
-}
+/// Provisional and committed remaps have the same lazy interface.
+pub type ProvisionalRemap = Remap;
 
 /// Result of a state-machine step (`navigate`, `refresh`, `retry`, `cancel`, `poll`, `tick`).
 ///
@@ -765,9 +724,9 @@ impl ProvisionalRemap {
 ///   [`PanePhase::Streaming`] to [`PanePhase::Ready`] on this step. If the caller's active
 ///   selection or scroll anchor indexes into the displayed provisional rows, apply
 ///   `provisional_remap` (path-based from provisional rows to final sorted rows).
-/// - **`remaps` (committed → final):** records edits to the committed [`Listing`]:
-///   - During [`PanePhase::Ready`] live watcher updates (`Signal::Changed`, `Signal::Rescan`
-///     with snapshot), apply `remaps` in order to the displayed rows.
+/// - **`remaps` (committed → final):** records edits to the committed [`Snapshot`]:
+///   - During [`PanePhase::Ready`] view changes and live watcher refreshes,
+///     apply `remaps` in order to the displayed rows.
 ///   - When a same-folder refresh or rescan completes directly from [`PanePhase::Loading`]
 ///     without entering `Streaming` (`provisional_remap` is `None`), apply `remaps` directly
 ///     to carry selection/scroll from the prior committed listing to the new sorted listing.
@@ -778,7 +737,7 @@ impl ProvisionalRemap {
 pub struct ListingUpdate {
     /// Whether visible phase, watch status, or displayed rows changed.
     pub changed: bool,
-    /// Row remaps produced on the committed [`Listing`], in application order.
+    /// Row remaps produced on the committed [`Snapshot`], in application order.
     pub remaps: Vec<Remap>,
     /// Path-based remap from provisional streamed rows → final sorted rows when
     /// completing out of [`PanePhase::Streaming`]; `None` otherwise.
@@ -786,138 +745,6 @@ pub struct ListingUpdate {
     /// Next instant when [`PaneListing::tick`] or [`PaneListing::poll`] should be called
     /// to advance load-stage or watch timers, or `None` when no timer is active.
     pub next_deadline: Option<Instant>,
-}
-
-/// Provisional arrival-order buffer used while streaming batches before `Complete`.
-///
-/// Appending a batch is strictly `O(batch.len())` (no sorting or vector shifts).
-struct StreamBuffer {
-    folder: PathBuf,
-    // A navigation may reveal a hidden target without changing the prior view.
-    show_hidden: bool,
-    entries: Vec<Entry>,
-    visible: Vec<usize>,
-}
-
-impl StreamBuffer {
-    fn new(folder: PathBuf, show_hidden: bool) -> Self {
-        Self {
-            folder,
-            show_hidden,
-            entries: Vec::new(),
-            visible: Vec::new(),
-        }
-    }
-
-    /// Appends `batch` in `O(batch.len())` time and returns `(accepted, newly_visible)`.
-    fn push_batch(&mut self, batch: Vec<Entry>, filter_needle: &str) -> (usize, usize) {
-        let mut accepted = 0;
-        let mut newly_visible = 0;
-        self.entries.reserve(batch.len());
-        for entry in batch {
-            if entry.path.parent() != Some(self.folder.as_path()) {
-                continue;
-            }
-            let visible = entry_matches_view(&entry, self.show_hidden, filter_needle);
-            let idx = self.entries.len();
-            self.entries.push(entry);
-            accepted += 1;
-            if visible {
-                self.visible.push(idx);
-                newly_visible += 1;
-            }
-        }
-        (accepted, newly_visible)
-    }
-
-    fn rebuild_visible(&mut self, filter_needle: &str) {
-        self.visible.clear();
-        for (idx, entry) in self.entries.iter().enumerate() {
-            if entry_matches_view(entry, self.show_hidden, filter_needle) {
-                self.visible.push(idx);
-            }
-        }
-    }
-
-    fn visible_len(&self) -> usize {
-        self.visible.len()
-    }
-
-    fn total_len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn row(&self, index: usize) -> Option<&Entry> {
-        self.visible.get(index).map(|&idx| &self.entries[idx])
-    }
-}
-
-fn entry_matches_view(entry: &Entry, show_hidden: bool, filter_needle: &str) -> bool {
-    if !show_hidden && entry.hidden {
-        return false;
-    }
-    if filter_needle.is_empty() {
-        return true;
-    }
-    entry.name.to_lowercase().contains(filter_needle)
-}
-
-/// Zero-allocation iterator over the rows currently displayed by a [`PaneListing`].
-pub struct VisibleEntries<'a> {
-    inner: VisibleEntriesInner<'a>,
-}
-
-enum VisibleEntriesInner<'a> {
-    Empty,
-    Listing {
-        listing: &'a Listing,
-        index: usize,
-        len: usize,
-    },
-    Stream {
-        entries: &'a [Entry],
-        visible: std::slice::Iter<'a, usize>,
-    },
-}
-
-impl<'a> Iterator for VisibleEntries<'a> {
-    type Item = &'a Entry;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.inner {
-            VisibleEntriesInner::Empty => None,
-            VisibleEntriesInner::Listing {
-                listing,
-                index,
-                len,
-            } => {
-                if *index >= *len {
-                    return None;
-                }
-                let row = listing.entry(*index);
-                *index += 1;
-                row
-            }
-            VisibleEntriesInner::Stream { entries, visible } => {
-                visible.next().map(|&idx| &entries[idx])
-            }
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.len();
-        (len, Some(len))
-    }
-}
-
-impl ExactSizeIterator for VisibleEntries<'_> {
-    fn len(&self) -> usize {
-        match &self.inner {
-            VisibleEntriesInner::Empty => 0,
-            VisibleEntriesInner::Listing { index, len, .. } => len.saturating_sub(*index),
-            VisibleEntriesInner::Stream { visible, .. } => visible.len(),
-        }
-    }
 }
 
 /// Preserved state of the content displayed prior to an in-flight navigation/refresh,
@@ -932,6 +759,7 @@ enum PreviousContent {
     Incomplete {
         location: Location,
         stream: StreamBuffer,
+        view: CompactView,
     },
 }
 
@@ -955,9 +783,9 @@ struct ActiveRead<H> {
     stream: StreamBuffer,
     batches_received: usize,
     entry_errors: usize,
-    /// Set once provisional rows for `target` have been displayed; prevents flashing
-    /// a prior folder back if a filter/hidden toggle later hides all provisional rows.
-    ever_shown_stream: bool,
+    view: CompactView,
+    /// Background watcher refreshes never displace the visible rows with partial data.
+    background: bool,
 }
 
 struct PendingWatchSlot<P> {
@@ -979,7 +807,7 @@ struct ActiveWatch<W> {
     handle: W,
 }
 
-/// A pane's listing model combining `dirlist::Listing`, linear-time batch streaming,
+/// A pane's listing model combining `dirlist::CompactListing`, linear-time batch streaming,
 /// non-blocking per-server-bounded `DirWatcher` registration, generation filtering,
 /// and PLAN §3.10 load stages.
 pub struct PaneListing<R, W, C = AlwaysReachable>
@@ -994,16 +822,15 @@ where
     batch_options: BatchOptions,
     generation: Generation,
     phase: PanePhase,
-    /// The target survives a failed read (including rejection before a stream exists).
-    /// Its visibility can differ from the committed listing until completion or cancellation.
-    target_show_hidden: bool,
-    /// Committed complete listing (displayed in `Ready`, `Disconnected`, and during
-    /// `Loading(Quiet)` when `previous` is `Ready` or `Disconnected` and no provisional
-    /// rows for the new target have been shown). Kept untouched during streaming so
-    /// same-folder refreshes produce path-based [`Remap`]s on `Complete`.
-    listing: Listing,
-    /// Lower-cased copy of `listing.filter()` for fast `StreamBuffer` visibility checks.
-    filter_needle: String,
+    target_view: CompactView,
+    committed_view: CompactView,
+    listing: Option<Snapshot>,
+    view_job: Option<ViewJob>,
+    view_retry: Option<Instant>,
+    view_attempts: u8,
+    view_error: Option<io::Error>,
+    reconcile_at: Option<Instant>,
+    dirty: bool,
     previous: Option<PreviousContent>,
     active_read: Option<ActiveRead<R::Read>>,
     pending_watch: Option<PendingWatchSlot<W::Pending>>,
@@ -1041,9 +868,15 @@ where
             batch_options: BatchOptions::new(),
             generation: Generation(0),
             phase: PanePhase::Idle,
-            target_show_hidden: false,
-            listing: Listing::new(),
-            filter_needle: String::new(),
+            target_view: CompactView::default(),
+            committed_view: CompactView::default(),
+            listing: None,
+            view_job: None,
+            view_retry: None,
+            view_attempts: 0,
+            view_error: None,
+            reconcile_at: None,
+            dirty: false,
             previous: None,
             active_read: None,
             pending_watch: None,
@@ -1120,19 +953,13 @@ where
     /// [`LoadStage::Quiet`] window (and provisional rows for the new target have not
     /// yet been displayed).
     pub fn is_showing_previous(&self) -> bool {
-        let ever_shown = self
-            .active_read
-            .as_ref()
-            .is_some_and(|read| read.ever_shown_stream);
-        !ever_shown
-            && matches!(
-                self.phase,
-                PanePhase::Loading {
-                    stage: LoadStage::Quiet,
-                    ..
-                }
-            )
-            && self.previous.is_some()
+        matches!(
+            self.phase,
+            PanePhase::Loading {
+                stage: LoadStage::Quiet,
+                ..
+            }
+        ) && self.previous.is_some()
     }
 
     /// Returns `true` when displayed rows come from the provisional arrival-order stream
@@ -1176,138 +1003,60 @@ where
         }
     }
 
-    /// Returns the committed sorted [`Listing`] when it is the active displayed content
-    /// (`Ready`, `Disconnected`, or `Loading(Quiet)` preserving a complete prior listing).
-    ///
-    /// Returns `None` during `Idle`, `ProgressLine`, `Connecting`, `Streaming`, and `Failed`
-    /// so callers cannot accidentally render stale rows. Use [`Self::row_count`],
-    /// [`Self::row`], and [`Self::visible_entries`] to read displayed rows uniformly across
-    /// all phases (including provisional streamed rows).
-    pub fn listing(&self) -> Option<&Listing> {
+    /// Only the displayed committed rows; never exposes a stale index under a stream.
+    pub fn listing(&self) -> Option<&Snapshot> {
+        if self.content_location().is_some() && !self.is_provisional() {
+            self.listing.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn stream(&self) -> Option<&StreamBuffer> {
         match &self.phase {
-            PanePhase::Ready { .. } | PanePhase::Disconnected { .. } => Some(&self.listing),
-            PanePhase::Loading { .. } if self.is_showing_previous() => match self.previous {
-                Some(PreviousContent::Ready { .. } | PreviousContent::Disconnected { .. }) => {
-                    Some(&self.listing)
-                }
+            PanePhase::Streaming { .. } => Some(&self.active_read.as_ref()?.stream),
+            PanePhase::Loading { .. } if self.is_showing_previous() => match &self.previous {
+                Some(PreviousContent::Incomplete { stream, .. }) => Some(stream),
                 _ => None,
             },
             _ => None,
         }
     }
 
-    /// Number of visible rows currently displayed.
     pub fn row_count(&self) -> usize {
-        match &self.phase {
-            PanePhase::Ready { .. } | PanePhase::Disconnected { .. } => self.listing.len(),
-            PanePhase::Streaming { .. } => self
-                .active_read
-                .as_ref()
-                .map_or(0, |r| r.stream.visible_len()),
-            PanePhase::Loading { .. } if self.is_showing_previous() => match &self.previous {
-                Some(PreviousContent::Ready { .. } | PreviousContent::Disconnected { .. }) => {
-                    self.listing.len()
-                }
-                Some(PreviousContent::Incomplete { stream, .. }) => stream.visible_len(),
-                None => 0,
-            },
-            PanePhase::Idle | PanePhase::Loading { .. } | PanePhase::Failed(_) => 0,
-        }
+        self.stream().map_or_else(
+            || self.listing().map_or(0, Snapshot::len),
+            StreamBuffer::len,
+        )
     }
 
-    /// Returns `true` when zero visible rows are currently displayed.
     pub fn is_empty(&self) -> bool {
         self.row_count() == 0
     }
 
-    /// Total number of entries (including hidden/filtered) backing the currently displayed content.
     pub fn total_entries(&self) -> usize {
-        match &self.phase {
-            PanePhase::Ready { .. } | PanePhase::Disconnected { .. } => self.listing.all().len(),
-            PanePhase::Streaming { .. } => self
-                .active_read
-                .as_ref()
-                .map_or(0, |r| r.stream.total_len()),
-            PanePhase::Loading { .. } if self.is_showing_previous() => match &self.previous {
-                Some(PreviousContent::Ready { .. } | PreviousContent::Disconnected { .. }) => {
-                    self.listing.all().len()
-                }
-                Some(PreviousContent::Incomplete { stream, .. }) => stream.total_len(),
-                None => 0,
-            },
-            PanePhase::Idle | PanePhase::Loading { .. } | PanePhase::Failed(_) => 0,
+        self.stream().map_or_else(
+            || self.listing().map_or(0, Snapshot::total),
+            |s| s.parts.total(),
+        )
+    }
+
+    pub fn row(&self, index: usize) -> Option<CompactEntry<'_>> {
+        match self.stream() {
+            Some(stream) => stream.entry(index),
+            None => self.listing()?.entry(index),
         }
     }
 
-    /// Returns the displayed entry at `index`, or `None` if out of bounds.
-    pub fn row(&self, index: usize) -> Option<&Entry> {
-        match &self.phase {
-            PanePhase::Ready { .. } | PanePhase::Disconnected { .. } => self.listing.entry(index),
-            PanePhase::Streaming { .. } => {
-                self.active_read.as_ref().and_then(|r| r.stream.row(index))
-            }
-            PanePhase::Loading { .. } if self.is_showing_previous() => match &self.previous {
-                Some(PreviousContent::Ready { .. } | PreviousContent::Disconnected { .. }) => {
-                    self.listing.entry(index)
-                }
-                Some(PreviousContent::Incomplete { stream, .. }) => stream.row(index),
-                None => None,
-            },
-            PanePhase::Idle | PanePhase::Loading { .. } | PanePhase::Failed(_) => None,
+    pub fn path_at(&self, index: usize) -> Option<PathBuf> {
+        match self.stream() {
+            Some(stream) => stream.path_at(index),
+            None => self.listing()?.path_at(index),
         }
     }
 
-    /// Iterates over the visible rows currently displayed by the pane.
-    pub fn visible_entries(&self) -> VisibleEntries<'_> {
-        let inner = match &self.phase {
-            PanePhase::Ready { .. } | PanePhase::Disconnected { .. } => {
-                VisibleEntriesInner::Listing {
-                    listing: &self.listing,
-                    index: 0,
-                    len: self.listing.len(),
-                }
-            }
-            PanePhase::Streaming { .. } => match &self.active_read {
-                Some(read) => VisibleEntriesInner::Stream {
-                    entries: &read.stream.entries,
-                    visible: read.stream.visible.iter(),
-                },
-                None => VisibleEntriesInner::Empty,
-            },
-            PanePhase::Loading { .. } if self.is_showing_previous() => match &self.previous {
-                Some(PreviousContent::Ready { .. } | PreviousContent::Disconnected { .. }) => {
-                    VisibleEntriesInner::Listing {
-                        listing: &self.listing,
-                        index: 0,
-                        len: self.listing.len(),
-                    }
-                }
-                Some(PreviousContent::Incomplete { stream, .. }) => VisibleEntriesInner::Stream {
-                    entries: &stream.entries,
-                    visible: stream.visible.iter(),
-                },
-                None => VisibleEntriesInner::Empty,
-            },
-            PanePhase::Idle | PanePhase::Loading { .. } | PanePhase::Failed(_) => {
-                VisibleEntriesInner::Empty
-            }
-        };
-        VisibleEntries { inner }
-    }
-
-    /// Returns the active sort order.
-    pub fn sort(&self) -> Sort {
-        self.listing.sort()
-    }
-
-    /// Returns the active name filter text.
-    pub fn filter(&self) -> &str {
-        self.listing.filter()
-    }
-
-    /// Visibility for the current target, including a failed target awaiting retry.
-    pub fn show_hidden(&self) -> bool {
-        self.target_show_hidden
+    pub fn visible_entries(&self) -> impl ExactSizeIterator<Item = CompactEntry<'_>> {
+        (0..self.row_count()).map(|row| self.row(row).expect("visible row"))
     }
 
     /// Returns a reference to the reader backend.
@@ -1340,49 +1089,6 @@ where
         &mut self.reachability
     }
 
-    /// Changes the listing sort order and returns the committed listing's [`Remap`].
-    pub fn set_sort(&mut self, sort: Sort) -> Remap {
-        self.listing.set_sort(sort)
-    }
-
-    /// Toggles sorting on `column` and returns the committed listing's [`Remap`].
-    pub fn toggle_sort(&mut self, column: Column) -> Remap {
-        self.listing.toggle_sort(column)
-    }
-
-    /// Updates the local name filter at `now`, refreshing any in-flight stream buffer.
-    ///
-    /// - If buffered entries during [`PanePhase::Loading`] become visible, transitions
-    ///   immediately to [`PanePhase::Streaming`].
-    /// - If filtering removes the last visible provisional row during [`PanePhase::Streaming`],
-    ///   transitions back to [`PanePhase::Loading`] at the stage matching `now - started_at`
-    ///   (or [`PanePhase::Failed`] if `>= 15 s` have elapsed). Callers should re-check
-    ///   [`Self::next_deadline`].
-    pub fn set_filter(&mut self, filter: &str, now: Instant) -> Remap {
-        self.filter_needle = filter.to_lowercase();
-        let remap = self.listing.set_filter(filter);
-        self.refresh_stream_visibility(now);
-        remap
-    }
-
-    /// Shows or hides hidden entries at `now`, refreshing any in-flight stream buffer.
-    ///
-    /// Transitions between [`PanePhase::Loading`] and [`PanePhase::Streaming`] in both
-    /// directions as visible provisional rows appear or disappear (using `now` to compute
-    /// the elapsed loading stage). Callers should re-check [`Self::next_deadline`].
-    pub fn set_show_hidden(&mut self, show: bool, now: Instant) -> Remap {
-        self.target_show_hidden = show;
-        let remap = self.listing.set_show_hidden(show);
-        if let Some(read) = &mut self.active_read {
-            read.stream.show_hidden = show;
-        }
-        if let Some(PreviousContent::Incomplete { stream, .. }) = &mut self.previous {
-            stream.show_hidden = show;
-        }
-        self.refresh_stream_visibility(now);
-        remap
-    }
-
     /// Returns the earliest instant when a load-stage or watch timer will fire, if any.
     pub fn next_deadline(&self) -> Option<Instant> {
         let load_deadline = match &self.phase {
@@ -1410,10 +1116,19 @@ where
             WatchStatus::Inactive | WatchStatus::Active => None,
         };
 
-        match (load_deadline, watch_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [
+            load_deadline,
+            watch_deadline,
+            self.view_retry,
+            self.reconcile_at,
+            self.active_read
+                .as_ref()
+                .filter(|r| r.background)
+                .map(|r| r.admitted_at + TIMEOUT_AFTER),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Navigates the pane to `location`, starting a new generation and streaming read.
@@ -1438,9 +1153,7 @@ where
 
     /// Refreshes the current target location with a new generation.
     ///
-    /// On a same-folder refresh, the committed [`Listing`] stays untouched until
-    /// `Complete`, so `set_entries` produces path-based [`Remap`]s preserving selection
-    /// and scroll position.
+    /// The old index survives until completion for lazy selection and scroll remapping.
     pub fn refresh(&mut self, now: Instant) -> ListingUpdate {
         let Some(target) = self.target_location().cloned() else {
             return ListingUpdate {
@@ -1481,10 +1194,8 @@ where
         self.cancel_active_read();
         self.clear_watch();
         self.bump_generation();
-        self.target_show_hidden = self.listing.show_hidden();
-
+        self.target_view = self.committed_view.clone();
         let previous = self.previous.take();
-        let mut remaps = Vec::new();
         match previous {
             Some(PreviousContent::Ready { location }) => {
                 self.phase = PanePhase::Ready {
@@ -1495,19 +1206,18 @@ where
             Some(PreviousContent::Disconnected { location, since }) => {
                 self.phase = PanePhase::Disconnected { location, since };
             }
-            Some(PreviousContent::Incomplete { location, stream }) => {
-                // Reload the incomplete location from scratch instead of promoting partial rows.
-                return self.start_generation(location, now, None, stream.show_hidden);
+            Some(PreviousContent::Incomplete { location, view, .. }) => {
+                self.target_view = view;
+                return self.start_generation(location, now, None, self.show_hidden());
             }
             None => {
-                remaps.push(self.listing.set_folder(None));
+                self.listing = None;
                 self.phase = PanePhase::Idle;
             }
         }
-
         ListingUpdate {
             changed: true,
-            remaps,
+            remaps: Vec::new(),
             provisional_remap: None,
             next_deadline: self.next_deadline(),
         }
@@ -1535,6 +1245,8 @@ where
 
         let was_waiting_for_slot = matches!(self.watch_status, WatchStatus::WaitingForSlot { .. });
 
+        // Only the current job can publish; old wakes merely poll this handle.
+        changed |= self.poll_view(now, &mut remaps);
         // 1. Drain events from the active read.
         if self.active_read.is_some() {
             let (read_changed, mut read_remaps, prov) = self.poll_read(now);
@@ -1574,11 +1286,9 @@ where
                 self.watch_status = WatchStatus::Inactive;
                 self.dropped_stale_events += 1;
             } else if let Some(watch) = self.active_watch.as_mut() {
-                let (signals, snapshot) = watch.handle.take_with_snapshot();
-                if !signals.is_empty() || snapshot.is_some() {
-                    let update = self.handle_watch_report(watch_gen, signals, snapshot, now);
-                    changed |= update.changed;
-                    remaps.extend(update.remaps);
+                let signals = watch.handle.take();
+                if !signals.is_empty() {
+                    changed |= self.handle_watch_report(watch_gen, signals, now).changed;
                 }
             }
         }
@@ -1604,11 +1314,10 @@ where
         &mut self,
         generation: Generation,
         signals: Vec<Signal>,
-        mut snapshot: Option<Vec<Entry>>,
         now: Instant,
     ) -> ListingUpdate {
         if generation != self.generation {
-            self.dropped_stale_events += signals.len().max(usize::from(snapshot.is_some()));
+            self.dropped_stale_events += signals.len();
             return ListingUpdate {
                 changed: false,
                 remaps: Vec::new(),
@@ -1619,7 +1328,7 @@ where
         let location = match &self.phase {
             PanePhase::Ready { location } => location.clone(),
             _ => {
-                self.dropped_stale_events += signals.len().max(usize::from(snapshot.is_some()));
+                self.dropped_stale_events += signals.len();
                 return ListingUpdate {
                     changed: false,
                     remaps: Vec::new(),
@@ -1629,59 +1338,21 @@ where
             }
         };
 
-        let mut changed = false;
-        let mut remaps = Vec::new();
-        let mut need_rescan = false;
-        let mut lost = false;
-
-        for signal in signals {
-            match signal {
-                Signal::Changed(change) => {
-                    remaps.push(self.listing.apply(change));
-                    changed = true;
-                }
-                Signal::Rescan => {
-                    if let Some(entries) = snapshot.take() {
-                        remaps.push(self.listing.set_entries(entries));
-                        changed = true;
-                    } else {
-                        need_rescan = true;
-                    }
-                }
-                Signal::Lost => {
-                    lost = true;
-                }
-            }
-        }
-
-        if lost {
-            self.clear_watch();
+        let changed = !signals.is_empty();
+        if signals.contains(&Signal::Lost) {
+            self.cancel_active_read();
             if self.reachability.is_remote(&location) {
-                self.phase = PanePhase::Disconnected {
-                    location,
-                    since: now,
-                };
-                changed = true;
+                self.disconnect_remote(location, now);
+                self.request_view(now);
             } else {
-                let prev = Some(PreviousContent::Ready {
-                    location: location.clone(),
-                });
-                let reload = self.start_generation(location, now, prev, self.listing.show_hidden());
-                changed |= reload.changed;
-                remaps.extend(reload.remaps);
+                return self.refresh(now);
             }
-        } else if need_rescan {
-            let prev = Some(PreviousContent::Ready {
-                location: location.clone(),
-            });
-            let reload = self.start_generation(location, now, prev, self.listing.show_hidden());
-            changed |= reload.changed;
-            remaps.extend(reload.remaps);
+        } else if changed {
+            self.invalidate(now);
         }
-
         ListingUpdate {
             changed,
-            remaps,
+            remaps: Vec::new(),
             provisional_remap: None,
             next_deadline: self.next_deadline(),
         }
@@ -1703,6 +1374,7 @@ where
                     PreviousContent::Incomplete {
                         location,
                         stream: read.stream,
+                        view: read.view,
                     }
                 })
             }
@@ -1747,6 +1419,8 @@ where
     }
 
     fn clear_watch(&mut self) {
+        self.reconcile_at = None;
+        self.dirty = false;
         if let Some(pending) = self.pending_watch.take() {
             self.abandon_pending_watch(pending);
         }
@@ -1766,18 +1440,16 @@ where
         self.cancel_active_read();
         self.clear_watch();
         self.previous = previous;
-        self.target_show_hidden = show_hidden;
+        self.cancel_view();
+        self.target_view.show_hidden = show_hidden;
 
         if let Some(reason) = self.reachability.check(&location, now) {
             self.previous = None;
-            let mut remaps = Vec::new();
-            if self.listing.folder().is_some() {
-                remaps.push(self.listing.set_folder(None));
-            }
+            self.listing = None;
             self.phase = PanePhase::Failed(ListingError::unreachable(location, reason));
             return ListingUpdate {
                 changed: true,
-                remaps,
+                remaps: Vec::new(),
                 provisional_remap: None,
                 next_deadline: None,
             };
@@ -1785,14 +1457,11 @@ where
 
         let Some(folder_path) = location.as_folder() else {
             self.previous = None;
-            let mut remaps = Vec::new();
-            if self.listing.folder().is_some() {
-                remaps.push(self.listing.set_folder(None));
-            }
+            self.listing = None;
             self.phase = PanePhase::Failed(ListingError::unexpected_stop(location));
             return ListingUpdate {
                 changed: true,
-                remaps,
+                remaps: Vec::new(),
                 provisional_remap: None,
                 next_deadline: None,
             };
@@ -1800,7 +1469,10 @@ where
 
         let is_remote = self.reachability.is_remote(&location);
         let admission_token = self.reachability.admission_token(&location);
-        match self.reader.start_read(folder_path, self.batch_options) {
+        match self
+            .reader
+            .start_read(folder_path, self.batch_options, self.target_view.clone())
+        {
             Ok(handle) => {
                 let id = handle.id();
                 self.active_read = Some(ActiveRead {
@@ -1810,10 +1482,11 @@ where
                     admitted_at: now,
                     admission_token,
                     handle,
-                    stream: StreamBuffer::new(folder_path.to_path_buf(), show_hidden),
+                    stream: StreamBuffer::default(),
+                    view: self.target_view.clone(),
+                    background: false,
                     batches_received: 0,
                     entry_errors: 0,
-                    ever_shown_stream: false,
                 });
                 self.phase = PanePhase::Loading {
                     target: location,
@@ -1832,250 +1505,15 @@ where
                     self.reachability.record_timeout(&location, now);
                 }
                 self.previous = None;
-                let mut remaps = Vec::new();
-                if self.listing.folder().is_some() {
-                    remaps.push(self.listing.set_folder(None));
-                }
+                self.listing = None;
                 self.phase = PanePhase::Failed(ListingError::from_io(location, &err, is_remote));
                 ListingUpdate {
                     changed: true,
-                    remaps,
+                    remaps: Vec::new(),
                     provisional_remap: None,
                     next_deadline: None,
                 }
             }
-        }
-    }
-
-    fn poll_read(&mut self, now: Instant) -> (bool, Vec<Remap>, Option<ProvisionalRemap>) {
-        let Some(read) = self.active_read.as_mut() else {
-            return (false, Vec::new(), None);
-        };
-        let events = read.handle.take_events();
-        if events.is_empty() {
-            return (false, Vec::new(), None);
-        }
-
-        let expected_id = read.id;
-        let expected_gen = read.generation;
-        let mut changed = false;
-        let mut remaps = Vec::new();
-        let mut provisional_remap = None;
-        let mut completed = false;
-
-        for event in events {
-            if event.id() != expected_id || expected_gen != self.generation {
-                self.dropped_stale_events += 1;
-                continue;
-            }
-            match event {
-                ReaderEvent::Batch { entries, .. } => {
-                    if entries.is_empty() {
-                        continue;
-                    }
-                    let filter_needle = self.filter_needle.as_str();
-                    let (
-                        target,
-                        admitted_at,
-                        admission_token,
-                        batches_received,
-                        total_streamed,
-                        visible_count,
-                    ) = {
-                        let Some(read) = self.active_read.as_mut() else {
-                            break;
-                        };
-                        let (accepted, _newly_visible) =
-                            read.stream.push_batch(entries, filter_needle);
-                        if accepted > 0 {
-                            read.batches_received += 1;
-                        }
-                        let vis = read.stream.visible_len();
-                        if vis > 0 {
-                            read.ever_shown_stream = true;
-                        }
-                        (
-                            read.target.clone(),
-                            read.admitted_at,
-                            read.admission_token,
-                            read.batches_received,
-                            read.stream.total_len(),
-                            vis,
-                        )
-                    };
-                    self.reachability.record_reachable_since(
-                        &target,
-                        admitted_at,
-                        admission_token,
-                        now,
-                    );
-
-                    // PLAN §3.10: only enter Streaming once at least one usable (visible)
-                    // row exists; batches whose entries are all hidden/filtered keep the
-                    // Loading stage (and its 150 ms / 2 s progression) intact.
-                    if visible_count > 0 {
-                        let started_at = match &self.phase {
-                            PanePhase::Loading { started_at, .. }
-                            | PanePhase::Streaming { started_at, .. } => *started_at,
-                            _ => now,
-                        };
-                        self.phase = PanePhase::Streaming {
-                            target,
-                            started_at,
-                            batches_received,
-                            entries_streamed: total_streamed,
-                        };
-                        changed = true;
-                    }
-                }
-                ReaderEvent::Error { .. } => {
-                    if let Some(read) = self.active_read.as_mut() {
-                        read.entry_errors += 1;
-                    }
-                }
-                ReaderEvent::Complete { .. } => {
-                    completed = true;
-                    break;
-                }
-            }
-        }
-
-        if completed && let Some(mut read) = self.active_read.take() {
-            let was_streaming = matches!(self.phase, PanePhase::Streaming { .. });
-            let target = read.target;
-            let is_remote = self.reachability.is_remote(&target);
-            match read.handle.take_checked() {
-                Some(Ok(entries)) => {
-                    self.reachability.record_reachable_since(
-                        &target,
-                        read.admitted_at,
-                        read.admission_token,
-                        now,
-                    );
-                    self.previous = None;
-                    if let Some(folder_path) = target.as_folder() {
-                        let target_path = folder_path.to_path_buf();
-                        // Same-folder refresh/rescan skips set_folder so set_entries produces
-                        // path-based Remaps preserving selection and scroll anchor.
-                        if self.listing.folder() != Some(target_path.as_path()) {
-                            remaps.push(self.listing.set_folder(Some(target_path)));
-                            // Empty index: configure it before the single set_entries pass.
-                            if self.listing.show_hidden() != read.stream.show_hidden {
-                                self.listing.set_show_hidden(read.stream.show_hidden);
-                            }
-                        }
-                    }
-                    remaps.push(self.listing.set_entries(entries));
-                    // Same folder, different visibility: preserve the path remap and apply
-                    // the visibility remap to the new entries, never the outgoing index.
-                    if self.listing.show_hidden() != read.stream.show_hidden {
-                        remaps.push(self.listing.set_show_hidden(read.stream.show_hidden));
-                    }
-                    if was_streaming {
-                        provisional_remap =
-                            Some(ProvisionalRemap::between(&read.stream, &self.listing));
-                    }
-                    self.phase = PanePhase::Ready {
-                        location: target.clone(),
-                    };
-                    self.begin_watch_registration(&target, now, 1);
-                    changed = true;
-                }
-                Some(Err(err)) => {
-                    if is_timeout_or_unreachable_io(&err) {
-                        self.reachability.record_timeout(&target, now);
-                    }
-                    self.previous = None;
-                    if self.listing.folder().is_some() {
-                        remaps.push(self.listing.set_folder(None));
-                    }
-                    self.phase = PanePhase::Failed(ListingError::from_io(target, &err, is_remote));
-                    changed = true;
-                }
-                None => {
-                    self.previous = None;
-                    if self.listing.folder().is_some() {
-                        remaps.push(self.listing.set_folder(None));
-                    }
-                    self.phase = PanePhase::Failed(ListingError::unexpected_stop(target));
-                    changed = true;
-                }
-            }
-        }
-
-        (changed, remaps, provisional_remap)
-    }
-
-    fn refresh_stream_visibility(&mut self, now: Instant) {
-        let needle = self.filter_needle.as_str();
-        if let Some(PreviousContent::Incomplete { stream, .. }) = &mut self.previous {
-            stream.rebuild_visible(needle);
-        }
-        let transition = if let Some(read) = &mut self.active_read {
-            read.stream.rebuild_visible(needle);
-            let visible = read.stream.visible_len();
-            match &self.phase {
-                PanePhase::Loading { started_at, .. } if visible > 0 => {
-                    read.ever_shown_stream = true;
-                    Some(VisibilityTransition::ToStreaming {
-                        target: read.target.clone(),
-                        started_at: *started_at,
-                        batches_received: read.batches_received,
-                        entries_streamed: read.stream.total_len(),
-                    })
-                }
-                PanePhase::Streaming {
-                    target, started_at, ..
-                } if visible == 0 => Some(VisibilityTransition::ToLoading {
-                    target: target.clone(),
-                    started_at: *started_at,
-                }),
-                _ => None,
-            }
-        } else {
-            None
-        };
-
-        match transition {
-            Some(VisibilityTransition::ToStreaming {
-                target,
-                started_at,
-                batches_received,
-                entries_streamed,
-            }) => {
-                self.phase = PanePhase::Streaming {
-                    target,
-                    started_at,
-                    batches_received,
-                    entries_streamed,
-                };
-            }
-            Some(VisibilityTransition::ToLoading { target, started_at }) => {
-                let elapsed = now.saturating_duration_since(started_at);
-                if elapsed >= TIMEOUT_AFTER {
-                    self.cancel_active_read();
-                    self.previous = None;
-                    if self.listing.folder().is_some() {
-                        self.listing.set_folder(None);
-                    }
-                    self.reachability.record_timeout(&target, now);
-                    self.phase = PanePhase::Failed(ListingError::timed_out(target));
-                } else {
-                    let stage = if elapsed >= CONNECTING_AFTER {
-                        LoadStage::Connecting
-                    } else if elapsed >= PROGRESS_LINE_AFTER {
-                        LoadStage::ProgressLine
-                    } else {
-                        LoadStage::Quiet
-                    };
-                    self.phase = PanePhase::Loading {
-                        target,
-                        stage,
-                        started_at,
-                    };
-                }
-            }
-            None => {}
         }
     }
 
@@ -2117,16 +1555,7 @@ where
             return;
         }
 
-        let periodic_reconcile = !is_remote;
-        let initial_entries =
-            if periodic_reconcile && self.listing.all().len() <= WATCH_BASELINE_CAP {
-                Some(self.listing.all().to_vec())
-            } else {
-                None
-            };
         let options = WatchOptions {
-            periodic_reconcile,
-            initial_entries,
             remote_key: server_key.clone(),
         };
         match self.watcher.start_watch(folder_path, options) {
@@ -2205,6 +1634,7 @@ where
                     generation: pending.generation,
                     handle,
                 });
+                self.schedule_reconcile(now);
                 self.watch_status = WatchStatus::Active;
                 true
             }
@@ -2263,6 +1693,7 @@ where
 
     fn advance_timers(&mut self, now: Instant) -> bool {
         let mut changed = false;
+        changed |= self.advance_jobs(now);
 
         // 1. Load-stage timers (150 ms / 2 s / 15 s).
         match &mut self.phase {
@@ -2276,9 +1707,7 @@ where
                     let target = target.clone();
                     self.cancel_active_read();
                     self.previous = None;
-                    if self.listing.folder().is_some() {
-                        self.listing.set_folder(None);
-                    }
+                    self.listing = None;
                     self.reachability.record_timeout(&target, now);
                     self.phase = PanePhase::Failed(ListingError::timed_out(target));
                     changed = true;
@@ -2304,9 +1733,7 @@ where
                     let target = target.clone();
                     self.cancel_active_read();
                     self.previous = None;
-                    if self.listing.folder().is_some() {
-                        self.listing.set_folder(None);
-                    }
+                    self.listing = None;
                     self.reachability.record_timeout(&target, now);
                     self.phase = PanePhase::Failed(ListingError::timed_out(target));
                     changed = true;
@@ -2375,17 +1802,4 @@ where
 
         changed
     }
-}
-
-enum VisibilityTransition {
-    ToStreaming {
-        target: Location,
-        started_at: Instant,
-        batches_received: usize,
-        entries_streamed: usize,
-    },
-    ToLoading {
-        target: Location,
-        started_at: Instant,
-    },
 }

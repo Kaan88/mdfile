@@ -1,11 +1,12 @@
 use super::*;
+use crate::listing::Snapshot;
 use crate::listing::real::real_pane_listing;
 use crate::listing::{
     FolderReader, FolderWatcher, ListingErrorKind, PaneListing, PanePhase, PendingWatch,
     ReadHandle, ReaderEvent, ReaderId, WatchHandle, WatchInit, WatchOptions, WatchStart,
 };
 use crate::location::{FolderPath, Location, PathRoot};
-use mdshared_app::dirlist::{BatchOptions, Entry, Kind};
+use mdshared_app::dirlist::{BatchOptions, CompactView, Entry, Kind, ViewJob};
 use mdshared_app::dirwatch::Signal;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -118,7 +119,6 @@ impl SyncIoCanceller for FakeCanceller {
 #[derive(Default)]
 struct StubReadState {
     events: VecDeque<ReaderEvent>,
-    result: Option<io::Result<Vec<Entry>>>,
     cancelled: bool,
 }
 
@@ -133,19 +133,21 @@ impl StubReadController {
         self.state
             .borrow_mut()
             .events
-            .push_back(ReaderEvent::Batch {
+            .push_back(ReaderEvent::FixtureBatch {
                 id: self.id,
                 entries,
             });
     }
 
     fn complete_ok(&self, entries: Vec<Entry>) {
-        let total = entries.len();
-        self.state.borrow_mut().result = Some(Ok(entries));
+        let result = Ok(Snapshot::fixture(entries, &CompactView::default()));
         self.state
             .borrow_mut()
             .events
-            .push_back(ReaderEvent::Complete { id: self.id, total });
+            .push_back(ReaderEvent::Complete {
+                id: self.id,
+                result,
+            });
     }
 }
 
@@ -163,15 +165,10 @@ impl ReadHandle for StubReadHandle {
         self.state.borrow_mut().events.drain(..).collect()
     }
 
-    fn take_checked(&mut self) -> Option<io::Result<Vec<Entry>>> {
-        self.state.borrow_mut().result.take()
-    }
-
     fn cancel(&mut self) {
         let mut s = self.state.borrow_mut();
         s.cancelled = true;
         s.events.clear();
-        s.result = None;
     }
 }
 
@@ -194,7 +191,16 @@ impl StubReader {
 impl FolderReader for StubReader {
     type Read = StubReadHandle;
 
-    fn start_read(&mut self, _path: &FolderPath, _options: BatchOptions) -> io::Result<Self::Read> {
+    fn prepare(&self, _: &Snapshot, _: CompactView) -> io::Result<ViewJob> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+
+    fn start_read(
+        &mut self,
+        _path: &FolderPath,
+        _options: BatchOptions,
+        _view: CompactView,
+    ) -> io::Result<Self::Read> {
         self.next_id += 1;
         let id = ReaderId::new(self.next_id);
         let state = Rc::new(RefCell::new(StubReadState::default()));
@@ -208,8 +214,8 @@ impl FolderReader for StubReader {
 
 struct StubWatch;
 impl WatchHandle for StubWatch {
-    fn take_with_snapshot(&mut self) -> (Vec<Signal>, Option<Vec<Entry>>) {
-        (Vec::new(), None)
+    fn take(&mut self) -> Vec<Signal> {
+        Vec::new()
     }
 }
 
@@ -1120,7 +1126,6 @@ struct BlockingFakeReadHandle {
 
 struct BlockingFakeReadShared {
     events: Vec<ReaderEvent>,
-    result: Option<io::Result<Vec<Entry>>>,
     cancelled: bool,
 }
 
@@ -1135,7 +1140,6 @@ impl BlockingFakeReadHandle {
         let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         st.cancelled = true;
         st.events.clear();
-        st.result = None;
     }
 }
 
@@ -1156,20 +1160,8 @@ impl ReadHandle for BlockingFakeReadHandle {
             st.events.clear();
             return Vec::new();
         }
+        self.done_or_cancelled = !st.events.is_empty();
         std::mem::take(&mut st.events)
-    }
-
-    fn take_checked(&mut self) -> Option<io::Result<Vec<Entry>>> {
-        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if st.cancelled {
-            st.result = None;
-            return None;
-        }
-        let res = st.result.take();
-        if res.is_some() {
-            self.done_or_cancelled = true;
-        }
-        res
     }
 
     fn cancel(&mut self) {
@@ -1202,7 +1194,16 @@ impl BlockingFakeReader {
 impl FolderReader for BlockingFakeReader {
     type Read = BlockingFakeReadHandle;
 
-    fn start_read(&mut self, path: &FolderPath, _options: BatchOptions) -> io::Result<Self::Read> {
+    fn prepare(&self, _: &Snapshot, _: CompactView) -> io::Result<ViewJob> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+
+    fn start_read(
+        &mut self,
+        path: &FolderPath,
+        _options: BatchOptions,
+        _view: CompactView,
+    ) -> io::Result<Self::Read> {
         let id = ReaderId::new(self.next_id);
         self.next_id += 1;
 
@@ -1216,15 +1217,16 @@ impl FolderReader for BlockingFakeReader {
         let cancel = CancelSignal::new();
         let shared = Arc::new(Mutex::new(BlockingFakeReadShared {
             events: Vec::new(),
-            result: None,
             cancelled: false,
         }));
 
         if server_key.is_none() {
             // Local folder completes immediately without blocking.
             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-            st.result = Some(Ok(Vec::new()));
-            st.events.push(ReaderEvent::Complete { id, total: 0 });
+            st.events.push(ReaderEvent::Complete {
+                id,
+                result: Ok(Snapshot::fixture(vec![], &CompactView::default())),
+            });
             drop(st);
             drop(permit);
             return Ok(BlockingFakeReadHandle {
@@ -1259,8 +1261,10 @@ impl FolderReader for BlockingFakeReader {
                 if !worker_cancel.is_cancelled() {
                     let mut st = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
                     if !st.cancelled {
-                        st.result = Some(Ok(Vec::new()));
-                        st.events.push(ReaderEvent::Complete { id, total: 0 });
+                        st.events.push(ReaderEvent::Complete {
+                            id,
+                            result: Ok(Snapshot::fixture(vec![], &CompactView::default())),
+                        });
                     }
                 }
                 drop(_permit);
