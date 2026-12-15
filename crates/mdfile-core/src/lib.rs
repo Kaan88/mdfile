@@ -13,3 +13,4 @@ pub mod session;
 pub mod sidebar;
 pub mod state;
 pub mod trace;
+pub mod treelist;
