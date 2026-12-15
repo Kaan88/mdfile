@@ -980,6 +980,7 @@ impl MdfileApp {
             && !self.details.blocks_listing()
             && let Some(pane) = &self.pane
             && let Some(row) = self.details.activation_row()
+            && self.details.current_hit(&intent)
             && intent.matches(pane, Some(row))
         {
             // Each admitted wake owns its label. A rejected second request
@@ -1020,6 +1021,7 @@ impl MdfileApp {
             && self.history_menu.is_none()
             && self.queued_visit.is_none()
             && let Some(pane) = &self.pane
+            && self.details.current_hit(&intent)
             && intent.matches(pane, self.details.activation_row())
             && intent.kind == mdshared_app::dirlist::Kind::Folder
             && let Some(base) = pane.content_location().and_then(|l| l.as_folder())

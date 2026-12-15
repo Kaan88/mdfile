@@ -180,6 +180,21 @@ fn scale_keeps_history_in_charge_of_enter() {
 }
 
 #[test]
+fn sidebar_reflow_rejects_an_already_extracted_double_click() {
+    let (fixture, mut app, rx, base, _) = isolated("sidebar-reflow");
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    assert!(click(&mut app, 1, 1).is_none());
+    let intent = click(&mut app, 1, 2).unwrap();
+    app.details.reserve((1280., 800.), 0., 2);
+    assert_eq!(app.details.activation_row(), Some(1));
+    app.activate_file(intent, true, |_| {}).unwrap();
+    no_launch(app, calls);
+}
+
+#[test]
 fn sidebar_and_address_own_enter_even_with_a_selected_file() {
     let (fixture, mut app, rx, base, _) = isolated("sidebar-activation");
     let calls = fake(&mut app);
