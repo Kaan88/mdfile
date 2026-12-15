@@ -174,6 +174,8 @@ impl Page {
 
 #[derive(Default)]
 pub(super) struct Pages {
+    #[cfg(feature = "a11y")]
+    ids: crate::details::PaneIds,
     // Actions only target a painted page in the current generation.
     painted: Option<(Generation, Page)>,
     // An installed replacement must not take the prior frame's input.
@@ -482,10 +484,9 @@ impl Pages {
             }
             #[cfg(feature = "a11y")]
             Event::Action(req) => {
-                let &(command, _) = page
-                    .buttons
-                    .iter()
-                    .find(|b| button_id(*_generation, page.kind, b.0) == req.target_node)?;
+                let &(command, _) = page.buttons.iter().find(|b| {
+                    self.ids.scope(button_id(*_generation, page.kind, b.0)) == req.target_node
+                })?;
                 match req.action {
                     accesskit::Action::Click => {
                         self.pressed = None;
@@ -521,7 +522,7 @@ impl Pages {
         let mut focus = root;
         let mut children = vec![];
         for &(cmd, rect) in &page.buttons {
-            let id = button_id(*generation, page.kind, cmd);
+            let id = self.ids.scope(button_id(*generation, page.kind, cmd));
             let mut button = a11y::button(cmd.label(), cmd.label(), rect, false);
             if cmd == Explorer {
                 button.set_description(EXPLORER_LIMITS);
@@ -553,6 +554,10 @@ impl MdfileApp {
     ) -> Option<Instant> {
         let blocked = self.page_blocks_details();
         let visible = self.pages.rows_visible;
+        #[cfg(feature = "a11y")]
+        {
+            self.pages.ids = self.details.pane_ids();
+        }
         let expires = self.draw_page(p, size, focus, now);
         // The host clips even a full draw pass to its damage. Building row hit
         // boxes during a title-only redraw doesn't make the rows visible.
@@ -591,11 +596,9 @@ impl MdfileApp {
         // still routes through Details, which decides whether focus transferred.
         match event {
             #[cfg(feature = "a11y")]
-            Event::Action(req) => self
-                .pages
-                .painted
-                .as_ref()
-                .is_some_and(|(g, p)| button_id(*g, p.kind, Retry) != req.target_node),
+            Event::Action(req) => self.pages.painted.as_ref().is_some_and(|(g, p)| {
+                self.pages.ids.scope(button_id(*g, p.kind, Retry)) != req.target_node
+            }),
             _ if self.pages.captured() => false,
             Event::Key(k) => matches!(
                 k.name,

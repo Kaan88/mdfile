@@ -1,6 +1,8 @@
 use super::*;
 mod ownership;
 mod reconcile;
+#[cfg(feature = "a11y")]
+mod tabs_a11y;
 mod tabs_live;
 use mdfile_core::session::{Store, Tab, View};
 use mdshared_ui::{cursor::Cursor, gfx::Gfx, textfield::Preedit};

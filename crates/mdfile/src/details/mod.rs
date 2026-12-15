@@ -1,6 +1,8 @@
 //! Window-local Details state. All row indices refer to the currently displayed order.
 #[cfg(feature = "a11y")]
 mod accessible;
+#[cfg(feature = "a11y")]
+pub(crate) use accessible::PaneIds;
 mod jump;
 #[cfg(feature = "measure-m1")]
 mod measurement;
@@ -1213,7 +1215,7 @@ impl Details {
             } => self.deferred.is_some(),
             #[cfg(feature = "a11y")]
             // Neither header actions nor snapshot paging rearm row activation.
-            Event::Action(req) => !Self::is_header(req.target_node) && self.action_takes_focus(req),
+            Event::Action(req) => !self.is_header(req.target_node) && self.action_takes_focus(req),
             _ => false,
         }
     }
