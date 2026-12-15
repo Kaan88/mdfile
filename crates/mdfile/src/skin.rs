@@ -69,6 +69,16 @@ pub struct Skin {
     // Lists and panes
     pub header_h: f32,
     pub row_h: f32,
+    pub row_inset: f32,
+    pub rows_pad: f32,
+    pub name_pad: f32,
+    pub icon_size: f32,
+    pub cell_pad: f32,
+    pub column_widths: [f32; 4],
+    pub column_min: [f32; 4],
+    pub secondary_size: f32,
+    pub sort_size: f32,
+    pub row_hover: [Rgb; 2],
     pub sidebar_row_h: f32,
 
     // Typography
@@ -126,6 +136,16 @@ impl Skin {
 
             header_h: 30.0,
             row_h: 28.0,
+            row_inset: 4.0,
+            rows_pad: 2.0,
+            name_pad: 8.0,
+            icon_size: 16.0,
+            cell_pad: 10.0,
+            column_widths: [180., 150., 190., 90.],
+            column_min: [180., 80., 60., 50.],
+            secondary_size: 12.,
+            sort_size: 10.,
+            row_hover: [rgb(0xececec), rgb(0x2b2b2b)],
             sidebar_row_h: 28.0,
 
             font_size: 13.0,

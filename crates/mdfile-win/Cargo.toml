@@ -8,4 +8,4 @@ publish.workspace = true
 mdfile-core = { path = "../mdfile-core" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Time"] }

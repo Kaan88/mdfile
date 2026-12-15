@@ -320,6 +320,98 @@ fn shell_suggestions_never_launch_a_virtual_folder() {
 }
 
 #[test]
+fn review_tall_completion_card_keeps_field_secondary_click() {
+    let mut a = address();
+    a.bar.begin_edit();
+    a.bar.set_field_text(r"D:\Projects\md");
+    let id = a.bar.completion_request().unwrap();
+    a.receive(
+        Request::Complete(id),
+        Ok(Reply::Children {
+            folder: a.segment(1).unwrap(),
+            names: (0..12).map(|i| format!("md{i}")).collect(),
+        }),
+    );
+    assert_eq!(a.bar.completions().len(), 12);
+    let mut image = Bitmap::new(1280, 420);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut image, &mut gfx, 1.);
+    a.draw(
+        &mut p,
+        &LIGHT,
+        Skin::look_a(),
+        Rect::new(0., 0., 1280., 420.),
+        true,
+    );
+    let field = a.layout.field_rect();
+    let card = a.completion_card.unwrap();
+    dispatch(
+        &mut a,
+        &mut gfx,
+        host::Event::Press {
+            x: field.cx(),
+            y: field.cy(),
+            button: Button::Right,
+            clicks: 1,
+        },
+    );
+    assert!(a.bar.field_input().menu_open(), "{card:?} covers {field:?}");
+    let top = field.bottom() + breadcrumb::MENU_GAP;
+    assert_eq!(card.y, top.round());
+    assert_eq!(card.h, 416. - top);
+}
+
+#[test]
+fn painted_address_overlays_own_pointer_before_details() {
+    let mut gfx = Gfx::new();
+    for button in [Button::Right, Button::Left] {
+        for region in 0..3 {
+            let mut a = address();
+            a.bar.begin_edit();
+            a.bar.set_field_text(r"D:\Projects\md");
+            if region == 0 {
+                a.bar.set_error("Cannot find this folder");
+            } else {
+                suggestions(&mut a);
+            }
+            render(&mut a);
+            let r = if region == 0 {
+                a.layout.message_rect().unwrap()
+            } else {
+                a.completion_card.unwrap()
+            };
+            let x = r.cx();
+            let y = if region == 2 { r.bottom() - 4. } else { r.cy() };
+            dispatch(&mut a, &mut gfx, host::Event::PointerMove { x, y });
+            dispatch(
+                &mut a,
+                &mut gfx,
+                host::Event::Press {
+                    x,
+                    y,
+                    button,
+                    clicks: 1,
+                },
+            );
+        }
+    }
+    let mut a = address();
+    a.bar.begin_edit();
+    render(&mut a);
+    let event = host::Event::Press {
+        x: 790.,
+        y: 300.,
+        button: Button::Left,
+        clicks: 1,
+    };
+    assert!(
+        !a.route(&mut gfx, 1., Mods::default(), &event, Instant::now())
+            .0
+    );
+    assert!(!a.active());
+}
+
+#[test]
 fn look_a_09_render_has_field_focus_and_five_drawn_rows() {
     let mut a = address();
     a.bar.begin_edit();

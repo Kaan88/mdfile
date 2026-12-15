@@ -65,6 +65,7 @@ pub struct AddressBar {
     layout: Layout,
     base: Location,
     pointer: (f32, f32),
+    completion_card: Option<Rect>,
     net: NetServices,
     wake: Option<Wake>,
     request: Option<Request>,
@@ -166,6 +167,7 @@ impl AddressBar {
             layout,
             base: base.clone().into(),
             pointer: (-1.0, -1.0),
+            completion_card: None,
             net,
             wake: None,
             request: None,
@@ -588,6 +590,18 @@ impl AddressBar {
         }
     }
 
+    pub fn active(&self) -> bool {
+        self.bar.is_editing() || self.bar.is_popup_open() || self.bar.focused_item().is_some()
+    }
+
+    #[cfg(feature = "a11y")]
+    pub fn blur(&mut self) {
+        self.bar.cancel();
+        self.bar.end_edit();
+        self.bar.set_focused_item(None);
+        self.cancel_work();
+    }
+
     pub fn input(&mut self, cx: &mut Cx<'_, Msg>, event: &host::Event) -> (bool, Option<Action>) {
         let now = cx.now();
         let scale = cx.scale();
@@ -634,6 +648,22 @@ impl AddressBar {
         }
         let bar = &mut self.bar;
         let layout = &self.layout;
+        let point = match event {
+            E::Press { x, y, .. } | E::Release { x, y, .. } | E::PointerMove { x, y } => {
+                Some((*x, *y))
+            }
+            E::Wheel { .. } => Some(self.pointer),
+            _ => None,
+        };
+        // Hit the rectangles actually painted last frame, including padding
+        // and the noninteractive footer, before handling dismissal.
+        let overlay = point.is_some_and(|(x, y)| {
+            layout.message_rect().is_some_and(|r| r.contains(x, y))
+                || self.completion_card.is_some_and(|r| r.contains(x, y))
+        });
+        if overlay && matches!(event,E::Press{button,..} if *button!=Button::Left) {
+            return (true, false, None);
+        }
         let active = bar.is_editing() || bar.is_popup_open() || bar.focused_item().is_some();
         let response = match event {
             E::Key(k) if k.name.clone().is_some_and(|name| shortcut(name, k.mods)) => {
@@ -707,7 +737,7 @@ impl AddressBar {
                 }
                 return (false, true, None);
             }
-            _ => return (false, false, None),
+            _ => return (overlay, false, None),
         };
         // A menu can be invoked by right click, Shift+F10 or the hardware menu key.
         // Gate its actual Paste row before pointer, keyboard or accessibility activation.
@@ -727,7 +757,8 @@ impl AddressBar {
         if cancelled || (matches!(event, E::Press { .. }) && !response.taken()) {
             bar.set_focused_item(None);
         }
-        let taken = response.taken() && !(cancelled && matches!(event, E::Press { .. }));
+        let taken =
+            overlay || (response.taken() && !(cancelled && matches!(event, E::Press { .. })));
         let redraw = response.redraw();
         let action = self.handle(response, now);
         (taken, redraw, action)
@@ -769,34 +800,59 @@ impl AddressBar {
             };
         }
         breadcrumb::draw_pathbar_popup(p, &popup, layout, &mut self.bar, area);
-        if self.bar.is_completion_open() && self.bar.extra_row().is_none() {
-            self.draw_completion_details(p, &popup, skin, area);
-        }
+        self.completion_card = self
+            .bar
+            .is_completion_open()
+            .then(|| self.draw_completion_details(p, &popup, skin, area));
         (focused && self.bar.is_editing()).then(|| layout.text_rect())
     }
 
     /// L6 owns hit-testing and scrolling. Use the same Menu placement for the noninteractive
     /// footer and folder fills, only when the entire list fits below the field (mockup 09).
-    fn draw_completion_details(&self, p: &mut Painter, pal: &Palette, skin: Skin, area: Rect) {
+    fn draw_completion_details(
+        &self,
+        p: &mut Painter,
+        pal: &Palette,
+        skin: Skin,
+        area: Rect,
+    ) -> Rect {
         let items = self.bar.completions();
         let look = skin.address_menu();
         let mut anchor = self.layout.field_rect();
-        anchor.h += breadcrumb::MENU_GAP;
+        anchor.y -= breadcrumb::MENU_GAP;
+        anchor.h += 2. * breadcrumb::MENU_GAP + self.layout.message_rect().map_or(0., |r| r.h);
         let bottom =
             anchor.bottom() + look.pad * 2.0 + items.len() as f32 * look.row + skin.address_footer;
-        if bottom + look.pad > area.bottom() {
-            return;
-        }
-        let rows = items
+        let mut rows: Vec<_> = items
             .iter()
             .map(|c| menu::Item::new((), &c.label).icon(c.icon).hint(&c.detail))
             .collect();
+        if let Some(extra) = self.bar.extra_row() {
+            let mut item = menu::Item::new((), &extra.label)
+                .icon(extra.icon)
+                .hint(&extra.hint);
+            if !rows.is_empty() {
+                item = item.sep();
+            }
+            rows.push(item);
+        }
         let mut menu = menu::Menu::new(rows, 0.0, 0.0, false)
             .with_look(look)
             .min_width(anchor.w)
             .around(anchor);
-        menu.place_in(p, area);
+        // PathBar uses the toolkit's private Around::Clear. This field is
+        // always in the top bar; the roomier side is below it, even at the
+        // minimum window height. Give Below just that room so a tall menu
+        // scrolls from the same anchor rather than covering the field.
+        let top = anchor.bottom() - mdshared_ui::submenu::MARGIN;
+        menu.place_in(
+            p,
+            Rect::new(area.x, top, area.w, (area.bottom() - top).max(0.)),
+        );
         let card = menu.rect();
+        if bottom + look.pad > area.bottom() || self.bar.extra_row().is_some() {
+            return card;
+        }
         for (i, item) in items.iter().enumerate() {
             if item.icon == glyph::FOLDER {
                 let row = menu.row_rect(i);
@@ -832,6 +888,7 @@ impl AddressBar {
             card.w - 2.0 * pad,
         );
         p.restore(clip);
+        full
     }
 
     #[cfg(feature = "a11y")]

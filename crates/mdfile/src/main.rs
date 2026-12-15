@@ -2,15 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! mdfile executable entry point.
-//!
-//! # Known gaps
-//! - **OLE before first frame:** the pinned `mdshared_ui::host` creates its window with winit's
-//!   drag-and-drop enabled, so winit 0.30.13 calls `OleInitialize` during window creation
-//!   (`platform_impl/windows/window.rs:1167`) before mdfile's first frame. Resolving this needs
-//!   the toolkit host switch to disable winit's drop target (PLAN §6 item 15, M1 task 1b, from S3).
-//!   winit's plain `CoInitializeEx` for the taskbar button stays and is accepted (PLAN §1).
 
 mod app;
+mod details;
 mod pathbar;
 mod skin;
 
@@ -97,6 +91,7 @@ fn main() {
     let app = MdfileApp::new(skin, dark, trace, opts, Arc::clone(&exit_code));
 
     let config = Config::new("mdfile")
+        .winit_drop_target(false)
         .size(skin.window_default_w, skin.window_default_h)
         .min_size(skin.window_min_w, skin.window_min_h)
         .app_id("Kaan88.Mdfile")

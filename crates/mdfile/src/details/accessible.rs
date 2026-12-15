@@ -1,0 +1,213 @@
+//! Virtual list: materialize the viewport and at most one off-screen cursor.
+use super::*;
+use mdshared_ui::a11y::{
+    self,
+    accesskit::{Action, Node, NodeId, Role},
+};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+const LIST: &str = "Details.Items";
+const HEADERS: [&str; 4] = [
+    "Details.Name",
+    "Details.Modified",
+    "Details.Type",
+    "Details.Size",
+];
+
+fn row_id(pane: Option<&RealPaneListing>, i: usize) -> NodeId {
+    let mut h = DefaultHasher::new();
+    if let Some(pane) = pane
+        && let Some(row) = pane.row(i)
+    {
+        pane.generation().get().hash(&mut h);
+        row.name.hash(&mut h);
+    } else {
+        i.hash(&mut h)
+    }
+    a11y::item_id(a11y::id(LIST), h.finish() as usize)
+}
+
+impl Details {
+    fn accessible_rows(&self) -> impl Iterator<Item = usize> {
+        let visible = self.rows.visible();
+        let extra = self
+            .selection()
+            .cursor()
+            .filter(|i| *i < self.rows.count && !visible.contains(i));
+        visible.chain(extra)
+    }
+
+    pub fn nodes(&self, tree: &mut a11y::Tree, pane: Option<&RealPaneListing>) -> (NodeId, NodeId) {
+        let list = a11y::id(LIST);
+        let mut focus = list;
+        let mut children = vec![];
+        for (k, author) in HEADERS.iter().enumerate() {
+            let id = a11y::id(author);
+            let col = &self.table.columns()[k];
+            let mut label = col.title.clone();
+            if let Some(view) = pane.and_then(|p| p.displayed_view())
+                && view.sort.column == SORT[k]
+                && col.sortable
+            {
+                label.push_str(if view.sort.descending {
+                    ", descending"
+                } else {
+                    ", ascending"
+                });
+            }
+            let cell = self.table.cell(self.grid(self.header), k);
+            let mut node = a11y::button(&label, author, cell, !col.sortable);
+            if let Some(r) = a11y::clip(cell, self.header) {
+                node.set_bounds(a11y::bounds(r));
+            } else {
+                node.clear_bounds();
+            }
+            if self.header_focus == Some(k) {
+                focus = id;
+            }
+            tree.add(id, node);
+            children.push(id);
+        }
+        let mut ids = vec![];
+        for i in self.accessible_rows() {
+            let id = row_id(pane, i);
+            let mut row = Node::new(Role::ListBoxOption);
+            if let Some(entry) = pane.and_then(|p| p.row(i)) {
+                row.set_label(entry.name.to_string_lossy().as_ref());
+            }
+            if let Some(r) = a11y::clip(self.rows.rect(self.body, i), self.body) {
+                row.set_bounds(a11y::bounds(r));
+            }
+            row.set_position_in_set(i);
+            row.set_selected(self.selection().contains(i));
+            row.add_action(Action::Click);
+            row.add_action(Action::Focus);
+            row.add_action(Action::ScrollIntoView);
+            if self.header_focus.is_none() && self.selection().cursor() == Some(i) {
+                focus = id;
+            }
+            tree.add(id, row);
+            ids.push(id);
+        }
+        let mut node = Node::new(Role::ListBox);
+        node.set_label(format!("{} items", self.rows.count));
+        node.set_author_id(LIST);
+        node.set_bounds(a11y::bounds(self.body));
+        node.set_multiselectable();
+        node.set_size_of_set(self.rows.count);
+        node.add_action(Action::Focus);
+        node.set_children(ids);
+        tree.add(list, node);
+        children.push(list);
+        let container = a11y::id("Details");
+        let area = Rect {
+            h: self.body.bottom() - self.header.y,
+            ..self.header
+        };
+        tree.add(container, a11y::group("Details", "Details", area, children));
+        (container, focus)
+    }
+
+    pub(super) fn accepts(&self, pane: &RealPaneListing, target: NodeId, action: Action) -> bool {
+        if target == a11y::id(LIST) {
+            return action == Action::Focus;
+        }
+        if let Some(k) = HEADERS.iter().position(|s| a11y::id(s) == target) {
+            return self.table.columns()[k].sortable
+                && matches!(action, Action::Click | Action::Focus);
+        }
+        matches!(
+            action,
+            Action::Click | Action::Focus | Action::ScrollIntoView
+        ) && self
+            .accessible_rows()
+            .any(|i| row_id(Some(pane), i) == target)
+    }
+
+    pub(super) fn action(
+        &mut self,
+        pane: &mut RealPaneListing,
+        target: NodeId,
+        action: Action,
+        now: Instant,
+    ) -> bool {
+        if !self.accepts(pane, target, action) {
+            return false;
+        }
+        if let Some(k) = HEADERS.iter().position(|s| a11y::id(s) == target) {
+            self.focus_column(k);
+            if action == Action::Click {
+                pane.toggle_sort(SORT[k], now);
+            }
+        } else if target == a11y::id(LIST) {
+            self.focus_rows();
+        } else {
+            let Some(i) = self
+                .accessible_rows()
+                .find(|&i| row_id(Some(pane), i) == target)
+            else {
+                return false;
+            };
+            self.rows.scroll = self.rows.reveal(i);
+            if action == Action::ScrollIntoView {
+                return true;
+            }
+            self.focus_rows();
+            if action == Action::Click {
+                self.reveal(i);
+            } else {
+                self.selected.edit().set_cursor(i);
+            }
+        }
+        self.keyboard = true;
+        self.typeahead.reset();
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn actions_focus_without_selecting_and_only_invoke_sortable_headers() {
+        use crate::details::tests::{Fixture, finish};
+        let root = Fixture::new("accessible");
+        for name in ["a", "b"] {
+            std::fs::write(root.0.join(name), []).unwrap();
+        }
+        let (mut pane, rx) = root.pane();
+        let mut d = Details::new(Skin::look_a());
+        finish(&mut d, &mut pane, &rx);
+        let now = Instant::now();
+        let a = row_id(Some(&pane), 0);
+        let b = row_id(Some(&pane), 1);
+        assert!(d.action(&mut pane, a, Action::Click, now));
+        assert!(d.action(&mut pane, b, Action::Focus, now));
+        assert_eq!(d.selection().single(), Some(0));
+        assert_eq!(d.selection().cursor(), Some(1));
+        d.focus_column(1);
+        assert!(d.action(&mut pane, a, Action::ScrollIntoView, now));
+        assert_eq!(d.header_focus, Some(1));
+        assert_eq!(d.selection().cursor(), Some(1));
+        assert!(!d.action(&mut pane, a11y::id(HEADERS[2]), Action::Click, now));
+        assert!(d.action(&mut pane, a11y::id(HEADERS[3]), Action::Click, now));
+        assert_eq!(pane.sort().column, Column::Size);
+    }
+    #[test]
+    fn bounds_tree_for_100k_and_keeps_offscreen_cursor() {
+        let mut d = Details::new(Skin::look_a());
+        d.layout((1280., 800.), 100_000);
+        d.selected.edit().select_only(99_999);
+        let root = a11y::id("window");
+        let mut tree = a11y::Tree::new(root);
+        tree.begin();
+        let (group, focus) = d.nodes(&mut tree, None);
+        tree.add(root, a11y::window("mdfile", 1., vec![group]));
+        let update = tree.end(focus);
+        assert_eq!(update.nodes.len(), d.rows.visible().len() + 8);
+        assert_eq!(focus, row_id(None, 99_999));
+        let node = |id| &update.nodes.iter().find(|(k, _)| *k == id).unwrap().1;
+        assert_eq!(node(focus).is_selected(), Some(true));
+        assert_eq!(node(a11y::id(LIST)).size_of_set(), Some(100_000));
+    }
+}

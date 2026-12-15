@@ -12,6 +12,7 @@ a11y = ["mdshared-ui/a11y"]
 mdfile-core = { path = "../mdfile-core" }
 mdfile-win = { path = "../mdfile-win" }
 mdshared-ui.workspace = true
+mdshared-app.workspace = true
 
 [dev-dependencies]
 mdshared-text.workspace = true

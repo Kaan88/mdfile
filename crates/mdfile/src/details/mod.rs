@@ -1,0 +1,817 @@
+//! Window-local Details state. All row indices refer to the currently displayed order.
+#[cfg(feature = "a11y")]
+mod accessible;
+mod jump;
+mod paint;
+mod remap;
+#[cfg(test)]
+mod tests;
+mod widths;
+
+use crate::skin::Skin;
+use mdfile_core::listing::{Column, ListingUpdate, PanePhase, real::RealPaneListing};
+use mdshared_ui::{
+    cursor::{self, Cursor},
+    gfx::Rect,
+    host::{Button, Event, KeyPress},
+    keys::{self, KeyName, Mods},
+    rows::{Nav, Rows},
+    scroll,
+    select::{Marquee, Selection, TypeAhead},
+    table::{HeaderHit, Table},
+};
+use std::time::Instant;
+
+const SORT: [Column; 4] = [Column::Name, Column::Modified, Column::Kind, Column::Size];
+
+pub struct InputEffect {
+    pub changed: bool,
+    pub reschedule: bool,
+}
+
+pub struct Details {
+    skin: Skin,
+    header: Rect,
+    body: Rect,
+    status: Rect,
+    table: Table,
+    widths: widths::Widths,
+    moved_edge: Option<usize>,
+    rows: Rows,
+    selected: remap::Selected,
+    provisional: bool,
+    typeahead: jump::Jump,
+    replay: Vec<(Event, Mods, Instant)>,
+    blurred_events: usize,
+    preview_count: Option<usize>,
+    pointer: (f32, f32),
+    keyboard: bool,
+    header_focus: Option<usize>,
+    title_down: Option<usize>,
+    thumb: Option<f32>,
+    across: f32,
+    hthumb: Option<f32>,
+    marquee: Marquee,
+    deferred: Option<(Option<usize>, Mods)>,
+    // Measured icon/name rectangles for just the last painted viewport.
+    hits: Vec<(usize, Rect, Rect)>,
+}
+
+impl Details {
+    pub fn new(skin: Skin) -> Self {
+        let empty = Rect::new(0., 0., 0., 0.);
+        let mut result = Self {
+            skin,
+            header: empty,
+            body: empty,
+            status: empty,
+            table: Table::new(widths::columns(skin)).with_deferred_resize(false),
+            widths: Default::default(),
+            moved_edge: None,
+            rows: Rows::new(skin.row_h, 0., 0),
+            selected: Default::default(),
+            provisional: false,
+            typeahead: Default::default(),
+            replay: vec![],
+            blurred_events: 0,
+            preview_count: None,
+            pointer: (-1., -1.),
+            keyboard: false,
+            header_focus: None,
+            title_down: None,
+            thumb: None,
+            across: 0.,
+            hthumb: None,
+            marquee: Default::default(),
+            deferred: None,
+            hits: vec![],
+        };
+        result.layout((skin.window_default_w, skin.window_default_h), 0);
+        result
+    }
+
+    pub fn start(&mut self, wake: impl FnOnce() + Send + 'static) {
+        if let Some(dir) = mdshared_app::settings::data_dir("mdfile") {
+            self.widths.start(dir.join("details.ini"), wake);
+        }
+    }
+
+    pub fn loaded(&mut self) {
+        if self.table.dragging().is_none() {
+            self.widths.apply(&mut self.table);
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.blur();
+        if !self.widths.close() {
+            eprintln!("mdfile: final column widths not confirmed");
+        }
+    }
+
+    pub fn layout(&mut self, (w, h): (f32, f32), count: usize) {
+        let s = self.skin;
+        self.status = Rect::new(0., h - s.status_h, w, s.status_h);
+        let x = s.sidebar_w + s.row_inset;
+        self.header = Rect::new(
+            x,
+            s.bar_rect(w).bottom(),
+            (w - x - s.row_inset).max(0.),
+            s.header_h,
+        );
+        let y = self.header.bottom() + s.rows_pad;
+        self.body = Rect::new(
+            x,
+            y,
+            self.header.w,
+            (self.status.y - y - s.rows_pad).max(0.),
+        );
+        self.rows.count = count;
+        self.table.layout(self.body.w);
+        self.scroll_x(self.across);
+        if let Some((track, _)) = self.horizontal() {
+            self.body.h = (track.y - self.body.y).max(0.);
+        }
+        self.rows.view = self.body.h;
+        self.rows.scroll = self.rows.clamp_scroll(self.rows.scroll);
+    }
+
+    fn horizontal(&self) -> Option<(Rect, Rect)> {
+        let full = Rect {
+            h: self.status.y - self.skin.rows_pad - self.body.y,
+            ..self.body
+        };
+        scroll::hscrollbar(full, self.table.width(), self.body.w, self.across)
+    }
+
+    fn scroll_x(&mut self, x: f32) {
+        self.across = x.clamp(0., (self.table.width() - self.body.w).max(0.));
+    }
+
+    fn grid(&self, rect: Rect) -> Rect {
+        Rect {
+            x: rect.x - self.across,
+            ..rect
+        }
+    }
+
+    fn focus_column(&mut self, k: usize) {
+        self.header_focus = Some(k);
+        let span = self.table.spans()[k];
+        let right = span.x + span.w - self.header.w;
+        self.scroll_x(if k == 3 && span.w > self.header.w {
+            right
+        } else {
+            self.across.max(right).min(span.x)
+        });
+    }
+
+    fn focus_rows(&mut self) {
+        self.header_focus = None;
+        self.scroll_x(0.);
+    }
+
+    // Once the user actually moves a divider, the columns preceding it
+    // must not absorb its motion. Only Name has flex in this layout.
+    fn resize(&mut self, k: usize, change: impl FnOnce(&mut Table) -> bool) -> bool {
+        let name = self.table.spans()[0].w;
+        if !change(&mut self.table) {
+            return false;
+        }
+        if k != 0 && self.table.columns()[0].flex > 0. {
+            self.table.set_width(0, name);
+        }
+        true
+    }
+
+    fn drag(&mut self, x: f32) -> bool {
+        if let Some(k) = self.table.dragging()
+            && self.resize(k, |table| table.drag(x))
+        {
+            self.moved_edge = Some(k);
+            return true;
+        }
+        false
+    }
+
+    fn band_area(&self) -> Rect {
+        Rect {
+            w: self.body.w - self.track().map_or(0., |(track, _)| track.w),
+            ..self.body
+        }
+    }
+
+    fn hovered_row(&self) -> Option<usize> {
+        self.rows
+            .row_at(self.band_area(), self.pointer.0, self.pointer.1)
+    }
+
+    pub fn clear_hover(&mut self) -> bool {
+        let old = self.hover();
+        self.pointer = (-1., -1.);
+        old != self.hover()
+    }
+
+    fn track(&self) -> Option<(Rect, Rect)> {
+        self.rows.thumb(Rect {
+            w: self.header.w,
+            ..self.body
+        })
+    }
+
+    pub fn navigation(&mut self) {
+        self.blur();
+        self.replay.clear();
+        self.blurred_events = 0;
+        self.selected.edit().reset();
+        self.provisional = false;
+        self.rows.scroll = 0.;
+        self.across = 0.;
+        self.header_focus = None;
+        self.typeahead.reset();
+        self.hits.clear();
+        self.rows.count = 0;
+    }
+
+    pub fn update(&mut self, pane: &RealPaneListing, update: ListingUpdate) {
+        let maps = if self.provisional {
+            update.provisional_remap.into_iter().collect()
+        } else {
+            update.remaps
+        };
+        if !maps.is_empty() {
+            let cursor = self
+                .selected
+                .value
+                .cursor()
+                .and_then(|i| maps.iter().try_fold(i, |row, map| map.get(row)));
+            self.typeahead.refresh(pane.row_count(), cursor);
+            let top = self.rows.visible().start;
+            let offset = self.rows.scroll - top as f32 * self.rows.row_h;
+            if let Some(next) = maps.iter().try_fold(top, |row, map| map.get(row)) {
+                self.rows.scroll = next as f32 * self.rows.row_h + offset;
+            }
+            self.selected.remap(maps);
+            self.hits.clear();
+        } else if self.provisional != pane.is_provisional()
+            || matches!(pane.phase(), PanePhase::Failed(_))
+        {
+            self.navigation();
+        }
+        self.provisional = pane.is_provisional();
+        self.rows.count = pane.row_count();
+        self.rows.scroll = self.rows.clamp_scroll(self.rows.scroll);
+    }
+
+    pub fn reveal(&mut self, row: usize) {
+        self.selected.edit().select_only(row);
+        self.rows.scroll = self.rows.reveal(row);
+        self.keyboard = true;
+        self.focus_rows();
+    }
+
+    pub fn selection(&self) -> &Selection {
+        self.marquee.preview().unwrap_or(&self.selected.value)
+    }
+
+    pub fn pending(&self) -> bool {
+        self.selected.pending()
+    }
+
+    pub fn blocks_listing(&self) -> bool {
+        self.pending() || self.deferred.is_some() || self.typeahead.blocks_listing()
+    }
+
+    pub fn captured(&self) -> bool {
+        self.deferred.is_some()
+            || self.thumb.is_some()
+            || self.hthumb.is_some()
+            || self.title_down.is_some()
+            || self.table.dragging().is_some()
+            || self
+                .replay
+                .iter()
+                .rev()
+                .find_map(|(e, _, _)| match e {
+                    Event::Press {
+                        button: Button::Left,
+                        ..
+                    } => Some(true),
+                    Event::Release {
+                        button: Button::Left,
+                        ..
+                    } => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false)
+    }
+
+    pub fn tick(&mut self, pane: &mut RealPaneListing, now: Instant) -> bool {
+        if !self.selected.poll() {
+            self.replay.clear();
+            self.blurred_events = 0;
+        }
+        if !self.pending() && !self.typeahead.pending() && !self.replay.is_empty() {
+            let focus = (self.header_focus, self.keyboard, self.pointer);
+            let blurred = std::mem::take(&mut self.blurred_events);
+            let mut events = std::mem::take(&mut self.replay).into_iter().enumerate();
+            while let Some((i, (event, mods, at))) = events.next() {
+                self.apply_input(pane, &event, mods, at);
+                if i < blurred {
+                    self.typeahead.reset();
+                }
+                if i + 1 == blurred {
+                    (self.header_focus, self.keyboard, self.pointer) = focus;
+                }
+                // Navigation must see the search result, even when finding
+                // it takes multiple frames. Leave the tail in arrival order.
+                if self.typeahead.pending() {
+                    self.replay.extend(events.map(|(_, input)| input));
+                    break;
+                }
+            }
+        }
+        if !self.pending()
+            && self.typeahead.pending()
+            && let Some(row) =
+                self.typeahead
+                    .step(self.rows.count, self.selected.value.cursor(), |i| {
+                        pane.row(i)
+                            .map(|e| e.name.to_string_lossy())
+                            .unwrap_or_default()
+                    })
+        {
+            self.reveal(row);
+        }
+        let area = self.band_area();
+        let before = self.rows.scroll;
+        let active = self.marquee.tick(&mut self.rows, area, now);
+        if before != self.rows.scroll {
+            self.preview_count = self.marquee.preview().map(Selection::len);
+        }
+        active || self.pending() || self.typeahead.pending() || !self.replay.is_empty()
+    }
+
+    pub fn blur(&mut self) {
+        self.cancel_queued_press();
+        self.cancel();
+        self.blurred_events = self.replay.len();
+        self.typeahead.reset();
+    }
+
+    fn cancel_queued_press(&mut self) {
+        if let Some(index) = self.replay.iter().rposition(|(e, _, _)| {
+            matches!(
+                e,
+                Event::Press {
+                    button: Button::Left,
+                    ..
+                } | Event::Release {
+                    button: Button::Left,
+                    ..
+                }
+            )
+        }) && matches!(self.replay[index].0, Event::Press { .. })
+        {
+            self.replay.truncate(index);
+        }
+    }
+
+    fn drag_band(&mut self) -> bool {
+        let changed = self
+            .marquee
+            .drag(&self.rows, self.band_area(), self.pointer);
+        if changed {
+            self.preview_count = self.marquee.preview().map(Selection::len);
+        }
+        changed
+    }
+
+    pub fn ime(&self) -> Option<Rect> {
+        if self.header_focus.is_some() || self.captured() || self.rows.count == 0 {
+            return None;
+        }
+        let i = self
+            .selected
+            .value
+            .cursor()
+            .filter(|i| self.rows.visible().contains(i))
+            .unwrap_or(self.rows.visible().start);
+        let row = self.rows.rect(self.body, i);
+        Some(Rect::new(
+            row.x + self.skin.name_pad,
+            (row.y).max(self.body.y),
+            1.,
+            row.h,
+        ))
+    }
+
+    pub fn cancel(&mut self) {
+        self.marquee.cancel();
+        self.preview_count = None;
+        self.deferred = None;
+        self.thumb = None;
+        self.hthumb = None;
+        self.title_down = None;
+        if self.table.release() {
+            if let Some(k) = self.moved_edge.take() {
+                self.widths.save(&self.table, k);
+            }
+            self.loaded();
+        }
+    }
+
+    fn hover(&self) -> (Option<HeaderHit>, Option<usize>, bool) {
+        let (x, y) = self.pointer;
+        (
+            self.hit(),
+            self.hovered_row(),
+            self.track().is_some_and(|(r, _)| r.contains(x, y))
+                || self.horizontal().is_some_and(|(r, _)| r.contains(x, y)),
+        )
+    }
+
+    fn hit(&self) -> Option<HeaderHit> {
+        let (x, y) = self.pointer;
+        self.header
+            .contains(x, y)
+            .then(|| self.table.hit(self.grid(self.header), x, y))
+            .flatten()
+    }
+
+    pub fn cursor(&self) -> Option<Cursor> {
+        if matches!(self.hit(), Some(HeaderHit::Title(2))) {
+            return None;
+        }
+        cursor::of_header(
+            self.table
+                .dragging()
+                .map(HeaderHit::Edge)
+                .or_else(|| self.hit()),
+        )
+    }
+
+    fn press(&mut self, button: Button, clicks: u32, mods: Mods) -> bool {
+        let (x, y) = self.pointer;
+        if x < self.header.x || y < self.header.y || y >= self.status.y {
+            return false;
+        }
+        self.cancel();
+        self.typeahead.reset();
+        self.keyboard = false;
+        if self.header.contains(x, y) && button == Button::Left {
+            let grid = self.grid(self.header);
+            if clicks == 2
+                && let Some(k) = self
+                    .table
+                    .reset_edge(grid, x, y, &widths::columns(self.skin))
+            {
+                self.header_focus = Some(k);
+                self.widths.save(&self.table, k);
+            } else {
+                match self.table.press(grid, x, y) {
+                    Some(HeaderHit::Title(2)) => return true,
+                    Some(HeaderHit::Title(k)) => {
+                        self.title_down = Some(k);
+                        self.header_focus = Some(k);
+                    }
+                    Some(HeaderHit::Edge(k)) => self.header_focus = Some(k),
+                    None => {}
+                }
+            }
+            return true;
+        }
+        if let Some((track, thumb)) = self.horizontal()
+            && track.contains(x, y)
+            && button == Button::Left
+        {
+            if thumb.contains(x, y) {
+                self.hthumb = Some(x - thumb.x);
+            } else {
+                self.scroll_x(self.across + self.body.w * (x - thumb.x).signum());
+            }
+            return true;
+        }
+        if let Some((track, thumb)) = self.track()
+            && track.contains(x, y)
+            && button == Button::Left
+        {
+            if thumb.contains(x, y) {
+                self.thumb = Some(y - thumb.y);
+            } else {
+                self.rows.scroll = self
+                    .rows
+                    .clamp_scroll(self.rows.scroll + self.rows.view * (y - thumb.y).signum());
+            }
+            return true;
+        }
+        if !self.band_area().contains(x, y) || !matches!(button, Button::Left | Button::Right) {
+            return false;
+        }
+        self.header_focus = None;
+        let row = self.rows.row_at(self.body, x, y);
+        let item = self
+            .hits
+            .iter()
+            .any(|(i, icon, name)| Some(*i) == row && (icon.contains(x, y) || name.contains(x, y)));
+        if button == Button::Left
+            && self.marquee.press(
+                &self.rows,
+                self.band_area(),
+                self.pointer,
+                item,
+                mods,
+                &self.selected.value,
+            )
+        {
+            self.deferred = Some((row, mods));
+        } else if let Some(i) = row {
+            if button == Button::Right {
+                self.selected.edit().context(i);
+            } else {
+                self.selected.edit().click(i, mods);
+            }
+        } else if !mods.ctrl && !mods.shift {
+            self.selected.edit().clear();
+        }
+        true
+    }
+
+    fn release(&mut self, pane: &mut RealPaneListing, now: Instant) -> bool {
+        let (x, y) = self.pointer;
+        if self.table.dragging().is_some() {
+            self.drag(x);
+            self.cancel();
+        } else if let Some(k) = self.title_down.take() {
+            if self.hit() == Some(HeaderHit::Title(k)) {
+                pane.toggle_sort(SORT[k], now);
+            }
+        } else if let Some((row, mods)) = self.deferred.take() {
+            self.marquee.drag(&self.rows, self.band_area(), (x, y));
+            self.preview_count = None;
+            if self.marquee.preview().is_some() {
+                self.marquee.release(self.selected.edit());
+            } else {
+                self.marquee.cancel();
+                if let Some(i) = row {
+                    self.selected.edit().click(i, mods);
+                } else if !mods.ctrl && !mods.shift {
+                    self.selected.edit().clear();
+                }
+            }
+        } else if self.thumb.take().is_none() && self.hthumb.take().is_none() {
+            return false;
+        }
+        true
+    }
+
+    pub fn route_input(
+        &mut self,
+        pane: &mut RealPaneListing,
+        event: &Event,
+        mods: Mods,
+        now: Instant,
+    ) -> InputEffect {
+        let blocked = self.blocks_listing();
+        let changed = self.input(pane, event, mods, now);
+        InputEffect {
+            changed,
+            reschedule: changed || blocked != self.blocks_listing(),
+        }
+    }
+
+    fn input(
+        &mut self,
+        pane: &mut RealPaneListing,
+        event: &Event,
+        mods: Mods,
+        now: Instant,
+    ) -> bool {
+        if matches!(event, Event::Focus(false)) {
+            self.blur();
+            return true;
+        }
+        if pane.is_showing_previous() {
+            return false;
+        }
+        #[cfg(feature = "a11y")]
+        if let Event::Action(req) = event
+            && !self.accepts(pane, req.target_node, req.action)
+        {
+            return false;
+        }
+        // These actions need the mapped runs, cursor or range anchor. Keep
+        // their input order, coalescing motion during a pending band gesture.
+        if self.pending() || self.typeahead.pending() || !self.replay.is_empty() {
+            let queue = match event {
+                // Replay scrollbar and header presses too: their releases
+                // must not cross a queued selection or change its hit geometry.
+                Event::Press { x, y, .. } => {
+                    self.body.contains(*x, *y)
+                        || self.header.contains(*x, *y)
+                        || self
+                            .horizontal()
+                            .is_some_and(|(track, _)| track.contains(*x, *y))
+                }
+                Event::PointerMove { .. } | Event::Release { .. } => {
+                    !self.replay.is_empty() && self.captured()
+                }
+                Event::Wheel { .. } => !self.replay.is_empty(),
+                Event::Key(k) if k.name == Some(KeyName::Escape) => {
+                    self.typeahead.reset();
+                    self.cancel_queued_press();
+                    !self.replay.is_empty()
+                }
+                Event::Key(_) | Event::Text(_) => !self.captured(),
+                #[cfg(feature = "a11y")]
+                Event::Action(_) => true,
+                _ => false,
+            };
+            if queue {
+                if matches!(event, Event::PointerMove { .. })
+                    && matches!(self.replay.last(), Some((Event::PointerMove { .. }, _, _)))
+                {
+                    self.replay.pop();
+                }
+                if self.replay.len() < 128 {
+                    self.replay.push((event.clone(), mods, now));
+                } else {
+                    self.cancel_queued_press();
+                    self.selected.error = Some("Selection input queue full · Try again");
+                }
+                return true;
+            }
+        }
+        self.apply_input(pane, event, mods, now)
+    }
+
+    fn apply_input(
+        &mut self,
+        pane: &mut RealPaneListing,
+        event: &Event,
+        mods: Mods,
+        now: Instant,
+    ) -> bool {
+        match *event {
+            Event::PointerLeave => self.clear_hover(),
+            Event::PointerMove { x, y } => {
+                let was = self.hover();
+                self.pointer = (x, y);
+                if let (Some(grab), Some((track, thumb))) = (self.hthumb, self.horizontal()) {
+                    self.scroll_x(scroll::offset_for_hthumb(
+                        track,
+                        thumb.w,
+                        x - grab,
+                        self.table.width(),
+                        self.body.w,
+                    ));
+                    return true;
+                }
+                if let (Some(grab), Some((track, thumb))) = (self.thumb, self.track()) {
+                    self.rows.scroll = scroll::offset_for_thumb(
+                        track,
+                        thumb.h,
+                        y - grab,
+                        self.rows.content(),
+                        self.rows.view,
+                    );
+                    return true;
+                }
+                self.drag(x) || self.drag_band() || was != self.hover()
+            }
+            Event::Press {
+                x,
+                y,
+                button,
+                clicks,
+            } => {
+                self.pointer = (x, y);
+                self.press(button, clicks, mods)
+            }
+            Event::Release {
+                x,
+                y,
+                button: Button::Left,
+            } => {
+                self.pointer = (x, y);
+                self.release(pane, now)
+            }
+            Event::Wheel { dx, dy, .. }
+                if !mods.ctrl
+                    && self.pointer.0 >= self.header.x
+                    && self.pointer.1 >= self.header.y
+                    && self.pointer.1 < self.status.y =>
+            {
+                self.rows.scroll = self.rows.clamp_scroll(self.rows.scroll - dy);
+                self.scroll_x(self.across - dx);
+                self.drag_band();
+                true
+            }
+            Event::Key(ref key) => self.key(pane, key, now),
+            #[cfg(feature = "a11y")]
+            Event::Action(ref request) => {
+                self.action(pane, request.target_node, request.action, now)
+            }
+            Event::Text(ref text) if !self.captured() && self.header_focus.is_none() => {
+                self.jump(text, now)
+            }
+            _ => false,
+        }
+    }
+
+    fn jump(&mut self, text: &str, now: Instant) -> bool {
+        self.typeahead.push(text, now);
+        true
+    }
+
+    fn key(&mut self, pane: &mut RealPaneListing, key: &KeyPress, now: Instant) -> bool {
+        use KeyName::*;
+        let m = key.mods;
+        let name = key.name.as_ref();
+        if name == Some(&Escape) {
+            self.cancel();
+            self.typeahead.reset();
+            self.focus_rows();
+            return true;
+        }
+        if self.captured() {
+            return false;
+        }
+        if name == Some(&Tab) && !m.ctrl && !m.alt {
+            self.typeahead.reset();
+            if self.header_focus.is_some() {
+                self.focus_rows();
+            } else {
+                self.focus_column(0);
+            }
+            self.keyboard = true;
+            return true;
+        }
+        if let (Some(k), Some(n)) = (self.header_focus, name) {
+            self.keyboard = true;
+            if self.resize(k, |table| table.resize_key(k, n, m)) {
+                self.focus_column(k);
+                self.widths.save(&self.table, k);
+                return true;
+            }
+            if !m.none() {
+                return false;
+            }
+            match n {
+                Left => self.focus_column(k.saturating_sub(1)),
+                Right => self.focus_column((k + 1).min(SORT.len() - 1)),
+                Enter | Space if self.table.columns()[k].sortable => pane.toggle_sort(SORT[k], now),
+                Down => {
+                    self.focus_rows();
+                    if self.rows.count > 0 && self.selected.value.cursor().is_none() {
+                        self.reveal(0);
+                    }
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        if keys::types_text(m)
+            && let Some(text) = key.text.as_deref()
+            && text.chars().any(|c| !c.is_control())
+        {
+            return self.jump(text, now);
+        }
+        if m.alt || m.control {
+            return false;
+        }
+        match name {
+            Some(Char('a')) if m.ctrl && !m.shift => {
+                self.selected.edit().select_all(self.rows.count)
+            }
+            Some(Space) if m.ctrl && self.rows.count > 0 => {
+                let i = self.selected.value.cursor().unwrap_or(0);
+                self.selected.edit().toggle(i);
+                self.rows.scroll = self.rows.reveal(i);
+            }
+            _ => {
+                let nav = match name {
+                    Some(Up) => Nav::Up,
+                    Some(Down) => Nav::Down,
+                    Some(Home) => Nav::Home,
+                    Some(End) => Nav::End,
+                    Some(PageUp) => Nav::PageUp,
+                    Some(PageDown) => Nav::PageDown,
+                    _ => return false,
+                };
+                if let Some(i) = self.rows.nav(self.selected.value.cursor(), nav) {
+                    if m.ctrl && !m.shift {
+                        self.selected.edit().set_cursor(i);
+                    } else {
+                        self.selected.edit().click(i, m);
+                    }
+                    self.rows.scroll = self.rows.reveal(i);
+                }
+            }
+        }
+        self.typeahead.reset();
+        self.focus_rows();
+        self.keyboard = true;
+        true
+    }
+}

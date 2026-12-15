@@ -1299,6 +1299,7 @@ version = "0.1.0"
 dependencies = [
  "mdfile-core",
  "mdfile-win",
+ "mdshared-app",
  "mdshared-text",
  "mdshared-ui",
  "serde_json",
@@ -1323,7 +1324,7 @@ dependencies = [
 [[package]]
 name = "mdshared-app"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=4a1f32b426e4414c842b27a49c45024749f98309#4a1f32b426e4414c842b27a49c45024749f98309"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=cd17c64e688f657828323b0e5916266d1f011577#cd17c64e688f657828323b0e5916266d1f011577"
 dependencies = [
  "libc",
  "notify",
@@ -1333,7 +1334,7 @@ dependencies = [
 [[package]]
 name = "mdshared-text"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=4a1f32b426e4414c842b27a49c45024749f98309#4a1f32b426e4414c842b27a49c45024749f98309"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=cd17c64e688f657828323b0e5916266d1f011577#cd17c64e688f657828323b0e5916266d1f011577"
 dependencies = [
  "parley",
  "png",
@@ -1347,7 +1348,7 @@ dependencies = [
 [[package]]
 name = "mdshared-ui"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=4a1f32b426e4414c842b27a49c45024749f98309#4a1f32b426e4414c842b27a49c45024749f98309"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=cd17c64e688f657828323b0e5916266d1f011577#cd17c64e688f657828323b0e5916266d1f011577"
 dependencies = [
  "accesskit",
  "accesskit_winit",

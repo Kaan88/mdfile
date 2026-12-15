@@ -1,8 +1,8 @@
 # mdfile: working notes for agents
 
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
-`m1/05-compact` builds on `m1/08-pathbar`. The pane now streams compact rows and installs
-worker-prepared views.**
+`m1/06-details` builds on `m1/05-compact`. Details verified on unified toolkit main
+`cd17c64e`. Windows `test.ps1` passed formatting, Clippy, no-default-features and 143 tests.**
 
 ## Read first
 
@@ -19,10 +19,60 @@ worker-prepared views.**
 | M1 task | On this branch | Next |
 |---|---|---|
 | 1–4, 9 | Workspace and window, parser, pane listing, streaming and network protections | Carry the common toolkit pin forward as the remaining toolkit changes merge |
-| 5 | Compact scans and views, lazy remaps, native watch invalidation and compact local reconciliation | Task 6: consume the row and remap API below. Task 14: measure Details in the real window. |
-| 8 | PathBar (#395), asynchronous folder menus/completion and typed destinations. Only a listing summary until Details lands. | Task 6: render the listing and its selected file; task 7: feed history through `navigate`. Task 10 supplies mapped-drive classification. |
+| 5 | Compact scans and views, lazy remaps, native watch invalidation and compact local reconciliation | Task 14: measure Details in the real window. |
+| 6 | `crates/mdfile/src/details/` renders the active pane. Tab moves between rows and header, Left/Right chooses a header, Shift+Left/Right sizes it, Enter sorts. Double-click an edge to reset. | Task 7: restore selection and scroll after `navigate`; task 12: replace generic glyphs in `paint.rs`. |
+| 8 | PathBar (#395), asynchronous folder menus/completion and typed destinations. | Task 7: feed history through `navigate`. Task 10 supplies mapped-drive classification. |
 
-Task 6 handoff: use `PaneListing::row_count`, `row(i)` (borrowed `OsStr` and attributes)
+Task 6 fixture: set `MDFILE_DETAILS_SPECIMEN` to an absolute scratch PNG path and run
+`cargo test --locked -p mdfile look_a_fixture_and_real_hit_boxes`. The test uses a real
+23-entry temporary folder, mockup 03's row states and the production Painter at 1280×800
+logical px in light and dark at 100%, 125% and 150%. It checks Look A geometry, numeric
+alignment and pixel colours, excluding sidebar, chrome and the fixture file dates. The
+other five PNGs add a theme and scale suffix. Widths use a separate atomic `details.ini`
+in the app data directory after first frame; tests inject a temporary path. Task 13 can
+fold these into settings. **Type sorting disabled:** F1 Kind distinguishes file/folder,
+not the displayed extension labels. Enable once the listing can sort by those off-thread.
+Status byte totals are limited to selections of up to 64 files without folders until a background aggregate is
+available. The vertical scrollbar overlays rows. Overflowing columns scroll horizontally.
+
+`poll_listing` holds further view installs during large selection remaps, marquee gestures
+and restarted type searches. `ListingWake` retains missed wakes until a poll. A single lazy
+worker resolves one generation at a time, with one replacement slot and an independent
+one-result channel per job. Modifier gestures replay against the installed selection.
+The Details timer also advances bounded type-to-jump slices. `accessible.rs` creates
+nodes for the viewport and off-screen cursor; avoid `a11y::list` here (all rows).
+
+2026-12-15: compared all six renders to headless Chrome `03-details.html?thumb=1&look=a`
+on Windows. The header rule, row fills, size right edge and status rule align. At 1×,
+selection is `#dce7f6` and starts at x=244/y=340 for row 8. Differences: toolkit text
+rasterization and proportional digits, device-pixel focus outline at fractional scales,
+generic icons, dimmed Type heading, and the natural order of `mdfile.ico`, the zip
+and shortcut versus the hand-authored order. Excluding the dates and those three
+rows, exact pixel agreement in the Details pane and left 320 px of status was:
+
+| `cd17c64e` | 100% | 125% | 150% |
+|---|---:|---:|---:|
+| Light | 95.885% | 96.152% | 96.456% |
+| Dark | 95.897% | 96.135% | 96.452% |
+
+Sidebar, title/address chrome and status controls aren't in this fixture.
+Reproduce in PowerShell with Pillow and NumPy (omit `--chrome` to reuse references):
+
+```powershell
+$out = New-Item -ItemType Directory -Force target/details-review
+$env:MDFILE_DETAILS_SPECIMEN = Join-Path $out.FullName details.png
+cargo test --locked -p mdfile --bin mdfile look_a_fixture_and_real_hit_boxes
+python tools/compare_details.py --specimen $env:MDFILE_DETAILS_SPECIMEN --references $out.FullName --chrome "C:\Program Files\Google\Chrome\Application\chrome.exe"
+```
+
+Task 7 handoff: route navigation through `app.rs::navigate`. Capture the outgoing pane's
+selection and top row plus fractional scroll offset before `begin_navigation` calls
+`Details::navigation` (resets state). Store identities rather than provisional indices.
+Restore once on the matching Ready generation in `poll_listing` after `Details::update`
+and `layout`. Give the explicit `select_name` destination precedence: `resolve_selection`
+consumes it once and calls `Details::reveal`. Keep large selection work off the UI thread.
+
+Listing API: use `PaneListing::row_count`, `row(i)` (borrowed `OsStr` and attributes)
 and `path_at(i)` for visible rows only. Use `listing().row_of(path)` on committed rows.
 `toggle_sort(column, now)`, `set_filter` and `set_show_hidden` request asynchronous views.
 Schedule `next_deadline()` after requests and `poll(now)` on wakes and deadlines, including
@@ -102,7 +152,7 @@ was run and what was not, with the Windows version and the display scale. Result
   `markdown-shared-rs`, `sprawl` and `markdown-viewer-rs` (all public). For the toolkit, fetch
   and check out the pin: `git -C ref/markdown-shared-rs fetch --depth 400 origin main` then
   `git -C ref/markdown-shared-rs checkout 745a073`. Never edit, build or run cargo inside `ref/`.
-- M1 product code pins toolkit `4a1f32b4` (`feat/dirlist-compact`); the spikes stay on `745a073`.
+- M1 product code pins toolkit `cd17c64e` (`main`); the spikes stay on `745a073`.
   Read the toolkit's `docs/CHANGES.md` when moving the pin.
 - Cargo: use the defaults. Never set a custom target or build directory (the user's global
   CLAUDE.md explains why).

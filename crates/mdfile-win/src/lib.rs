@@ -9,6 +9,33 @@ pub use io_cancel::WinSyncIoCanceller;
 
 use std::time::Instant;
 
+/// Convert a UTC file timestamp to the local clock for a visible Details cell.
+#[cfg(windows)]
+pub fn local_time(time: std::time::SystemTime) -> Option<String> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(11_644_473_600);
+    let ticks = u64::try_from(time.duration_since(epoch).ok()?.as_nanos() / 100).ok()?;
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    // SAFETY: plain integer fields; both outputs are written before use. Null selects local TZ.
+    unsafe {
+        let mut utc: SYSTEMTIME = std::mem::zeroed();
+        let mut local = utc;
+        if FileTimeToSystemTime(&file, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0
+        {
+            return None;
+        }
+        Some(format!(
+            "{:02}.{:02}.{:04} {:02}:{:02}",
+            local.wDay, local.wMonth, local.wYear, local.wHour, local.wMinute
+        ))
+    }
+}
+
 /// Returns the process creation time aligned to [`Instant`], when available on this platform.
 ///
 /// Used as the zero point of [`mdfile_core::trace::StartupTrace`] so first-frame timings include
