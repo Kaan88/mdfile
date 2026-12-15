@@ -101,9 +101,15 @@ def validate(record, mode, expected):
     if mode == "scroll":
         return check_scroll(app["scroll"], complete["ms"])
     require("scroll" not in app, "scroll during startup")
+    launch, created, returned = [
+        positive(record[key], key, True) for key in ("launch_ft", "created_ft", "returned_ft")
+    ]
+    require(launch <= created <= returned and returned - launch < 60 * 10_000_000,
+            "process creation outside external launch window")
     age = positive(record["sample_ms"], "sample age")
     require(3000 <= age <= 3100, "invalid 3 s sample")
     positive(record["private_bytes"], "private commit", True)
+    return (created - launch) / 10_000
 
 
 def stats(values):
@@ -129,8 +135,11 @@ def summarize(records, mode, expected):
 
     apps = [r["app"] for r in records]
     frames = [a["startup"]["marks"][-1]["ms"] for a in apps]
+    external = [round(delay + frame, 4) for delay, frame in zip(runs, frames)]
     streamed = [a["usable"]["ms"] for a in apps if a["usable"]["kind"] == "streamed"]
     result.update(first_frame_ms=stats(frames),
+                  launch_to_creation_ms=stats(runs),
+                  launch_to_first_host_visible_ms=stats(external),
                   usable_ms=stats([a["usable"]["ms"] for a in apps]),
                   streamed_count=len(streamed),
                   streamed_ms=stats(streamed) if len(streamed) == len(apps) else None,
@@ -143,6 +152,6 @@ def summarize(records, mode, expected):
             for ms, a in zip(frames, apps)
         )
     if mode == "after-reboot":
-        result["first_under_150ms"] = sum(ms < 150 for ms in frames)
-        result["first_within_300ms"] = sum(ms <= 300 for ms in frames)
+        result["external_first_under_150ms"] = sum(ms < 150 for ms in external)
+        result["external_first_within_300ms"] = sum(ms <= 300 for ms in external)
     return result

@@ -112,12 +112,13 @@ def launch(directory, args, boot, index):
         with windows_sample.held_file(args.exe) as image, (directory / "log.txt").open("xb") as log:
             require(os.fstat(image.fileno()).st_ino == args.manifest["image_id"],
                     "replaced campaign executable")
-            raw["launched_ns"] = time.time_ns()
             deadline = time.monotonic() + 60
+            raw["launch_ft"] = windows_sample.filetime()
             child = subprocess.Popen([str(args.exe), "--measure-m1", "--", str(args.fixture)],
                                      cwd=directory, env=env, stdin=subprocess.DEVNULL,
                                      stdout=log, stderr=subprocess.STDOUT)
             try:
+                raw["returned_ft"] = windows_sample.filetime()
                 raw["pid"] = child.pid
                 if args.mode != "scroll":
                     raw.update(windows_sample.sample(child))
@@ -130,6 +131,13 @@ def launch(directory, args, boot, index):
             raw.update(image_info(image))
         check_image(raw, args.manifest)
         windows_sample.check_local(directory)
+        if raw["exit"]:
+            reason = f"child exit {raw['exit']}"
+            with (directory / "log.txt").open("rb") as log:
+                for line in log.read(4096).decode("utf-8", errors="replace").splitlines():
+                    if line.startswith("mdfile measurement:"):
+                        reason += f": {line}"
+            raise RuntimeError(reason)
         raw["app"] = load(directory / "result.json")
         validate(raw, args.mode, args.expected)
         write(directory / "accepted.json", raw)
@@ -197,7 +205,7 @@ def cold_slots(args, series, recover):
     return slots
 
 
-def records(args, series, *, recover=False):
+def records(args, series, *, recover=False, rejected=None):
     cold = args.mode == "after-reboot"
     if cold:
         slots = cold_slots(args, series, recover)
@@ -218,8 +226,11 @@ def records(args, series, *, recover=False):
         accepted = directory / "accepted.json"
         if (directory / "rejected.json").exists():
             rejection = load(directory / "rejected.json")
-            require(cold and not accepted.exists() and rejection.pop("reason")
+            reason = rejection.pop("reason")
+            require(cold and not accepted.exists() and isinstance(reason, str) and reason
                     and rejection == request, "ambiguous or rejected run")
+            if rejected is not None:
+                rejected.append(dict(boot=boot, index=index, reason=reason))
             continue
         raw = load(accepted)
         require(all(raw[k] == v for k, v in request.items()), "wrong accepted identity")
@@ -278,8 +289,12 @@ def collect_locked(args, series):
 
 def report(args, series):
     campaign(args)
-    rows = records(args, series)
-    print(json.dumps(summarize(rows, args.mode, args.expected), indent=2))
+    rejected = []
+    rows = records(args, series, rejected=rejected)
+    result = summarize(rows, args.mode, args.expected)
+    if args.mode == "after-reboot":
+        result.update(rejected_count=len(rejected), rejected_boots=rejected)
+    print(json.dumps(result, indent=2))
 
 
 def main():

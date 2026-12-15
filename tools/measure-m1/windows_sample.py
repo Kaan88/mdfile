@@ -85,6 +85,14 @@ def boot_id():
     return str(guid)
 
 
+def filetime(kernel=None):
+    """Precise UTC FILETIME, in the same 100 ns units as GetProcessTimes."""
+    kernel = kernel or c.WinDLL("kernel32")
+    now = c.c_uint64()
+    kernel.GetSystemTimePreciseAsFileTime(c.byref(now))
+    return now.value
+
+
 def sample(process):
     kernel = c.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.restype = w.HANDLE
@@ -99,9 +107,7 @@ def sample(process):
             raise c.WinError(c.get_last_error())
 
         def age_ms():
-            now = c.c_uint64()
-            kernel.GetSystemTimePreciseAsFileTime(c.byref(now))
-            return (now.value - created.value) / 10000
+            return (filetime(kernel) - created.value) / 10000
 
         remaining = 3000 - age_ms()
         if remaining > 3100:
@@ -118,6 +124,6 @@ def sample(process):
         after = age_ms()
         if process.poll() is not None or not 3000 <= before <= after <= 3100:
             raise RuntimeError(f"invalid memory sample window {before}..{after} ms")
-        return dict(sample_ms=after, private_bytes=counters.PrivateUsage)
+        return dict(created_ft=created.value, sample_ms=after, private_bytes=counters.PrivateUsage)
     finally:
         kernel.CloseHandle(handle)

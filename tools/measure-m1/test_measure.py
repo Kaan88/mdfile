@@ -26,11 +26,23 @@ def synthetic(mode="warm", expected=100000):
                usable=dict(kind="streamed", frame=2, rows=8, ms=70),
                complete=dict(frame=4, rows=expected, ms=220))
     return dict(id=token, app=app, mode=mode, expected=expected, exit=0,
+                launch_ft=100, created_ft=150, returned_ft=200,
                 sample_ms=3001, private_bytes=12345, exe_bytes=300, sha256="a"*64,
                 fixture="synthetic", boot=str(uuid4()))
 
 
 class Series(unittest.TestCase):
+    def test_external_clock_thresholds(self):
+        rows = [synthetic("after-reboot") for _ in range(5)]
+        for row, delay in zip(rows, (0, 99, 100, 250, 251)):
+            row["created_ft"] = row["launch_ft"] + delay * 10000
+            row["returned_ft"] = row["created_ft"] + 50
+        result = summarize(rows, "after-reboot", 100000)
+        self.assertEqual(result["first_frame_ms"]["worst"], 50)
+        self.assertEqual(result["launch_to_first_host_visible_ms"], dict(median=150, worst=301))
+        self.assertEqual(result["external_first_under_150ms"], 2)
+        self.assertEqual(result["external_first_within_300ms"], 4)
+
     def test_warm(self):
         rows = [synthetic() for _ in range(30)]
         for i, row in enumerate(rows):
@@ -53,6 +65,8 @@ class Series(unittest.TestCase):
             (("app", "usable", "ms"), float("nan")),
             (("app", "usable", "frame"), 4),
             (("sample_ms",), 3101), (("private_bytes",), True),
+            (("launch_ft",), 151), (("created_ft",), 201), (("returned_ft",), 0),
+            (("created_ft",), 150.5), (("returned_ft",), 600000100),
         ]:
             row = synthetic()
             obj = row
@@ -94,6 +108,9 @@ class Series(unittest.TestCase):
 @unittest.skipUnless(measure.os.name == "nt", "Windows file sharing")
 class Campaign(unittest.TestCase):
     def setUp(self):
+        self.clock = patch("measure.windows_sample.filetime", return_value=100)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         out = Path(temp.name)
@@ -182,14 +199,23 @@ class Campaign(unittest.TestCase):
     @patch("measure.windows_sample.boot_id")
     def test_manual_boot(self, boot, sample, popen):
         args = self.args
-        sample.return_value = dict(sample_ms=3002, private_bytes=4321)
+        sample.return_value = dict(created_ft=100, sample_ms=3002, private_bytes=4321)
         popen.side_effect = self.fake_child
         series = args.out / "after-reboot-1000"
+        failed = boot.return_value = str(uuid4())
+        with patch("measure.launch", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            measure.collect(args, series)
         with redirect_stdout(io.StringIO()):
             for _ in range(5):
                 boot.return_value = str(uuid4())
                 measure.collect(args, series)
+        with redirect_stdout(io.StringIO()) as out:
             measure.report(args, series)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["samples"], 5)
+        self.assertEqual(result["rejected_count"], 1)
+        self.assertEqual(result["rejected_boots"], [
+            dict(boot=failed, index=1, reason="interrupted collection")])
         rows = measure.records(args, series)
         args.expected = 100000
         with self.assertRaises(FileExistsError):
@@ -200,7 +226,7 @@ class Campaign(unittest.TestCase):
             summarize(rows, args.mode, 1000)
 
     @patch("measure.windows_sample.boot_id")
-    @patch("measure.windows_sample.sample", return_value=dict(sample_ms=3001, private_bytes=88))
+    @patch("measure.windows_sample.sample", return_value=dict(created_ft=100, sample_ms=3001, private_bytes=88))
     @patch("measure.subprocess.Popen")
     def test_lock_and_pin(self, popen, sample, boot):
         args = self.args
@@ -236,7 +262,7 @@ class Campaign(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             measure.collect(args, self.series)
 
-    @patch("measure.windows_sample.sample", return_value=dict(sample_ms=3001, private_bytes=88))
+    @patch("measure.windows_sample.sample", return_value=dict(created_ft=100, sample_ms=3001, private_bytes=88))
     @patch("measure.subprocess.Popen")
     def test_image_digest_and_replacement(self, popen, sample):
         args = self.args
@@ -251,7 +277,7 @@ class Campaign(unittest.TestCase):
         self.assertEqual(popen.call_count, 1)
 
     @patch("measure.windows_sample.boot_id")
-    @patch("measure.windows_sample.sample", return_value=dict(sample_ms=3001, private_bytes=88))
+    @patch("measure.windows_sample.sample", return_value=dict(created_ft=100, sample_ms=3001, private_bytes=88))
     @patch("measure.subprocess.Popen")
     def test_interrupted_cold(self, popen, sample, boot):
         args = self.args
@@ -297,7 +323,7 @@ class Campaign(unittest.TestCase):
             measure.records(args, self.series)
 
     @patch("measure.windows_sample.boot_id")
-    @patch("measure.windows_sample.sample", return_value=dict(sample_ms=3001, private_bytes=88))
+    @patch("measure.windows_sample.sample", return_value=dict(created_ft=100, sample_ms=3001, private_bytes=88))
     @patch("measure.subprocess.Popen")
     def test_stale_files(self, popen, sample, boot):
         args = self.args
@@ -352,7 +378,7 @@ class Campaign(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reparse"):
                 measure.windows_sample.check_local(args.small)
 
-    @patch("measure.windows_sample.sample", return_value=dict(sample_ms=3001, private_bytes=88))
+    @patch("measure.windows_sample.sample", return_value=dict(created_ft=100, sample_ms=3001, private_bytes=88))
     @patch("measure.subprocess.Popen")
     def test_nonfinite_rejected(self, popen, sample):
         popen.return_value.pid = 123
@@ -402,9 +428,10 @@ class Campaign(unittest.TestCase):
     @patch("measure.windows_sample.time.sleep")
     @patch("measure.windows_sample.c.WinDLL")
     def test_private_commit(self, dll, sleep):
+        self.clock.stop()  # restore the real FILETIME wrapper; kernel32 remains mocked
         kernel = dll.return_value
         kernel.OpenProcess.return_value = 55
-        clock = iter([500, 3001, 3002])
+        clock = iter([100, 600, 3101, 3102])
 
         def timestamp(ptr):
             ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint64))[0] = next(clock) * 10000
@@ -416,10 +443,15 @@ class Campaign(unittest.TestCase):
             return True
 
         kernel.GetSystemTimePreciseAsFileTime.side_effect = timestamp
+        def creation(handle, created, *unused):
+            timestamp(created)
+            return True
+
+        kernel.GetProcessTimes.side_effect = creation
         kernel.K32GetProcessMemoryInfo.side_effect = memory
         child = Mock(pid=123, **{"poll.return_value": None})
         self.assertEqual(measure.windows_sample.sample(child),
-                         dict(sample_ms=3002, private_bytes=888))
+                         dict(created_ft=1000000, sample_ms=3002, private_bytes=888))
         sleep.assert_called_once_with(2.5)
         kernel.CloseHandle.assert_called_once()
 
