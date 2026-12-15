@@ -336,12 +336,13 @@ fn check_ink(image: &Bitmap, pal: &Palette, percent: u32, name: &str) {
         );
     }
     let close = [[388, 20, 394, 26], [485, 25, 492, 32], [582, 30, 591, 39]][i];
+    assert_ne!(pal.text, pal.muted);
     assert_eq!(ink(380, 402, pal.bar, pal.text, 16), close);
     let adjacent = name == "tabs-adjacent";
     let dx = if adjacent { 180 } else { 360 };
     assert_eq!(pixel(scale(380 + dx), scale(13)), pal.hover);
     assert_eq!(
-        ink(380 + dx, 402 + dx, pal.hover, pal.text, 16),
+        ink(380 + dx, 402 + dx, pal.hover, pal.muted, 16),
         [
             close[0] + scale(dx),
             close[1],

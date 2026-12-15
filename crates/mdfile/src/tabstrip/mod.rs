@@ -221,10 +221,12 @@ impl<'a> Strip<'a> {
                 close_pressed: pressed == close,
                 ..Default::default()
             };
-            // Let chrome paint the curved join, hover and close. Its close uses
-            // muted by default; keep the icon and label on the original palette.
+            // CSS makes the close inherit the tab's foreground, including
+            // when the pointer is directly over the close button.
+            let close_ink = if state.active { pal.text } else { pal.muted };
             let chrome_pal = Palette {
-                muted: pal.text,
+                muted: close_ink,
+                text: close_ink,
                 ..*pal
             };
             chrome::draw_tab_with(

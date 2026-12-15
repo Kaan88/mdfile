@@ -54,10 +54,10 @@ and after this fix. Twenty is a layout comparison, not a like-for-like score.
 | Theme | Scale | Five `de1a582` | Five now | Adjacent now | Twenty now |
 |---|---:|---:|---:|---:|---:|
 | Light | 100% | 92.284% | 92.697% | 92.687% | 81.776% |
-| Light | 125% | 93.789% | 93.787% | 93.772% | 82.019% |
+| Light | 125% | 93.789% | 93.789% | 93.773% | 82.019% |
 | Light | 150% | 93.956% | 94.338% | 94.322% | 83.048% |
-| Dark | 100% | 92.417% | 92.884% | 92.828% | 81.790% |
-| Dark | 125% | 93.744% | 93.736% | 93.727% | 82.148% |
+| Dark | 100% | 92.417% | 92.886% | 92.830% | 81.790% |
+| Dark | 125% | 93.744% | 93.744% | 93.736% | 82.148% |
 | Dark | 150% | 93.907% | 94.226% | 94.242% | 83.105% |
 
 At 1× the first folder's ink moved from x=[63,76) to [62,75) at a 12 px
@@ -65,8 +65,8 @@ inset, matching Chrome. At 125% the quiet separator between tabs four and
 five now covers [961,963) instead of just x=962. Tests check icon, label,
 close and separator ink in both themes at all three scales. Remaining
 differences include text and SVG rasterization and fractional rounding.
-Both visible close strokes use `pal.text`; Chrome inherits muted ink for
-the inactive hover, contributing to the small 125% five-tab difference.
+Close strokes inherit the tab foreground as in mockup 07. The render tests
+check `pal.text` on the active tab and `pal.muted` on the hovered inactive tab.
 
 Reproduce in a fresh PowerShell with Pillow and NumPy. Omit `--chrome` to reuse
 the 18 local references. The output directory holds images only.
