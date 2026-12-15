@@ -65,18 +65,24 @@ fn parse_options(
                 )?);
             }
             "--" => {
+                if opts.start_folder.is_some() {
+                    return Err("expected only one start folder".into());
+                }
                 opts.start_folder = Some(
                     it.next()
                         .filter(|s| !s.is_empty())
                         .ok_or("expected a folder after --")?
                         .into(),
                 );
+                if it.next().is_some() {
+                    return Err("expected only one start folder".into());
+                }
                 break;
             }
-            _ if !arg.is_empty()
-                && !arg.as_encoded_bytes().starts_with(b"--")
-                && opts.start_folder.is_none() =>
-            {
+            _ if !arg.is_empty() && !arg.as_encoded_bytes().starts_with(b"--") => {
+                if opts.start_folder.is_some() {
+                    return Err("expected only one start folder".into());
+                }
                 opts.start_folder = Some(arg.into())
             }
             _ => {}
@@ -130,6 +136,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_rejects_ambiguous_start_folders() {
+        for args in [vec!["a", "b"], vec!["a", "--", "b"], vec!["--", "a", "b"]] {
+            assert!(parse_options(args.into_iter().map(Into::into), None, Instant::now()).is_err());
+        }
+        assert_eq!(
+            parse_options(["--".into(), "--literal".into()], None, Instant::now())
+                .unwrap()
+                .start_folder,
+            Some("--literal".into())
+        );
+    }
 
     #[test]
     fn seconds_rejects_unrepresentable_duration() {

@@ -38,9 +38,38 @@ pub struct Bookmark {
     selected: remap::Saved,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Activation {
+    generation: mdfile_core::listing::Generation,
+    pub name: std::ffi::OsString,
+    pub kind: mdshared_app::dirlist::Kind,
+}
+impl Activation {
+    fn at(pane: &RealPaneListing, row: Option<usize>) -> Option<Self> {
+        if pane.is_showing_previous() {
+            return None;
+        }
+        let entry = pane.row(row?)?;
+        Some(Self {
+            generation: pane.generation(),
+            name: entry.name.into(),
+            kind: entry.kind,
+        })
+    }
+    pub fn matches(&self, pane: &RealPaneListing, row: Option<usize>) -> bool {
+        Self::at(pane, row).as_ref() == Some(self)
+    }
+}
+struct FirstPress {
+    item: Activation,
+    point: (f32, f32),
+    released: bool,
+}
+
 pub struct Details {
     reveal_pending: bool,
-    open: Option<usize>,
+    open: Option<Activation>,
+    first: Option<FirstPress>,
     skin: Skin,
     header: Rect,
     body: Rect,
@@ -52,7 +81,7 @@ pub struct Details {
     selected: remap::Selected,
     provisional: bool,
     typeahead: jump::Jump,
-    replay: Vec<(Event, Mods, Instant)>,
+    replay: Vec<(Event, Mods, Instant, Option<Activation>)>,
     blurred_events: usize,
     preview_count: Option<usize>,
     pointer: (f32, f32),
@@ -74,6 +103,7 @@ impl Details {
         let mut result = Self {
             reveal_pending: false,
             open: None,
+            first: None,
             skin,
             header: empty,
             body: empty,
@@ -264,7 +294,7 @@ impl Details {
             .restore(saved.selected, rows, folder.to_path_buf());
     }
 
-    pub fn take_open(&mut self) -> Option<usize> {
+    pub fn take_open(&mut self) -> Option<Activation> {
         self.open.take()
     }
 
@@ -316,6 +346,14 @@ impl Details {
         self.provisional = pane.is_provisional();
         self.rows.count = pane.row_count();
         self.rows.scroll = self.rows.clamp_scroll(self.rows.scroll);
+        if let Some(first) = &self.first
+            && !first.item.matches(
+                pane,
+                self.rows.row_at(self.body, first.point.0, first.point.1),
+            )
+        {
+            self.first = None;
+        }
     }
 
     pub fn reveal(&mut self, row: usize) {
@@ -360,8 +398,21 @@ impl Details {
         self.selected.pending()
     }
 
+    pub fn queued_edits(&self) -> bool {
+        !self.replay.is_empty()
+    }
+
+    // Don't let repeated travel queue up old directory snapshots behind
+    // name packing. The UI stays live; the Details timer retries departure.
+    pub fn defer_departure(&self) -> bool {
+        self.queued_edits() || self.selected.packing()
+    }
+
     pub fn blocks_listing(&self) -> bool {
-        self.pending() || self.deferred.is_some() || self.typeahead.blocks_listing()
+        self.pending()
+            || self.queued_edits()
+            || self.deferred.is_some()
+            || self.typeahead.blocks_listing()
     }
 
     pub fn captured(&self) -> bool {
@@ -374,7 +425,7 @@ impl Details {
                 .replay
                 .iter()
                 .rev()
-                .find_map(|(e, _, _)| match e {
+                .find_map(|(e, ..)| match e {
                     Event::Press {
                         button: Button::Left,
                         ..
@@ -406,8 +457,8 @@ impl Details {
             let focus = (self.header_focus, self.keyboard, self.pointer);
             let blurred = std::mem::take(&mut self.blurred_events);
             let mut events = std::mem::take(&mut self.replay).into_iter().enumerate();
-            while let Some((i, (event, mods, at))) = events.next() {
-                self.apply_input(pane, &event, mods, at);
+            while let Some((i, (event, mods, at, double))) = events.next() {
+                self.apply_input(pane, &event, mods, at, double);
                 if i < blurred {
                     self.open = None;
                     self.typeahead.reset();
@@ -450,14 +501,19 @@ impl Details {
 
     pub fn blur(&mut self) {
         self.open = None;
+        self.first = None;
         self.cancel_queued_press();
+        self.replay.retain_mut(|(event, _, _, double)| {
+            *double = None;
+            !matches!(event,Event::Key(k) if k.name==Some(KeyName::Enter))
+        });
         self.cancel();
         self.blurred_events = self.replay.len();
         self.typeahead.reset();
     }
 
     fn cancel_queued_press(&mut self) {
-        if let Some(index) = self.replay.iter().rposition(|(e, _, _)| {
+        if let Some(index) = self.replay.iter().rposition(|(e, ..)| {
             matches!(
                 e,
                 Event::Press {
@@ -504,6 +560,12 @@ impl Details {
     }
 
     pub fn cancel(&mut self) {
+        self.first = None;
+        self.open = None;
+        self.cancel_gesture();
+    }
+
+    fn cancel_gesture(&mut self) {
         self.marquee.cancel();
         self.preview_count = None;
         self.deferred = None;
@@ -553,7 +615,7 @@ impl Details {
         if x < self.header.x || y < self.header.y || y >= self.status.y {
             return false;
         }
-        self.cancel();
+        self.cancel_gesture();
         self.typeahead.reset();
         self.keyboard = false;
         if self.header.contains(x, y) && button == Button::Left {
@@ -607,15 +669,6 @@ impl Details {
         }
         self.header_focus = None;
         let row = self.rows.row_at(self.body, x, y);
-        if button == Button::Left
-            && clicks == 2
-            && mods.none()
-            && let Some(i) = row
-        {
-            self.selected.edit().select_only(i);
-            self.open = Some(i);
-            return true;
-        }
         let item = self
             .hits
             .iter()
@@ -693,12 +746,17 @@ impl Details {
         mods: Mods,
         now: Instant,
     ) -> bool {
-        if matches!(event, Event::Focus(false)) {
+        if matches!(event, Event::Focus(false) | Event::PressLost { .. }) {
             self.blur();
             return true;
         }
         if pane.is_showing_previous() {
             return false;
+        }
+        if matches!(event,Event::Key(k) if k.name==Some(KeyName::Escape)) {
+            self.blur();
+            self.focus_rows();
+            return true;
         }
         #[cfg(feature = "a11y")]
         if let Event::Action(req) = event
@@ -706,6 +764,7 @@ impl Details {
         {
             return false;
         }
+        let double = self.track_click(pane, event, mods);
         // These actions need the mapped runs, cursor or range anchor. Keep
         // their input order, coalescing motion during a pending band gesture.
         if self.pending() || self.typeahead.pending() || !self.replay.is_empty() {
@@ -723,11 +782,6 @@ impl Details {
                     !self.replay.is_empty() && self.captured()
                 }
                 Event::Wheel { .. } => !self.replay.is_empty(),
-                Event::Key(k) if k.name == Some(KeyName::Escape) => {
-                    self.typeahead.reset();
-                    self.cancel_queued_press();
-                    !self.replay.is_empty()
-                }
                 Event::Key(_) | Event::Text(_) => !self.captured(),
                 #[cfg(feature = "a11y")]
                 Event::Action(_) => true,
@@ -735,12 +789,12 @@ impl Details {
             };
             if queue {
                 if matches!(event, Event::PointerMove { .. })
-                    && matches!(self.replay.last(), Some((Event::PointerMove { .. }, _, _)))
+                    && matches!(self.replay.last(), Some((Event::PointerMove { .. }, ..)))
                 {
                     self.replay.pop();
                 }
                 if self.replay.len() < 128 {
-                    self.replay.push((event.clone(), mods, now));
+                    self.replay.push((event.clone(), mods, now, double));
                 } else {
                     self.cancel_queued_press();
                     self.selected.error = Some("Selection input queue full · Try again");
@@ -748,7 +802,67 @@ impl Details {
                 return true;
             }
         }
-        self.apply_input(pane, event, mods, now)
+        self.apply_input(pane, event, mods, now, double)
+    }
+
+    // Bind presses before coalescing motion or replaying a deferred gesture:
+    // a scroll or type search may put a different entry under the pointer.
+    fn track_click(
+        &mut self,
+        pane: &RealPaneListing,
+        event: &Event,
+        mods: Mods,
+    ) -> Option<Activation> {
+        match *event {
+            Event::PointerMove { x, y }
+            | Event::Release {
+                x,
+                y,
+                button: Button::Left,
+            } => {
+                if let Some(first) = &mut self.first {
+                    if (x - first.point.0).abs() >= 4.
+                        || (y - first.point.1).abs() >= 4.
+                        || !first.item.matches(pane, self.rows.row_at(self.body, x, y))
+                    {
+                        self.first = None;
+                    } else if matches!(event, Event::Release { .. }) {
+                        first.released = true;
+                    }
+                }
+            }
+            Event::Press {
+                x,
+                y,
+                button,
+                clicks,
+            } => {
+                let prior = self.first.take();
+                if button == Button::Left
+                    && mods.none()
+                    && self.band_area().contains(x, y)
+                    && !self
+                        .horizontal()
+                        .is_some_and(|(track, _)| track.contains(x, y))
+                    && !self.track().is_some_and(|(track, _)| track.contains(x, y))
+                    && let Some(i) = self.rows.row_at(self.body, x, y)
+                    && let Some(item) = Activation::at(pane, Some(i))
+                {
+                    if clicks == 2 && prior.is_some_and(|p| p.released && p.item == item) {
+                        return Some(item);
+                    }
+                    if clicks == 1 {
+                        self.first = Some(FirstPress {
+                            item,
+                            point: (x, y),
+                            released: false,
+                        });
+                    }
+                }
+            }
+            _ => self.first = None,
+        }
+        None
     }
 
     fn apply_input(
@@ -757,6 +871,7 @@ impl Details {
         event: &Event,
         mods: Mods,
         now: Instant,
+        double: Option<Activation>,
     ) -> bool {
         match *event {
             Event::PointerLeave => self.clear_hover(),
@@ -792,6 +907,17 @@ impl Details {
                 clicks,
             } => {
                 self.pointer = (x, y);
+                if let Some(item) = double
+                    && let Some(i) = self.rows.row_at(self.body, x, y)
+                    && item.matches(pane, Some(i))
+                {
+                    self.cancel();
+                    self.typeahead.reset();
+                    self.header_focus = None;
+                    self.selected.edit().select_only(i);
+                    self.open = Some(item);
+                    return true;
+                }
                 self.press(button, clicks, mods)
             }
             Event::Release {
@@ -888,7 +1014,7 @@ impl Details {
         }
         match name {
             Some(Enter) if m.none() && !key.repeat => {
-                self.open = self.selected.value.cursor();
+                self.open = Activation::at(pane, self.selected.value.cursor());
             }
             Some(Char('a')) if m.ctrl && !m.shift => {
                 self.selected.edit().select_all(self.rows.count)

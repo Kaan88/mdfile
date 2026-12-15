@@ -216,7 +216,7 @@ impl History {
         };
         request.failed = matches!(pane.phase(), PanePhase::Failed(_));
         request.generation == pane.generation()
-            && matches!(pane.phase(),PanePhase::Ready{location} if location.as_folder()==Some(&request.folder))
+            && matches!(pane.phase(),PanePhase::Ready{location}|PanePhase::Disconnected{location,..} if location.as_folder()==Some(&request.folder))
     }
     pub fn commit(&mut self, pane: &RealPaneListing) -> Option<Bookmark> {
         let request = self.pending.take()?;

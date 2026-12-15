@@ -8,8 +8,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::{
-    Arc,
+    Arc, Mutex, Weak,
     mpsc::{self, Receiver, SyncSender},
+};
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 const INLINE: usize = 256;
@@ -22,22 +26,125 @@ struct Pending {
 
 // Retain just the selected names, not a directory snapshot per visit.
 // Packed native units keep dropping a whole visit constant-time.
-pub(super) enum Saved {
+type Slot = Mutex<Option<Payload>>;
+pub(super) struct Saved(Arc<Slot>);
+enum Payload {
     Small(Names),
-    Large(Receiver<Names>),
+    Large(Receiver<Option<Names>>),
+}
+
+// One per pane. A charge travels with the data through a queued job, a
+// channel result and a restore in progress. Only slot ownership and accounting
+// use locks, never enumeration, packing, restoration or a blocking receive.
+struct Budget {
+    limit: usize,
+    used: Arc<AtomicUsize>,
+    oldest: Mutex<VecDeque<Weak<Slot>>>,
+}
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            limit: 16 * 1024 * 1024,
+            used: Default::default(),
+            oldest: Default::default(),
+        }
+    }
+}
+struct Charge {
+    bytes: usize,
+    used: Arc<AtomicUsize>,
+}
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+impl Budget {
+    fn reserve(&self, bytes: usize, slot: &Weak<Slot>) -> Option<Charge> {
+        if bytes > self.limit {
+            return None;
+        }
+        let mut queue = self.oldest.lock().unwrap();
+        queue.retain(|entry| entry.strong_count() > 0);
+        while self.used.load(Ordering::Relaxed) > self.limit - bytes {
+            if queue.front()?.ptr_eq(slot) {
+                return None;
+            }
+            if let Some(old) = queue.pop_front()?.upgrade() {
+                old.lock().unwrap().take();
+            }
+        }
+        if !queue.iter().any(|s| s.ptr_eq(slot)) {
+            queue.push_back(slot.clone());
+        }
+        self.used.fetch_add(bytes, Ordering::Relaxed);
+        Some(Charge {
+            bytes,
+            used: self.used.clone(),
+        })
+    }
+}
+
+#[cfg(windows)]
+type Unit = u16;
+#[cfg(unix)]
+type Unit = u8;
+type Offset = (usize, usize, usize);
+
+// Two passes, both on the worker for large selections. Never grow a Vec
+// past the reservation. Clone the runs to shed stale spare capacity (e.g.
+// after a fragmented select-all is replaced with one item).
+struct Size {
+    units: usize,
+    count: usize,
+    bytes: usize,
+}
+impl Size {
+    fn measure(value: &Selection, rows: &Snapshot) -> Self {
+        let mut units = 0;
+        let mut count = 0;
+        for i in value.iter().chain(value.cursor()).chain(value.anchor()) {
+            if let Some(entry) = rows.entry(i) {
+                #[cfg(windows)]
+                {
+                    units += entry.name.encode_wide().count();
+                }
+                #[cfg(unix)]
+                {
+                    units += entry.name.as_bytes().len();
+                }
+                count += 1;
+            }
+        }
+        let bytes =
+            units * size_of::<Unit>() + count * size_of::<Offset>() + size_of_val(value.ranges());
+        Self {
+            units,
+            count,
+            bytes,
+        }
+    }
 }
 pub(super) struct Names {
     value: Selection,
-    #[cfg(windows)]
-    names: Vec<u16>,
-    #[cfg(unix)]
-    names: Vec<u8>,
-    offsets: Vec<(usize, usize, usize)>,
+    names: Vec<Unit>,
+    offsets: Vec<Offset>,
+    _charge: Charge,
 }
 impl Names {
-    fn capture(value: Selection, rows: &Snapshot) -> Self {
-        let mut names = Vec::new();
-        let mut offsets = vec![];
+    fn capture(value: Selection, rows: &Snapshot, size: Size, mut charge: Charge) -> Option<Self> {
+        if size.bytes > charge.bytes {
+            return None;
+        }
+        charge
+            .used
+            .fetch_sub(charge.bytes - size.bytes, Ordering::Relaxed);
+        charge.bytes = size.bytes;
+        let compact = value.clone();
+        drop(value);
+        let value = compact;
+        let mut names = Vec::with_capacity(size.units);
+        let mut offsets = Vec::with_capacity(size.count);
         for i in value.iter().chain(value.cursor()).chain(value.anchor()) {
             if let Some(entry) = rows.entry(i) {
                 let start = names.len();
@@ -49,11 +156,12 @@ impl Names {
             }
         }
         offsets.sort_unstable_by_key(|t| t.0);
-        Self {
+        Some(Self {
             value,
             names,
             offsets,
-        }
+            _charge: charge,
+        })
     }
     fn restore(mut self, rows: &Snapshot, folder: PathBuf) -> Selection {
         self.value.remap(|i| {
@@ -70,6 +178,8 @@ impl Names {
 }
 #[derive(Default)]
 pub(super) struct Selected {
+    budget: Arc<Budget>,
+    packing: Weak<()>,
     count: std::cell::Cell<Option<usize>>,
     #[cfg(test)]
     pub scans: std::cell::Cell<usize>,
@@ -112,6 +222,14 @@ fn mapped(
 }
 
 impl Selected {
+    #[cfg(test)]
+    pub(super) fn budget_limit(&mut self, bytes: usize) {
+        Arc::get_mut(&mut self.budget).unwrap().limit = bytes;
+    }
+    #[cfg(test)]
+    pub(super) fn charged(&self) -> usize {
+        self.budget.used.load(Ordering::Relaxed)
+    }
     pub fn count(&self) -> usize {
         if let Some(n) = self.count.get() {
             return n;
@@ -131,6 +249,10 @@ impl Selected {
 
     pub fn pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub fn packing(&self) -> bool {
+        self.packing.strong_count() > 0
     }
 
     /// False means the remap failed; dependent input has no valid base.
@@ -168,14 +290,39 @@ impl Selected {
     }
 
     pub fn save(&mut self, rows: &Snapshot) -> Saved {
+        let slot = Saved(Arc::new(Mutex::new(None)));
+        let weak = Arc::downgrade(&slot.0);
         let value = std::mem::take(&mut self.value);
         let pending = self.pending.take();
         if pending.is_none() && value.iter().nth(INLINE).is_none() {
-            return Saved::Small(Names::capture(value, rows));
+            let size = Size::measure(&value, rows);
+            if let Some(charge) = self.budget.reserve(size.bytes, &weak) {
+                let names = Names::capture(value, rows, size, charge);
+                *slot.0.lock().unwrap() = names.map(Payload::Small);
+            }
+            return slot;
         }
+        // Reserve the input runs while queued. Even the most fragmented
+        // pending remap can only have one run per two visible rows.
+        let runs = if pending.is_some() {
+            rows.len().div_ceil(2)
+        } else {
+            value.ranges().len()
+        };
+        let Some(mut charge) = self
+            .budget
+            .reserve(runs * size_of::<std::ops::Range<usize>>(), &weak)
+        else {
+            return slot;
+        };
         let rows = rows.clone();
+        let budget = self.budget.clone();
         let (tx, rx) = mpsc::sync_channel(1);
+        *slot.0.lock().unwrap() = Some(Payload::Large(rx));
+        let packing = Arc::new(());
+        self.packing = Arc::downgrade(&packing);
         self.submit(Box::new(move || {
+            let _packing = packing;
             let value = match pending {
                 None => value,
                 Some(p) => match p.result.try_recv() {
@@ -183,18 +330,42 @@ impl Selected {
                     Err(_) => return,
                 },
             };
-            let _ = tx.try_send(Names::capture(value, &rows));
+            let size = Size::measure(&value, &rows);
+            // Grow only by the actual packed size, not by a speculative
+            // maximum that could evict the very visit we're returning to.
+            if size.bytes > budget.limit {
+                let _ = tx.try_send(None);
+                return;
+            }
+            if size.bytes > charge.bytes {
+                let Some(mut extra) = budget.reserve(size.bytes - charge.bytes, &weak) else {
+                    let _ = tx.try_send(None);
+                    return;
+                };
+                charge.bytes += std::mem::take(&mut extra.bytes);
+            }
+            let names = Names::capture(value, &rows, size, charge);
+            drop(rows);
+            let _ = tx.try_send(names);
         }));
-        Saved::Large(rx)
+        slot
     }
 
     pub fn restore(&mut self, saved: Saved, rows: &Snapshot, folder: PathBuf) {
         self.edit().reset();
-        match saved {
-            Saved::Small(names) => self.value = names.restore(rows, folder),
-            Saved::Large(rx) => {
+        let payload = saved.0.lock().unwrap().take();
+        match payload {
+            None => {}
+            Some(Payload::Small(names)) => self.value = names.restore(rows, folder),
+            Some(Payload::Large(rx)) => {
                 let rows = rows.clone();
-                self.background(move |_| Some(rx.try_recv().ok()?.restore(&rows, folder)));
+                self.background(move |_| {
+                    Some(
+                        rx.try_recv()
+                            .ok()?
+                            .map_or_else(Selection::new, |names| names.restore(&rows, folder)),
+                    )
+                });
             }
         }
     }

@@ -27,6 +27,46 @@ fn dispatch(a: &mut AddressBar, gfx: &mut Gfx, e: host::Event) -> Option<Action>
 }
 
 #[test]
+fn review_side_buttons_can_leave_edit_but_keyboard_stays_in_field() {
+    let mut a = address();
+    let mut gfx = Gfx::new();
+    render(&mut a);
+    dispatch(&mut a, &mut gfx, host_key(KeyName::F(4), Mods::default()));
+    render(&mut a);
+    assert!(a.active());
+    assert!(!a.permits_shortcut(&host_key(KeyName::Backspace, Mods::default())));
+    for button in [host::Button::Back, host::Button::Forward] {
+        let press = host::Event::Press {
+            x: 640.,
+            y: 130.,
+            button,
+            clicks: 1,
+        };
+        assert!(
+            !a.route(&mut gfx, 1., Mods::default(), &press, Instant::now())
+                .0
+        );
+        assert!(a.permits_shortcut(&press));
+    }
+    dispatch(
+        &mut a,
+        &mut gfx,
+        host::Event::MenuKey {
+            mods: Mods::default(),
+            repeat: false,
+        },
+    );
+    assert!(!a.permits_shortcut(&host::Event::Press {
+        x: 640.,
+        y: 130.,
+        button: host::Button::Back,
+        clicks: 1
+    }));
+    a.blur();
+    assert!(!a.active());
+}
+
+#[test]
 fn host_routes_reject_over_budget_before_changing_or_querying_the_draft() {
     use host::Event as E;
     let mut a = address();

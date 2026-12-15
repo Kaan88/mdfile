@@ -608,6 +608,180 @@ fn navigation_during_large_sort_and_restore_transfers_pending_result_only_to_its
 }
 
 #[test]
+fn review_inflight_save_keeps_charge_when_visit_dropped() {
+    with_pending("lease", |d, pane, _| {
+        drain(d, pane);
+        let (send, receive) = mpsc::sync_channel(1);
+        d.selected.background(move |_| {
+            receive.recv_timeout(Duration::from_secs(5)).ok()?;
+            let mut selection = Selection::new();
+            selection.select_all(300);
+            Some(selection)
+        });
+        let saved = d.depart(pane).unwrap();
+        let reserved = d.selected.charged();
+        assert!(reserved > 0);
+        drop(saved);
+        assert_eq!(d.selected.charged(), reserved);
+        assert!(d.defer_departure());
+        send.send(()).unwrap();
+        d.selected.background(|_| Some(Selection::new()));
+        drain(d, pane);
+        assert_eq!(d.selected.charged(), 0);
+        assert!(!d.defer_departure());
+    });
+}
+
+#[test]
+fn review_budget_evicts_selection_not_scroll_and_accounts_for_worker_results() {
+    with_pending("budget", |d, pane, _| {
+        drain(d, pane);
+        d.selected.budget_limit(17000);
+        d.rows.scroll = 140.;
+        let first = d.depart(pane).unwrap();
+        assert!((1..=17000).contains(&d.selected.charged()));
+        // Queue a barrier after packing, without taking the first bookmark.
+        d.selected.background(|_| Some(Selection::new()));
+        drain(d, pane);
+        assert!((8501..17000).contains(&d.selected.charged()));
+        d.rows.scroll = 252.;
+        d.selected.edit().select_all(300);
+        let second = d.depart(pane).unwrap();
+        d.selected.background(|_| Some(Selection::new()));
+        drain(d, pane);
+        assert!(d.selected.charged() <= 17000);
+        d.restore(pane, first);
+        drain(d, pane);
+        assert!(d.selection().is_empty());
+        assert_eq!(d.rows.scroll, 140.);
+        d.restore(pane, second);
+        drain(d, pane);
+        assert_eq!(d.selection().len(), 300);
+        assert_eq!(d.rows.scroll, 252.);
+        assert_eq!(d.selected.charged(), 0);
+        d.selected.budget_limit(1024);
+        let oversized = d.depart(pane).unwrap();
+        assert!(d.selected.charged() <= 1024);
+        d.restore(pane, oversized);
+        drain(d, pane);
+        assert!(d.selection().is_empty());
+        assert_eq!(d.rows.scroll, 252.);
+        assert_eq!(d.selected.charged(), 0);
+    });
+}
+
+#[test]
+fn review_double_click_must_follow_same_item() {
+    let root = Fixture::new("identity");
+    for dir in ["alpha", "beta"] {
+        fs::create_dir(root.0.join(dir)).unwrap();
+    }
+    let (mut pane, rx) = root.pane();
+    let mut d = Details::new(Skin::look_a());
+    finish(&mut d, &mut pane, &rx);
+    let click = |d: &mut Details, p: &mut RealPaneListing, clicks| {
+        for e in [
+            Event::Press {
+                x: 570.,
+                y: 130.,
+                button: Button::Left,
+                clicks,
+            },
+            Event::Release {
+                x: 570.,
+                y: 130.,
+                button: Button::Left,
+            },
+        ] {
+            d.route_input(p, &e, Mods::default(), Instant::now());
+        }
+    };
+    click(&mut d, &mut pane, 1);
+    pane.toggle_sort(Column::Name, Instant::now());
+    finish(&mut d, &mut pane, &rx);
+    assert_eq!(pane.row(0).unwrap().name, "beta");
+    click(&mut d, &mut pane, 2);
+    assert!(d.take_open().is_none());
+    click(&mut d, &mut pane, 1);
+    for y in [161., 130.] {
+        d.route_input(
+            &mut pane,
+            &Event::PointerMove { x: 570., y },
+            Mods::default(),
+            Instant::now(),
+        );
+    }
+    click(&mut d, &mut pane, 2);
+    assert!(d.take_open().is_none());
+    click(&mut d, &mut pane, 1);
+    d.blur();
+    click(&mut d, &mut pane, 2);
+    assert!(d.take_open().is_none());
+    click(&mut d, &mut pane, 1);
+    click(&mut d, &mut pane, 2);
+    assert!(d.take_open().is_some());
+}
+
+#[test]
+fn review_escape_after_jump_discards_enter_at_old_cursor() {
+    let root = Fixture::new("escape-jump");
+    fs::create_dir(root.0.join("alpha")).unwrap();
+    fs::create_dir(root.0.join("beta")).unwrap();
+    let (mut pane, rx) = root.pane();
+    let mut d = Details::new(Skin::look_a());
+    finish(&mut d, &mut pane, &rx);
+    d.reveal(0);
+    let plain = Mods::default();
+    for event in [
+        Event::Text("b".into()),
+        Event::Key(key(KeyName::Enter, plain)),
+        Event::Key(key(KeyName::Escape, plain)),
+    ] {
+        d.route_input(&mut pane, &event, plain, Instant::now());
+    }
+    drain(&mut d, &mut pane);
+    assert!(d.take_open().is_none());
+    assert_eq!(d.selection().single(), Some(0));
+}
+
+#[test]
+fn review_escape_cancels_deferred_enter_but_not_completed_edit() {
+    with_pending("cancel-enter", |d, pane, _| {
+        let now = Instant::now();
+        let ctrl = Mods {
+            ctrl: true,
+            ..Default::default()
+        };
+        for event in [
+            Event::Press {
+                x: 640.,
+                y: 130.,
+                button: Button::Left,
+                clicks: 1,
+            },
+            Event::Release {
+                x: 640.,
+                y: 130.,
+                button: Button::Left,
+            },
+        ] {
+            d.route_input(pane, &event, ctrl, now);
+        }
+        for name in [KeyName::Enter, KeyName::Escape] {
+            d.route_input(
+                pane,
+                &Event::Key(key(name, Mods::default())),
+                Mods::default(),
+                now,
+            );
+        }
+        drain(d, pane);
+        assert!(d.take_open().is_none());
+        assert_eq!(d.selection().len(), 299);
+    });
+}
+
+#[test]
 fn only_unmodified_row_activation_requests_open() {
     let root = Fixture::new("activation");
     fs::create_dir(root.0.join("folder")).unwrap();
@@ -622,8 +796,29 @@ fn only_unmodified_row_activation_requests_open() {
         button: Button::Left,
         clicks: 2,
     };
+    d.route_input(
+        &mut pane,
+        &Event::Press {
+            x: 540.,
+            y: 130.,
+            button: Button::Left,
+            clicks: 1,
+        },
+        plain,
+        now,
+    );
+    d.route_input(
+        &mut pane,
+        &Event::Release {
+            x: 540.,
+            y: 130.,
+            button: Button::Left,
+        },
+        plain,
+        now,
+    );
     d.route_input(&mut pane, &double, plain, now);
-    assert_eq!(d.take_open(), Some(0));
+    assert!(d.take_open().unwrap().matches(&pane, Some(0)));
     for (mods, want) in [
         (
             Mods {
@@ -636,7 +831,7 @@ fn only_unmodified_row_activation_requests_open() {
         (plain, Some(0)),
     ] {
         d.route_input(&mut pane, &Event::Key(key(KeyName::Enter, mods)), mods, now);
-        assert_eq!(d.take_open(), want);
+        assert_eq!(d.take_open(), Activation::at(&pane, want));
     }
     d.focus_column(0);
     d.route_input(

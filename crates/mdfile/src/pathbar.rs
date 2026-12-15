@@ -594,7 +594,19 @@ impl AddressBar {
         self.bar.is_editing() || self.bar.is_popup_open() || self.bar.focused_item().is_some()
     }
 
-    #[cfg(feature = "a11y")]
+    pub fn permits_shortcut(&self, event: &host::Event) -> bool {
+        !self.active()
+            || (matches!(
+                event,
+                host::Event::Press {
+                    button: host::Button::Back | host::Button::Forward,
+                    ..
+                }
+            ) && !self.bar.field_input().is_dragging()
+                && !self.bar.field_input().menu_open()
+                && (!self.bar.is_popup_open() || self.bar.is_completion_open()))
+    }
+
     pub fn blur(&mut self) {
         self.bar.cancel();
         self.bar.end_edit();
