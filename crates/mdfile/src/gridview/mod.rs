@@ -55,6 +55,7 @@ impl Size {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Layout {
     pane: Rect,
     area: Rect,
@@ -65,10 +66,10 @@ pub struct Layout {
 }
 
 #[derive(Clone, Copy)]
-struct Anchor {
-    index: usize,
+pub struct Anchor {
+    pub index: usize,
     // Fraction of the cell above the viewport, or negative pixels in a gap.
-    offset: f64,
+    pub offset: f64,
 }
 
 impl Layout {
@@ -189,18 +190,38 @@ impl Layout {
         }
     }
 
-    /// Keep the original item through successive reflows, even if a wider
-    /// row puts other items before it or the new viewport clamps to the end.
-    pub fn resize(&mut self, pane: Rect, size: Size) {
-        let anchor = self.anchor.unwrap_or_else(|| self.first_visible());
+    pub fn anchor(&self) -> Anchor {
+        self.anchor.unwrap_or_else(|| self.first_visible())
+    }
+
+    pub fn restore_anchor(&mut self, anchor: Anchor) {
+        if anchor.index >= self.grid.count {
+            return;
+        }
         let offset = if anchor.offset < 0. {
             anchor.offset
         } else {
-            anchor.offset * f64::from(size.height())
+            anchor.offset * f64::from(self.size.height())
         };
-        *self = Self::new(pane, size, self.grid.count, 0.);
         self.scroll_to(self.row_top(anchor.index) + offset);
         self.anchor = Some(anchor);
+    }
+
+    /// Keep the original item through successive reflows, even if a wider
+    /// row puts other items before it or the new viewport clamps to the end.
+    pub fn resize(&mut self, pane: Rect, size: Size) {
+        if pane != self.pane || size != self.size {
+            let anchor = self.anchor();
+            *self = Self::new(pane, size, self.grid.count, 0.);
+            self.restore_anchor(anchor);
+        }
+    }
+
+    pub fn set_count(&mut self, count: usize) {
+        if self.grid.count != count {
+            self.grid.count = count;
+            self.scroll_to(self.scroll);
+        }
     }
 
     pub fn draw<'a>(

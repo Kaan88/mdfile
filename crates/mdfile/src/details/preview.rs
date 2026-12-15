@@ -1,7 +1,8 @@
 use super::*;
-use crate::gridview::{Layout, Size, Style, Thumbnail, Thumbnails};
+use crate::gridview::{Anchor, Layout, Size, Style, Thumbnail, Thumbnails};
 use mdfile_core::listing::CompactEntry;
 use mdfile_core::session::View;
+use mdfile_core::state::ScrollState;
 use mdshared_ui::{gfx::Painter, grid::Nav, theme::Palette};
 
 #[derive(Default)]
@@ -9,7 +10,9 @@ pub(super) struct Preview {
     // Tree falls back to Details painting until it has its own renderer.
     view: View,
     size: Size,
-    pub(super) scroll: f64,
+    // Accumulate keyboard and wheel input here. Only a complete pane paint
+    // publishes this geometry to pointer and accessibility clients.
+    pub(super) layout: Option<Layout>,
     pub(super) valid: bool,
     pub(super) shown: Option<Layout>,
     area: Option<Rect>,
@@ -23,7 +26,74 @@ impl Thumbnails for Icons {
 }
 
 impl Details {
-    pub(super) fn grid_transition(&self, pane: &RealPaneListing) -> bool {
+    pub fn grid_view(&self) -> bool {
+        self.grid.view == View::Grid
+    }
+
+    fn sync_grid(&mut self) -> &mut Layout {
+        let area = self.grid_area();
+        let count = self.rows.count;
+        let size = self.grid.size;
+        let layout = self
+            .grid
+            .layout
+            .get_or_insert_with(|| Layout::new(area, size, count, 0.));
+        layout.set_count(count);
+        layout.resize(area, size);
+        layout
+    }
+
+    // ScrollState belongs to the descriptor's view. Grid stores a fractional
+    // cell offset (or negative gap pixels), so copies can use another zoom.
+    pub(super) fn grid_position(&self, pane: &RealPaneListing) -> Option<ScrollState> {
+        if !self.grid_view() {
+            return None;
+        }
+        let Some(layout) = self.grid.layout.filter(|_| !self.provisional) else {
+            // A streamed table can become a Grid before its first full paint.
+            return Some(ScrollState {
+                top: pane
+                    .row(self.rows.visible().start)
+                    .map(|r| r.name.to_owned()),
+                ..Default::default()
+            });
+        };
+        let anchor = layout.anchor();
+        Some(ScrollState {
+            top: pane.row(anchor.index).map(|entry| entry.name.to_owned()),
+            offset: anchor.offset as f32,
+            vertical: layout.offset() as f32,
+            horizontal: 0.,
+        })
+    }
+
+    pub(super) fn restore_grid(&mut self, position: &ScrollState, index: Option<usize>) {
+        self.grid.valid = false;
+        let layout = self.sync_grid();
+        if let Some(index) = index {
+            layout.restore_anchor(Anchor {
+                index,
+                offset: position.offset.into(),
+            });
+        } else {
+            layout.scroll_to(position.vertical.into());
+        }
+    }
+
+    pub(super) fn remap_grid(&mut self, count: usize, map: impl FnOnce(usize) -> Option<usize>) {
+        if let Some(layout) = &mut self.grid.layout {
+            let anchor = layout.anchor();
+            let next = map(anchor.index);
+            layout.set_count(count);
+            if let Some(index) = next {
+                layout.restore_anchor(Anchor { index, ..anchor });
+            } else {
+                layout.scroll_to(layout.offset());
+            }
+        }
+    }
+
+    pub fn grid_transition(&self, pane: &RealPaneListing) -> bool {
         let ready = self.grid_ready(pane);
         if ready {
             !self.grid.valid
@@ -77,17 +147,12 @@ impl Details {
     }
 
     pub(super) fn reveal_grid(&mut self, row: usize) {
-        if self.grid.view == View::Grid {
-            let mut layout = Layout::new(
-                self.grid_area(),
-                self.grid.size,
-                self.rows.count,
-                self.grid.scroll,
-            );
+        if self.grid_view() && !self.provisional {
+            let layout = self.sync_grid();
+            let before = layout.offset();
             layout.reveal(row);
-            if self.grid.scroll != layout.offset() {
+            if before != layout.offset() {
                 self.grid.valid = false;
-                self.grid.scroll = layout.offset();
             }
         }
     }
@@ -123,7 +188,7 @@ impl Details {
             }
             return false;
         };
-        let layout = Layout::new(rect, self.grid.size, pane.row_count(), self.grid.scroll);
+        let layout = *self.sync_grid();
         let hover = layout.hit(self.pointer.0, self.pointer.1);
         layout.draw(
             p,
@@ -138,7 +203,6 @@ impl Details {
         );
         if full {
             self.grid.valid = true;
-            self.grid.scroll = layout.offset();
             self.grid.area = Some(rect);
             self.grid.shown = Some(layout);
         }
@@ -177,20 +241,28 @@ impl Details {
         }
         if self.grid_transition(pane) {
             self.first = None;
-            return matches!(
-                event,
-                Event::Press { .. }
-                    | Event::Release { .. }
-                    | Event::Wheel { .. }
-                    | Event::Key(_)
-                    | Event::Text(_)
-            );
+            let can_accumulate = self.grid_ready(pane)
+                && (matches!(
+                    event,
+                    Event::Wheel { .. } | Event::PointerMove { .. } | Event::PointerLeave
+                ) || matches!(event, Event::Key(k) if k.name != Some(KeyName::Enter)));
+            if !can_accumulate {
+                return matches!(
+                    event,
+                    Event::Press { .. }
+                        | Event::Release { .. }
+                        | Event::Wheel { .. }
+                        | Event::Key(_)
+                        | Event::Text(_)
+                );
+            }
+        } else if self.grid.shown.is_none() {
+            return false;
         }
         let area = self.grid_area();
         let cursor = self.selection().cursor();
-        let Some(layout) = self.grid.shown.as_mut() else {
-            return false;
-        };
+        self.sync_grid();
+        let layout = self.grid.layout.as_mut().unwrap();
         match *event {
             Event::PointerMove { x, y } => {
                 self.pointer = (x, y);
@@ -214,7 +286,6 @@ impl Details {
                     } else {
                         layout.scroll_to(layout.offset() - f64::from(dy));
                     }
-                    self.grid.scroll = layout.offset();
                     self.grid.valid = false;
                 }
                 self.first = None;
@@ -297,7 +368,6 @@ impl Details {
                 };
                 if let Some(i) = layout.navigate(cursor, nav) {
                     self.selected.edit().click(i, k.mods);
-                    self.grid.scroll = layout.offset();
                     self.grid.valid = false;
                     self.input_revision = self.input_revision.wrapping_add(1);
                 }
