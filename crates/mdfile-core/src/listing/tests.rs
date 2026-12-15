@@ -791,6 +791,7 @@ fn finding1_async_watch_registration_never_blocks_and_drops_stale_watch() {
     assert!(u.changed);
     assert_eq!(pane.watch_status(), &WatchStatus::Active);
     assert!(pane.is_watching());
+    assert!(!pane.has_active_local_watch());
 }
 
 #[test]
@@ -805,12 +806,14 @@ fn finding1_and_8_local_watch_registration_timeout_and_bounded_retries_surface_f
     pane.poll(at_ms(10));
     assert_eq!(pane.watcher().start_count(), 1);
     let w1 = pane.watcher().latest();
+    assert!(!pane.has_active_local_watch());
 
     // Attempt 1 hangs until WATCH_START_TIMEOUT -> cancelled, Failed with retry scheduled.
     let t_timeout = at_ms(10) + WATCH_START_TIMEOUT;
     let u = pane.tick(t_timeout);
     assert!(u.changed);
     assert!(w1.is_pending_cancelled());
+    assert!(!pane.has_active_local_watch());
     assert_eq!(
         pane.watch_status(),
         &WatchStatus::Failed {
@@ -1583,6 +1586,34 @@ fn generations_map_read_id_and_drop_stale_read_and_watch_events() {
     assert!(!stale_watch.changed);
     assert_eq!(pane.dropped_stale_events(), 4);
     assert_eq!(visible_names(&pane), vec!["fresh.txt"]);
+    assert!(!pane.had_item_error());
+    assert!(!pane.invalidated_or_replaced());
+}
+
+#[test]
+fn same_count_background_replacement_is_observable_after_completion() {
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    let dir = local_folder(&["Stable"]);
+    pane.navigate(dir.clone(), at_ms(0));
+    let generation = pane.generation();
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "before", Kind::File)]);
+    pane.poll(at_ms(1));
+    assert!(!pane.invalidated_or_replaced());
+    pane.refresh_visible(at_ms(2));
+    assert!(pane.active_read_id().is_some());
+    assert!(pane.invalidated_or_replaced());
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "after", Kind::File)]);
+    pane.poll(at_ms(3));
+    assert_eq!(pane.generation(), generation);
+    assert_eq!(visible_names(&pane), ["after"]);
+    assert!(pane.active_read_id().is_none());
+    assert!(pane.invalidated_or_replaced());
+    pane.navigate(local_folder(&["Next"]), at_ms(4));
+    assert!(!pane.invalidated_or_replaced());
 }
 
 #[test]
@@ -1600,9 +1631,11 @@ fn single_entry_error_continues_while_folder_open_error_fails() {
     pane.poll(at_ms(10));
     assert_eq!(pane.phase(), &PanePhase::Ready { location: dir });
     assert_eq!(visible_names(&pane), vec!["good.txt"]);
+    assert!(pane.had_item_error());
 
     // Folder-open PermissionDenied fails with "Open in Explorer" hint.
     pane.navigate(denied.clone(), at_ms(20));
+    assert!(!pane.had_item_error());
     pane.reader().latest().complete_err(io::Error::new(
         io::ErrorKind::PermissionDenied,
         "Access is denied.",
@@ -1675,6 +1708,7 @@ fn cancel_during_connecting_restores_ready_folder_or_returns_idle() {
     assert_eq!(visible_names(&pane), vec!["notes.md"]);
     pane.poll(at_ms(7_001));
     assert!(pane.is_watching());
+    assert!(pane.has_active_local_watch());
 }
 
 #[test]

@@ -673,6 +673,9 @@ impl MdfileApp {
                 }
             }
             Settings | Explorer => {
+                if self.opts.measuring() {
+                    return;
+                }
                 let Some(folder) = pane.target_location().and_then(|l| l.as_folder()) else {
                     return;
                 };

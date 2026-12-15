@@ -111,6 +111,8 @@ pub struct Sidebar {
     sections: Sections,
     drives: Vec<Drive>,
     input: input::Input,
+    #[cfg(feature = "measure-m1")]
+    measured_pins: Option<(Rect, usize)>,
 }
 
 impl Sidebar {
@@ -132,6 +134,8 @@ impl Sidebar {
             sections: Sections::new(0.0, 0.0),
             drives: Vec::new(),
             input: input::Input::default(),
+            #[cfg(feature = "measure-m1")]
+            measured_pins: None,
         };
         sidebar.set_drives(volumes);
         sidebar
@@ -285,8 +289,18 @@ impl Sidebar {
         }
     }
 
+    #[cfg(feature = "measure-m1")]
+    pub fn begin_measurement(&mut self, damage: Rect) {
+        self.measured_pins = Some((damage, 0));
+    }
+
+    #[cfg(feature = "measure-m1")]
+    pub fn painted_pins(&self) -> usize {
+        self.measured_pins.map_or(0, |(_, count)| count)
+    }
+
     pub fn draw(
-        &self,
+        &mut self,
         p: &mut Painter,
         pal: &Palette,
         pointer: (f32, f32),
@@ -412,6 +426,17 @@ impl Sidebar {
                 );
             } else {
                 p.text(Face::Ui, size, x, cy, title, pal.text, width);
+                #[cfg(feature = "measure-m1")]
+                if let Some((damage, count)) = &mut self.measured_pins
+                    && [self.view, *damage].iter().all(|clip| {
+                        r.x >= clip.x
+                            && r.y >= clip.y
+                            && r.right() <= clip.right()
+                            && r.bottom() <= clip.bottom()
+                    })
+                {
+                    *count += 1;
+                }
             }
         }
         if let Some((track, thumb)) = self.sections.thumb(self.view) {

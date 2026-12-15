@@ -836,6 +836,7 @@ struct AbandonedWatch<P> {
 
 struct ActiveWatch<W> {
     generation: Generation,
+    local: bool,
     handle: W,
     /// First successful background scan on this registration. No timer or
     /// share probe is needed to establish its age at the next disconnect.
@@ -871,6 +872,9 @@ where
     reconnect_used: bool,
     refresh_failures: u8,
     refresh_error: Option<ListingError>,
+    // Observation only: neither latch changes recovery or publication policy.
+    had_item_error: bool,
+    invalidated_or_replaced: bool,
     dirty: bool,
     previous: Option<PreviousContent>,
     active_read: Option<ActiveRead<R::Read>>,
@@ -923,6 +927,8 @@ where
             reconnect_used: false,
             refresh_failures: 0,
             refresh_error: None,
+            had_item_error: false,
+            invalidated_or_replaced: false,
             dirty: false,
             previous: None,
             active_read: None,
@@ -949,6 +955,17 @@ where
         self.generation
     }
 
+    /// An in-generation reader reported an item error, even if it later succeeded.
+    pub fn had_item_error(&self) -> bool {
+        self.had_item_error
+    }
+
+    /// An invalidation or replacement of committed rows occurred in this generation.
+    /// Remains true even if the refresh has already completed with the same row count.
+    pub fn invalidated_or_replaced(&self) -> bool {
+        self.invalidated_or_replaced
+    }
+
     /// Returns the [`Generation`] mapped to `read_id` if it is the active read.
     pub fn generation_for_read(&self, read_id: ReaderId) -> Option<Generation> {
         self.active_read
@@ -970,6 +987,16 @@ where
     /// Returns `true` when a live folder watcher is registered and active.
     pub fn is_watching(&self) -> bool {
         self.active_watch.is_some()
+    }
+
+    /// Check admission, not the current mapping. During renewal an old
+    /// handle can still be draining while the new registration is pending.
+    pub fn has_active_local_watch(&self) -> bool {
+        self.watch_status == WatchStatus::Active
+            && self
+                .active_watch
+                .as_ref()
+                .is_some_and(|watch| watch.generation == self.generation && watch.local)
     }
 
     /// Returns the number of still-in-flight watcher registrations tracked for `server_key`
@@ -1508,6 +1535,8 @@ where
     }
 
     fn bump_generation(&mut self) -> Generation {
+        self.had_item_error = false;
+        self.invalidated_or_replaced = false;
         self.generation = Generation(self.generation.0 + 1);
         self.generation
     }
@@ -1769,6 +1798,7 @@ where
                 let replacing = self.active_watch.is_some();
                 self.active_watch = Some(ActiveWatch {
                     generation: pending.generation,
+                    local: pending.server_key.is_none(),
                     handle,
                     caught_up_at: None,
                 });

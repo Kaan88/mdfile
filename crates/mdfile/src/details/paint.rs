@@ -220,9 +220,17 @@ impl Details {
         self.paint_header(p, pal, sort, focus);
         let clip = p.clip(self.body);
         self.hits.clear();
+        #[cfg(feature = "measure-m1")]
+        {
+            self.painted_files = 0;
+        }
         if let Some(pane) = pane {
             for i in self.rows.visible() {
                 if let Some(entry) = pane.row(i) {
+                    #[cfg(feature = "measure-m1")]
+                    if entry.kind == Kind::File {
+                        self.painted_files += 1;
+                    }
                     self.paint_row(p, pal, i, entry, focus);
                 }
             }

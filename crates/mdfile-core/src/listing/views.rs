@@ -154,6 +154,7 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
 
     fn install(&mut self, next: Snapshot, remaps: &mut Vec<Remap>) {
         if let Some(old) = self.listing.take() {
+            self.invalidated_or_replaced = true;
             remaps.push(Remap::committed(old, &next));
         }
         self.listing = Some(next);
@@ -219,6 +220,7 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
     }
 
     pub(super) fn invalidate(&mut self, now: Instant) {
+        self.invalidated_or_replaced = true;
         if self.refresh_retry.is_some() {
             // The scheduled full read covers every invalidation before it starts.
             return;
@@ -324,6 +326,7 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
             }
             match event {
                 ReaderEvent::Error { error, .. } => {
+                    self.had_item_error = true;
                     if read.server_key.is_some() && is_timeout_or_unreachable_io(&error) {
                         // A directory iterator may report a broken connection
                         // as an item error, then end with a successful prefix.
