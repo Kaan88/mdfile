@@ -152,6 +152,25 @@ fn hidden_and_wrong_reports_cannot_advance_marks_but_matching_repeat_can() {
     assert!(s.idle_done(s.idle_deadline()));
 }
 
+#[test]
+fn row_marks_keep_precision_before_immediate_scroll() {
+    let mut s = session();
+    let streamed = s.origin + Duration::from_nanos(417_046_000);
+    let complete = s.origin + Duration::from_nanos(417_048_000);
+    s.drawn(2, streamed, Some(paint(false)));
+    s.rows_presented(2, streamed, true);
+    s.drawn(3, complete, Some(paint(true)));
+    s.rows_presented(3, complete, true);
+    let usable_ms = s.usable.unwrap().ms;
+    let complete_ms = s.complete.unwrap().ms;
+    assert!(
+        complete_ms <= 417.04895,
+        "scroll starts before {complete_ms}"
+    );
+    assert!((usable_ms - 417.046).abs() < 1e-9);
+    assert!((complete_ms - 417.048).abs() < 1e-9);
+}
+
 // Control registration independently of the real directory read. Do not
 // depend on catching a native watch between its start and its first wake.
 #[derive(Clone, Default)]

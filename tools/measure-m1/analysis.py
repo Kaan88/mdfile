@@ -93,8 +93,7 @@ def check_interval(app, key, before, after):
     require(isinstance(interval, dict), f"missing {key}")
     start, end, duration = [positive(interval.get(k), key)
                             for k in ("start_ms", "end_ms", "duration_ms")]
-    # Surrounding startup and presentation marks round to 0.01 ms.
-    require(before - 0.005 <= start < end <= after + 0.005
+    require(before <= start < end <= after
             and math.isclose(end - start, duration, rel_tol=0, abs_tol=1e-8),
             f"invalid {key} interval")
 
@@ -131,9 +130,12 @@ def validate(record, mode, expected):
         positive(mark["frame"], "presentation frame", True)
         positive(mark["rows"], "rows", True)
     require(usable["rows"] <= expected == complete["rows"], "wrong visible row count")
-    require(first < usable["frame"] and times[-1] <= usable["ms"], "rows before navigation")
-    check_interval(app, "preflight", times[0], times[1])
-    check_interval(app, "post_present_checks", times[-1], usable["ms"])
+    # Only startup trace marks round to 0.01 ms. Keep every other bound exact.
+    half_tick = 0.005
+    first_lower = times[-1] - half_tick
+    require(first < usable["frame"] and first_lower <= usable["ms"], "rows before navigation")
+    check_interval(app, "preflight", times[0] - half_tick, times[1] + half_tick)
+    check_interval(app, "post_present_checks", first_lower, usable["ms"])
     if usable["kind"] == "streamed":
         require(usable["frame"] < complete["frame"] and usable["ms"] < complete["ms"],
                 "stream did not precede completion")

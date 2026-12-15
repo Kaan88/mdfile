@@ -319,7 +319,8 @@ impl Session {
             return;
         }
         if let Some(paint) = self.draw.filter(|d| d.frame == frame).and_then(|d| d.paint) {
-            let ms = ((at - self.origin).as_secs_f64() * 1e5).round() / 100.;
+            // Keep the same precision as scroll.start_ms, even on the same callback.
+            let ms = (at - self.origin).as_secs_f64() * 1000.;
             let mark = Mark {
                 frame,
                 ms,

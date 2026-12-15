@@ -177,6 +177,31 @@ class Series(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tree count"):
             validate(rows[0], "after-reboot", 100000)
 
+    def test_only_startup_marks_are_rounded(self):
+        row = synthetic("scroll", state="empty")
+        app = row["app"]
+        # The first frame at 49.996 ms appears as 50.00 in the startup trace.
+        app["post_present_checks"].update(start_ms=49.997, end_ms=49.998, duration_ms=.001)
+        app["usable"]["ms"] = 49.999
+        app["complete"]["ms"] = 417.048
+        scroll = app["scroll"] = dict(start_ms=417.04895, end_ms=3417.049,
+                                      accessibility_tree_calls=0, moved_frames=100,
+                                      drawn_rows=2000, file_rows=2000, min_file_rows=20,
+                                      attempts_ms=[8]*100)
+        validate(row, "scroll", 100000)
+        for obj, key, bad, reason in [
+            (app["usable"], "ms", 49.994, "rows before navigation"),
+            (app["usable"], "ms", 49.9979, "post_present_checks"),
+            (app["usable"], "ms", 417.048, "stream did not precede"),
+            (scroll, "start_ms", 417.04799, "premature scroll"),
+            (scroll, "end_ms", 3417.04894, "short or premature"),
+        ]:
+            original = obj[key]
+            obj[key] = bad
+            with self.subTest(key=key, bad=bad), self.assertRaisesRegex(ValueError, reason):
+                validate(row, "scroll", 100000)
+            obj[key] = original
+
     def test_scroll(self):
         rows = [synthetic("scroll") for _ in range(5)]
         for row in rows:
