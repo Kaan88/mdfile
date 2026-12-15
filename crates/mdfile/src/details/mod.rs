@@ -164,8 +164,8 @@ impl Details {
 
     pub fn close(&mut self) {
         self.blur();
-        if !self.widths.close() {
-            eprintln!("mdfile: final column widths not confirmed");
+        if let Err(error) = self.widths.close() {
+            eprintln!("mdfile: column widths: {error}");
         }
     }
 

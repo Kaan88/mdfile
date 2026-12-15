@@ -226,7 +226,7 @@ fn header_and_marquee_cancel_autoscroll_and_round_trip() {
     let path = root.0.join("test.ini");
     d.widths.start(path.clone(), || {});
     d.widths.save(&d.table, 0);
-    assert!(d.widths.close());
+    d.widths.drain().unwrap();
     assert!(path.is_file());
     let mut restored = Details::new(Skin::look_a());
     let (tx, rx) = mpsc::channel();
@@ -235,6 +235,7 @@ fn header_and_marquee_cancel_autoscroll_and_round_trip() {
     });
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
     restored.loaded();
+    restored.widths.drain().unwrap();
     assert_eq!(restored.table.spans()[0].w, 562.);
     d.widths = Default::default();
     d.pointer = (806., 100.);
@@ -440,7 +441,7 @@ fn unreadable_widths_survive_close_and_latest_resize_wins() {
     fs::write(&path, [0xff]).unwrap();
     d.widths.start(path.clone(), || {});
     d.widths.save(&d.table, 0);
-    assert!(!d.widths.close());
+    assert!(matches!(d.widths.drain(), Err(widths::CloseError::Read(_))));
     assert_eq!(fs::read(&path).unwrap(), [0xff]);
     fs::remove_file(&path).unwrap();
     d.widths.start(path.clone(), || {});
@@ -448,7 +449,7 @@ fn unreadable_widths_survive_close_and_latest_resize_wins() {
         d.table.set_width(0, w as f32);
         d.widths.save(&d.table, 0);
     }
-    assert!(d.widths.close());
+    d.widths.drain().unwrap();
     assert!(fs::read_to_string(&path).unwrap().contains("0=299"));
 }
 
@@ -1200,14 +1201,14 @@ fn interleave_widths_during_drag_and_after_release_keep_untouched_columns() {
                 .collect::<Vec<_>>(),
             expected
         );
-        assert!(d.widths.close());
+        d.widths.drain().unwrap();
         let mut copy = Details::new(Skin::look_a());
         let (tx, rx) = mpsc::channel();
         copy.widths.start(path, move || tx.send(()).unwrap());
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         copy.loaded();
         assert_eq!(copy.table.spans(), d.table.spans());
-        assert!(copy.widths.close());
+        copy.widths.drain().unwrap();
     }
 }
 
@@ -1222,7 +1223,7 @@ fn interleave_close_before_widths_wake_merges_prior_values_on_worker() {
     d.widths.save(&d.table, 1);
     d.table.set_width(3, 111.);
     d.widths.save(&d.table, 3);
-    assert!(d.widths.close());
+    d.widths.drain().unwrap();
     let saved = fs::read_to_string(path).unwrap();
     assert_eq!(
         mdshared_app::settings::pairs(&saved).collect::<Vec<_>>(),
@@ -1246,7 +1247,7 @@ fn interleave_unmoved_divider_does_not_write_defaults() {
     loaded.recv_timeout(Duration::from_secs(5)).unwrap();
     d.loaded();
     d.release(&mut pane, Instant::now());
-    assert!(d.widths.close());
+    d.widths.drain().unwrap();
     assert_eq!(fs::read_to_string(path).unwrap(), original);
     assert_eq!(d.table.spans()[0].w, 400.);
 }
