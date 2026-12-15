@@ -61,6 +61,10 @@ impl Drop for Fixture {
 }
 
 fn run_mdfile_with_timeout(root: &Path, state: bool, args: &[&std::ffi::OsStr]) -> Output {
+    observe_mdfile(mdfile_command(root, state, args), |_| {})
+}
+
+fn mdfile_command(root: &Path, state: bool, args: &[&std::ffi::OsStr]) -> Command {
     let exe = env!("CARGO_BIN_EXE_mdfile");
     let mut command = Command::new(exe);
     if state {
@@ -84,13 +88,15 @@ fn run_mdfile_with_timeout(root: &Path, state: bool, args: &[&std::ffi::OsStr]) 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    command
+}
 
+fn observe_mdfile(mut command: Command, mut while_running: impl FnMut(Instant)) -> Output {
     // Only real window lifetimes are exclusive; setup and assertions can overlap.
     static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _window = WINDOW.lock().unwrap_or_else(|error| error.into_inner());
-    let mut child = command
-        .spawn()
-        .unwrap_or_else(|e| panic!("failed to launch {exe}: {e}"));
+    let launch = Instant::now();
+    let mut child = command.spawn().expect("failed to launch mdfile");
 
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -105,7 +111,10 @@ fn run_mdfile_with_timeout(root: &Path, state: bool, args: &[&std::ffi::OsStr]) 
                     output.map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
                 );
             }
-            None => std::thread::sleep(Duration::from_millis(25)),
+            None => {
+                while_running(launch);
+                std::thread::sleep(Duration::from_millis(25));
+            }
         }
     }
 }
@@ -228,6 +237,70 @@ fn narrow_work_area_can_shrink_on_one_axis_only() {
         Some([0., 39., 640., 450.])
     );
     assert_eq!(inset_bounds([0., 0., 640., 420.], 2.), None);
+}
+
+#[cfg(all(windows, feature = "measure-m1"))]
+#[test]
+fn initial_placement_is_saved_before_close() {
+    use serde_json::json;
+
+    let Some(fixture) = Fixture::new(true) else {
+        return;
+    };
+    // Measurement ignores move/resize events, so only the initial settle can save.
+    let folder = fixture.0.join("profile");
+    for i in 0..1000 {
+        fs::File::create(folder.join(format!("{i}.txt"))).unwrap();
+    }
+    let root = fixture.0.join("campaign");
+    let run = root.join("empty-warm-1000").join("warmup");
+    let profile = run.join("profile");
+    fs::create_dir_all(&profile).unwrap();
+    let baseline = "00000000-0000-4000-8000-000000000001";
+    let campaign = "00000000-0000-4000-8000-000000000002";
+    let boot = "00000000-0000-4000-8000-000000000003";
+    let request = json!({
+        "id": "00000000-0000-4000-8000-000000000004", "campaign": campaign,
+        "boot": boot, "index": 0, "mode": "warm", "state": "empty",
+        "expected": 1000, "fixture": folder,
+    });
+    let manifest = json!({
+        "out": root, "state": "disabled", "campaign": baseline, "fixtures": {"1000": folder},
+        "comparison": {"state": "empty", "campaign": campaign},
+    });
+    let marker = json!({"campaign": baseline, "boot": boot});
+    fs::write(root.join("campaign.json"), manifest.to_string()).unwrap();
+    fs::write(root.join(format!("boot-{boot}.json")), marker.to_string()).unwrap();
+    fs::write(run.join("request.json"), request.to_string()).unwrap();
+    fs::write(run.join("log.txt"), []).unwrap();
+    let mut command = mdfile_command(
+        &run,
+        true,
+        &["--measure-m1".as_ref(), "--".as_ref(), folder.as_os_str()],
+    );
+    command
+        .env("LOCALAPPDATA", &profile)
+        .env("APPDATA", &profile)
+        .env("XDG_DATA_HOME", &profile)
+        .env_remove("MDFILE_SESSION_TRACE")
+        .env("MDFILE_M1_REQUEST", request.to_string());
+
+    let settings = profile.join("mdfile/settings.ini");
+    let mut saved = false;
+    let output = observe_mdfile(command, |launch| {
+        // Warm runs stay open for at least 3.5 s. Exclude shutdown writes.
+        if !saved && let Ok(text) = fs::read_to_string(&settings) {
+            saved = launch.elapsed() < Duration::from_secs(3)
+                && text
+                    .lines()
+                    .find_map(|s| s.strip_prefix("placement="))
+                    .and_then(mdshared_ui::window_state::WindowState::from_setting)
+                    .is_some();
+        }
+    });
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(saved, "no valid placement before close; stderr={log}");
 }
 
 #[cfg(windows)]

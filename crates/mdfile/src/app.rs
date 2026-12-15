@@ -687,6 +687,8 @@ impl MdfileApp {
         }
         self.session.trace_bounds(cx);
         self.start_visit(cx, pane);
+        // Settle initial placement even when no move or resize event reaches us.
+        self.session.moved(cx);
     }
 
     fn start_visit(&mut self, cx: &mut impl InputHost, mut pane: RealPaneListing) {
