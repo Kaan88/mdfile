@@ -1303,6 +1303,7 @@ dependencies = [
  "mdshared-text",
  "mdshared-ui",
  "serde_json",
+ "zeno",
 ]
 
 [[package]]
@@ -1318,6 +1319,7 @@ name = "mdfile-win"
 version = "0.1.0"
 dependencies = [
  "mdfile-core",
+ "mdshared-app",
  "windows-sys 0.59.0",
 ]
 

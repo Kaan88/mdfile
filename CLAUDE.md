@@ -1,9 +1,11 @@
 # mdfile: working notes for agents
 
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
+`m1/12-activation` combines navigation `6f201d6` and reviewed task 12 `cee347b`.
+Details draws file families and supports explicit local file activation.
 `m1/07-navigation` builds on `m1/06-details` (`0fd0f4e`), unified toolkit main
 `cd17c64e`. Windows `test.ps1` passed formatting, Clippy, no-default-features and
-172 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
+197 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
 profile/settings, `MDFILE_NO_STATE=1`, Cargo offline). See README for the preview.**
 
 ## Read first
@@ -22,9 +24,30 @@ profile/settings, `MDFILE_NO_STATE=1`, Cargo offline). See README for the previe
 |---|---|---|
 | 1–4, 9 | Workspace and window, parser, pane listing, streaming and network protections | Carry the common toolkit pin forward as the remaining toolkit changes merge |
 | 5 | Compact scans and views, lazy remaps, native watch invalidation and compact local reconciliation | Task 14: measure Details in the real window. |
-| 6 | `crates/mdfile/src/details/` renders the active pane. Tab moves between rows and header, Left/Right chooses a header, Shift+Left/Right sizes it, Enter sorts. Double-click an edge to reset. | Task 12: replace generic glyphs in `paint.rs`. |
-| 7 | Folder activation, initial directory, navigation buttons, shortcuts and per-pane history with selection and scroll. | Task 11: feed sidebar destinations through `navigate`. Task 12: handle files beside folder activation in `schedule_details`. |
+| 6 | `crates/mdfile/src/details/` renders the active pane. Tab moves between rows and header, Left/Right chooses a header, Shift+Left/Right sizes it, Enter sorts. Double-click an edge to reset. | Task 14: measure in the real window. |
+| 7 | Folder activation, initial directory, navigation buttons, shortcuts and per-pane history with selection and scroll. | Task 11: feed sidebar destinations through `navigate`. |
 | 8 | PathBar (#395), asynchronous folder menus/completion and typed destinations. | Task 10 supplies mapped-drive classification. |
+| 12 | `icons.rs` supplies cached drawn icons to Details. `mdfile_win::open::OpenController` dispatches one local file at a time on a worker. | M5 embedded/system pixels. |
+
+Task 12: the app uses `OpenController::system()` in production. App unit tests start
+disabled and inject a fake dispatcher. Only live, plain Enter on the sole selected
+cursor or a matching double-click can supply `InputEffect::file`. Replay drops file
+intents. `activate_file` rechecks focus, overlays and committed identity; `Msg::FileOpen`
+polls independently of listing progress. Immediate and worker errors appear in the
+status line. No retries. `route_event` and `route_message` run against a headless
+`InputHost` in the routing regressions. Details consumes composition Enter before
+replay and clears preedit on commit, cancellation, blur or travel. No real file
+associations exercised in verification.
+The worker rechecks the drive and every component immediately before `ShellExecuteExW`,
+rejecting reparse points, offline and recall hints. Path checks cannot prevent concurrent
+replacement between queries or during shell resolution, or control shortcut targets.
+Tests use fake final dispatch and local fixtures. The toolkit already supplies `glyph::TREE_VIEW`.
+
+M5: keep the drawn lookup allocation-free on cache hits. Supply lazy exact file identity
+only for visible embedded-icon candidates (OS path plus modified time); key association
+icons by extension, both with size and scale. On helper completion invalidate the affected
+rows/grid cells, discarding stale identities; invalidate on file or association changes.
+Until then programs, `.ico` and shortcuts use kit.js's original drawn OWN fallbacks.
 
 Task 6 fixture: set `MDFILE_DETAILS_SPECIMEN` to an absolute scratch PNG path and run
 `cargo test --locked -p mdfile look_a_fixture_and_real_hit_boxes`. The test uses a real
@@ -46,18 +69,24 @@ replays completed modifier gestures. Cancelled or replaced receivers cannot inst
 The Details timer also advances bounded type-to-jump slices. `accessible.rs` creates
 nodes for the viewport and off-screen cursor; avoid `a11y::list` here (all rows).
 
-2026-12-15: compared all six renders to headless Chrome `03-details.html?thumb=1&look=a`
+2026-12-15, task 12: compared all six renders to headless Chrome `03-details.html?thumb=1&look=a`
 on Windows. The header rule, row fills, size right edge and status rule align. At 1×,
 selection is `#dce7f6` and starts at x=244/y=340 for row 8. Differences: toolkit text
 rasterization and proportional digits, device-pixel focus outline at fractional scales,
-generic icons, dimmed Type heading, and the natural order of `mdfile.ico`, the zip
+dimmed Type heading, and the natural order of `mdfile.ico`, the zip
 and shortcut versus the hand-authored order. Excluding the dates and those three
 rows, exact pixel agreement in the Details pane and left 320 px of status was:
 
 | `cd17c64e` | 100% | 125% | 150% |
 |---|---:|---:|---:|
-| Light | 95.885% | 96.152% | 96.456% |
-| Dark | 95.897% | 96.135% | 96.452% |
+| Light | 95.905% | 96.179% | 96.487% |
+| Dark | 95.991% | 96.213% | 96.528% |
+
+Compared individual 16 logical px crops by family, matching the archive by name and
+rounding half-device-pixel positions up. Mean absolute RGB channel differences on a
+0–255 scale: folder 0.10–0.55; blank, Markdown, code, image, sheet and archive
+1.42–4.11 (mainly antialiasing). The `.ico` and shortcut differ intentionally:
+mockup 03 substitutes sample embedded artwork for those two.
 
 Sidebar, title/address chrome and status controls aren't in this fixture. Task 7 adds
 the four production navigation buttons (Back enabled, Forward disabled) at x=8/46/84/122,
@@ -81,7 +110,10 @@ Unicode, so unrepresentable input is reported rather than silently redirected.
 `navigation.rs` keeps 64 visits. Queued travel resolves the visit's original generation
 at execution, discarding evicted or truncated targets. `begin_navigation` captures before resetting Details.
 `poll_listing` resolves matching Ready and Disconnected snapshots after update and
-layout. Explicit targets take precedence. Up commits the parent before trying one
+layout. Each pending generation records the incoming Details input revision. Newer
+streamed input keeps its remapped selection and scroll at commit, superseding both
+explicit targets and Back/Forward bookmarks. Otherwise explicit targets take
+precedence over bookmarks. Up commits the parent before trying one
 hidden view of the same scan. Newer Details input supersedes that reveal. An open
 history menu keeps its visit IDs across commits. A failed visit keeps the prior stack for Back. Escape
 restores the previous snapshot, or leaves the pane idle for explicit F5 recovery.
@@ -91,7 +123,7 @@ of folder size; copy more than 256 runs only on the worker. Eviction preserves v
 waits asynchronously for queued edits and prior packing; only one packing job retains
 a source snapshot. Enter requires the cursor to be the sole selected row. Details
 activation carries the generation, native name and kind;
-task 12 should consume the validated intent in `schedule_details`. History is a modal
+`schedule_details` handles folder travel only. History is a modal
 menu for both ordinary input and AccessKit. Review tests use local temporary fixtures,
 including simulated watch loss; physical mouse/IME and screen reader checks are open.
 

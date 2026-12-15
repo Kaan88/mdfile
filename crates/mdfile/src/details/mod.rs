@@ -27,6 +27,8 @@ const SORT: [Column; 4] = [Column::Name, Column::Modified, Column::Kind, Column:
 pub struct InputEffect {
     pub changed: bool,
     pub reschedule: bool,
+    /// Only live input can hand a file to the app. Never replay an external action.
+    pub file: Option<Activation>,
 }
 
 pub struct Bookmark {
@@ -50,6 +52,11 @@ impl Activation {
             return None;
         }
         let entry = pane.row(row?)?;
+        if entry.kind == mdshared_app::dirlist::Kind::File
+            && (!matches!(pane.phase(), PanePhase::Ready { .. }) || pane.view_pending())
+        {
+            return None;
+        }
         Some(Self {
             generation: pane.generation(),
             name: entry.name.into(),
@@ -69,6 +76,7 @@ struct FirstPress {
 pub struct Details {
     reveal_pending: bool,
     input_revision: u64,
+    composing: bool,
     open: Option<Activation>,
     first: Option<FirstPress>,
     skin: Skin,
@@ -104,6 +112,7 @@ impl Details {
         let mut result = Self {
             reveal_pending: false,
             input_revision: 0,
+            composing: false,
             open: None,
             first: None,
             skin,
@@ -300,6 +309,9 @@ impl Details {
         self.open.take()
     }
     pub fn activation_row(&self) -> Option<usize> {
+        if self.header_focus.is_some() || self.composing {
+            return None;
+        }
         let selection = self.selection();
         selection
             .single()
@@ -307,7 +319,11 @@ impl Details {
     }
 
     pub fn reset_for_target(&mut self, count: usize) {
+        // A snapshot install is not a focus change. The IME may still own
+        // the next Enter even when the cursor has just been restored.
+        let composing = self.composing;
         self.navigation();
+        self.composing = composing;
         self.rows.count = count;
     }
 
@@ -349,7 +365,7 @@ impl Details {
         } else if self.provisional != pane.is_provisional()
             || matches!(pane.phase(), PanePhase::Failed(_))
         {
-            self.navigation();
+            self.reset_for_target(pane.row_count());
         }
         self.provisional = pane.is_provisional();
         self.rows.count = pane.row_count();
@@ -467,6 +483,9 @@ impl Details {
             let mut events = std::mem::take(&mut self.replay).into_iter().enumerate();
             while let Some((i, (event, mods, at, double))) = events.next() {
                 self.apply_input(pane, &event, mods, at, double);
+                // A queued Enter can resolve against a different selection.
+                // Retain deferred folder travel only.
+                self.take_file();
                 if i < blurred {
                     self.open = None;
                     self.typeahead.reset();
@@ -508,6 +527,7 @@ impl Details {
     }
 
     pub fn blur(&mut self) {
+        self.composing = false;
         self.open = None;
         self.first = None;
         self.cancel_queued_press();
@@ -732,6 +752,21 @@ impl Details {
         true
     }
 
+    fn take_file(&mut self) -> Option<Activation> {
+        self.open
+            .take_if(|item| item.kind == mdshared_app::dirlist::Kind::File)
+    }
+
+    pub fn disarm_file_click(&mut self) {
+        if self
+            .first
+            .as_ref()
+            .is_some_and(|p| p.item.kind == mdshared_app::dirlist::Kind::File)
+        {
+            self.first = None;
+        }
+    }
+
     pub fn input_revision(&self) -> u64 {
         self.input_revision
     }
@@ -764,6 +799,7 @@ impl Details {
         InputEffect {
             changed,
             reschedule: changed || blocked != self.blocks_listing(),
+            file: self.take_file(),
         }
     }
 
@@ -777,6 +813,19 @@ impl Details {
         if matches!(event, Event::Focus(false) | Event::PressLost { .. }) {
             self.blur();
             return true;
+        }
+        // Observe composition before queueing input. Enter can precede the
+        // committed text, and must never be replayed against the old cursor.
+        match event {
+            Event::Preedit(preedit) => {
+                self.composing = preedit.is_some();
+                self.first = None;
+                self.open = None;
+                return false;
+            }
+            Event::ImeDisabled | Event::Text(_) => self.composing = false,
+            Event::Key(k) if self.composing && k.name == Some(KeyName::Enter) => return false,
+            _ => {}
         }
         if pane.is_showing_previous() {
             return false;
@@ -792,10 +841,16 @@ impl Details {
         {
             return false;
         }
-        let double = self.track_click(pane, event, mods);
+        let double = if self.composing {
+            None
+        } else {
+            self.track_click(pane, event, mods)
+        };
         // These actions need the mapped runs, cursor or range anchor. Keep
         // their input order, coalescing motion during a pending band gesture.
         if self.pending() || self.typeahead.pending() || !self.replay.is_empty() {
+            // Don't pair a deferred first press with a later live file press.
+            self.disarm_file_click();
             let queue = match event {
                 // Replay scrollbar and header presses too: their releases
                 // must not cross a queued selection or change its hit geometry.

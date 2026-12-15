@@ -3,6 +3,8 @@ use mdfile_core::{completion::FileTarget, location::FolderPath};
 use mdshared_ui::host::KeyPress;
 use std::{fs, sync::mpsc};
 
+mod file_activation;
+
 struct Fixture(PathBuf);
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -209,8 +211,16 @@ fn recheck_queued_back_survives_rollover_and_rejects_evicted_visit() {
 
 #[cfg(windows)]
 fn hidden_pending(label: &str) -> (Fixture, MdfileApp, FolderPath) {
+    hidden_pending_with(label, |root| fs::create_dir(root.join("visible")).unwrap())
+}
+
+#[cfg(windows)]
+fn hidden_pending_with(
+    label: &str,
+    populate: impl FnOnce(&std::path::Path),
+) -> (Fixture, MdfileApp, FolderPath) {
     let (fixture, mut app, rx, base, _) = isolated(label);
-    fs::create_dir(fixture.0.join("visible")).unwrap();
+    populate(&fixture.0);
     let attrib = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/attrib.exe");
     assert!(
         std::process::Command::new(attrib)

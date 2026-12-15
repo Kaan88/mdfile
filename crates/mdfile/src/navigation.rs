@@ -93,6 +93,7 @@ struct Visit {
 struct Pending {
     failed: bool,
     generation: Generation,
+    input_revision: u64,
     index: Option<usize>,
     folder: FolderPath,
 }
@@ -202,26 +203,39 @@ impl History {
     pub fn hidden(&self, index: Option<usize>) -> bool {
         index.is_some_and(|i| self.visits[i].hidden)
     }
-    pub fn request(&mut self, pane: &RealPaneListing, index: Option<usize>, folder: FolderPath) {
+    pub fn request(
+        &mut self,
+        pane: &RealPaneListing,
+        index: Option<usize>,
+        folder: FolderPath,
+        input_revision: u64,
+    ) {
         self.pending = Some(Pending {
             generation: pane.generation(),
+            input_revision,
             index,
             folder,
             failed: matches!(pane.phase(), PanePhase::Failed(_)),
         });
     }
-    pub fn retry(&mut self, pane: &RealPaneListing) {
+    pub fn retry(&mut self, pane: &RealPaneListing, input_revision: u64) {
         if let Some(pending) = &mut self.pending
             && pending.failed
             && pane.phase().is_loading()
             && pane.target_location().and_then(|l| l.as_folder()) == Some(&pending.folder)
         {
             pending.generation = pane.generation();
+            pending.input_revision = input_revision;
             pending.failed = false;
         }
     }
     pub fn clear_request(&mut self) {
         self.pending = None;
+    }
+    pub fn selection_superseded(&self, revision: u64) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|request| request.input_revision != revision)
     }
     pub fn ready(&mut self, pane: &RealPaneListing) -> bool {
         let Some(request) = &mut self.pending else {

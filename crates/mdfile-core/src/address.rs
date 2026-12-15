@@ -595,7 +595,8 @@ fn validate_not_verbatim_only_segment(seg: &str) -> Result<(), AddressError> {
     Ok(())
 }
 
-fn is_windows_reserved_device_name(seg: &str) -> bool {
+/// Whether a path component (or just its stem) names a reserved DOS device.
+pub fn is_windows_reserved_device_name(seg: &str) -> bool {
     let stem = seg.split('.').next().unwrap_or("").trim_end_matches(' ');
     if stem.eq_ignore_ascii_case("CON")
         || stem.eq_ignore_ascii_case("PRN")

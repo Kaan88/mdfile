@@ -43,7 +43,7 @@ pub struct Session {
 }
 
 impl Session {
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(crate) fn test_store(&mut self) -> &mut Option<Store> {
         &mut self.store
     }
@@ -91,6 +91,15 @@ impl Session {
         self.state_enabled
     }
 
+    pub fn trace_bounds(&self, cx: &Cx<'_, Msg>) {
+        if self.trace_first_visit
+            && let Some(state) = mdshared_ui::window_state::capture(cx.window())
+        {
+            let r = state.rect;
+            eprintln!("mdfile: bounds {} {} {} {}", r.x, r.y, r.w, r.h);
+        }
+    }
+
     /// Only after presentation. A saved path never enters address submission
     /// or file activation, even if what used to be a directory is now a file.
     pub fn start_folder(
@@ -98,21 +107,15 @@ impl Session {
         explicit: Option<&Path>,
         base: &Location,
         pane: &mut RealPaneListing,
-        cx: &Cx<'_, Msg>,
+        now: std::time::Instant,
     ) -> Option<FolderPath> {
-        if self.trace_first_visit
-            && let Some(state) = mdshared_ui::window_state::capture(cx.window())
-        {
-            let r = state.rect;
-            eprintln!("mdfile: bounds {} {} {} {}", r.x, r.y, r.w, r.h);
-        }
         let empty = WindowSession::default();
         let window = self.store.as_ref().map_or(&empty, |s| &s.snapshot().window);
         match window.start(explicit) {
             Start::Explicit(path) => navigation::start_folder(path),
             Start::Default => base.as_folder().cloned(),
             Start::Restore(tab) => {
-                pane.set_sort(tab.sort, cx.now());
+                pane.set_sort(tab.sort, now);
                 Some(tab.folder.clone())
             }
         }

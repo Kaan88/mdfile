@@ -13,7 +13,8 @@ mdfile-core = { path = "../mdfile-core" }
 mdfile-win = { path = "../mdfile-win" }
 mdshared-ui.workspace = true
 mdshared-app.workspace = true
+mdshared-text.workspace = true
+zeno = "0.3"
 
 [dev-dependencies]
-mdshared-text.workspace = true
 serde_json = "1"

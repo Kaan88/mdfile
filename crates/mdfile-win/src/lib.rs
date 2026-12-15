@@ -3,6 +3,7 @@
 //! Every `unsafe` line and COM call of the application lives in this crate (PLAN §5.1).
 
 pub mod io_cancel;
+pub mod open;
 pub mod shell_address;
 
 pub use io_cancel::WinSyncIoCanceller;
