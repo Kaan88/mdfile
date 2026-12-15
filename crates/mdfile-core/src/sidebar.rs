@@ -91,6 +91,7 @@ fn needs_save(saved: &[Volume], current: &[Volume]) -> bool {
 #[derive(Default)]
 struct Inbox {
     latest: Mutex<Option<DriveUpdate>>,
+    retirements: Mutex<[Option<Arc<AtomicBool>>; 26]>,
     cache: Mutex<Option<Vec<Volume>>>,
     stop: AtomicBool,
 }
@@ -263,6 +264,18 @@ pub struct DriveFeed {
 }
 
 impl DriveFeed {
+    /// Bind an open to the last consumed topology. Publishing the next change
+    /// cancels it even if the UI has not yet received the drive wake.
+    pub fn retirement(&self, letter: char) -> Arc<AtomicBool> {
+        let latest = self.inbox.latest.lock().unwrap();
+        if !letter.is_ascii_uppercase() || latest.as_ref().is_some_and(|u| u.changed(letter)) {
+            return Arc::new(AtomicBool::new(true));
+        }
+        self.inbox.retirements.lock().unwrap()[(letter as u8 - b'A') as usize]
+            .get_or_insert_with(Default::default)
+            .clone()
+    }
+
     /// Start once after first present. The default store disables disk writes.
     pub fn start(store: SidebarStore, wake: impl Fn() + Send + 'static) -> io::Result<Self> {
         let inbox = Arc::new(Inbox::default());
@@ -558,6 +571,16 @@ impl Snapshot {
         let rows = self.rows.clone();
         let mut slot = inbox.latest.lock().unwrap();
         let changed = std::mem::take(&mut self.changed_roots);
+        if changed != 0 {
+            let mut tokens = inbox.retirements.lock().unwrap();
+            for (i, token) in tokens.iter_mut().enumerate() {
+                if changed & (1 << i) != 0
+                    && let Some(flag) = token.take()
+                {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }
         let previous = slot.as_ref().map_or(0, |update| update.arrivals & !changed);
         let changed_roots = changed | slot.as_ref().map_or(0, |update| update.changed_roots);
         let remote = rows

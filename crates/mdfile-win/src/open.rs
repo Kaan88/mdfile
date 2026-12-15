@@ -8,29 +8,67 @@ use mdshared_app::dirlist::{Kind, ReparseKind};
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
 };
 
-type Dispatcher = dyn Fn(&Path) -> io::Result<()> + Send + Sync;
+type Dispatcher = dyn Fn(&Path, &AtomicBool) -> io::Result<()> + Send + Sync;
+
+fn check_root(retired: &AtomicBool) -> io::Result<()> {
+    if retired.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Drive changed before opening",
+        ));
+    }
+    Ok(())
+}
 
 /// Disabled by default. Shell dispatch requires explicit opt-in at construction.
 #[derive(Default)]
 pub struct OpenController {
     pending: Option<mpsc::Receiver<io::Result<()>>>,
     dispatcher: Option<Arc<Dispatcher>>,
+    root: Option<(char, Arc<AtomicBool>)>,
 }
 
 impl OpenController {
     pub fn system() -> Self {
-        Self::with_dispatch(dispatch)
+        Self {
+            dispatcher: Some(Arc::new(dispatch)),
+            ..Self::default()
+        }
     }
 
     /// Substitute the worker operation, retaining row validation, admission and wakes.
     pub fn with_dispatch(run: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static) -> Self {
+        Self::with_preflight(|| {}, run)
+    }
+
+    /// Inject a worker preflight and a fake final handoff independently.
+    pub fn with_preflight(
+        before: impl Fn() + Send + Sync + 'static,
+        run: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            dispatcher: Some(Arc::new(run)),
-            pending: None,
+            dispatcher: Some(Arc::new(move |path, retired| {
+                before();
+                check_root(retired)?;
+                run(path)
+            })),
+            ..Self::default()
+        }
+    }
+
+    pub fn retire(&self, update: &mdfile_core::sidebar::DriveUpdate) {
+        if let Some((letter, flag)) = &self.root
+            && update.changed(*letter)
+        {
+            flag.store(true, Ordering::Release);
         }
     }
 
@@ -40,6 +78,7 @@ impl OpenController {
         &mut self,
         pane: &RealPaneListing,
         row: usize,
+        retirement: impl FnOnce(char) -> Arc<AtomicBool>,
         wake: impl FnOnce() + Send + 'static,
     ) -> io::Result<()> {
         let path = activation_path(pane, row)?;
@@ -49,7 +88,25 @@ impl OpenController {
                 "File opening is disabled in this build",
             )
         })?;
-        self.start(path, wake, move |path| run(path))
+        let root = match pane
+            .content_location()
+            .and_then(|l| l.as_folder())
+            .map(|f| f.root())
+        {
+            Some(mdfile_core::location::PathRoot::Drive(c)) => Some((*c, retirement(*c))),
+            _ => None,
+        };
+        let flag = root
+            .as_ref()
+            .map(|(_, flag)| flag.clone())
+            .unwrap_or_default();
+        check_root(&flag)?;
+        self.start(path, wake, move |path| {
+            check_root(&flag)?;
+            run(path, &flag)
+        })?;
+        self.root = root;
+        Ok(())
     }
 
     fn start(
@@ -89,6 +146,7 @@ impl OpenController {
             }
         };
         self.pending = None;
+        self.root = None;
         Some(result)
     }
 }
@@ -114,7 +172,7 @@ fn activation_path(pane: &RealPaneListing, row: usize) -> io::Result<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn dispatch(_: &Path) -> io::Result<()> {
+fn dispatch(_: &Path, _: &AtomicBool) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -216,7 +274,7 @@ fn checked_dispatch(
 }
 
 #[cfg(windows)]
-fn dispatch(path: &Path) -> io::Result<()> {
+fn dispatch(path: &Path, retired: &AtomicBool) -> io::Result<()> {
     use windows_sys::Win32::{
         System::Com::{
             COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -249,6 +307,7 @@ fn dispatch(path: &Path) -> io::Result<()> {
                 nShow: SW_SHOWNORMAL,
                 ..std::mem::zeroed()
             };
+            check_root(retired)?;
             if ShellExecuteExW(&mut info) == 0 {
                 Err(io::Error::last_os_error())
             } else {

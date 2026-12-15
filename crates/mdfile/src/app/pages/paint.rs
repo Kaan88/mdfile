@@ -74,6 +74,7 @@ impl MdfileApp {
         self.pages.barrier = false;
         self.pages.painted = page;
         let count = self.pane.as_ref().map_or(0, RealPaneListing::row_count);
+        self.pages.rows_visible = count > 0;
         let status = self
             .pages
             .painted

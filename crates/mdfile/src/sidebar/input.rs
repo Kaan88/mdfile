@@ -24,10 +24,8 @@ impl Input {
     pub(super) fn clear_drives(&mut self) {
         self.drag = None;
         // A hotplug can put a different drive under a stationary pointer.
-        for item in [&mut self.held, &mut self.focus] {
-            if matches!(item, Some(Entry::Row { group: 1, .. })) {
-                *item = None;
-            }
+        if matches!(self.held, Some(Entry::Row { group: 1, .. })) {
+            self.held = None;
         }
     }
 }
@@ -168,7 +166,9 @@ impl Sidebar {
                     self.input.held = self.hit(x, y).filter(|entry| {
                         !matches!(*entry, Entry::Row { group: 1, row } if self.drives[row].unresolved)
                     });
-                    self.input.focus = self.input.held.filter(|e| matches!(e, Entry::Heading(_)));
+                    // A command can cancel capture before release. It still
+                    // belongs to this destination, not the file behind it.
+                    self.input.focus = self.input.held;
                 }
             }
             Event::Release {
@@ -183,6 +183,9 @@ impl Sidebar {
                     return (false, None);
                 };
                 if self.hit(x, y) == Some(held) {
+                    if matches!(held, Entry::Row { .. }) {
+                        self.input.focus = None;
+                    }
                     return (true, self.invoke(held));
                 }
             }

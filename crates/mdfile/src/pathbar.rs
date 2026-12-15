@@ -80,6 +80,7 @@ enum ShellReply {
 }
 
 pub struct AddressBar {
+    ime_enabled: bool,
     bar: Bar,
     layout: Layout,
     base: Location,
@@ -209,6 +210,7 @@ impl AddressBar {
         let layout = bar.layout_with(skin.address_rect(skin.window_default_w), |_, _, _| 0.0);
         let base = initial_folder();
         let mut address = Self {
+            ime_enabled: false,
             bar,
             layout,
             base: base.clone().into(),
@@ -237,6 +239,7 @@ impl AddressBar {
     }
 
     pub fn show(&mut self, folder: FolderPath) {
+        self.ime_enabled = false;
         self.cancel_work();
         // Depth keys keep a long trail linear rather than cloning every ancestor path.
         let root = Segment::new(folder.root().display_string(), 0).with_icon(if folder.is_unc() {
@@ -270,6 +273,7 @@ impl AddressBar {
     }
 
     pub fn blur(&mut self) {
+        self.ime_enabled = false;
         self.bar.preedit(None);
         self.bar.cancel();
         self.bar.end_edit();
@@ -549,6 +553,7 @@ impl AddressBar {
             }
             Event::ExtraRowActivated(text) => match prompt {
                 Some(Prompt::Cancel) => {
+                    self.ime_enabled = false;
                     self.bar.end_edit();
                 }
                 Some(Prompt::Retry) => return self.submit(&text, now),
@@ -628,6 +633,7 @@ impl AddressBar {
                     return self.submit(&path.replace('%', "%%"), now);
                 }
                 SlotPoll::Ready(_, ShellReply::Submitted(Ok(None))) => {
+                    self.ime_enabled = false;
                     self.pending = None;
                     self.prompt = None;
                     self.bar.end_edit();
@@ -702,7 +708,8 @@ impl AddressBar {
         self.bar.is_editing()
             && (self.bar.field_input().menu_open()
                 || (!reverse
-                    && (self.bar.field().preedit().is_some()
+                    && (self.ime_enabled
+                        || self.bar.field().preedit().is_some()
                         || (self.bar.is_completion_open() && !self.bar.completions().is_empty()))))
     }
 
@@ -751,6 +758,23 @@ impl AddressBar {
         now: Instant,
     ) -> (bool, bool, Option<Action>) {
         use host::Event as E;
+        // Windows can send the confirming key before the first preedit.
+        match event {
+            E::ImeEnabled if cfg!(windows) && self.bar.is_editing() => self.ime_enabled = true,
+            E::ImeDisabled | E::Text(_) | E::Preedit(None) | E::Focus(false) => {
+                self.ime_enabled = false
+            }
+            E::Key(k)
+                if self.bar.is_editing()
+                    && self.ime_enabled
+                    && (k.name == Some(KeyName::Enter)
+                        || (k.name == Some(KeyName::Tab) && !k.mods.shift)) =>
+            {
+                return (true, false, None);
+            }
+            E::Key(k) if k.name == Some(KeyName::Escape) => self.ime_enabled = false,
+            _ => {}
+        }
         #[cfg(feature = "a11y")]
         if let E::Action(req) = event
             && self
@@ -905,6 +929,9 @@ impl AddressBar {
             }
         }
         let cancelled = matches!(response.as_event(), Some(Event::Cancelled));
+        if cancelled || !bar.is_editing() {
+            self.ime_enabled = false;
+        }
         if cancelled || (matches!(event, E::Press { .. }) && !response.taken()) {
             bar.set_focused_item(None);
         }

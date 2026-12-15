@@ -174,6 +174,10 @@ impl Page {
 pub(super) struct Pages {
     // Actions only target a painted page in the current generation.
     painted: Option<(Generation, Page)>,
+    // An installed replacement must not take the prior frame's input.
+    rows_visible: bool,
+    #[cfg(test)]
+    pub(super) pause_recovery: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     previous: Option<Page>,
     focused: Option<Command>,
     hover: Option<Command>,
@@ -184,12 +188,25 @@ pub(super) struct Pages {
 }
 
 impl Pages {
+    pub(super) fn has_controls(&self) -> bool {
+        !self.barrier
+            && self
+                .painted
+                .as_ref()
+                .is_some_and(|(_, p)| !p.buttons.is_empty())
+    }
+
+    pub(super) fn rows_changed(&mut self) {
+        self.barrier |= self.rows_visible;
+    }
+
     pub(super) fn retire(&mut self) {
         self.cancel();
         self.scan = None;
     }
 
     pub(super) fn geometry_changed(&mut self) {
+        self.rows_changed();
         self.pressed = None;
         self.hover = None;
         self.barrier |= self.painted.is_some();
@@ -272,6 +289,7 @@ impl Pages {
         self.hover = None;
     }
     pub(super) fn cancel(&mut self) {
+        self.rows_changed();
         self.blur();
         self.barrier |= self.painted.is_some();
         self.painted = None;
@@ -280,6 +298,7 @@ impl Pages {
     }
 
     pub(super) fn depart(&mut self) {
+        self.rows_changed();
         self.blur();
         self.barrier |= self.painted.is_some();
         self.worker.cancel();
@@ -293,6 +312,7 @@ impl Pages {
     fn start_recovery(
         &mut self,
         net: &NetServices,
+        places: &Places,
         request: Recovery,
         now: Instant,
         wake: impl Fn() + Send + Sync + 'static,
@@ -303,6 +323,12 @@ impl Pages {
             Recovery::NetworkSettings => FolderPath::new(PathRoot::Posix, vec![]),
         };
         let deadline = now + net.config().stat_deadline;
+        let retired = match target.root() {
+            PathRoot::Drive(c) => Some(places.retirement(*c)),
+            _ => None,
+        };
+        #[cfg(test)]
+        let pause = self.pause_recovery.take();
         self.worker.start(
             &net.address_probes(),
             target.into(),
@@ -310,7 +336,33 @@ impl Pages {
             None,
             now,
             wake,
-            move |cancel| dispatch(request, cancel, deadline),
+            move |cancel| {
+                #[cfg(not(test))]
+                {
+                    mdfile_win::shell_address::recover(
+                        request,
+                        cancel,
+                        deadline,
+                        retired.as_deref(),
+                    )
+                }
+                #[cfg(test)]
+                {
+                    mdfile_win::shell_address::recover_with(
+                        request,
+                        cancel,
+                        deadline,
+                        retired.as_deref(),
+                        |request| {
+                            if let Some((ready, release)) = pause {
+                                ready.send(()).unwrap();
+                                release.recv_timeout(Duration::from_secs(5)).unwrap();
+                            }
+                            Ok(move || Err(io::Error::other(format!("fake: {request:?}"))))
+                        },
+                    )
+                }
+            },
         )?;
         Ok(deadline)
     }
@@ -492,7 +544,15 @@ impl MdfileApp {
     }
 
     pub(super) fn route_to_details(&self, event: &Event) -> bool {
-        press::is_lost(event) || !self.page_blocks_details() || self.inspect_lost(event)
+        // A live-to-live remap can replace the rows under an existing
+        // scrollbar or header drag. Finish its gesture without accepting
+        // a new press against the unpainted rows.
+        press::is_lost(event)
+            || !self.page_blocks_details()
+            || self.inspect_lost(event)
+            || (self.pages.barrier
+                && self.details.captured()
+                && matches!(event, Event::Release { .. }))
     }
 
     pub(super) fn inspect_input(&mut self, event: &Event, changed: bool) -> bool {
@@ -554,6 +614,11 @@ impl MdfileApp {
 
     pub(super) fn page_input(&mut self, cx: &mut impl InputHost, event: &Event) {
         self.drain_drives(cx);
+        if self.history_invalidated
+            && matches!(event, Event::Key(k) if matches!(k.name,Some(KeyName::Enter|KeyName::Space)))
+        {
+            return;
+        }
         let Some(pane) = self.pane.as_ref() else {
             return;
         };
@@ -567,6 +632,9 @@ impl MdfileApp {
         }
         let before = (self.pages.pressed, self.pages.focused, self.pages.hover);
         let action = self.pages.input(event);
+        if action.is_some() || self.pages.focused != before.1 || self.pages.pressed.is_some() {
+            self.history_invalidated = false;
+        }
         if before != (self.pages.pressed, self.pages.focused, self.pages.hover) {
             cx.request_redraw_all();
         }
@@ -619,6 +687,7 @@ impl MdfileApp {
                 let send = cx.sender();
                 match self.pages.start_recovery(
                     &self.state.process.caches.net,
+                    &self.places,
                     request,
                     cx.now(),
                     move || {
@@ -647,11 +716,4 @@ impl MdfileApp {
             self.page_notice(cx, result);
         }
     }
-}
-
-#[cfg(not(test))]
-use mdfile_win::shell_address::recover as dispatch;
-#[cfg(test)]
-fn dispatch(request: Recovery, _: &mdfile_core::net::CancelSignal, _: Instant) -> io::Result<()> {
-    Err(io::Error::other(format!("fake: {request:?}")))
 }

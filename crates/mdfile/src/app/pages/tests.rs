@@ -21,16 +21,17 @@ fn explicit_recovery_uses_worker_deadline_and_shared_quarantine() {
     let mut pages = Pages::default();
     let now = Instant::now();
     let net = NetServices::default();
+    let places = Places::default();
     net.reachability().record_timeout_location(&share(), now);
     let request = Recovery::Explorer(share().as_folder().unwrap().clone());
     assert!(
         pages
-            .start_recovery(&net, request, now, || panic!("quarantined"))
+            .start_recovery(&net, &places, request, now, || panic!("quarantined"))
             .is_err()
     );
     let (tx, rx) = std::sync::mpsc::channel();
     let at = pages
-        .start_recovery(&net, Recovery::NetworkSettings, now, move || {
+        .start_recovery(&net, &places, Recovery::NetworkSettings, now, move || {
             tx.send(()).unwrap()
         })
         .unwrap();
@@ -45,9 +46,13 @@ fn explicit_recovery_uses_worker_deadline_and_shared_quarantine() {
     let folder = navigation::start_folder(&root.0).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     pages
-        .start_recovery(&net, Recovery::Explorer(folder.clone()), now, move || {
-            tx.send(()).unwrap()
-        })
+        .start_recovery(
+            &net,
+            &places,
+            Recovery::Explorer(folder.clone()),
+            now,
+            move || tx.send(()).unwrap(),
+        )
         .unwrap();
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(

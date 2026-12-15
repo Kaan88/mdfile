@@ -80,22 +80,43 @@ fn explorer() -> io::Result<std::process::Command> {
     ))
 }
 
-/// Worker only. Check cancellation again after potentially blocking validation.
+/// Worker only. Bind validation and the final launch to the same drive
+/// identity, including changes published before the host processes its wake.
+pub fn recover_with<F: FnOnce() -> io::Result<()>>(
+    action: Recovery,
+    cancel: &mdfile_core::net::CancelSignal,
+    deadline: std::time::Instant,
+    retired: Option<&std::sync::atomic::AtomicBool>,
+    prepare: impl FnOnce(Recovery) -> io::Result<F>,
+) -> io::Result<()> {
+    let check = || {
+        if cancel.is_cancelled() || std::time::Instant::now() >= deadline {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if retired.is_some_and(|token| token.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(io::Error::other("Drive changed before opening the folder."));
+        }
+        Ok(())
+    };
+    check()?;
+    let dispatch = prepare(action)?;
+    check()?;
+    dispatch()
+}
+
 #[cfg(windows)]
 pub fn recover(
     action: Recovery,
     cancel: &mdfile_core::net::CancelSignal,
     deadline: std::time::Instant,
+    retired: Option<&std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
-    if cancel.is_cancelled() || std::time::Instant::now() >= deadline {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    let arg = recovery_arg(action)?;
-    let mut command = explorer()?;
-    if cancel.is_cancelled() || std::time::Instant::now() >= deadline {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    command.arg(arg).spawn().map(|_| ())
+    recover_with(action, cancel, deadline, retired, |action| {
+        let arg = recovery_arg(action)?;
+        let mut command = explorer()?;
+        command.arg(arg);
+        Ok(move || command.spawn().map(|_| ()))
+    })
 }
 
 #[cfg(not(windows))]
@@ -103,6 +124,7 @@ pub fn recover(
     _: Recovery,
     _: &mdfile_core::net::CancelSignal,
     _: std::time::Instant,
+    _: Option<&std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }

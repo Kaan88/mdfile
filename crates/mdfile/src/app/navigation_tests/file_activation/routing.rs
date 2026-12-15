@@ -1,4 +1,5 @@
 use super::*;
+mod ownership;
 use mdfile_core::session::{Store, Tab, View};
 use mdshared_ui::{cursor::Cursor, gfx::Gfx, textfield::Preedit};
 
@@ -166,6 +167,93 @@ impl Host {
 
 fn preedit() -> Event {
     Event::Preedit(Preedit::new("かな".into(), None))
+}
+
+#[cfg(windows)]
+#[test]
+fn joined_pages_paused_explorer_checks_published_drive_before_host_wake() {
+    use mdfile_core::location::PathRoot;
+    use std::sync::atomic::AtomicBool;
+    for replaced in [false, true] {
+        let (_fixture, mut app, rx, base, _) = isolated(&format!("paused-recovery-{replaced}"));
+        let PathRoot::Drive(letter) = *base.root() else {
+            panic!()
+        };
+        let token = Arc::new(AtomicBool::new(false));
+        app.places.fixture_retirement = Some((letter, token.clone()));
+        let calls = fake(&mut app);
+        app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
+        finish(&mut app, &rx);
+        let mut host = Host::new(&mut app);
+        let mut image = mdshared_text::Bitmap::new(1280, 800);
+        let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+        app.draw_content(&mut p, (1280., 800.), true, Instant::now());
+        let (ready, started) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        app.pages.pause_recovery = Some((ready, paused));
+        host.event(&mut app, traversal(KeyName::Tab, false));
+        host.event(&mut app, enter());
+        started.recv_timeout(STORE_WAIT).unwrap();
+        // DriveFeed publication precedes Msg::Places. No cancellation or
+        // other host action can explain rejection during this interval.
+        token.store(replaced, Ordering::Release);
+        resume.send(()).unwrap();
+        let message = host.rx.recv_timeout(STORE_WAIT).unwrap();
+        assert!(matches!(message, Msg::Recovery));
+        app.route_message(&mut host, message);
+        let toast = app.toast.as_deref().unwrap();
+        assert_eq!(toast.contains("Drive changed"), replaced, "{toast}");
+        assert_eq!(toast.contains("fake: Explorer"), !replaced, "{toast}");
+        no_launch(app, calls);
+    }
+}
+
+#[test]
+fn joined_pages_fast_commit_blocks_prior_frame_enter_and_clicks() {
+    let (fixture, mut app, rx, base, _) = isolated("rapid-visit");
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    fs::write(fixture.0.join("child").join("beta"), []).unwrap();
+    let calls = fake(&mut app);
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    let mut image = mdshared_text::Bitmap::new(1280, 800);
+    let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+    app.draw_content(&mut p, (1280., 800.), true, Instant::now());
+    app.begin_navigation(
+        Destination {
+            folder: base.join_segment("child"),
+            select: Some(FileTarget {
+                name: "beta".into(),
+                hidden: false,
+            }),
+        },
+        None,
+        Instant::now(),
+    );
+    host.drain_until(&mut app, |a| {
+        matches!(a.pane.as_ref().unwrap().phase(), PanePhase::Ready { .. })
+    });
+    assert_eq!(app.details.activation_row(), Some(0));
+    host.event(&mut app, enter());
+    host.click(&mut app, 0, 1);
+    host.click(&mut app, 0, 2);
+    // Wait for every sender, including a worker still on its way to dispatch.
+    let after_paint = fake(&mut app);
+    assert_eq!(
+        calls.recv_timeout(STORE_WAIT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+    app.draw_content(&mut p, (1280., 800.), true, Instant::now());
+    host.click(&mut app, 0, 2);
+    host.event(&mut app, enter());
+    host.failed_open(&mut app);
+    assert_eq!(
+        after_paint.try_recv().unwrap(),
+        fixture.0.join("child").join("beta")
+    );
+    no_launch(app, after_paint);
 }
 
 #[cfg(windows)]
@@ -455,8 +543,19 @@ fn sidebar_and_address_own_enter_even_with_a_selected_file() {
 #[cfg(windows)]
 #[test]
 fn published_replacement_beats_enter_and_invalidates_pending_remap_and_recovery() {
+    retire_during_recovery("retire-activation", false);
+}
+
+#[cfg(windows)]
+#[test]
+fn replacement_published_during_ready_poll_precedes_session_commit() {
+    retire_during_recovery("retire-during-poll", true);
+}
+
+#[cfg(windows)]
+fn retire_during_recovery(label: &str, during_poll: bool) {
     use mdfile_core::{location::PathRoot, net::DriveRemote, sidebar::DriveUpdate};
-    let (fixture, mut app, rx, base, drives) = isolated("retire-activation");
+    let (fixture, mut app, rx, base, drives) = isolated(label);
     let PathRoot::Drive(letter) = *base.root() else {
         panic!()
     };
@@ -505,14 +604,23 @@ fn published_replacement_beats_enter_and_invalidates_pending_remap_and_recovery(
     assert!(matches!(pane.phase(), PanePhase::Disconnected { .. }));
     app.layout_content(host.size());
     app.resolve_selection();
-    let release = app.details.pause_worker();
-    app.details.queue_current_selection();
-    assert!(app.details.pending());
     drives.set_drive(letter, DriveRemote::Local);
     app.pane.as_mut().unwrap().refresh_visible(Instant::now());
-    app.places.fixture_update = DriveUpdate::disconnected(letter);
-    host.event(&mut app, enter());
-    release.send(()).unwrap();
+    if during_poll {
+        app.places.fixture_on_ready = DriveUpdate::disconnected(letter);
+        host.drain_until(&mut app, |a| a.places.fixture_on_ready.is_none());
+        assert!(matches!(
+            app.pane.as_ref().unwrap().phase(),
+            PanePhase::Failed(_)
+        ));
+    } else {
+        let release = app.details.pause_worker();
+        app.details.queue_current_selection();
+        assert!(app.details.pending());
+        app.places.fixture_update = DriveUpdate::disconnected(letter);
+        host.event(&mut app, enter());
+        release.send(()).unwrap();
+    }
     app.route_message(&mut host, Msg::Listing);
     app.schedule_details(&mut host);
     assert!(!app.details.pending());

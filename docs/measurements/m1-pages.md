@@ -78,6 +78,13 @@ The fixture creates the mockup's 418,204 KiB placeholder only when exporting.
   repaint. Drive retirement invalidates page targets, recovery work and the
   scan stamp. A stale wake cannot overwrite status or restore a retired visit.
   The existing session policy still writes only installed Ready visits.
+- The second join takes `22c1e1d` on top of `c88a9e6`. Explorer recovery
+  checks the drive feed's per-letter retirement token before validation and
+  again immediately before launch. The paused fake tests both outcomes before
+  any UI wake. As with file activation this cannot prevent changes after that
+  final check. The routing tests also exercise a fast visit that replaces a
+  rendered file list before the next frame, with separate pre/post paint
+  fake dispatchers. Windows composition Enter and Tab remain with PathBar.
 - Keep `pages.observe` after polling, refresh and remote recovery; `scanned_at`
   advances on successful scans only. Retry uses the existing refresh and
   history path. Back is offered when a visit exists. Quiet stays inert;
