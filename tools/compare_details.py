@@ -53,8 +53,11 @@ def compare(reference, specimen, scale):
     region(847, 116, 995, 774, False)  # fixture timestamps
     region(244, 508, 1276, 592, False) # .ico, zip and shortcut in natural order
     diff = np.abs(expected - actual).max(axis=2)[mask]
+    nav = np.abs(expected - actual).max(axis=2)[
+        round(45*scale):round(78*scale), round(8*scale):round(158*scale)]
     print(f"{specimen.name}: exact {(diff == 0).mean():.3%}, "
-          f"max channel difference >16: {(diff > 16).mean():.3%}")
+          f"max channel difference >16: {(diff > 16).mean():.3%}; "
+          f"navigation exact {(nav == 0).mean():.3%}, >16: {(nav > 16).mean():.3%}")
 
 
 def main():

@@ -5,6 +5,7 @@
 
 mod app;
 mod details;
+mod navigation;
 mod pathbar;
 mod skin;
 
@@ -31,7 +32,7 @@ fn parse_seconds(raw: Option<String>, now: Instant) -> Result<u64, String> {
 }
 
 fn parse_options(
-    args: impl IntoIterator<Item = String>,
+    args: impl IntoIterator<Item = std::ffi::OsString>,
     env_trace: Option<std::ffi::OsString>,
     now: Instant,
 ) -> Result<RunOptions, String> {
@@ -45,20 +46,38 @@ fn parse_options(
 
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
-        match arg.as_str() {
+        match arg.to_str().unwrap_or_default() {
             "--startup-trace" => {
                 opts.trace_output = TraceOutput::Stdout;
             }
             "--startup-trace-file" => {
                 let path = it
                     .next()
-                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .filter(|s| !s.is_empty() && !s.as_encoded_bytes().starts_with(b"--"))
                     .ok_or_else(|| "--startup-trace-file requires a path".to_owned())?;
                 opts.trace_output = TraceOutput::File(PathBuf::from(path));
             }
             "--exit-after-first-frame" => opts.exit_after_first_frame = true,
             "--seconds" => {
-                opts.seconds = Some(parse_seconds(it.next(), now)?);
+                opts.seconds = Some(parse_seconds(
+                    it.next().and_then(|s| s.into_string().ok()),
+                    now,
+                )?);
+            }
+            "--" => {
+                opts.start_folder = Some(
+                    it.next()
+                        .filter(|s| !s.is_empty())
+                        .ok_or("expected a folder after --")?
+                        .into(),
+                );
+                break;
+            }
+            _ if !arg.is_empty()
+                && !arg.as_encoded_bytes().starts_with(b"--")
+                && opts.start_folder.is_none() =>
+            {
+                opts.start_folder = Some(arg.into())
             }
             _ => {}
         }
@@ -73,7 +92,7 @@ fn main() {
     trace.mark("main", entered);
 
     let opts = match parse_options(
-        std::env::args().skip(1),
+        std::env::args_os().skip(1),
         std::env::var_os("MDFILE_STARTUP_TRACE"),
         entered,
     ) {
@@ -128,9 +147,9 @@ mod tests {
         // Explicit --startup-trace-file writes to the given path.
         let opts = parse_options(
             [
-                "--startup-trace-file".to_owned(),
-                "trace.json".to_owned(),
-                "--exit-after-first-frame".to_owned(),
+                "--startup-trace-file".into(),
+                "trace.json".into(),
+                "--exit-after-first-frame".into(),
             ],
             None,
             now,
@@ -143,12 +162,12 @@ mod tests {
         assert!(opts.exit_after_first_frame);
 
         // Missing path or another flag after --startup-trace-file is rejected.
-        assert!(parse_options(["--startup-trace-file".to_owned()], None, now).is_err());
+        assert!(parse_options(["--startup-trace-file".into()], None, now).is_err());
         assert!(
             parse_options(
                 [
-                    "--startup-trace-file".to_owned(),
-                    "--exit-after-first-frame".to_owned(),
+                    "--startup-trace-file".into(),
+                    "--exit-after-first-frame".into(),
                 ],
                 None,
                 now,
@@ -157,13 +176,10 @@ mod tests {
         );
 
         // Bare --startup-trace writes to stdout and never consumes a following positional arg.
-        let opts = parse_options(
-            ["--startup-trace".to_owned(), "notes.txt".to_owned()],
-            None,
-            now,
-        )
-        .expect("valid args");
+        let opts = parse_options(["--startup-trace".into(), "notes.txt".into()], None, now)
+            .expect("valid args");
         assert_eq!(opts.trace_output, TraceOutput::Stdout);
+        assert_eq!(opts.start_folder, Some("notes.txt".into()));
 
         // MDFILE_STARTUP_TRACE is strictly boolean (never treated as a file path).
         let opts =

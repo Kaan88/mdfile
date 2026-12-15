@@ -44,6 +44,9 @@ pub struct Skin {
     pub win_btn_w: f32,
     pub title_end_gap: f32,
     pub address_x: f32,
+    pub nav_width: f32,
+    pub nav_gap: f32,
+    pub nav_left: f32,
     pub address_h: f32,
     pub address_min: f32,
     pub address_right: f32,
@@ -113,6 +116,9 @@ impl Skin {
             win_btn_w: chrome::WIN_BTN_W,
             title_end_gap: 8.0,
             address_x: 164.0,
+            nav_width: 36.,
+            nav_gap: 2.,
+            nav_left: 8.,
             address_h: 32.0,
             address_min: 200.0,
             // Measured Look A command strip: 8 gap, 240 search, remaining actions.
@@ -170,6 +176,15 @@ impl Skin {
     /// Command bar rectangle directly under the title row.
     pub fn bar_rect(&self, w: f32) -> Rect {
         Rect::new(0.0, self.title_h, w, self.bar_h)
+    }
+
+    pub fn nav_rect(&self, index: usize) -> Rect {
+        Rect::new(
+            self.nav_left + index as f32 * (self.nav_width + self.nav_gap),
+            self.address_rect(self.window_default_w).y,
+            self.nav_width,
+            self.address_h,
+        )
     }
 
     pub fn address_rect(&self, w: f32) -> Rect {

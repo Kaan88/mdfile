@@ -1,8 +1,9 @@
 # mdfile: working notes for agents
 
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
-`m1/06-details` builds on `m1/05-compact`. Details verified on unified toolkit main
-`cd17c64e`. Windows `test.ps1` passed formatting, Clippy, no-default-features and 143 tests.**
+`m1/07-navigation` builds on `m1/06-details` (`0fd0f4e`), unified toolkit main
+`cd17c64e`. Windows `test.ps1` passed formatting, Clippy, no-default-features and
+148 tests. See README for the folder-browsing preview.**
 
 ## Read first
 
@@ -20,8 +21,9 @@ A file manager to replace Windows Explorer, built on markdown-shared-rs. **Statu
 |---|---|---|
 | 1–4, 9 | Workspace and window, parser, pane listing, streaming and network protections | Carry the common toolkit pin forward as the remaining toolkit changes merge |
 | 5 | Compact scans and views, lazy remaps, native watch invalidation and compact local reconciliation | Task 14: measure Details in the real window. |
-| 6 | `crates/mdfile/src/details/` renders the active pane. Tab moves between rows and header, Left/Right chooses a header, Shift+Left/Right sizes it, Enter sorts. Double-click an edge to reset. | Task 7: restore selection and scroll after `navigate`; task 12: replace generic glyphs in `paint.rs`. |
-| 8 | PathBar (#395), asynchronous folder menus/completion and typed destinations. | Task 7: feed history through `navigate`. Task 10 supplies mapped-drive classification. |
+| 6 | `crates/mdfile/src/details/` renders the active pane. Tab moves between rows and header, Left/Right chooses a header, Shift+Left/Right sizes it, Enter sorts. Double-click an edge to reset. | Task 12: replace generic glyphs in `paint.rs`. |
+| 7 | Folder activation, initial directory, navigation buttons, shortcuts and per-pane history with selection and scroll. | Task 11: feed sidebar destinations through `navigate`. Task 12: handle files beside folder activation in `schedule_details`. |
+| 8 | PathBar (#395), asynchronous folder menus/completion and typed destinations. | Task 10 supplies mapped-drive classification. |
 
 Task 6 fixture: set `MDFILE_DETAILS_SPECIMEN` to an absolute scratch PNG path and run
 `cargo test --locked -p mdfile look_a_fixture_and_real_hit_boxes`. The test uses a real
@@ -37,8 +39,9 @@ available. The vertical scrollbar overlays rows. Overflowing columns scroll hori
 
 `poll_listing` holds further view installs during large selection remaps, marquee gestures
 and restarted type searches. `ListingWake` retains missed wakes until a poll. A single lazy
-worker resolves one generation at a time, with one replacement slot and an independent
-one-result channel per job. Modifier gestures replay against the installed selection.
+worker processes a bounded FIFO (eight queued jobs) and an independent one-result
+channel per job. A navigation transfers any pending remap to the next bookmark save;
+cancelled or replaced receivers cannot install late results. Modifier gestures replay against the installed selection.
 The Details timer also advances bounded type-to-jump slices. `accessible.rs` creates
 nodes for the viewport and off-screen cursor; avoid `a11y::list` here (all rows).
 
@@ -55,7 +58,13 @@ rows, exact pixel agreement in the Details pane and left 320 px of status was:
 | Light | 95.885% | 96.152% | 96.456% |
 | Dark | 95.897% | 96.135% | 96.452% |
 
-Sidebar, title/address chrome and status controls aren't in this fixture.
+Sidebar, title/address chrome and status controls aren't in this fixture. Task 7 adds
+the four production navigation buttons (Back enabled, Forward disabled) at x=8/46/84/122,
+y=45.5, 36×32 logical px, with the address starting at x=164. Compared to fresh disposable
+Chrome captures, the x=[8,158), y=[45,78) strip matches exactly at 95.818/96.606/97.107%
+light and 95.879/96.669/96.889% dark (100/125/150%). The three arrows match 1× ink
+bounds; the reload curve differs by a pixel vertically. This compares Painter output,
+not a captured live window or an interactive mouse/IME run.
 Reproduce in PowerShell with Pillow and NumPy (omit `--chrome` to reuse references):
 
 ```powershell
@@ -65,12 +74,15 @@ cargo test --locked -p mdfile --bin mdfile look_a_fixture_and_real_hit_boxes
 python tools/compare_details.py --specimen $env:MDFILE_DETAILS_SPECIMEN --references $out.FullName --chrome "C:\Program Files\Google\Chrome\Application\chrome.exe"
 ```
 
-Task 7 handoff: route navigation through `app.rs::navigate`. Capture the outgoing pane's
-selection and top row plus fractional scroll offset before `begin_navigation` calls
-`Details::navigation` (resets state). Store identities rather than provisional indices.
-Restore once on the matching Ready generation in `poll_listing` after `Details::update`
-and `layout`. Give the explicit `select_name` destination precedence: `resolve_selection`
-consumes it once and calls `Details::reveal`. Keep large selection work off the UI thread.
+Task 7: the first presented frame starts the initial listing (unless exiting). A positional
+OS path resolves lexically after presentation; the current `FolderPath` model requires
+Unicode, so unrepresentable input is reported rather than silently redirected.
+`navigation.rs` keeps 64 visits. `begin_navigation` captures before resetting Details.
+`poll_listing` resolves a matching Ready generation after update and layout. Explicit
+targets take precedence, including Up. A failed visit keeps the prior stack for Back;
+F5 retries. Escape restores the previous listing or requests the last committed visit.
+Large bookmarks pack selected native names on the remap worker, including independent
+cursor and anchor; no old directory snapshot is kept for the lifetime of a visit.
 
 Listing API: use `PaneListing::row_count`, `row(i)` (borrowed `OsStr` and attributes)
 and `path_at(i)` for visible rows only. Use `listing().row_of(path)` on committed rows.

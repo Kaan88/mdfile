@@ -119,6 +119,7 @@ fn look_a_fixture_and_real_hit_boxes() {
             let mut p = Painter::new(&mut image, &mut gfx, scale);
             p.fill(Rect::new(0., 0., 1280., 800.), pal.page);
             p.fill(skin.bar_rect(1280.), pal.bar);
+            crate::navigation::draw(&mut p, skin, &pal, [true, false, true, true], None, None);
             d.draw(&mut p, &pal, Some(&pane), true, None);
             if let Some(path) = std::env::var_os("MDFILE_DETAILS_SPECIMEN") {
                 let mut path = PathBuf::from(path);
@@ -533,6 +534,118 @@ fn drain(d: &mut Details, pane: &mut RealPaneListing) {
         assert!(Instant::now() < until);
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn bookmark_follows_top_cursor_anchor_and_selection_across_insert_and_delete() {
+    let root = Fixture::new("bookmark");
+    for i in 0..70 {
+        fs::write(root.0.join(format!("row{i:02}")), []).unwrap();
+    }
+    let (mut pane, rx) = root.pane();
+    let mut d = Details::new(Skin::look_a());
+    finish(&mut d, &mut pane, &rx);
+    d.rows.scroll = 20. * 28. + 3.5;
+    d.selected.edit().click(26, Mods::default());
+    d.selected.edit().click(
+        31,
+        Mods {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    d.selected.edit().set_cursor(42);
+    let saved = d.depart(&pane).unwrap();
+    d.navigation();
+    drop(pane);
+    fs::write(root.0.join("first"), []).unwrap();
+    fs::remove_file(root.0.join("row29")).unwrap();
+    let (mut pane, rx) = root.pane();
+    finish(&mut d, &mut pane, &rx);
+    d.restore(&pane, saved);
+    assert_eq!(d.rows.scroll, 21. * 28. + 3.5);
+    assert_eq!(d.selection().anchor(), Some(27));
+    assert_eq!(d.selection().cursor(), Some(42));
+    assert_eq!(
+        d.selection().iter().collect::<Vec<_>>(),
+        vec![27, 28, 29, 30, 31]
+    );
+    assert_eq!(pane.row(30).unwrap().name, "row30");
+}
+
+#[test]
+fn navigation_during_large_sort_and_restore_transfers_pending_result_only_to_its_visit() {
+    let root = Fixture::new("transfer");
+    for i in 0..350 {
+        fs::write(root.0.join(format!("row{i:03}")), []).unwrap();
+    }
+    let (mut pane, rx) = root.pane();
+    let mut d = Details::new(Skin::look_a());
+    finish(&mut d, &mut pane, &rx);
+    d.selected.edit().select_all(350);
+    d.selected.edit().toggle(5);
+    pane.toggle_sort(Column::Name, Instant::now());
+    finish(&mut d, &mut pane, &rx);
+    assert!(d.pending());
+    let saved = d.depart(&pane).unwrap();
+    d.navigation();
+    assert!(!d.pending());
+    d.restore(&pane, saved);
+    assert!(d.pending());
+    let saved = d.depart(&pane).unwrap();
+    d.navigation();
+    d.restore(&pane, saved);
+    drain(&mut d, &mut pane);
+    assert_eq!(d.selection().len(), 349);
+    assert!(!d.selection().contains(344));
+    assert_eq!(d.selection().anchor(), Some(349));
+    assert_eq!(d.selection().cursor(), Some(344));
+    let saved = d.depart(&pane).unwrap();
+    d.restore(&pane, saved);
+    d.reveal(0);
+    drain(&mut d, &mut pane);
+    assert_eq!(d.selection().single(), Some(0));
+}
+
+#[test]
+fn only_unmodified_row_activation_requests_open() {
+    let root = Fixture::new("activation");
+    fs::create_dir(root.0.join("folder")).unwrap();
+    let (mut pane, rx) = root.pane();
+    let mut d = Details::new(Skin::look_a());
+    finish(&mut d, &mut pane, &rx);
+    let now = Instant::now();
+    let plain = Mods::default();
+    let double = Event::Press {
+        x: 540.,
+        y: 130.,
+        button: Button::Left,
+        clicks: 2,
+    };
+    d.route_input(&mut pane, &double, plain, now);
+    assert_eq!(d.take_open(), Some(0));
+    for (mods, want) in [
+        (
+            Mods {
+                ctrl: true,
+                ..plain
+            },
+            None,
+        ),
+        (Mods { alt: true, ..plain }, None),
+        (plain, Some(0)),
+    ] {
+        d.route_input(&mut pane, &Event::Key(key(KeyName::Enter, mods)), mods, now);
+        assert_eq!(d.take_open(), want);
+    }
+    d.focus_column(0);
+    d.route_input(
+        &mut pane,
+        &Event::Key(key(KeyName::Enter, plain)),
+        plain,
+        now,
+    );
+    assert_eq!(d.take_open(), None);
 }
 
 fn with_pending(

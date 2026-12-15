@@ -29,6 +29,7 @@ use mdshared_ui::press::{self, Armed};
 use mdshared_ui::theme::{DARK, LIGHT, Palette};
 
 use crate::details::Details;
+use crate::navigation::{self, CONTROLS, Control, History};
 use crate::pathbar::{Action, AddressBar};
 use crate::skin::Skin;
 
@@ -85,6 +86,7 @@ fn listing_refresh_key(event: &Event) -> bool {
 /// Interactive targets in the empty M1 task 1 window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
+    Nav(Control),
     Title,
     Caption(WinButton),
 }
@@ -101,6 +103,7 @@ pub enum TraceOutput {
 /// Launch options that affect the window lifecycle or tracing.
 #[derive(Clone, Debug, Default)]
 pub struct RunOptions {
+    pub start_folder: Option<PathBuf>,
     /// Emit the startup trace JSON line once the first frame is presented.
     pub trace_output: TraceOutput,
     /// Exit immediately after the first visible frame is presented (for smoke/measurement runs).
@@ -110,10 +113,13 @@ pub struct RunOptions {
 }
 
 pub struct MdfileApp {
+    history: History,
+    history_menu: Option<mdshared_ui::menu::Menu<usize>>,
     address: AddressBar,
     pane: Option<RealPaneListing>,
     listing_wake: ListingWake,
     select_name: Option<String>,
+    select_parent_entry: bool,
     details: Details,
     toast: Option<String>,
     state: AppState,
@@ -141,10 +147,13 @@ impl MdfileApp {
         let mut state = AppState::with_net(net);
         let window_key = state.open_window();
         Self {
+            history: Default::default(),
+            history_menu: None,
             address: AddressBar::new(skin, state.process.caches.net.clone()),
             pane: None,
             listing_wake: Default::default(),
             select_name: None,
+            select_parent_entry: false,
             details: Details::new(skin),
             toast: None,
             state,
@@ -170,6 +179,11 @@ impl MdfileApp {
     }
 
     fn target(&self, w: f32, x: f32, y: f32) -> Option<Target> {
+        for (i, control) in CONTROLS.into_iter().enumerate() {
+            if self.skin.nav_rect(i).contains(x, y) && self.enabled(control) {
+                return Some(Target::Nav(control));
+            }
+        }
         if !chrome::NATIVE_FRAME {
             for b in [WinButton::Close, WinButton::Max, WinButton::Min] {
                 if self.caption_rect(w, b).contains(x, y) {
@@ -188,10 +202,14 @@ impl MdfileApp {
         let w = cx.size().0;
         if let Some(Target::Caption(b)) = t {
             cx.request_redraw(self.caption_rect(w, b));
+        } else if let Some(Target::Nav(control)) = t {
+            cx.request_redraw(self.skin.nav_rect(control as usize));
         }
     }
 
     fn let_go(&mut self, cx: &mut Cx<'_, Msg>) {
+        cx.cancel_timer("history");
+        self.history_menu = None;
         let held = self.pressed.held().copied();
         if press::let_go_all(&mut [&mut self.pressed]) {
             self.redraw_target(cx, held);
@@ -257,24 +275,122 @@ impl MdfileApp {
                 proxy.send(Msg::Listing);
             },
         ));
+        let folder = match &self.opts.start_folder {
+            Some(path) => navigation::start_folder(path),
+            None => self.address.base().as_folder().cloned(),
+        };
+        if let Some(folder) = folder {
+            self.navigate(
+                cx,
+                Destination {
+                    folder,
+                    select: None,
+                },
+            );
+        } else {
+            self.toast = Some("Cannot represent this start folder".into());
+            cx.request_redraw_all();
+        }
     }
 
-    // Task 7: route all sources through this one active-pane transition for history.
+    fn enabled(&self, control: Control) -> bool {
+        self.pane.is_some()
+            && self
+                .address
+                .base()
+                .as_folder()
+                .is_some_and(|base| self.history.enabled(control, base))
+    }
+
     fn navigate(&mut self, cx: &mut Cx<'_, Msg>, dest: Destination) {
-        self.begin_navigation(dest, cx.now());
-        self.schedule_listing(cx);
+        self.visit(cx, dest, None);
     }
 
-    fn begin_navigation(&mut self, dest: Destination, now: Instant) {
-        let reveal = dest.select.as_ref().is_some_and(|f| f.hidden);
+    fn visit(&mut self, cx: &mut Cx<'_, Msg>, dest: Destination, index: Option<usize>) {
+        cx.cancel_ime_composition();
+        self.let_go(cx);
+        self.begin_navigation(dest, index, cx.now());
+        self.schedule_listing(cx);
+        cx.request_redraw_all();
+    }
+
+    fn begin_navigation(&mut self, dest: Destination, index: Option<usize>, now: Instant) {
+        let reveal = dest.select.as_ref().is_some_and(|f| f.hidden) || self.history.hidden(index);
         let Some(pane) = self.pane.as_mut() else {
             return;
         };
-        self.address.show(dest.folder);
+        self.history.depart(pane, &mut self.details);
+        self.select_parent_entry = self.address.base().as_folder().is_some_and(|base| {
+            dest.select
+                .as_ref()
+                .is_some_and(|t| Some(t.name.as_str()) == base.leaf_name())
+                && base.parent().as_ref() == Some(&dest.folder)
+        });
+        self.address.show(dest.folder.clone());
         self.select_name = dest.select.map(|f| f.name);
         self.toast = None;
         self.details.navigation();
         pane.navigate_with_hidden(self.address.base().clone(), reveal, now);
+        self.history.request(pane, index, dest.folder);
+    }
+
+    fn control(&mut self, cx: &mut Cx<'_, Msg>, control: Control) {
+        if control == Control::Refresh {
+            if self
+                .pane
+                .as_ref()
+                .is_some_and(|pane| matches!(pane.phase(), PanePhase::Idle))
+                && let Some(folder) = self.address.base().as_folder().cloned()
+            {
+                self.navigate(
+                    cx,
+                    Destination {
+                        folder,
+                        select: None,
+                    },
+                );
+                return;
+            }
+            if let Some(pane) = &mut self.pane {
+                pane.refresh_visible(cx.now());
+                self.history.retry(pane);
+                self.schedule_listing(cx);
+                cx.request_redraw_all();
+            }
+        } else if let Some(base) = self.address.base().as_folder()
+            && let Some((dest, index)) = self.history.travel(control, base)
+        {
+            self.visit(cx, dest, index);
+        }
+    }
+
+    fn cancel_navigation(&mut self, now: Instant, size: (f32, f32)) {
+        let Some(pane) = &mut self.pane else { return };
+        let update = pane.cancel(now);
+        self.history.clear_request();
+        self.select_name = None;
+        self.details.navigation();
+        self.details.update(pane, update);
+        self.details.layout(size, pane.row_count());
+        if let Some(i) = self.history.origin() {
+            let dest = self.history.destination(i);
+            if pane.content_location().and_then(|l| l.as_folder()) == Some(&dest.folder)
+                && !pane.phase().is_loading()
+            {
+                self.address.show(dest.folder.clone());
+                self.history.request(pane, Some(i), dest.folder);
+                self.resolve_selection();
+            } else {
+                // Superseding a stream may have displaced the last committed
+                // snapshot. Recover that visit instead of adopting partial rows.
+                self.begin_navigation(dest, Some(i), now);
+            }
+        } else if pane.phase().is_loading() {
+            // The previous content was also provisional, with no committed
+            // visit to return to. Stop the implicit reload started by cancel.
+            pane.cancel(now);
+            self.details.navigation();
+        }
     }
 
     fn schedule_listing(&self, cx: &mut Cx<'_, Msg>) {
@@ -306,6 +422,9 @@ impl MdfileApp {
     // Resolve against committed rows only: provisional row numbers change on the final sort.
     fn resolve_selection(&mut self) {
         let Some(pane) = &self.pane else { return };
+        if !self.history.ready(pane) {
+            return;
+        }
         let PanePhase::Ready { location } = pane.phase() else {
             return;
         };
@@ -315,12 +434,25 @@ impl MdfileApp {
         let Some(folder) = location.as_folder() else {
             return;
         };
+        let saved = self.history.commit(pane);
+        self.history_menu = None;
         let Some(name) = self.select_name.take() else {
+            if let Some(saved) = saved {
+                self.details.restore(pane, saved);
+            }
             return;
         };
+        self.details.reset_for_target(pane.row_count());
         let path = folder.to_path_buf().join(&name);
-        if let Some(row) = listing.row_of(&path) {
+        if let Some(row) = listing.row_of(&path).filter(|&i| {
+            !self.select_parent_entry
+                || listing
+                    .entry(i)
+                    .is_some_and(|e| e.kind == mdshared_app::dirlist::Kind::Folder)
+        }) {
             self.details.reveal(row);
+        } else if self.select_parent_entry && folder.is_windows() {
+            self.details.find_departed(listing, name);
         } else {
             self.toast = Some(format!("File no longer visible: {name}"));
         }
@@ -335,6 +467,26 @@ impl MdfileApp {
             cx.timer_at("details", cx.now() + mdshared_ui::dnd::FRAME);
         } else {
             cx.cancel_timer("details");
+        }
+        if let Some(row) = self.details.take_open()
+            && let Some(pane) = &self.pane
+            && !pane.is_showing_previous()
+            && let Some(entry) = pane.row(row)
+            && entry.kind == mdshared_app::dirlist::Kind::Folder
+            && let Some(base) = pane.content_location().and_then(|l| l.as_folder())
+        {
+            if let Some(name) = entry.name.to_str() {
+                self.navigate(
+                    cx,
+                    Destination {
+                        folder: base.join_segment(name),
+                        select: None,
+                    },
+                );
+            } else {
+                self.toast = Some("Cannot represent this folder name".into());
+                cx.timer_at("toast", cx.now() + Duration::from_secs(3));
+            }
         }
         self.schedule_listing(cx);
     }
@@ -363,6 +515,45 @@ impl MdfileApp {
         }
         self.schedule_listing(cx);
     }
+
+    fn history_input(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(menu) = &mut self.history_menu else {
+            return false;
+        };
+        let mut choice = None;
+        let mut close = false;
+        match event {
+            Event::PointerMove { x, y } => {
+                menu.pointer(*x, *y);
+            }
+            Event::Press { x, y, button, .. } => {
+                if *button == Button::Left && menu.contains(*x, *y) {
+                    menu.pointer(*x, *y);
+                    choice = menu.chosen();
+                }
+                close = true;
+            }
+            Event::Wheel { dy, .. } => {
+                menu.scroll_by(-*dy);
+            }
+            Event::Key(k) => match k.name {
+                Some(KeyName::Up) => menu.step(false),
+                Some(KeyName::Down) => menu.step(true),
+                Some(KeyName::Enter) => choice = menu.chosen(),
+                Some(KeyName::Escape) => close = true,
+                _ => {}
+            },
+            Event::Release { .. } | Event::Text(_) | Event::Preedit(_) => {}
+            _ => return false,
+        }
+        if let Some(i) = choice {
+            self.visit(cx, self.history.destination(i), Some(i));
+        } else if close {
+            self.history_menu = None;
+        }
+        cx.request_redraw_all();
+        true
+    }
 }
 
 impl App for MdfileApp {
@@ -386,7 +577,23 @@ impl App for MdfileApp {
             cx.request_redraw_all();
         }
         if self.post_first_frame_started {
+            if self.history_input(cx, &event) {
+                return;
+            }
             let address_before = self.address.active();
+            #[cfg(feature = "a11y")]
+            if let Event::Action(req) = &event
+                && req.action == accesskit::Action::Click
+                && let Some(control) = CONTROLS
+                    .into_iter()
+                    .find(|c| a11y::id(c.label()) == req.target_node)
+            {
+                if self.enabled(control) {
+                    self.address.blur();
+                    self.control(cx, control);
+                }
+                return;
+            }
             let (taken, action) = self.address.input(cx, &event);
             if let Some(action) = action {
                 self.address_action(cx, action);
@@ -404,6 +611,20 @@ impl App for MdfileApp {
                 self.address.active() && matches!(event, Event::Key(_) | Event::Text(_));
             let captured = self.details.captured()
                 && matches!(event, Event::PointerMove { .. } | Event::Release { .. });
+            if !taken && !self.address.active() && !self.details.captured() {
+                if let Some(control) = navigation::shortcut(&event) {
+                    self.control(cx, control);
+                    return;
+                }
+                if matches!(&event,Event::Key(k) if k.mods.none() && !k.repeat && k.name==Some(KeyName::Escape))
+                    && self.pane.as_ref().is_some_and(|p| p.phase().is_loading())
+                {
+                    self.cancel_navigation(cx.now(), cx.size());
+                    self.schedule_details(cx);
+                    cx.request_redraw_all();
+                    return;
+                }
+            }
             if taken
                 && !captured
                 && matches!(event, Event::PointerMove { .. })
@@ -460,6 +681,15 @@ impl App for MdfileApp {
             Event::Press {
                 x,
                 y,
+                button: Button::Right,
+                ..
+            } if self.target(w, x, y) == Some(Target::Nav(Control::Back)) => {
+                self.history_menu = self.history.menu(self.skin);
+                cx.request_redraw_all();
+            }
+            Event::Press {
+                x,
+                y,
                 button: Button::Left,
                 clicks,
             } => match self.target(w, x, y) {
@@ -467,6 +697,9 @@ impl App for MdfileApp {
                 Some(Target::Title) => cx.drag_window(),
                 Some(t) => {
                     self.pressed.press(t);
+                    if t == Target::Nav(Control::Back) {
+                        cx.timer_at("history", cx.now() + Duration::from_millis(500));
+                    }
                     self.redraw_target(cx, Some(t));
                 }
                 None => {}
@@ -476,12 +709,14 @@ impl App for MdfileApp {
                 y,
                 button: Button::Left,
             } => {
+                cx.cancel_timer("history");
                 let held = self.pressed.held().copied();
                 self.redraw_target(cx, held);
                 let Some(t) = self.pressed.release(self.target(w, x, y).as_ref()) else {
                     return;
                 };
                 match t {
+                    Target::Nav(control) => self.control(cx, control),
                     Target::Caption(WinButton::Close) => {
                         self.details.close();
                         self.state.close_window(self.window_key);
@@ -497,13 +732,13 @@ impl App for MdfileApp {
                 cx.set_dark(dark);
                 cx.request_redraw_all();
             }
-            _ if matches!(event, Event::Focus(true)) || listing_refresh_key(&event) => {
+            _ if listing_refresh_key(&event) && !self.address.active() => {
+                self.control(cx, Control::Refresh)
+            }
+            Event::Focus(true) => {
                 if let Some(pane) = &mut self.pane {
-                    if matches!(event, Event::Focus(true)) {
-                        pane.recover_remote(cx.now());
-                    } else {
-                        pane.refresh_visible(cx.now());
-                    }
+                    pane.recover_remote(cx.now());
+                    self.history.retry(pane);
                 }
                 self.schedule_listing(cx);
                 cx.request_redraw_all();
@@ -545,6 +780,14 @@ impl App for MdfileApp {
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         match name {
+            "history"
+                if self.pressed.is(&Target::Nav(Control::Back))
+                    && self.hover == Some(Target::Nav(Control::Back)) =>
+            {
+                self.let_go(cx);
+                self.history_menu = self.history.menu(self.skin);
+                cx.request_redraw_all();
+            }
             "address" => {
                 self.address.tick(cx);
                 self.message(cx, Msg::Address);
@@ -626,6 +869,21 @@ impl App for MdfileApp {
         p.fill(bar, pal.bar);
         let px = p.px();
         p.fill(Rect::new(bar.x, bar.y + bar.h - px, bar.w, px), pal.line);
+        let nav = |t| {
+            if let Some(Target::Nav(control)) = t {
+                Some(control)
+            } else {
+                None
+            }
+        };
+        navigation::draw(
+            p,
+            skin,
+            &pal,
+            CONTROLS.map(|c| self.enabled(c)),
+            nav(self.hover),
+            nav(self.pressed.held().copied()),
+        );
         self.details.layout(
             cx.size(),
             self.pane.as_ref().map_or(0, RealPaneListing::row_count),
@@ -644,7 +902,12 @@ impl App for MdfileApp {
             Rect::new(0.0, 0.0, w, cx.size().1),
             cx.focused(),
         );
-        cx.set_ime_focus(if cx.focused() && !self.address.active() {
+        if let Some(menu) = &mut self.history_menu {
+            menu.draw(p, &pal, w, cx.size().1);
+        }
+        cx.set_ime_focus(if self.history_menu.is_some() {
+            None
+        } else if cx.focused() && !self.address.active() {
             self.details.ime()
         } else {
             ime
@@ -662,10 +925,22 @@ impl App for MdfileApp {
         let root = tree.root();
         let nodes = self.address.nodes(tree);
         let (details, focus) = self.details.nodes(tree, self.pane.as_ref());
-        tree.add(
-            root,
-            a11y::window(cx.title(), cx.scale(), vec![nodes.bar, details]),
-        );
+        let mut children = vec![];
+        for control in CONTROLS {
+            let label = control.label();
+            let id = a11y::id(label);
+            let mut node = a11y::button(
+                label,
+                label,
+                self.skin.nav_rect(control as usize),
+                !self.enabled(control),
+            );
+            node.remove_action(accesskit::Action::Focus);
+            tree.add(id, node);
+            children.push(id);
+        }
+        children.extend([nodes.bar, details]);
+        tree.add(root, a11y::window(cx.title(), cx.scale(), children));
         if nodes.focus == nodes.bar && !self.address.active() {
             focus
         } else {
@@ -674,6 +949,8 @@ impl App for MdfileApp {
     }
 }
 
+#[cfg(test)]
+mod navigation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -859,7 +1136,7 @@ mod tests {
                 let _ = tx.send(());
             },
         ));
-        app.begin_navigation(dest, Instant::now());
+        app.begin_navigation(dest, None, Instant::now());
         loop {
             let pane = app.pane.as_mut().unwrap();
             let update = pane.poll(Instant::now());
@@ -882,6 +1159,7 @@ mod tests {
                 folder,
                 select: None,
             },
+            None,
             Instant::now(),
         );
         let pane = app.pane.as_ref().unwrap();

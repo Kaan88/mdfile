@@ -29,7 +29,18 @@ pub struct InputEffect {
     pub reschedule: bool,
 }
 
+pub struct Bookmark {
+    top: Option<std::path::PathBuf>,
+    scroll: f32,
+    offset: f32,
+    across: f32,
+    keyboard: bool,
+    selected: remap::Saved,
+}
+
 pub struct Details {
+    reveal_pending: bool,
+    open: Option<usize>,
     skin: Skin,
     header: Rect,
     body: Rect,
@@ -61,6 +72,8 @@ impl Details {
     pub fn new(skin: Skin) -> Self {
         let empty = Rect::new(0., 0., 0., 0.);
         let mut result = Self {
+            reveal_pending: false,
+            open: None,
             skin,
             header: empty,
             body: empty,
@@ -219,7 +232,49 @@ impl Details {
         })
     }
 
+    pub fn depart(&mut self, pane: &RealPaneListing) -> Option<Bookmark> {
+        let rows = pane.listing()?;
+        let top = self.rows.visible().start;
+        Some(Bookmark {
+            top: rows.path_at(top),
+            scroll: self.rows.scroll,
+            offset: self.rows.scroll - top as f32 * self.rows.row_h,
+            across: self.across,
+            keyboard: self.keyboard,
+            selected: self.selected.save(rows),
+        })
+    }
+
+    pub fn restore(&mut self, pane: &RealPaneListing, saved: Bookmark) {
+        self.reset_for_target(pane.row_count());
+        let Some(rows) = pane.listing() else { return };
+        let Some(folder) = pane.content_location().and_then(|l| l.as_folder()) else {
+            return;
+        };
+        let scroll = saved
+            .top
+            .and_then(|p| rows.row_of(&p))
+            .map_or(saved.scroll, |top| {
+                top as f32 * self.rows.row_h + saved.offset
+            });
+        self.rows.scroll = self.rows.clamp_scroll(scroll);
+        self.scroll_x(saved.across);
+        self.keyboard = saved.keyboard;
+        self.selected
+            .restore(saved.selected, rows, folder.to_path_buf());
+    }
+
+    pub fn take_open(&mut self) -> Option<usize> {
+        self.open.take()
+    }
+
+    pub fn reset_for_target(&mut self, count: usize) {
+        self.navigation();
+        self.rows.count = count;
+    }
+
     pub fn navigation(&mut self) {
+        self.reveal_pending = false;
         self.blur();
         self.replay.clear();
         self.blurred_events = 0;
@@ -264,10 +319,37 @@ impl Details {
     }
 
     pub fn reveal(&mut self, row: usize) {
+        self.reveal_pending = false;
         self.selected.edit().select_only(row);
         self.rows.scroll = self.rows.reveal(row);
         self.keyboard = true;
         self.focus_rows();
+    }
+
+    // Windows accepts a typed/CLI path whose spelling differs from the
+    // directory entry. Only fall back for Up, and only on an unambiguous hit.
+    pub fn find_departed(&mut self, rows: &mdfile_core::listing::Snapshot, name: String) {
+        let rows = rows.clone();
+        self.reveal_pending = true;
+        self.selected.background(move |cancelled| {
+            let mut value = Selection::new();
+            let needle = name.to_lowercase();
+            for i in 0..rows.len() {
+                if cancelled() {
+                    return None;
+                }
+                if let Some(e) = rows.entry(i)
+                    && e.kind == mdshared_app::dirlist::Kind::Folder
+                    && e.name.to_str().is_some_and(|s| s.to_lowercase() == needle)
+                {
+                    if !value.is_empty() {
+                        return Some(Selection::new());
+                    }
+                    value.select_only(i);
+                }
+            }
+            Some(value)
+        });
     }
 
     pub fn selection(&self) -> &Selection {
@@ -310,6 +392,15 @@ impl Details {
         if !self.selected.poll() {
             self.replay.clear();
             self.blurred_events = 0;
+            self.reveal_pending = false;
+        }
+        if self.reveal_pending && !self.pending() {
+            self.reveal_pending = false;
+            if let Some(i) = self.selected.value.single() {
+                self.reveal(i);
+            } else {
+                self.selected.error = Some("Folder no longer visible");
+            }
         }
         if !self.pending() && !self.typeahead.pending() && !self.replay.is_empty() {
             let focus = (self.header_focus, self.keyboard, self.pointer);
@@ -318,6 +409,7 @@ impl Details {
             while let Some((i, (event, mods, at))) = events.next() {
                 self.apply_input(pane, &event, mods, at);
                 if i < blurred {
+                    self.open = None;
                     self.typeahead.reset();
                 }
                 if i + 1 == blurred {
@@ -325,6 +417,10 @@ impl Details {
                 }
                 // Navigation must see the search result, even when finding
                 // it takes multiple frames. Leave the tail in arrival order.
+                if self.open.is_some() {
+                    self.replay.extend(events.map(|(_, input)| input));
+                    break;
+                }
                 if self.typeahead.pending() {
                     self.replay.extend(events.map(|(_, input)| input));
                     break;
@@ -353,6 +449,7 @@ impl Details {
     }
 
     pub fn blur(&mut self) {
+        self.open = None;
         self.cancel_queued_press();
         self.cancel();
         self.blurred_events = self.replay.len();
@@ -510,6 +607,15 @@ impl Details {
         }
         self.header_focus = None;
         let row = self.rows.row_at(self.body, x, y);
+        if button == Button::Left
+            && clicks == 2
+            && mods.none()
+            && let Some(i) = row
+        {
+            self.selected.edit().select_only(i);
+            self.open = Some(i);
+            return true;
+        }
         let item = self
             .hits
             .iter()
@@ -781,6 +887,9 @@ impl Details {
             return false;
         }
         match name {
+            Some(Enter) if m.none() && !key.repeat => {
+                self.open = self.selected.value.cursor();
+            }
             Some(Char('a')) if m.ctrl && !m.shift => {
                 self.selected.edit().select_all(self.rows.count)
             }

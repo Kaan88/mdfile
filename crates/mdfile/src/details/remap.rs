@@ -1,83 +1,114 @@
-//! One lazy worker and one result slot per pane. While a view is being
-//! reconciled the app defers installing another view (see `poll_listing`).
-use mdfile_core::listing::Remap;
+//! One lazy FIFO per pane. A departure can pass ownership of a still-pending
+//! result to a later save job; no worker ever waits on a channel.
+use mdfile_core::listing::{Remap, Snapshot};
 use mdshared_ui::select::Selection;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    Arc,
     mpsc::{self, Receiver, SyncSender},
 };
 
 const INLINE: usize = 256;
 
-struct Job {
-    generation: u64,
-    value: Selection,
-    maps: Vec<Remap>,
-    done: SyncSender<(Selection, usize)>,
+type Job = Box<dyn FnOnce() + Send>;
+struct Pending {
+    _live: Arc<()>,
+    result: Receiver<(Selection, usize)>,
 }
 
+// Retain just the selected names, not a directory snapshot per visit.
+// Packed native units keep dropping a whole visit constant-time.
+pub(super) enum Saved {
+    Small(Names),
+    Large(Receiver<Names>),
+}
+pub(super) struct Names {
+    value: Selection,
+    #[cfg(windows)]
+    names: Vec<u16>,
+    #[cfg(unix)]
+    names: Vec<u8>,
+    offsets: Vec<(usize, usize, usize)>,
+}
+impl Names {
+    fn capture(value: Selection, rows: &Snapshot) -> Self {
+        let mut names = Vec::new();
+        let mut offsets = vec![];
+        for i in value.iter().chain(value.cursor()).chain(value.anchor()) {
+            if let Some(entry) = rows.entry(i) {
+                let start = names.len();
+                #[cfg(windows)]
+                names.extend(entry.name.encode_wide());
+                #[cfg(unix)]
+                names.extend_from_slice(entry.name.as_bytes());
+                offsets.push((i, start, names.len()));
+            }
+        }
+        offsets.sort_unstable_by_key(|t| t.0);
+        Self {
+            value,
+            names,
+            offsets,
+        }
+    }
+    fn restore(mut self, rows: &Snapshot, folder: PathBuf) -> Selection {
+        self.value.remap(|i| {
+            let n = self.offsets.binary_search_by_key(&i, |t| t.0).ok()?;
+            let (_, a, b) = self.offsets[n];
+            #[cfg(windows)]
+            let name = std::ffi::OsString::from_wide(&self.names[a..b]);
+            #[cfg(unix)]
+            let name = std::ffi::OsStr::from_bytes(&self.names[a..b]);
+            rows.row_of(&folder.join(name))
+        });
+        self.value
+    }
+}
 #[derive(Default)]
 pub(super) struct Selected {
     count: std::cell::Cell<Option<usize>>,
     #[cfg(test)]
     pub scans: std::cell::Cell<usize>,
     pub value: Selection,
-    generation: Arc<AtomicU64>,
-    worker: Option<Worker>,
-    pending: Option<Receiver<(Selection, usize)>>,
+    worker: Option<SyncSender<Job>>,
+    pending: Option<Pending>,
     pub error: Option<&'static str>,
 }
 
-impl Drop for Selected {
-    fn drop(&mut self) {
-        self.generation.fetch_add(1, Ordering::Release);
-    }
-}
-
-struct Worker {
-    wake: SyncSender<()>,
-    latest: Arc<Mutex<Option<Job>>>,
-}
-
-fn run(jobs: Receiver<()>, latest: Arc<Mutex<Option<Job>>>, current: Arc<AtomicU64>) {
-    for () in jobs {
-        let Some(mut job) = latest.lock().unwrap().take() else {
-            continue;
-        };
-        let cancelled = || current.load(Ordering::Acquire) != job.generation;
+fn mapped(
+    mut value: Selection,
+    maps: Vec<Remap>,
+    cancelled: impl Fn() -> bool,
+) -> Option<Selection> {
+    // The expensive part is exact-name lookup. Stop enumerating as soon
+    // as a replacing click or navigation makes this result obsolete.
+    let lookup = |i| maps.iter().try_fold(i, |row, map| map.get(row));
+    let mut mapped = Vec::new();
+    for i in value.iter() {
         if cancelled() {
-            continue;
+            break;
         }
-        // The expensive part is exact-name lookup. Stop enumerating as soon
-        // as a replacing click or navigation makes this result obsolete.
-        let lookup = |i| job.maps.iter().try_fold(i, |row, map| map.get(row));
-        let mut mapped = Vec::new();
-        for i in job.value.iter() {
-            if cancelled() {
-                break;
-            }
-            mapped.push((i, lookup(i)));
-        }
-        if cancelled() {
-            continue;
-        }
-        // Selection::remap requests each selected index in order, then the
-        // independent cursor and anchor. Reuse lookups, not paths or names.
-        let index = std::cell::Cell::new(0);
-        job.value.remap(|row| {
-            let n = index.get();
-            index.set(n + 1);
-            match mapped.get(n) {
-                Some(&(i, result)) if i == row => result,
-                _ => lookup(row),
-            }
-        });
-        if !cancelled() {
-            let count = job.value.len();
-            let _ = job.done.try_send((job.value, count));
-        }
+        mapped.push((i, lookup(i)));
     }
+    if cancelled() {
+        return None;
+    }
+    // Selection::remap requests each selected index in order, then the
+    // independent cursor and anchor. Reuse lookups, not paths or names.
+    let index = std::cell::Cell::new(0);
+    value.remap(|row| {
+        let n = index.get();
+        index.set(n + 1);
+        match mapped.get(n) {
+            Some(&(i, result)) if i == row => result,
+            _ => lookup(row),
+        }
+    });
+    Some(value)
 }
 
 impl Selected {
@@ -93,7 +124,6 @@ impl Selected {
     }
     pub fn edit(&mut self) -> &mut Selection {
         self.count.set(None);
-        self.generation.fetch_add(1, Ordering::Release);
         self.pending = None;
         self.error = None;
         &mut self.value
@@ -106,14 +136,13 @@ impl Selected {
     /// False means the remap failed; dependent input has no valid base.
     pub fn poll(&mut self) -> bool {
         let Some(rx) = &self.pending else { return true };
-        match rx.try_recv() {
+        match rx.result.try_recv() {
             Ok((value, count)) => {
                 self.count.set(Some(count));
                 self.value = value;
             }
             Err(mpsc::TryRecvError::Empty) => return true,
             Err(_) => {
-                self.worker = None;
                 self.error = Some("Selection worker stopped · Select items again");
                 self.pending = None;
                 return false;
@@ -134,34 +163,88 @@ impl Selected {
             }
             return;
         }
+        let value = std::mem::take(&mut self.value);
+        self.background(move |cancelled| mapped(value, maps, cancelled));
+    }
+
+    pub fn save(&mut self, rows: &Snapshot) -> Saved {
+        let value = std::mem::take(&mut self.value);
+        let pending = self.pending.take();
+        if pending.is_none() && value.iter().nth(INLINE).is_none() {
+            return Saved::Small(Names::capture(value, rows));
+        }
+        let rows = rows.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.submit(Box::new(move || {
+            let value = match pending {
+                None => value,
+                Some(p) => match p.result.try_recv() {
+                    Ok((value, _)) => value,
+                    Err(_) => return,
+                },
+            };
+            let _ = tx.try_send(Names::capture(value, &rows));
+        }));
+        Saved::Large(rx)
+    }
+
+    pub fn restore(&mut self, saved: Saved, rows: &Snapshot, folder: PathBuf) {
+        self.edit().reset();
+        match saved {
+            Saved::Small(names) => self.value = names.restore(rows, folder),
+            Saved::Large(rx) => {
+                let rows = rows.clone();
+                self.background(move |_| Some(rx.try_recv().ok()?.restore(&rows, folder)));
+            }
+        }
+    }
+
+    pub(super) fn background(
+        &mut self,
+        work: impl FnOnce(&dyn Fn() -> bool) -> Option<Selection> + Send + 'static,
+    ) {
+        let (tx, result) = mpsc::sync_channel(1);
+        let live = Arc::new(());
+        let token = Arc::downgrade(&live);
+        self.pending = Some(Pending {
+            _live: live,
+            result,
+        });
+        self.submit(Box::new(move || {
+            let cancelled = || token.strong_count() == 0;
+            if !cancelled()
+                && let Some(value) = work(&cancelled)
+                && !cancelled()
+            {
+                let count = value.len();
+                let _ = tx.try_send((value, count));
+            }
+        }));
+    }
+
+    fn submit(&mut self, job: Job) {
         if self.worker.is_none() {
-            let (tx, rx) = mpsc::sync_channel(1);
-            let generation = self.generation.clone();
-            let latest = Arc::new(Mutex::new(None));
-            let slot = latest.clone();
+            let (tx, rx) = mpsc::sync_channel::<Job>(8);
             if std::thread::Builder::new()
                 .name("details-remap".into())
-                .spawn(move || run(rx, slot, generation))
+                .spawn(move || {
+                    for job in rx {
+                        job();
+                    }
+                })
                 .is_err()
             {
                 self.error = Some("Cannot start selection worker · Select items again");
                 self.value.reset();
                 return;
             }
-            self.worker = Some(Worker { wake: tx, latest });
+            self.worker = Some(tx);
         }
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let (done, rx) = mpsc::sync_channel(1);
-        let job = Job {
-            generation,
-            value: std::mem::take(&mut self.value),
-            maps,
-            done,
-        };
-        let worker = self.worker.as_ref().unwrap();
-        *worker.latest.lock().unwrap() = Some(job);
-        match worker.wake.try_send(()) {
-            Ok(()) | Err(mpsc::TrySendError::Full(_)) => self.pending = Some(rx),
+        match self.worker.as_ref().unwrap().try_send(job) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.error = Some("Selection worker busy · Select items again")
+            }
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.worker = None;
                 self.error = Some("Selection worker stopped · Select items again");
