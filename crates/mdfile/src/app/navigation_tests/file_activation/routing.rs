@@ -392,6 +392,14 @@ fn joined_pages_mapped_submit_obeys_server_admission_before_reader_start() {
         matches!(pane.phase(),PanePhase::Failed(e) if e.kind==mdfile_core::listing::ListingErrorKind::Busy)
     );
     assert!(pane.active_read_id().is_none());
+    // Positive control for the retired-drive focus test. A live mapping
+    // retries on activation; the held permits keep the reader from starting.
+    let generation = pane.generation();
+    host.event(&mut app, Event::Focus(false));
+    host.event(&mut app, Event::Focus(true));
+    let pane = app.pane.as_ref().unwrap();
+    assert_ne!(pane.generation(), generation);
+    assert!(pane.active_read_id().is_none());
     drop(held);
     net.reachability()
         .record_timeout_location(&unc, Instant::now());
@@ -453,15 +461,61 @@ fn joined_pages_live_layout_popup_and_retired_recovery() {
     };
     let x = rect.x0 as f32 + 5.;
     let y = rect.y0 as f32 + 5.;
+    let press = || Event::Press {
+        x,
+        y,
+        button: Button::Left,
+        clicks: 1,
+    };
+    let release = || Event::Release {
+        x,
+        y,
+        button: Button::Left,
+    };
+    host.event(&mut app, press());
+    assert!(app.pages.captured());
+    assert!(!app.enabled(Control::Forward));
+    for (target_node, action) in [
+        (a11y::id("stale"), A::Click),
+        (a11y::id(Control::Forward.label()), A::Click),
+        (a11y::id(Control::Refresh.label()), A::Expand),
+        (id, A::ScrollIntoView),
+    ] {
+        host.event(
+            &mut app,
+            Event::Action(ActionRequest {
+                target_node,
+                action,
+                target_tree: TreeId::ROOT,
+                data: None,
+            }),
+        );
+        assert!(app.pages.captured());
+    }
+    let Event::Action(mut focus_request) = invoke() else {
+        unreachable!()
+    };
+    focus_request.action = A::Focus;
+    host.event(&mut app, Event::Action(focus_request));
+    assert!(!app.pages.captured());
+    host.event(&mut app, release());
+    assert!(!app.pages.recovery_pending());
+    assert_eq!(draw(&mut host, &mut app, 1280.).2, id);
+    host.event(&mut app, press());
+    assert!(app.pages.captured());
     host.event(
         &mut app,
-        Event::Press {
-            x,
-            y,
-            button: Button::Left,
-            clicks: 1,
-        },
+        Event::Action(ActionRequest {
+            target_node: a11y::id(Control::Refresh.label()),
+            action: A::Click,
+            target_tree: TreeId::ROOT,
+            data: None,
+        }),
     );
+    assert!(!app.pages.captured());
+    host.event(&mut app, release());
+    assert!(!app.pages.recovery_pending());
+    host.event(&mut app, press());
     assert!(app.pages.captured());
     let toggle = || {
         key(
@@ -473,14 +527,7 @@ fn joined_pages_live_layout_popup_and_retired_recovery() {
         )
     };
     host.event(&mut app, toggle());
-    host.event(
-        &mut app,
-        Event::Release {
-            x,
-            y,
-            button: Button::Left,
-        },
-    );
+    host.event(&mut app, release());
     assert!(!app.pages.recovery_pending());
     let (_, rect, _) = draw(&mut host, &mut app, 1280.);
     assert!((rect.x0 + rect.x1 - 1280.).abs() < 1.);
@@ -512,7 +559,11 @@ fn joined_pages_live_layout_popup_and_retired_recovery() {
     assert!(!Host::frame(&app).accepts(id));
     host.event(&mut app, key(KeyName::Escape, Mods::default()));
     draw(&mut host, &mut app, 1280.);
+    host.event(&mut app, press());
+    assert!(app.pages.captured());
     host.event(&mut app, invoke());
+    assert!(!app.pages.captured());
+    host.event(&mut app, release());
     assert!(app.pages.recovery_pending());
     let result = host.rx.recv_timeout(STORE_WAIT).unwrap();
     assert!(matches!(result, Msg::Recovery));

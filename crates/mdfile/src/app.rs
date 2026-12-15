@@ -281,9 +281,19 @@ impl MdfileApp {
     }
 
     fn address_takeover(&mut self, event: &Event, before: bool, taken: bool) -> bool {
-        if (!before && self.address.active())
-            || (taken && matches!(event, Event::Press { .. } | Event::Key(_)))
-        {
+        let command = match event {
+            Event::Press { .. } | Event::Key(_) => true,
+            #[cfg(feature = "a11y")]
+            Event::Action(req) => matches!(
+                req.action,
+                accesskit::Action::Focus
+                    | accesskit::Action::Click
+                    | accesskit::Action::Expand
+                    | accesskit::Action::Collapse
+            ),
+            _ => false,
+        };
+        if (!before && self.address.active()) || (taken && command) {
             self.sidebar.blur();
             self.pages.blur();
             self.details.blur();
@@ -1571,6 +1581,7 @@ impl MdfileApp {
                     cx.cancel_ime_composition();
                     self.address.blur();
                     self.sidebar.blur();
+                    self.pages.blur();
                     self.details.blur();
                     self.control(cx, control);
                 }
@@ -1663,6 +1674,16 @@ impl MdfileApp {
                 }
             }
         }
+        if matches!(event, Event::Focus(true)) {
+            if let Some(pane) = &mut self.pane {
+                pane.recover_remote(cx.now());
+                self.pages.observe_transition(pane, &mut self.details);
+                self.history.retry(pane, self.details.input_revision());
+            }
+            self.schedule_listing(cx);
+            cx.request_redraw_all();
+            return true;
+        }
         false
     }
 
@@ -1728,15 +1749,6 @@ impl MdfileApp {
             Event::Theme { dark } => {
                 self.pal = if dark { DARK } else { LIGHT };
                 cx.set_dark(dark);
-                cx.request_redraw_all();
-            }
-            Event::Focus(true) => {
-                if let Some(pane) = &mut self.pane {
-                    pane.recover_remote(cx.now());
-                    self.pages.observe_transition(pane, &mut self.details);
-                    self.history.retry(pane, self.details.input_revision());
-                }
-                self.schedule_listing(cx);
                 cx.request_redraw_all();
             }
             Event::Focus(false) => cx.request_redraw_all(),

@@ -476,8 +476,14 @@ impl Pages {
                     .iter()
                     .find(|b| button_id(*_generation, page.kind, b.0) == req.target_node)?;
                 match req.action {
-                    accesskit::Action::Click => return Some(command),
-                    accesskit::Action::Focus => self.focused = Some(command),
+                    accesskit::Action::Click => {
+                        self.pressed = None;
+                        return Some(command);
+                    }
+                    accesskit::Action::Focus => {
+                        self.pressed = None;
+                        self.focused = Some(command);
+                    }
                     _ => {}
                 }
             }
@@ -537,7 +543,6 @@ impl MdfileApp {
     // against the painted generation, before any command can change it.
     fn inspect_lost(&self, event: &Event) -> bool {
         if self.pages.barrier
-            || self.pages.pressed.is_some()
             || !self
                 .pane
                 .as_ref()
@@ -545,7 +550,16 @@ impl MdfileApp {
         {
             return false;
         }
+        // A held Retry owns pointer motion and release. Snapshot accessibility
+        // still routes through Details, which decides whether focus transferred.
         match event {
+            #[cfg(feature = "a11y")]
+            Event::Action(req) => self
+                .pages
+                .painted
+                .as_ref()
+                .is_some_and(|(g, p)| button_id(*g, p.kind, Retry) != req.target_node),
+            _ if self.pages.captured() => false,
             Event::Key(k) => matches!(
                 k.name,
                 Some(
@@ -563,12 +577,6 @@ impl MdfileApp {
             | Event::Wheel { .. }
             | Event::PointerMove { .. }
             | Event::PointerLeave => true,
-            #[cfg(feature = "a11y")]
-            Event::Action(req) => self
-                .pages
-                .painted
-                .as_ref()
-                .is_some_and(|(g, p)| button_id(*g, p.kind, Retry) != req.target_node),
             _ => false,
         }
     }
@@ -608,7 +616,7 @@ impl MdfileApp {
         {
             return false;
         }
-        let before = (self.pages.hover, self.pages.focused);
+        let before = (self.pages.hover, self.pages.focused, self.pages.pressed);
         match event {
             Event::PointerMove { .. } | Event::PointerLeave => {
                 self.pages.input(event);
@@ -620,7 +628,7 @@ impl MdfileApp {
             }
             _ => {}
         }
-        before != (self.pages.hover, self.pages.focused)
+        before != (self.pages.hover, self.pages.focused, self.pages.pressed)
     }
 
     #[cfg(feature = "a11y")]
