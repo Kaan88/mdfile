@@ -2,7 +2,7 @@
 
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
 `m1/integrated` combines browsing, session restore, sidebar, folder pages and
-opt-in measurement. `425bbaa` passed 337 default and 349 measurement-enabled
+opt-in measurement. `006abec` passed 343 default and 355 measurement-enabled
 tests (one manual SMB probe ignored in each), toolkit `cd17c64e`. See
 [trial results](docs/measurements/m1.md) for the outstanding performance targets.
 For `test.ps1` use a temporary profile/settings,
@@ -229,7 +229,7 @@ was run and what was not, with the Windows version and the display scale. Result
   `markdown-shared-rs`, `sprawl` and `markdown-viewer-rs` (all public). For the toolkit, fetch
   and check out the pin: `git -C ref/markdown-shared-rs fetch --depth 400 origin main` then
   `git -C ref/markdown-shared-rs checkout 745a073`. Never edit, build or run cargo inside `ref/`.
-- M1 product code pins toolkit `cd17c64e` (`main`); the spikes stay on `745a073`.
+- M1 product code pins toolkit `c8e3eaee` for allocation-free numbered-name comparison; the spikes stay on `745a073`.
   Read the toolkit's `docs/CHANGES.md` when moving the pin.
 - Cargo: use the defaults. Never set a custom target or build directory (the user's global
   CLAUDE.md explains why).
