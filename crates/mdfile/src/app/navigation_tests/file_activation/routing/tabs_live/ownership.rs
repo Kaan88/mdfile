@@ -235,6 +235,127 @@ fn replace(app: &mut MdfileApp, host: &mut Host, base: &FolderPath) {
     app.route_message(host, Msg::Places);
 }
 
+#[test]
+fn repeated_stream_packing_keeps_latest_names_and_the_departed_visit() {
+    let (fixture, mut app, rx, base, drives) = isolated("tabs-pack-replace");
+    app.state.process.caches.net = NetServices::with_classifier(drives);
+    let calls = fake(&mut app);
+    fill(&fixture.0, 270);
+    fill(&fixture.0.join("child"), 510);
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.paint_rows(&mut app);
+    ctrl(&mut host, &mut app, KeyName::Char('a'), false);
+    let previous = app.details.selection().len();
+    assert!(previous > 256);
+    let resume = app.details.pause_worker();
+    let pane = app.pane.as_mut().unwrap();
+    pane.set_batch_options(
+        pane.batch_options()
+            .with_max_entries(16)
+            .with_max_pending_batches(1),
+    );
+    app.navigate(&mut host, folder(base.join_segment("child")));
+    let names = |app: &MdfileApp| {
+        let pane = app.pane.as_ref().unwrap();
+        app.details
+            .selection()
+            .iter()
+            .map(|i| pane.row(i).unwrap().name.to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let mut latest = Default::default();
+    // More switches than FIFO slots, with both the original history pack
+    // and every provisional selection waiting behind the same worker gate.
+    for n in 0..12 {
+        let target = 16 * (17 + n);
+        let end = Instant::now() + STORE_WAIT;
+        while !app
+            .pane
+            .as_ref()
+            .is_some_and(|p| p.is_provisional() && p.row_count() >= target)
+        {
+            assert!(Instant::now() < end);
+            app.route_message(&mut host, Msg::Listing);
+            std::thread::yield_now();
+        }
+        host.paint_rows(&mut app);
+        ctrl(&mut host, &mut app, KeyName::Char('a'), false);
+        latest = names(&app);
+        assert_eq!(latest.len(), app.pane.as_ref().unwrap().row_count());
+        assert!((target..510).contains(&latest.len()));
+        ctrl(&mut host, &mut app, KeyName::Char('t'), false);
+        ctrl(&mut host, &mut app, KeyName::Tab, false);
+    }
+    host.drain_until(&mut app, ready);
+    resume.send(()).unwrap();
+    let settle = |app: &mut MdfileApp, host: &mut Host| {
+        let end = Instant::now() + STORE_WAIT;
+        while app.details.blocks_listing() {
+            assert!(Instant::now() < end);
+            app.schedule_details(host);
+            std::thread::yield_now();
+        }
+    };
+    settle(&mut app, &mut host);
+    assert_eq!(app.details.selection().len(), latest.len());
+    assert_eq!(names(&app), latest);
+    host.paint_rows(&mut app);
+    host.event(&mut app, key(KeyName::Backspace, Mods::default()));
+    host.drain_until(&mut app, ready);
+    settle(&mut app, &mut host);
+    assert_eq!(app.address.base().as_folder(), Some(&base));
+    assert_eq!(app.details.selection().len(), previous);
+    no_launch(app, calls);
+}
+
+#[cfg(windows)]
+#[test]
+fn retired_origin_cannot_be_read_after_unrelated_failure_is_evicted() {
+    for expire_first in [false, true] {
+        let (_fixture, mut app, rx, base, drives) =
+            isolated(&format!("tabs-retired-origin-{expire_first}"));
+        app.state.process.caches.net = NetServices::with_classifier(drives);
+        let calls = fake(&mut app);
+        app.begin_navigation(folder(base.clone()), None, Instant::now());
+        finish(&mut app, &rx);
+        let mut host = Host::new(&mut app);
+        // A cached failure on a different root never starts a network reader.
+        let other = FolderPath::new(
+            mdfile_core::location::PathRoot::unc("blocked", "test"),
+            vec![],
+        );
+        app.pane
+            .as_ref()
+            .unwrap()
+            .reachability()
+            .record_timeout_server(&mdfile_core::net::ServerKey::unc("blocked"), Instant::now());
+        app.navigate(&mut host, folder(other));
+        assert!(
+            matches!(app.pane.as_ref().unwrap().phase(), PanePhase::Failed(e) if e.cached_failure)
+        );
+        ctrl(&mut host, &mut app, KeyName::Char('t'), false);
+        if !expire_first {
+            replace(&mut app, &mut host, &base);
+        }
+        app.sync_tabs(&mut host, app.window().next_eviction().unwrap(), false);
+        if expire_first {
+            replace(&mut app, &mut host, &base);
+        }
+        ctrl(&mut host, &mut app, KeyName::Tab, false);
+        assert_eq!(app.address.base().as_folder(), Some(&base));
+        let pane = app.pane.as_ref().unwrap();
+        assert!(pane.active_read_id().is_none());
+        assert!(matches!(pane.phase(), PanePhase::Failed(e)
+            if e.kind == mdfile_core::listing::ListingErrorKind::DriveChanged));
+        host.event(&mut app, key(KeyName::F(5), Mods::default()));
+        host.drain_until(&mut app, ready);
+        assert_eq!(app.history.origin(), Some(0));
+        no_launch(app, calls);
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn retired_failed_new_visit_must_not_overwrite_its_origin_slot() {

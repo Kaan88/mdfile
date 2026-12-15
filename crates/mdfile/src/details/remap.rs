@@ -190,6 +190,7 @@ impl Names {
 pub(super) struct Selected {
     budget: Arc<Budget>,
     packing: Weak<()>,
+    queued_stream: Weak<Mutex<Option<Job>>>,
     count: std::cell::Cell<Option<usize>>,
     #[cfg(test)]
     pub scans: std::cell::Cell<usize>,
@@ -368,21 +369,13 @@ impl Selected {
         let Some(mut charge) = self.budget.reserve(size_of_val(value.ranges()), &weak) else {
             return slot;
         };
-        // Normal departure waits for packing. A stream has to relinquish its
-        // reader immediately, so allow one additional source on the same FIFO.
-        // Share the liveness token: cleanup waits for both jobs even if one
-        // cannot be submitted. Never accumulate scans on repeated switching.
-        const MAX_PACKING: usize = 2;
-        if self.packing.strong_count() >= MAX_PACKING {
-            self.error = Some("Selection worker busy · Select items again");
-            return slot;
-        }
+        let stream = matches!(rows, SaveRows::Stream(_));
         let budget = self.budget.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         *slot.0.lock().unwrap() = Some(Payload::Large(rx));
         let packing = self.packing.upgrade().unwrap_or_default();
         self.packing = Arc::downgrade(&packing);
-        self.submit(Box::new(move || {
+        let pack: Job = Box::new(move || {
             let _packing = packing;
             // Restore may already have moved the receiver out of its slot
             // and queued it behind us; the weak slot is only for budgeting.
@@ -408,8 +401,36 @@ impl Selected {
             let names = Names::capture(value, &rows, size, charge);
             drop(rows);
             let _ = tx.try_send(names);
-        }));
+        });
+        if stream {
+            self.submit_stream(pack);
+        } else {
+            self.submit(pack);
+        }
         slot
+    }
+
+    // Ordinary travel waits for packing. Repeated suspensions of the same
+    // unfinished visit can instead replace its queued provisional source.
+    // Keep the FIFO position (before any restore), never the older stream.
+    fn submit_stream(&mut self, pack: Job) {
+        if let Some(queued) = self.queued_stream.upgrade() {
+            let mut slot = queued.lock().unwrap();
+            if slot.is_some() {
+                let superseded = slot.replace(pack);
+                drop(slot);
+                drop(superseded);
+                return;
+            }
+        }
+        // The worker already took the previous source, or there wasn't one.
+        // Only the running pack and one waiting stream can own rows.
+        let queued = Arc::new(Mutex::new(Some(pack)));
+        self.queued_stream = Arc::downgrade(&queued);
+        self.submit(Box::new(move || {
+            let pack = queued.lock().unwrap().take().unwrap();
+            pack();
+        }));
     }
 
     pub fn restore(&mut self, saved: Saved, rows: &Snapshot, folder: PathBuf) {
