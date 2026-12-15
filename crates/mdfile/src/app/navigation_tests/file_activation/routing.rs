@@ -1,5 +1,6 @@
 use super::*;
 mod ownership;
+mod page_barrier;
 mod reconcile;
 mod tabs_live;
 use mdfile_core::session::{Store, Tab, View};
