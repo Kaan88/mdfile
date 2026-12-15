@@ -211,40 +211,19 @@ impl MdfileApp {
 
     // Task 7: route all sources through this one active-pane transition for history.
     fn navigate(&mut self, cx: &mut Cx<'_, Msg>, dest: Destination) {
-        let proxy = cx.proxy();
-        self.begin_navigation(dest, cx.now(), move || {
-            proxy.send(Msg::Listing);
-        });
+        self.begin_navigation(dest, cx.now());
         self.schedule_listing(cx);
     }
 
-    fn begin_navigation(
-        &mut self,
-        dest: Destination,
-        now: Instant,
-        wake: impl Fn() + Send + Sync + 'static,
-    ) {
+    fn begin_navigation(&mut self, dest: Destination, now: Instant) {
         let reveal = dest.select.as_ref().is_some_and(|f| f.hidden);
-        // A hidden target is a one-navigation exception, not a global preference. Configure
-        // an empty model before reading; never rebuild the previous folder's visible index.
-        if self
-            .pane
-            .as_ref()
-            .is_none_or(|pane| pane.show_hidden() != reveal)
-        {
-            let mut pane = real_pane_listing(&self.state.process.caches.net, wake);
-            if reveal {
-                pane.set_show_hidden(true, now);
-            }
-            self.pane = Some(pane);
-        }
         let Some(pane) = self.pane.as_mut() else {
             return;
         };
         self.address.show(dest.folder);
         self.select_name = dest.select.map(|f| f.name);
         self.selected_row = None;
-        pane.navigate(self.address.base().clone(), now);
+        pane.navigate_with_hidden(self.address.base().clone(), reveal, now);
     }
 
     fn schedule_listing(&self, cx: &mut Cx<'_, Msg>) {
@@ -290,33 +269,48 @@ impl MdfileApp {
         self.selected_row = listing.row_of(&path);
     }
 
-    // Task 6 replaces this compact feedback with Details.
-    fn draw_destination(&self, p: &mut Painter, w: f32) {
-        let Some(pane) = &self.pane else { return };
-        let label = if let Some(toast) = &self.toast {
+    fn destination_label(&self, phase: &PanePhase) -> String {
+        let Some(pane) = &self.pane else {
+            return String::new();
+        };
+        if let Some(toast) = &self.toast {
             toast.clone()
         } else {
-            match pane.phase() {
-                PanePhase::Idle => return,
+            match phase {
+                PanePhase::Idle => String::new(),
                 PanePhase::Failed(err) => err.summary.clone(),
                 PanePhase::Disconnected { .. } => "Connection lost".into(),
+                PanePhase::Loading { .. } if pane.is_showing_previous() => {
+                    format!("{} items", pane.row_count())
+                }
                 PanePhase::Loading { .. } => pane
                     .phase()
                     .connecting_label()
                     .unwrap_or_else(|| "Loading…".into()),
-                _ if let Some(entry) = self.selected_row.and_then(|row| pane.row(row)) => {
+                PanePhase::Ready { .. }
+                    if let Some(entry) = self.selected_row.and_then(|row| pane.row(row)) =>
+                {
                     if entry.hidden {
                         format!("Selected hidden file: {}", entry.name)
                     } else {
                         format!("Selected: {}", entry.name)
                     }
                 }
-                _ if let Some(name) = &self.select_name => {
+                PanePhase::Ready { .. } if let Some(name) = &self.select_name => {
                     format!("File no longer visible: {name}")
                 }
                 _ => format!("{} items", pane.row_count()),
             }
-        };
+        }
+    }
+
+    // Task 6 replaces this compact feedback with Details.
+    fn draw_destination(&self, p: &mut Painter, w: f32) {
+        let Some(pane) = &self.pane else { return };
+        let label = self.destination_label(pane.phase());
+        if label.is_empty() {
+            return;
+        }
         let x = self.skin.address_x;
         p.text(
             Face::Ui,
@@ -563,6 +557,34 @@ impl App for MdfileApp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pending_selection_is_not_missing_while_streaming() {
+        let mut app = MdfileApp::new(
+            Skin::look_a(),
+            false,
+            StartupTrace::new(Instant::now(), false),
+            RunOptions::default(),
+            Arc::new(AtomicI32::new(0)),
+        );
+        app.pane = Some(real_pane_listing(&app.state.process.caches.net, || {}));
+        app.select_name = Some("late.txt".into());
+        let location = app.address.base().clone();
+        let streaming = PanePhase::Streaming {
+            target: location.clone(),
+            started_at: Instant::now(),
+            batches_received: 1,
+            entries_streamed: 2,
+        };
+        assert!(
+            !app.destination_label(&streaming)
+                .contains("no longer visible")
+        );
+        assert!(
+            app.destination_label(&PanePhase::Ready { location })
+                .contains("no longer visible")
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn unicode_hidden_target_uses_on_disk_name_and_only_reveals_for_this_navigation() {
@@ -621,9 +643,13 @@ mod tests {
         };
         assert_eq!(dest.select.as_ref().unwrap().name, "École.txt");
         assert!(dest.select.as_ref().unwrap().hidden);
-        app.begin_navigation(dest, Instant::now(), move || {
-            let _ = tx.send(());
-        });
+        app.pane = Some(real_pane_listing(
+            &app.state.process.caches.net,
+            move || {
+                let _ = tx.send(());
+            },
+        ));
+        app.begin_navigation(dest, Instant::now());
         loop {
             let pane = app.pane.as_mut().unwrap();
             pane.poll(Instant::now());
@@ -635,15 +661,22 @@ mod tests {
         }
         app.resolve_selection();
         assert_eq!(app.selected_row, Some(0));
+        let generation = app.pane.as_ref().unwrap().generation();
         app.begin_navigation(
             Destination {
                 folder,
                 select: None,
             },
             Instant::now(),
-            || {},
         );
-        assert!(!app.pane.as_ref().unwrap().show_hidden());
+        let pane = app.pane.as_ref().unwrap();
+        assert_eq!(
+            pane.row(0).map(|e| e.name.as_str()),
+            Some("École.txt"),
+            "retain previous rows during the quiet interval"
+        );
+        assert_ne!(pane.generation(), generation);
+        assert!(!pane.show_hidden());
         assert!(app.selected_row.is_none());
     }
 

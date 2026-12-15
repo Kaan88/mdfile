@@ -20,9 +20,10 @@ A file manager to replace Windows Explorer, built on markdown-shared-rs. **Statu
 | 1–4, 9 | Workspace and window, parser, pane listing, streaming and network protections | Carry the common toolkit pin forward as the remaining toolkit changes merge |
 | 8 | PathBar (#395), asynchronous folder menus/completion and typed destinations. Only a listing summary until Details lands. | Task 6: render the listing and its selected file; task 7: feed history through `navigate`. Task 10 supplies mapped-drive classification. |
 
-Task 8 review notes: the address probe uses a per-drive fallback until task 10 installs a
-classifier. Mapped drives with a known server then share its UNC limits. Hidden files are
-revealed for their destination only. Search waits for a worker; never call `set_filter` from
+Task 8 review notes: until task 10 installs a classifier, unclassified address probes use
+independent per-letter permits without UNC quarantine. Known mappings share the server's
+UNC limits. `navigate_with_hidden` reveals a hidden target on the incoming generation while
+retaining the previous view for up to 150 ms. Search waits for a worker; never call `set_filter` from
 address input. At 1280×800, `breadcrumb::MENU_GAP` is fixed at 4 px in `616ce566`, placing
 the popup at y=82 (mockup 09: y=80). Use the toolkit placement for both paint and hit tests.
 

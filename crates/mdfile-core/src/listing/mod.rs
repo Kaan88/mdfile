@@ -793,26 +793,24 @@ pub struct ListingUpdate {
 /// Appending a batch is strictly `O(batch.len())` (no sorting or vector shifts).
 struct StreamBuffer {
     folder: PathBuf,
+    // A navigation may reveal a hidden target without changing the prior view.
+    show_hidden: bool,
     entries: Vec<Entry>,
     visible: Vec<usize>,
 }
 
 impl StreamBuffer {
-    fn new(folder: PathBuf) -> Self {
+    fn new(folder: PathBuf, show_hidden: bool) -> Self {
         Self {
             folder,
+            show_hidden,
             entries: Vec::new(),
             visible: Vec::new(),
         }
     }
 
     /// Appends `batch` in `O(batch.len())` time and returns `(accepted, newly_visible)`.
-    fn push_batch(
-        &mut self,
-        batch: Vec<Entry>,
-        show_hidden: bool,
-        filter_needle: &str,
-    ) -> (usize, usize) {
+    fn push_batch(&mut self, batch: Vec<Entry>, filter_needle: &str) -> (usize, usize) {
         let mut accepted = 0;
         let mut newly_visible = 0;
         self.entries.reserve(batch.len());
@@ -820,7 +818,7 @@ impl StreamBuffer {
             if entry.path.parent() != Some(self.folder.as_path()) {
                 continue;
             }
-            let visible = entry_matches_view(&entry, show_hidden, filter_needle);
+            let visible = entry_matches_view(&entry, self.show_hidden, filter_needle);
             let idx = self.entries.len();
             self.entries.push(entry);
             accepted += 1;
@@ -832,10 +830,10 @@ impl StreamBuffer {
         (accepted, newly_visible)
     }
 
-    fn rebuild_visible(&mut self, show_hidden: bool, filter_needle: &str) {
+    fn rebuild_visible(&mut self, filter_needle: &str) {
         self.visible.clear();
         for (idx, entry) in self.entries.iter().enumerate() {
-            if entry_matches_view(entry, show_hidden, filter_needle) {
+            if entry_matches_view(entry, self.show_hidden, filter_needle) {
                 self.visible.push(idx);
             }
         }
@@ -1305,7 +1303,10 @@ where
 
     /// Returns whether hidden entries are shown.
     pub fn show_hidden(&self) -> bool {
-        self.listing.show_hidden()
+        self.active_read.as_ref().map_or_else(
+            || self.listing.show_hidden(),
+            |read| read.stream.show_hidden,
+        )
     }
 
     /// Returns a reference to the reader backend.
@@ -1370,6 +1371,12 @@ where
     /// the elapsed loading stage). Callers should re-check [`Self::next_deadline`].
     pub fn set_show_hidden(&mut self, show: bool, now: Instant) -> Remap {
         let remap = self.listing.set_show_hidden(show);
+        if let Some(read) = &mut self.active_read {
+            read.stream.show_hidden = show;
+        }
+        if let Some(PreviousContent::Incomplete { stream, .. }) = &mut self.previous {
+            stream.show_hidden = show;
+        }
         self.refresh_stream_visibility(now);
         remap
     }
@@ -1412,8 +1419,19 @@ where
     /// Keeps the previous content visible during the initial `0..150 ms` quiet window
     /// until the first usable (visible) batch arrives or `150 ms` elapses.
     pub fn navigate(&mut self, location: Location, now: Instant) -> ListingUpdate {
+        self.navigate_with_hidden(location, self.show_hidden(), now)
+    }
+
+    /// Apply a visibility choice to the incoming generation only. During the quiet interval
+    /// the previous rows keep their own visibility; cancelling restores that view unchanged.
+    pub fn navigate_with_hidden(
+        &mut self,
+        location: Location,
+        show_hidden: bool,
+        now: Instant,
+    ) -> ListingUpdate {
         let prev = self.capture_previous_content();
-        self.start_generation(location, now, prev)
+        self.start_generation(location, now, prev, show_hidden)
     }
 
     /// Refreshes the current target location with a new generation.
@@ -1430,8 +1448,7 @@ where
                 next_deadline: self.next_deadline(),
             };
         };
-        let prev = self.capture_previous_content();
-        self.start_generation(target, now, prev)
+        self.navigate(target, now)
     }
 
     /// Retries loading the current location (from [`PanePhase::Failed`],
@@ -1475,9 +1492,9 @@ where
             Some(PreviousContent::Disconnected { location, since }) => {
                 self.phase = PanePhase::Disconnected { location, since };
             }
-            Some(PreviousContent::Incomplete { location, .. }) => {
+            Some(PreviousContent::Incomplete { location, stream }) => {
                 // Reload the incomplete location from scratch instead of promoting partial rows.
-                return self.start_generation(location, now, None);
+                return self.start_generation(location, now, None, stream.show_hidden);
             }
             None => {
                 remaps.push(self.listing.set_folder(None));
@@ -1646,7 +1663,7 @@ where
                 let prev = Some(PreviousContent::Ready {
                     location: location.clone(),
                 });
-                let reload = self.start_generation(location, now, prev);
+                let reload = self.start_generation(location, now, prev, self.listing.show_hidden());
                 changed |= reload.changed;
                 remaps.extend(reload.remaps);
             }
@@ -1654,7 +1671,7 @@ where
             let prev = Some(PreviousContent::Ready {
                 location: location.clone(),
             });
-            let reload = self.start_generation(location, now, prev);
+            let reload = self.start_generation(location, now, prev, self.listing.show_hidden());
             changed |= reload.changed;
             remaps.extend(reload.remaps);
         }
@@ -1739,6 +1756,7 @@ where
         location: Location,
         now: Instant,
         previous: Option<PreviousContent>,
+        show_hidden: bool,
     ) -> ListingUpdate {
         self.reap_abandoned_watches();
         let generation = self.bump_generation();
@@ -1788,7 +1806,7 @@ where
                     admitted_at: now,
                     admission_token,
                     handle,
-                    stream: StreamBuffer::new(folder_path.to_path_buf()),
+                    stream: StreamBuffer::new(folder_path.to_path_buf(), show_hidden),
                     batches_received: 0,
                     entry_errors: 0,
                     ever_shown_stream: false,
@@ -1851,7 +1869,6 @@ where
                     if entries.is_empty() {
                         continue;
                     }
-                    let show_hidden = self.listing.show_hidden();
                     let filter_needle = self.filter_needle.as_str();
                     let (
                         target,
@@ -1865,7 +1882,7 @@ where
                             break;
                         };
                         let (accepted, _newly_visible) =
-                            read.stream.push_batch(entries, show_hidden, filter_needle);
+                            read.stream.push_batch(entries, filter_needle);
                         if accepted > 0 {
                             read.batches_received += 1;
                         }
@@ -1938,9 +1955,18 @@ where
                         // path-based Remaps preserving selection and scroll anchor.
                         if self.listing.folder() != Some(target_path.as_path()) {
                             remaps.push(self.listing.set_folder(Some(target_path)));
+                            // Empty index: configure it before the single set_entries pass.
+                            if self.listing.show_hidden() != read.stream.show_hidden {
+                                self.listing.set_show_hidden(read.stream.show_hidden);
+                            }
                         }
                     }
                     remaps.push(self.listing.set_entries(entries));
+                    // Same folder, different visibility: preserve the path remap and apply
+                    // the visibility remap to the new entries, never the outgoing index.
+                    if self.listing.show_hidden() != read.stream.show_hidden {
+                        remaps.push(self.listing.set_show_hidden(read.stream.show_hidden));
+                    }
                     if was_streaming {
                         provisional_remap =
                             Some(ProvisionalRemap::between(&read.stream, &self.listing));
@@ -1977,13 +2003,12 @@ where
     }
 
     fn refresh_stream_visibility(&mut self, now: Instant) {
-        let show_hidden = self.listing.show_hidden();
         let needle = self.filter_needle.as_str();
         if let Some(PreviousContent::Incomplete { stream, .. }) = &mut self.previous {
-            stream.rebuild_visible(show_hidden, needle);
+            stream.rebuild_visible(needle);
         }
         let transition = if let Some(read) = &mut self.active_read {
-            read.stream.rebuild_visible(show_hidden, needle);
+            read.stream.rebuild_visible(needle);
             let visible = read.stream.visible_len();
             match &self.phase {
                 PanePhase::Loading { started_at, .. } if visible > 0 => {

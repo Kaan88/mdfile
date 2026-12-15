@@ -1795,6 +1795,8 @@ impl<T> OpSlot<io::Result<T>> {
 pub struct NetServices {
     reachability: ReachabilityCache,
     limiter: ServerLimiter,
+    drive_probes: ServerLimiter,
+    isolate_drive_probes: bool,
     canceller: Arc<dyn SyncIoCanceller>,
 }
 
@@ -1819,20 +1821,12 @@ impl Default for NetServices {
 
 impl NetServices {
     /// Address probes can target arbitrary drive letters before a volume feed exists.
-    /// Keep them off the local lane: each unclassified drive gets the same bounded fallback
-    /// as a mapped drive with unknown server. Share the process limiter, TTLs and canceller.
-    /// Once task 10 supplies a classifier this view simply follows the live table.
+    /// Isolate unclassified letters at admission only. They are not known network hosts:
+    /// a slow disk must not create a reachability failure. Task 10's live classifier
+    /// supersedes this fallback, and UNC paths always use the normal server limits.
     pub fn address_probes(&self) -> Self {
         let mut view = self.clone();
-        if !view.reachability.classifier.drive_letters_known() {
-            struct Unresolved;
-            impl DriveClassifier for Unresolved {
-                fn classify_drive(&self, _: char) -> DriveRemote {
-                    DriveRemote::RemoteUnknownServer
-                }
-            }
-            view.reachability.classifier = Arc::new(Unresolved);
-        }
+        view.isolate_drive_probes = !self.reachability.classifier.drive_letters_known();
         view
     }
 
@@ -1845,6 +1839,13 @@ impl NetServices {
         Self {
             reachability: ReachabilityCache::with_ttl(classifier, config.unreachable_ttl),
             limiter: ServerLimiter::new(config),
+            // One shared permit pool, with a full allowance reserved for each of A..Z.
+            // This reuses abandonment accounting without consuming local or UNC slots.
+            drive_probes: ServerLimiter::new(NetConfig {
+                max_total_remote_ops: config.max_ops_per_server.saturating_mul(26),
+                ..config
+            }),
+            isolate_drive_probes: false,
             canceller,
         }
     }
@@ -1892,6 +1893,16 @@ impl NetServices {
         kind: OpKind,
         now: Instant,
     ) -> Result<(ServerPermit, PermitHandle), StartOpError> {
+        if self.isolate_drive_probes
+            && matches!(kind, OpKind::Stat | OpKind::Completion)
+            && let Some(PathRoot::Drive(letter)) = location.as_folder().map(FolderPath::root)
+            && letter.is_ascii_alphabetic()
+        {
+            return self
+                .drive_probes
+                .try_acquire(Some(ServerKey::drive(*letter)), kind)
+                .map_err(StartOpError::Busy);
+        }
         let server = self.reachability.server_key(location);
         if let Some(ref key) = server
             && let Some(entry) = self.reachability.check_server(key, now)

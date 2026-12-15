@@ -180,6 +180,58 @@ mod tests {
     }
 
     #[test]
+    fn saturated_unc_lane_leaves_capacity_for_drive_probes() {
+        let net = NetServices::default();
+        let now = Instant::now();
+        let held: Vec<_> = (0..net.config().max_total_remote_ops)
+            .map(|i| {
+                let loc = location(&format!(r"\\server{i}\share"));
+                let (permit, handle) = net.acquire(&loc, OpKind::FolderRead, now).unwrap();
+                handle.mark_abandoned();
+                permit
+            })
+            .collect();
+        assert_eq!(held.len(), net.limiter().total_remote_ops());
+        let c = location(r"C:\work");
+        let probe = net.address_probes().acquire(&c, OpKind::Stat, now).unwrap();
+        assert_eq!(net.limiter().total_remote_ops(), held.len());
+        assert_eq!(net.limiter().local_ops(), 0);
+        drop(probe);
+    }
+
+    #[test]
+    fn slow_completion_does_not_quarantine_unclassified_drive() {
+        let net = NetServices::default();
+        let now = Instant::now();
+        let mut lookup = Lookup::default();
+        let c = location(r"C:\work");
+        let (_, worker) = lookup
+            .0
+            .prepare(
+                &net.address_probes(),
+                c.clone(),
+                OpKind::Completion,
+                None,
+                now,
+                None,
+            )
+            .unwrap();
+        let end = now + DEFAULT_COMPLETION_DEADLINE;
+        assert_eq!(
+            lookup.poll(end).unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(worker.is_cancelled());
+        assert!(net.address_probes().acquire(&c, OpKind::Stat, end).is_ok());
+        assert!(
+            net.reachability()
+                .check_server(&ServerKey::drive('C'), end)
+                .is_none()
+        );
+        worker.finish(Err(io::ErrorKind::Interrupted.into()));
+    }
+
+    #[test]
     fn unresolved_drive_probes_cannot_starve_local_work_and_follow_volume_feed() {
         use crate::net::MappedDriveTable;
         use std::sync::Arc;
@@ -195,13 +247,16 @@ mod tests {
             Err(StartOpError::Busy(_))
         ));
         assert_eq!(net.limiter().local_ops(), 0);
-        assert_eq!(
-            net.limiter().in_flight_ops(&ServerKey::drive('Z')),
-            held.len()
-        );
+        assert_eq!(net.limiter().total_remote_ops(), 0);
+        assert!(matches!(
+            net.address_probes().acquire(&z, OpKind::Stat, now),
+            Err(StartOpError::Busy(_))
+        ));
         let local = location(r"C:\work");
         assert!(net.acquire(&local, OpKind::FolderRead, now).is_ok());
         assert!(probes.acquire(&local, OpKind::Stat, now).is_ok());
+        drop(held);
+        assert!(probes.acquire(&z, OpKind::Stat, now).is_ok());
         let table = Arc::new(MappedDriveTable::default());
         let net = NetServices::with_classifier(table.clone());
         let probes = net.address_probes();

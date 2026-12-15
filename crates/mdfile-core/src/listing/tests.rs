@@ -596,6 +596,50 @@ fn finding4_previous_content_clears_at_150ms_and_early_batch_does_not_show_progr
 }
 
 #[test]
+fn incoming_visibility_preserves_previous_rows_through_quiet_cancel_and_commit() {
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    let dir = local_folder(&["projects"]);
+    let visible = make_entry(&dir, "readme", Kind::File);
+    let hidden = make_hidden_entry(&dir, "secret", Kind::File);
+    let entries = vec![visible, hidden.clone()];
+    pane.navigate(dir.clone(), at_ms(0));
+    pane.reader().latest().complete_ok(entries.clone());
+    pane.poll(at_ms(10));
+    pane.navigate_with_hidden(dir.clone(), true, at_ms(20));
+    pane.poll(at_ms(169));
+    assert!(pane.is_showing_previous());
+    assert_eq!(visible_names(&pane), vec!["readme"]);
+    assert!(!pane.listing().unwrap().show_hidden());
+    pane.poll(at_ms(170));
+    assert!(pane.phase().shows_progress_line());
+    assert_eq!(pane.row_count(), 0);
+    pane.cancel(at_ms(180));
+    assert!(!pane.show_hidden());
+    assert_eq!(visible_names(&pane), vec!["readme"]);
+
+    pane.navigate_with_hidden(dir.clone(), true, at_ms(200));
+    let read = pane.reader().latest();
+    read.push_batch(vec![hidden.clone()]);
+    pane.poll(at_ms(210));
+    assert!(matches!(pane.phase(), PanePhase::Streaming { .. }));
+    assert_eq!(visible_names(&pane), vec!["secret"]);
+    read.complete_ok(entries.clone());
+    pane.poll(at_ms(220));
+    assert_eq!(visible_names(&pane), vec!["readme", "secret"]);
+
+    pane.navigate_with_hidden(dir, false, at_ms(230));
+    let read = pane.reader().latest();
+    read.push_batch(vec![hidden]);
+    pane.poll(at_ms(240));
+    assert!(pane.is_showing_previous());
+    assert_eq!(visible_names(&pane), vec!["readme", "secret"]);
+    read.complete_ok(entries);
+    pane.poll(at_ms(250));
+    assert_eq!(visible_names(&pane), vec!["readme"]);
+    assert!(!pane.show_hidden());
+}
+
+#[test]
 fn finding4_hidden_or_filtered_only_batches_are_not_usable_and_keep_loading_stages() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let dir = local_folder(&["HiddenOnly"]);
