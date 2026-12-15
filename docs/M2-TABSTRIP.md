@@ -6,8 +6,12 @@
 ## Host contract
 
 - Keep one `Input` per window. Borrow an ordered slice of `Tab { id, label, icon }`
-  with unique live IDs and toolkit glyph paths. Build `Strip::new` with the current
-  active ID, skin and logical window width. IDs are window-local; never transfer
+  with unique live IDs and toolkit glyph paths. Call `input.layout(skin, width,
+  tabs, active)` on every layout, including keyboard activation. Keep the same
+  `Input`: it retains the first visible position, scrolling minimally to reveal
+  an active tab outside the range or clamping when the range would overrun.
+  At 640 px with 40 tabs, selecting 33 from 33–40 leaves 33–40 in place.
+  IDs are window-local; never transfer
   capture, popup actions or commands between window keys.
 - Paint `pal.title` first. Pass pointer coordinates to `draw` (outside the row on
   leave). Use `hit` before general title-drag routing; a miss belongs to the host.
@@ -19,41 +23,53 @@
   Escape, blur, scale/layout invalidation or window teardown. A body drag at
   4 logical px latches until release. Dropping on another visible tab requests
   reorder to that ID's **pre-removal index**, like `WindowState::reorder`.
-  Changed ID order cancels release. No tear-off or file-drop processing.
+  Layout cancels capture on changed active ID, first visible position, width or
+  ID order. Release native capture when `input.captured()` becomes false.
 - Resolve returned commands against the live owning window. `New` means Home.
   On `Context(id)` show `MENU` in order; use `action` both to determine enabled
   rows and again at selection, passing current reopen availability. Move to new
   window is disabled. For `Overflow` list `all()` including hidden tabs; retain
   IDs and use `select` against a fresh strip. Popup presentation belongs to the host.
 - Tabs start at 180 px (07 top), shrink evenly and show only icons below the
-  toolkit's label threshold. At 36 px reserve the overflow slot and keep the
-  active tab in view. PLAN §3's equal widths take precedence over the second
-  illustration's special 150 px active tab and 38 px neighbors.
+  toolkit's label threshold. Reserve overflow only when all tabs at 36 px
+  **cannot** fit alongside plus. Ten tabs fit exactly at 650 px; at 649 px
+  the menu is needed. PLAN §3 takes precedence over 07's second illustration:
+  at 1280 px, 990 px available for twenty tabs yields equal 49 px icon-only
+  tabs and no overflow. The mockup instead forces nineteen 38 px tabs, a
+  150 px active tab and a hovered overflow button. This difference is intentional.
 
 ## Visual check, 2026-12-15
 
-Mockup `07-tabs.html`, first window, drawn icons, Windows headless Chrome with
-disposable profiles and local resources. The helper removes `over:tmenu` in a
-temporary copy since its shadow reaches above y=40. Each PNG is 1280×800 logical;
-both crops use x=[50,988), y=[0,40), covering five tabs and the plus slot.
-The fixture includes the active second and hovered fourth tabs. These are strip
-renders, not whole-window or popup comparisons.
+Mockup `07-tabs.html`, drawn icons, Windows headless Chrome with disposable
+profiles and local resources. The helper removes popup shadows in temporary
+copies by clearing `over:tmenu` and `over:omenu`. Each PNG is 1280×800 logical.
+All comparisons use matching y=[0,40) strips. Five tabs and adjacent hover
+use x=[50,988); the latter moves hover from tab four to tab three, immediately
+right of active tab two. Twenty uses the second mockup alone (`b` in place of
+`a+b`) and x=[50,1068) to include both layouts' complete button slots.
 
-| Theme | Scale | Exact RGB | Max channel error >16 | Active exact | Hover exact |
+Exact RGB agreement. The first pair shows the original five-tab row before
+and after this fix. Twenty is a layout comparison, not a like-for-like score.
+
+| Theme | Scale | Five `de1a582` | Five now | Adjacent now | Twenty now |
 |---|---:|---:|---:|---:|---:|
-| Light | 100% | 92.284% | 3.324% | 94.528% | 91.361% |
-| Light | 125% | 93.789% | 4.598% | 95.625% | 92.759% |
-| Light | 150% | 93.956% | 4.781% | 95.778% | 92.907% |
-| Dark | 100% | 92.417% | 3.417% | 94.403% | 91.403% |
-| Dark | 125% | 93.744% | 4.350% | 95.741% | 92.795% |
-| Dark | 150% | 93.907% | 4.596% | 95.728% | 92.753% |
+| Light | 100% | 92.284% | 92.697% | 92.687% | 81.776% |
+| Light | 125% | 93.789% | 93.787% | 93.772% | 82.019% |
+| Light | 150% | 93.956% | 94.338% | 94.322% | 83.048% |
+| Dark | 100% | 92.417% | 92.884% | 92.828% | 81.790% |
+| Dark | 125% | 93.744% | 93.736% | 93.727% | 82.148% |
+| Dark | 150% | 93.907% | 94.226% | 94.242% | 83.105% |
 
-Differences include text rasterization, fractional rounding and the toolkit's
-12.5 px icon inset versus CSS 12 px. At 100% the label baseline correction
-reduced light pixels over 16 from 6.927% to 3.324%.
+At 1× the first folder's ink moved from x=[63,76) to [62,75) at a 12 px
+inset, matching Chrome. At 125% the quiet separator between tabs four and
+five now covers [961,963) instead of just x=962. Tests check icon, label,
+close and separator ink in both themes at all three scales. Remaining
+differences include text and SVG rasterization and fractional rounding.
+Both visible close strokes use `pal.text`; Chrome inherits muted ink for
+the inactive hover, contributing to the small 125% five-tab difference.
 
 Reproduce in a fresh PowerShell with Pillow and NumPy. Omit `--chrome` to reuse
-the six local references. The output directory holds images only.
+the 18 local references. The output directory holds images only.
 
 ```powershell
 $d = New-Item -Type Directory (Join-Path $env:TEMP ([guid]::NewGuid()))

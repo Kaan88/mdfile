@@ -87,7 +87,7 @@ pub struct Strip<'a> {
 }
 
 impl<'a> Strip<'a> {
-    pub fn new(skin: Skin, width: f32, tabs: &'a [Tab<'a>], active: TabId) -> Self {
+    fn new(skin: Skin, width: f32, tabs: &'a [Tab<'a>], active: TabId, previous: usize) -> Self {
         let metrics = Metrics::new()
             .with_title_h(skin.title_h)
             .with_tab_top_inset(skin.title_h - skin.tab_h)
@@ -100,14 +100,14 @@ impl<'a> Strip<'a> {
         let slot = edge + 2. * margin;
         let room = (skin.title_max_w(width, chrome::NATIVE_FRAME) - metrics.drag_min()).max(0.);
         let floor = skin.tab_floor_w;
-        let crowded = !tabs.is_empty() && ((room - slot) / tabs.len() as f32).floor() <= floor;
+        let crowded = !tabs.is_empty() && room - slot < tabs.len() as f32 * floor;
         let buttons = if crowded { 2. } else { 1. };
         let space = (room - buttons * slot).max(0.);
         let visible = tabs.len().min((space / floor) as usize);
-        let first = tabs
-            .iter()
-            .position(|t| t.id == active)
-            .map_or(0, |i| (i + 1).saturating_sub(visible));
+        let mut first = previous.min(tabs.len() - visible);
+        if let Some(i) = tabs.iter().position(|t| t.id == active) {
+            first = first.clamp((i + 1).saturating_sub(visible.max(1)), i);
+        }
         let preferred = 180_f32.clamp(skin.tab_min_w, skin.tab_max_w);
         let cell = if crowded {
             floor
@@ -217,28 +217,52 @@ impl<'a> Strip<'a> {
                 active: tab.id == self.active,
                 hovered: hovered == Some(tab.id),
                 dragging: dragging == Some(tab.id),
-                next_quiet: cells.peek().is_some_and(|(next, _)| {
-                    next.id != self.active && Some(next.id) != hovered && Some(next.id) != dragging
-                }),
                 close_hovered: hot == close && dragging.is_none(),
                 close_pressed: pressed == close,
                 ..Default::default()
             };
-            // Toolkit supplies the curved join, hover, separators, icon and close.
-            // CSS uses a 6px gap on both sides of the label and reserves the hidden X.
+            // Let chrome paint the curved join, hover and close. Its close uses
+            // muted by default; keep the icon and label on the original palette.
+            let chrome_pal = Palette {
+                muted: pal.text,
+                ..*pal
+            };
             chrome::draw_tab_with(
                 &self.metrics,
                 p,
-                pal,
+                &chrome_pal,
                 b.x,
                 b.w,
                 self.width,
                 "",
                 &state,
-                &TabStyle::new().with_icon(tab.icon),
+                &TabStyle::new().with_icon(""),
+            );
+            if !state.active
+                && !state.hovered
+                && !state.dragging
+                && cells.peek().is_some_and(|(next, _)| {
+                    next.id != self.active && Some(next.id) != hovered && Some(next.id) != dragging
+                })
+            {
+                // A CSS pixel, not a one-device-pixel hairline.
+                p.fill(Rect::new(b.right() - 1., b.cy() - 8., 1., 16.), pal.line);
+            }
+            let icon = self.metrics.tab_icon_size();
+            let center = if rects.close.is_some() {
+                b.x + 12. + icon / 2.
+            } else {
+                b.cx()
+            };
+            p.icon(
+                tab.icon,
+                icon,
+                center,
+                b.cy(),
+                if state.active { pal.accent } else { pal.muted },
             );
             if let Some(x) = rects.close {
-                let left = b.x + 12. + self.metrics.tab_icon_size() + self.skin.radius;
+                let left = center + icon / 2. + self.skin.radius;
                 let room = x.x - self.skin.radius - left;
                 if room > 0. {
                     let (face, color) = if state.active {
@@ -292,14 +316,52 @@ struct Press {
     origin: (f32, f32),
     drag: bool,
     order: Vec<TabId>,
+    active: TabId,
+    first: usize,
+    width: f32,
+}
+
+impl Press {
+    fn matches(&self, strip: &Strip) -> bool {
+        self.active == strip.active
+            && self.first == strip.first
+            && self.width == strip.width
+            && strip
+                .all()
+                .iter()
+                .map(|t| t.id)
+                .eq(self.order.iter().copied())
+    }
 }
 
 #[derive(Default)]
 pub struct Input {
     press: Option<Press>,
+    first: usize,
 }
 
 impl Input {
+    /// Reconcile on every host layout, including keyboard activation. If
+    /// `captured()` becomes false, release native capture before routing input.
+    pub fn layout<'a>(
+        &mut self,
+        skin: Skin,
+        width: f32,
+        tabs: &'a [Tab<'a>],
+        active: TabId,
+    ) -> Strip<'a> {
+        let strip = Strip::new(skin, width, tabs, active, self.first);
+        self.first = strip.first;
+        if self.press.as_ref().is_some_and(|s| !s.matches(&strip)) {
+            self.cancel();
+        }
+        strip
+    }
+
+    pub fn captured(&self) -> bool {
+        self.press.is_some()
+    }
+
     pub fn cancel(&mut self) {
         self.press = None;
     }
@@ -309,7 +371,7 @@ impl Input {
         let Some(target) = strip.hit(origin) else {
             return false;
         };
-        if self.press.is_some() || (button != Button::Left && target.id().is_none()) {
+        if self.captured() || (button != Button::Left && target.id().is_none()) {
             return false;
         }
         self.press = Some(Press {
@@ -318,6 +380,9 @@ impl Input {
             origin,
             drag: false,
             order: strip.all().iter().map(|t| t.id).collect(),
+            active: strip.active,
+            first: strip.first,
+            width: strip.width,
         });
         true
     }
@@ -337,7 +402,7 @@ impl Input {
         }
         self.motion(at);
         let s = self.press.take()?;
-        if strip.all().iter().map(|t| t.id).ne(s.order) {
+        if !s.matches(strip) {
             return None;
         }
         let end = strip.hit(at)?;
