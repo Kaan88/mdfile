@@ -42,6 +42,53 @@ fn ambiguous_events_retire_uncertain_roots_without_claiming_reconnect() {
 }
 
 #[test]
+fn failed_probe_keeps_only_comparison_identity_until_retirement() {
+    for status in [ProbeStatus::NotResponding, ProbeStatus::Unavailable] {
+        for (next, retire, changed) in [("A", false, false), ("B", false, true), ("B", true, false)]
+        {
+            let mut feed = Snapshot::default();
+            let inbox = Inbox::default();
+            let publish = |feed: &mut Snapshot| {
+                feed.publish(&inbox);
+                inbox.latest.lock().unwrap().take().unwrap()
+            };
+            let fast = || Volume::fast(r"E:\".into(), Kind::Fixed);
+            let confirmed = |guid: &str| {
+                let mut row = fast();
+                row.guid = Some(guid.into());
+                row.identity_confirmed = true;
+                row.label = Some("name".into());
+                row.status = ProbeStatus::Ready;
+                row
+            };
+            feed.enumerate(vec![fast()]).unwrap();
+            feed.drain(|| vec![confirmed("A")], || true);
+            assert!(!publish(&mut feed).changed('E'));
+            let mut batch = feed.enumerate(vec![fast()]).unwrap();
+            batch[0].status = status;
+            feed.drain(|| std::mem::take(&mut batch), || false);
+            let failed = publish(&mut feed);
+            assert!(!failed.changed('E'));
+            let row = &failed.rows[0];
+            assert_eq!(row.status, status);
+            assert!(!row.identity_confirmed && row.guid.is_none() && row.label.is_none());
+            if retire {
+                feed.invalidate(&[VolumeEvent::Removed {
+                    root: Some(fast().root),
+                    network: false,
+                    media: true,
+                }]);
+                assert!(publish(&mut feed).changed('E'));
+            }
+            feed.enumerate(vec![fast()]).unwrap();
+            assert_eq!(publish(&mut feed).changed('E'), retire);
+            feed.drain(|| vec![confirmed(next)], || true);
+            assert_eq!(publish(&mut feed).changed('E'), changed);
+        }
+    }
+}
+
+#[test]
 fn probe_identity_changes_publish_only_after_enrichment() {
     let inbox = Inbox::default();
     let mut feed = Snapshot::default();

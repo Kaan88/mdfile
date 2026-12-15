@@ -142,7 +142,9 @@ impl Sidebar {
                         });
                     }
                 } else {
-                    self.input.held = self.hit(x, y);
+                    self.input.held = self.hit(x, y).filter(|entry| {
+                        !matches!(*entry, Entry::Row { group: 1, row } if self.drives[row].unresolved)
+                    });
                 }
             }
             Event::Release {

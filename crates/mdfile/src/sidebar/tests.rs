@@ -144,6 +144,36 @@ fn owned_moves_stay_exclusive_and_geometry_changes_cancel_drag() {
 }
 
 #[test]
+fn cached_press_cannot_activate_after_same_drive_is_confirmed() {
+    use mdshared_ui::host::{Button, Event};
+    let mut s = Sidebar::new(Skin::look_a(), Preferences::default(), &fixtures());
+    s.layout(window());
+    s.drives[0].unresolved = true;
+    let down = Event::Press {
+        x: 40.,
+        y: 360.,
+        button: Button::Left,
+        clicks: 1,
+    };
+    let up = Event::Release {
+        x: 40.,
+        y: 360.,
+        button: Button::Left,
+    };
+    s.input(&down);
+    let armed = s.captures_pointer();
+    // Initial enumeration confirms the cached letter and kind without a topology event.
+    s.set_drives(&fixtures());
+    assert_eq!(s.input(&up).1, None);
+    assert!(!armed);
+    s.input(&down);
+    assert_eq!(
+        s.input(&up).1,
+        Some(Action::Open(Target::Drive(s.drives[0].letter)))
+    );
+}
+
+#[test]
 fn held_drive_is_cancelled_on_topology_change_and_narrow_layout() {
     use mdshared_ui::host::{Button, Event};
     let mut s = Sidebar::new(Skin::look_a(), Preferences::default(), &fixtures());

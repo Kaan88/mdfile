@@ -281,8 +281,35 @@ fn targets(rows: &[Volume]) -> Vec<Volume> {
 }
 
 #[derive(Default)]
+struct ProbeIdentity {
+    guid: Option<String>,
+    target: Option<String>,
+}
+
+impl ProbeIdentity {
+    fn remember(&mut self, v: &Volume) {
+        if v.identity_confirmed {
+            if v.guid.is_some() {
+                self.guid.clone_from(&v.guid);
+            }
+            if v.remote_target.is_some() {
+                self.target.clone_from(&v.remote_target);
+            }
+        }
+    }
+
+    fn conflicts(&self, v: &Volume) -> bool {
+        let differs = |a: &Option<String>, b: &Option<String>| matches!((a, b), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b));
+        v.identity_confirmed
+            && (differs(&self.guid, &v.guid) || differs(&self.target, &v.remote_target))
+    }
+}
+
+#[derive(Default)]
 struct Snapshot {
     rows: Vec<Volume>,
+    // Comparison only. Never publish a previous probe's identity as current.
+    identities: [ProbeIdentity; 26],
     live: bool,
     replaced: u32,
     // Survives enumeration failure without mutating the last good display.
@@ -368,6 +395,11 @@ impl Snapshot {
             }
         }
         self.replaced |= self.invalid;
+        for (i, identity) in self.identities.iter_mut().enumerate() {
+            if self.invalid & (1 << i) != 0 {
+                *identity = ProbeIdentity::default();
+            }
+        }
         topology
     }
 
@@ -393,6 +425,7 @@ impl Snapshot {
                 };
                 let old = kind(&self.rows);
                 if (self.live || old.is_some()) && kind(&live) != old {
+                    self.identities[(letter as u8 - b'A') as usize] = ProbeIdentity::default();
                     self.changed_roots |= bit(letter);
                     self.replaced |= bit(letter);
                 }
@@ -463,18 +496,19 @@ impl Snapshot {
         let mut changed = false;
         for mut result in results {
             if let Some(row) = self.rows.iter_mut().find(|v| v.root == result.root) {
-                let conflict = |before: &Option<String>, after: &Option<String>| matches!((before,after),(Some(a),Some(b)) if !a.eq_ignore_ascii_case(b));
-                if let Some(letter) = row.letter
-                    && (row.kind != result.kind
-                        || row.identity_confirmed
-                            && result.identity_confirmed
-                            && (conflict(&row.guid, &result.guid)
-                                || conflict(&row.remote_target, &result.remote_target)))
-                {
+                let Some(letter) = row.letter else { continue };
+                if self.invalid & bit(letter) != 0 {
+                    continue;
+                }
+                let identity = &mut self.identities[(letter as u8 - b'A') as usize];
+                identity.remember(row);
+                if row.kind != result.kind || identity.conflicts(&result) {
                     self.changed_roots |= bit(letter);
                     self.replaced |= bit(letter);
                     self.arrivals &= !bit(letter);
+                    *identity = ProbeIdentity::default();
                 }
+                identity.remember(&result);
                 result.label = result
                     .label
                     .as_deref()

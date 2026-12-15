@@ -65,7 +65,7 @@ affected drives. Retained uncertain drive rows are disabled. Ambiguous notificat
 can interrupt work but never authorize reopening. `DriveChanged` failures wait for
 explicit F5/navigation or a confirmed matching network arrival, even across focus gain.
 
-After `Places::poll` installs a `DriveUpdate`, pass it to `PaneListing::drives_changed`
+After `Places::poll_drives` installs a `DriveUpdate`, pass it to `PaneListing::drives_changed`
 in each pane before polling workers. This includes panes navigating to another
 drive: cancel must never restore a previous snapshot of a retired mapping. A true
 return retires the target's selection, pending reveal, scroll anchors and outstanding
