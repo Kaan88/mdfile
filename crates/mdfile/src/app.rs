@@ -537,14 +537,12 @@ impl App for MdfileApp {
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
         match message {
             Msg::Places => {
-                let current = self
-                    .pane
-                    .as_ref()
-                    .and_then(RealPaneListing::target_location);
-                if self.places.poll(&mut self.sidebar, current)
+                if let Some(update) = self.places.poll(&mut self.sidebar)
                     && let Some(pane) = &mut self.pane
+                    && pane.drives_changed(&update, cx.now())
                 {
-                    pane.recover_remote(cx.now());
+                    self.select_name = None;
+                    self.selected_row = None;
                     self.schedule_listing(cx);
                 }
                 cx.request_redraw_all();

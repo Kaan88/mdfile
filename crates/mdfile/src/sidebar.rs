@@ -162,12 +162,19 @@ impl Sidebar {
             let gap = !closed && !self.sections.rows_of(group).is_empty();
             self.sections.set_height(i, h + if gap { 1.0 } else { 0.0 });
             self.sections.set_collapsed(group, closed);
+            if closed && matches!(self.input.focus,Some(Entry::Row{group:g,..}) if g==group) {
+                self.input.focus = Some(Entry::Heading(group));
+            }
         }
     }
 
     /// Call before dispatch and paint. Returned width is the space reserved from Details.
     pub fn layout(&mut self, window: Rect) -> Rect {
-        self.area = self.skin.sidebar_rect(window, self.prefs.hidden);
+        let area = self.skin.sidebar_rect(window, self.prefs.hidden);
+        if area != self.area {
+            self.input.cancel_pointer();
+        }
+        self.area = area;
         if self.area.w == 0.0 {
             self.input = input::Input::default();
         }

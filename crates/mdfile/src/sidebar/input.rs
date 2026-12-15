@@ -16,7 +16,13 @@ pub(super) struct Input {
 }
 
 impl Input {
+    pub(super) fn cancel_pointer(&mut self) {
+        self.drag = None;
+        self.held = None;
+    }
+
     pub(super) fn clear_drives(&mut self) {
+        self.drag = None;
         // A hotplug can put a different drive under a stationary pointer.
         for item in [&mut self.held, &mut self.focus] {
             if matches!(item, Some(Entry::Row { group: 1, .. })) {
@@ -63,8 +69,7 @@ impl Sidebar {
 
     pub fn blur(&mut self) {
         self.input.focus = None;
-        self.input.drag = None;
-        self.input.held = None;
+        self.input.cancel_pointer();
     }
 
     fn reveal(&mut self, i: usize) {
@@ -75,8 +80,7 @@ impl Sidebar {
     pub fn input(&mut self, event: &Event) -> (bool, Option<Action>) {
         let old = self.input.pointer;
         if press::is_lost(event) {
-            self.input.held = None;
-            self.input.drag = None;
+            self.input.cancel_pointer();
             self.input.pointer = (-1., -1.);
             if matches!(event, Event::Focus(false)) {
                 self.blur()
@@ -99,13 +103,19 @@ impl Sidebar {
                         self.sections.content() as f32,
                         self.view.h,
                     ));
-                } else if !self.area.contains(old.0, old.1) && !self.area.contains(x, y) {
+                } else if !self.captures_pointer()
+                    && !self.area.contains(old.0, old.1)
+                    && !self.area.contains(x, y)
+                {
                     return (false, None);
                 }
             }
             Event::PointerLeave => {
                 self.input.pointer = (-1., -1.);
-                return (self.area.contains(old.0, old.1), None);
+                return (
+                    self.captures_pointer() || self.area.contains(old.0, old.1),
+                    None,
+                );
             }
             Event::Wheel { dy, .. } if self.area.contains(old.0, old.1) => self.scroll_by(-dy),
             Event::Press {
@@ -151,6 +161,7 @@ impl Sidebar {
                 }
             }
             Event::Key(ref k) if !k.mods.alt && !k.mods.control && !k.mods.ctrl => {
+                self.input.cancel_pointer();
                 if matches!(k.name, Some(KeyName::Tab | KeyName::F(6))) {
                     if k.repeat {
                         return (true, None);
@@ -279,6 +290,7 @@ impl Sidebar {
             if a11y::id(&self.author(entry)) != req.target_node {
                 continue;
             }
+            self.input.cancel_pointer();
             self.reveal(i);
             match req.action {
                 A::ScrollIntoView => return (true, None),

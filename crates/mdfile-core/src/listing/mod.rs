@@ -1178,6 +1178,54 @@ where
         self.navigate_with_hidden(location, self.show_hidden(), now)
     }
 
+    /// Apply after installing the classifier and before polling reads or watches.
+    /// Return true when the current destination lost its selection identity.
+    pub fn drives_changed(&mut self, update: &crate::sidebar::DriveUpdate, now: Instant) -> bool {
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|p| update.replaced(p.location()))
+        {
+            // A navigation to another drive still owns its own read. Only its
+            // cancellation snapshot and quiet-interval rows have gone stale.
+            self.previous = None;
+            self.listing = None;
+        }
+        let Some(target) = self
+            .target_location()
+            .filter(|loc| update.replaced(loc))
+            .cloned()
+        else {
+            return false;
+        };
+        if self.previous.is_none() {
+            self.listing = None;
+        }
+        if matches!(target.as_folder().map(FolderPath::root),Some(PathRoot::Drive(c)) if update.arrived(*c))
+        {
+            let previous = self.previous.take();
+            self.start_generation(target, now, previous, self.show_hidden());
+        } else {
+            // Removal or ambiguous topology is not permission to open a new
+            // mapping. Retire every source of results before returning to input.
+            self.bump_generation();
+            self.cancel_active_read();
+            self.clear_watch();
+            self.cancel_view();
+            self.previous = None;
+            self.listing = None;
+            self.phase = PanePhase::Failed(ListingError {
+                location: target,
+                kind: ListingErrorKind::Unreachable,
+                summary: "Drive changed or disconnected. Press F5 to reopen.".into(),
+                system_message: None,
+                offer_network_settings: false,
+                offer_open_in_explorer: false,
+            });
+        }
+        true
+    }
+
     /// Apply a visibility choice to the incoming generation only. During the quiet interval
     /// the previous rows keep their own visibility; cancelling restores that view unchanged.
     pub fn navigate_with_hidden(

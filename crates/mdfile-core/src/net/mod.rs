@@ -346,6 +346,9 @@ struct ReachabilityState {
     unreachable: HashMap<ServerKey, UnreachableEntry>,
     /// Monotonic per-server timeout epoch (never resets on expiry or clear).
     epochs: HashMap<ServerKey, u64>,
+    /// Keep only the newest timed-out mapping per letter. Older workers can
+    /// finish out of order and must not evict or recreate an obsolete epoch.
+    mapping_epochs: [Option<u64>; 26],
 }
 
 /// Process-wide cache of recently unreachable network hosts (PLAN §3.10).
@@ -487,6 +490,26 @@ impl ReachabilityCache {
     pub fn record_timeout_server(&self, server: &ServerKey, now: Instant) {
         let until = now.checked_add(self.ttl).unwrap_or(now);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((letter, generation)) = server
+            .as_str()
+            .strip_prefix("drive:")
+            .and_then(|s| s.split_once('@'))
+            && let [c @ b'A'..=b'Z'] = *letter.as_bytes()
+            && let Ok(generation) = generation.parse::<u64>()
+        {
+            let i = usize::from(c - b'A');
+            if let Some(old) = st.mapping_epochs[i] {
+                if old > generation {
+                    return;
+                }
+                if old < generation {
+                    let retired = ServerKey::mapping(char::from(c), old);
+                    st.epochs.remove(&retired);
+                    st.unreachable.remove(&retired);
+                }
+            }
+            st.mapping_epochs[i] = Some(generation);
+        }
         let epoch_slot = st.epochs.entry(server.clone()).or_insert(0);
         *epoch_slot = epoch_slot.saturating_add(1);
         let epoch = *epoch_slot;

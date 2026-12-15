@@ -69,6 +69,81 @@ fn look_a_scales_and_themes() {
 }
 
 #[test]
+fn takeover_cancels_heading_press_and_hidden_focus_returns_to_heading() {
+    use mdshared_ui::host::{Button, Event};
+    let mut s = Sidebar::new(Skin::look_a(), Preferences::default(), &fixtures());
+    s.layout(window());
+    s.input(&Event::Press {
+        x: 50.,
+        y: 100.,
+        button: Button::Left,
+        clicks: 1,
+    });
+    for name in [KeyName::F(6), KeyName::Down] {
+        s.input(&Event::Key(KeyPress {
+            name: Some(name),
+            mods: Mods::default(),
+            text: None,
+            repeat: false,
+        }));
+    }
+    assert_eq!(
+        s.input(&Event::Release {
+            x: 50.,
+            y: 100.,
+            button: Button::Left
+        })
+        .1,
+        None
+    );
+    assert!(!s.prefs.pinned_closed);
+    s.invoke(Entry::Heading(0));
+    assert_eq!(s.input.focus, Some(Entry::Heading(0)));
+}
+
+#[test]
+fn owned_moves_stay_exclusive_and_geometry_changes_cancel_drag() {
+    use mdshared_ui::host::{Button, Event};
+    let mut s = Sidebar::new(Skin::look_a(), Preferences::default(), &fixtures());
+    let small = Rect {
+        h: 420.,
+        ..window()
+    };
+    s.layout(small);
+    let down = |x, y| Event::Press {
+        x,
+        y,
+        button: Button::Left,
+        clicks: 1,
+    };
+    s.input(&down(40., 129.));
+    for x in [400., 500.] {
+        assert!(s.input(&Event::PointerMove { x, y: 350. }).0);
+    }
+    assert!(s.input(&Event::PointerLeave).0);
+    assert!(
+        s.input(&Event::Release {
+            x: 500.,
+            y: 350.,
+            button: Button::Left
+        })
+        .0
+    );
+    for resize in [true, false] {
+        s.layout(small);
+        let (_, thumb) = s.sections.thumb(s.view).unwrap();
+        s.input(&down(thumb.x + 1., thumb.cy()));
+        assert!(s.captures_pointer());
+        if resize {
+            s.layout(Rect { h: 430., ..small });
+        } else {
+            s.set_drives(&fixtures()[1..]);
+        }
+        assert!(!s.captures_pointer());
+    }
+}
+
+#[test]
 fn held_drive_is_cancelled_on_topology_change_and_narrow_layout() {
     use mdshared_ui::host::{Button, Event};
     let mut s = Sidebar::new(Skin::look_a(), Preferences::default(), &fixtures());

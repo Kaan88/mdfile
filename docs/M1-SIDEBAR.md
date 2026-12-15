@@ -24,7 +24,9 @@ file-manager glyphs and marquee/header APIs. The host starts with winit's drop t
   A separate worker reads both files and coalesces saves. The window can display
   defaults until restoration, and only untouched preferences are restored. A late
   cache cannot overwrite a live probe or seed a replaced drive. Exit waits at most
-  150 ms for storage; blocked writes may be lost. `MDFILE_NO_STATE=1`
+  150 ms for storage. Failed cache writes retain the snapshot for three retries
+  (25/50/100 ms) unless newer rows supersede it. Exhausted or blocked writes may
+  be lost. `MDFILE_NO_STATE=1`
   disables these files. Empty enumeration retains previous rows; re-enumeration backs
   off to 30 s. Local batch launch gets three retries (250/500/1000 ms).
 - F4 fast enumeration gives kind and letter, **not** the UNC target. Only local
@@ -35,7 +37,7 @@ file-manager glyphs and marquee/header APIs. The host starts with winit's drop t
   deadline probes cannot own the network permit until OS exit, so a click uses the
   normal admitted listing only. No separate remote capacity fetch.
 - Only an explicit network `Arrived` for the current letter still present as remote
-  requests `recover_remote`. The pane applies quarantine and its existing deadlines.
+  starts a fresh read. The pane applies quarantine and its existing deadlines.
   Generic changes, UNC-only shell notifications and free-space updates do not prove a
   reconnect. Real hotplug, remapping, UIA clients and redirected shares need owner checks.
 - Topology changes publish before re-enumeration. The host installs unresolved
@@ -43,6 +45,23 @@ file-manager glyphs and marquee/header APIs. The host starts with winit's drop t
   rows survive. Quarantine uses a generation per unresolved letter; address, read
   and watch outcomes use admission identities. A replacement shares the letter's
   permit lane with outstanding workers, and the process-wide cap still applies.
+  Only the newest timed-out generation per letter retains a quarantine epoch.
+
+## Navigation and selection handoff
+
+After `Places::poll` installs a `DriveUpdate`, pass it to `PaneListing::drives_changed`
+in each pane before polling workers. This includes panes navigating to another
+drive: cancel must never restore a previous snapshot of a retired mapping. A true
+return retires the target's selection, pending reveal, scroll anchors and outstanding
+remaps; reschedule the pane deadline. Replacement starts a new generation without
+reusing rows. Removal or ambiguous change waits for explicit recovery. A matching
+network arrival can be coalesced with invalidation or delivered separately.
+
+Task 7 should independently check `update.replaced(&location)` on back/forward
+entries and pending navigation rollback records, even if `drives_changed` returned
+false. Invalidate saved selection, focus, scroll and view-worker results on matching
+entries. A path can be reopened as a new visit; matching drive letters or filenames
+do not establish identity. Do not add a history entry for automatic recovery.
 
 ## Details join contract
 
@@ -57,7 +76,8 @@ previous region. Scale and capture loss cancel gestures, not keyboard focus.
 
 Use `Sidebar::captures_pointer()` before routing pointer motion and left release;
 only the capture owner handles the drag, even across region boundaries. Clear
-capture on topology change, hiding, lost press or scale change. Otherwise hit-test
+capture on both invalidation and rediscovery, geometry changes, keyboard/AccessKit
+takeover, hiding, lost press or scale change. Otherwise hit-test
 overlays before the underlying pane. Recompute `Sidebar::layout` before input and
 paint: width jumps from zero at 699 to 240 at 700 when enabled. Re-layout Details
 headers, rows, clipping, accessible bounds and scrollbars together after that
@@ -95,7 +115,9 @@ Run `node docs/sidebar-compare.mjs` at the checkout root (Node 20+, Chrome, Pyth
 with Pillow and NumPy; override the Chrome executable with `CHROME`). The script
 renders the fixture, captures the local mockup in a disposable profile with HTTP(S)
 blocked, prints both metrics and writes reference, app and paired crops under
-`target/sidebar-comparison/`. The rerun reproduced the table above.
+`target/sidebar-comparison/run-*/`. Each invocation verifies six new images before
+opening Chrome, so a zero-match test run cannot reuse an old fixture. The rerun
+reproduced the table above.
 
 Run `test.ps1` with `MDFILE_NO_STATE=1` and `MDFILE_SKIP_NET_TESTS=1`. The default
 gate uses fake operations for timeouts/remaps. The earlier 2399fef run inadvertently

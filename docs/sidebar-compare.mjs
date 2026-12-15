@@ -4,8 +4,10 @@ import {mkdtempSync, mkdirSync, writeFileSync, rmSync} from 'node:fs';
 import {resolve, join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
-const out = resolve('target/sidebar-comparison');
-mkdirSync(out, {recursive:true});
+const parent = resolve('target/sidebar-comparison');
+mkdirSync(parent, {recursive:true});
+const out = mkdtempSync(join(parent,'run-'));
+console.log(`Output: ${out}`);
 execFileSync('cargo', ['test','--locked','-p','mdfile','--bin','mdfile',
   'sidebar::tests::look_a_scales_and_themes','--','--exact'], {
   stdio:'inherit',
@@ -13,6 +15,18 @@ execFileSync('cargo', ['test','--locked','-p','mdfile','--bin','mdfile',
     MDFILE_SIDEBAR_RENDERS:out},
 });
 
+// cargo test exits successfully even if a renamed filter matches zero tests.
+// Check all six fresh images before launching Chrome.
+execFileSync('python',['-c',`
+from PIL import Image
+for theme in ("light","dark"):
+    for pct in (100,125,150):
+        path=f"app-{theme}-{pct}.png"
+        with Image.open(path) as img:
+            if img.format!="PNG" or img.size!=(1280*pct//100,800*pct//100):
+                raise ValueError(f"Wrong fixture format or dimensions: {path}")
+            img.verify()
+`],{cwd:out,stdio:'inherit'});
 const profile = mkdtempSync(join(out,'profile-'));
 const browser = spawn(process.env.CHROME ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe',
   ['--headless',`--user-data-dir=${profile}`, '--remote-debugging-pipe',

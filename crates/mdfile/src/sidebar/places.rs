@@ -3,7 +3,7 @@ use super::{Alias, PINS, Sidebar, Skin, Target};
 use mdfile_core::address::{NoEnv, parse_address};
 use mdfile_core::completion::Destination;
 use mdfile_core::location::{FolderPath, Location, PathRoot};
-use mdfile_core::sidebar::{DriveFeed, DriveMap, SidebarStore};
+use mdfile_core::sidebar::{DriveFeed, DriveMap, DriveUpdate, SidebarStore};
 use std::sync::{Arc, mpsc};
 
 #[derive(Default)]
@@ -53,8 +53,8 @@ impl Places {
             });
     }
 
-    /// Only an explicit F4 network arrival for the pane's own drive warrants recovery.
-    pub fn poll(&mut self, sidebar: &mut Sidebar, current: Option<&Location>) -> bool {
+    /// Install once, then fan out to every pane (including pending destinations).
+    pub fn poll(&mut self, sidebar: &mut Sidebar) -> Option<DriveUpdate> {
         if let Some((prefs, cache)) = self.store.take() {
             if prefs != sidebar.prefs {
                 sidebar.blur();
@@ -74,18 +74,14 @@ impl Places {
             self.pins = pins;
             self.resolving = None;
         }
-        let Some(update) = self.feed.as_ref().and_then(DriveFeed::take) else {
-            return false;
-        };
+        let update = self.feed.as_ref()?.take()?;
         self.classifier.install(&update);
         self.received_rows = true;
         if update.topology_changed() {
             sidebar.input.clear_drives();
         }
-        let recover = matches!(current.and_then(Location::as_folder).map(FolderPath::root),
-            Some(PathRoot::Drive(c)) if update.arrived(*c));
         sidebar.set_drives(&update.rows);
-        recover
+        Some(update)
     }
 
     pub fn destination(&self, target: Target) -> Option<Destination> {

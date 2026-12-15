@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn replacement_publications_retire_gestures_on_both_edges_and_silent_kind_change() {
+    let inbox = Inbox::default();
+    let mut feed = Snapshot::default();
+    let send = |feed: &mut Snapshot| {
+        feed.publish(&inbox);
+        inbox.latest.lock().unwrap().take().unwrap()
+    };
+    let live = |kind| vec![Volume::fast(r"Z:\".into(), kind)];
+    feed.enumerate(live(Kind::Network)).unwrap();
+    send(&mut feed);
+    feed.invalidate(&[VolumeEvent::Arrived {
+        root: Some(r"Z:\".into()),
+        network: true,
+        media: false,
+    }]);
+    let invalid = send(&mut feed);
+    assert!(invalid.topology_changed() && !invalid.arrived('Z'));
+    feed.enumerate(live(Kind::Network)).unwrap();
+    let resolved = send(&mut feed);
+    assert!(resolved.topology_changed() && resolved.arrived('Z'));
+    feed.enumerate(live(Kind::Fixed)).unwrap();
+    assert!(send(&mut feed).topology_changed());
+    feed.enumerate(live(Kind::Fixed)).unwrap();
+    assert!(!send(&mut feed).topology_changed());
+}
+
+#[test]
 fn review_failed_discovery_invalidates_only_affected_roots_and_preserves_display() {
     let map = DriveMap::default();
     let inbox = Inbox::default();

@@ -103,6 +103,21 @@ pub struct DriveUpdate {
 }
 
 impl DriveUpdate {
+    pub fn replaced(&self, location: &crate::location::Location) -> bool {
+        matches!(location.as_folder().map(FolderPath::root),Some(PathRoot::Drive(c))
+            if c.is_ascii_uppercase() && self.changed_roots & bit(*c)!=0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replacement(letter: char, arrived: bool) -> Self {
+        Self {
+            rows: vec![Volume::fast(format!("{letter}:\\").into(), Kind::Network)],
+            changed_roots: bit(letter),
+            arrivals: if arrived { bit(letter) } else { 0 },
+            unresolved: 0,
+        }
+    }
+
     pub fn topology_changed(&self) -> bool {
         self.changed_roots != 0
     }
@@ -346,6 +361,24 @@ impl Snapshot {
             return Err(
                 Duration::from_millis(250 << (self.failures - 1)).min(Duration::from_secs(30))
             );
+        }
+        // Both edges retire input: a press may have begun on the retained row
+        // after invalidation but before rediscovery. A watcher may also deliver
+        // only a generic change, so compare the last live kinds independently.
+        self.changed_roots |= self.invalid;
+        if self.live || !self.rows.is_empty() {
+            for letter in 'A'..='Z' {
+                let kind = |rows: &[Volume]| {
+                    rows.iter()
+                        .find(|v| v.letter == Some(letter))
+                        .map(|v| v.kind)
+                };
+                let old = kind(&self.rows);
+                if (self.live || old.is_some()) && kind(&live) != old {
+                    self.changed_roots |= bit(letter);
+                    self.replaced |= bit(letter);
+                }
+            }
         }
         for fresh in &mut live {
             if self.invalid & bit(fresh.letter.unwrap()) != 0 {

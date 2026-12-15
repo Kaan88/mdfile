@@ -80,7 +80,12 @@ struct Writer {
 pub struct SidebarStore {
     dir: Option<PathBuf>,
     writer: Arc<Mutex<Writer>>,
+    #[cfg(test)]
+    cache_io: Option<Arc<CacheIo>>,
 }
+
+#[cfg(test)]
+type CacheIo = dyn Fn(&Path, &[Volume]) -> std::io::Result<()> + Send + Sync;
 
 impl SidebarStore {
     /// Startup permits only the app's local settings and cache. Decline relative paths,
@@ -176,6 +181,8 @@ impl SidebarStore {
             return;
         }
         let shared = self.writer.clone();
+        #[cfg(test)]
+        let injected = self.cache_io.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         match thread::Builder::new()
             .name("sidebar-storage".into())
@@ -214,11 +221,28 @@ impl SidebarStore {
                     {
                         eprintln!("mdfile: cannot save sidebar state: {e}");
                     }
-                    if let Some(rows) = cache
-                        && let Err(e) =
-                            mdshared_app::volumes::write_cache(&dir.join("volumes.ini"), &rows)
-                    {
-                        eprintln!("mdfile: cannot save volume cache: {e}");
+                    if let Some(rows) = cache {
+                        let path = dir.join("volumes.ini");
+                        let write = || {
+                            #[cfg(test)]
+                            if let Some(io) = &injected {
+                                return io(&path, &rows);
+                            }
+                            mdshared_app::volumes::write_cache(&path, &rows)
+                        };
+                        // Keep ownership of the failed snapshot until it commits,
+                        // is superseded, or exhausts the worker's retry budget.
+                        let mut delays = [25, 50, 100].into_iter();
+                        while let Err(e) = write() {
+                            let Some(ms) = delays.next() else {
+                                eprintln!("mdfile: cannot save volume cache: {e}");
+                                break;
+                            };
+                            thread::sleep(Duration::from_millis(ms));
+                            if shared.lock().unwrap().pending_cache.is_some() {
+                                break;
+                            }
+                        }
                     }
                 }
                 let _ = tx.send(());
@@ -249,6 +273,36 @@ impl SidebarStore {
 }
 
 type Loader = Box<dyn FnOnce() -> (Preferences, Vec<Volume>) + Send>;
+
+#[test]
+fn storage_worker_retries_failed_commit_and_stops_after_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for failures in [1, usize::MAX] {
+        let dir = std::env::temp_dir().join(format!(
+            "mdfile-cache-retry-{}-{failures}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut store = SidebarStore::new(dir.clone());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        store.cache_io = Some(Arc::new(move |path, rows| {
+            if count.fetch_add(1, Ordering::SeqCst) < failures {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            mdshared_app::volumes::write_cache(path, rows)
+        }));
+        store.save_cache(&[Volume::fast(r"D:\".into(), super::Kind::Fixed)]);
+        assert!(store.wait(Duration::from_secs(3)));
+        let result = store.load().1;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            if failures == 1 { 2 } else { 4 }
+        );
+        assert_eq!(result.len(), usize::from(failures == 1));
+    }
+}
 
 #[test]
 fn blocked_load_neither_blocks_shutdown_nor_overwrites_intervening_edits() {
