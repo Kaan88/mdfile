@@ -21,15 +21,26 @@ const GAP: f32 = 8.;
 const FONT: f32 = 12.5;
 const LINE: f32 = FONT * 1.25;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Size {
     Small,
+    #[default]
     Medium,
     Large,
     Huge,
 }
 
 impl Size {
+    pub fn step(self, larger: bool) -> Self {
+        use Size::*;
+        match (self, larger) {
+            (Small | Medium, false) => Small,
+            (Small, true) | (Large, false) => Medium,
+            (Medium, true) | (Huge, false) => Large,
+            (Large | Huge, true) => Huge,
+        }
+    }
+
     fn height(self) -> f32 {
         self.edge() + 54.
     }
@@ -122,7 +133,19 @@ impl Layout {
         (first, local)
     }
 
-    fn cell(&self, i: usize) -> Rect {
+    #[cfg(feature = "a11y")]
+    pub fn visible_range(&self) -> std::ops::Range<usize> {
+        let (first, local) = self.viewport();
+        let range = local.visible();
+        first + range.start..first + range.end
+    }
+
+    #[cfg(feature = "a11y")]
+    pub fn area(&self) -> Rect {
+        self.area
+    }
+
+    pub fn cell(&self, i: usize) -> Rect {
         let mut pitch = self.grid.rect(self.area, self.grid.place(i).1);
         pitch.y += (self.row_top(i) - self.scroll) as f32;
         Rect::new(pitch.x, pitch.y, pitch.w - GAP, pitch.h - GAP)

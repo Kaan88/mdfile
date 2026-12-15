@@ -192,7 +192,7 @@ fn grid_preview_routes_real_cells_and_switches_back() {
     let (fixture, mut app, rx, base, _) = isolated("grid-preview");
     fs::write(fixture.0.join("alpha"), []).unwrap();
     let calls = fake(&mut app);
-    app.details.enable_preview();
+    app.details.set_view(View::Grid);
     app.begin_navigation(folder(base), None, Instant::now());
     finish(&mut app, &rx);
     let mut host = Host::new(&mut app);

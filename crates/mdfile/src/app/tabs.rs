@@ -3,7 +3,7 @@
 use super::*;
 use mdfile_core::{
     location::{FolderPath, PathRoot},
-    session::{Tab, View},
+    session::Tab,
     sidebar::DriveUpdate,
     state::{CloseOutcome, OpenMode, PaneState, ResidencyId, TabDescriptor, TabId, WindowState},
 };
@@ -153,7 +153,7 @@ impl MdfileApp {
         }
         let tab = Tab {
             folder: dest.folder.clone(),
-            view: View::Details,
+            view: self.details.view(),
             sort: pane.sort(),
         };
         let window = self.window_mut();
@@ -180,6 +180,7 @@ impl MdfileApp {
     }
 
     fn install_pane(&mut self, cx: &impl InputHost, id: ResidencyId, tab: &Tab, now: Instant) {
+        self.details.set_view(tab.view);
         let send = cx.sender();
         let mut pane = real_pane_listing(&self.state.process.caches.net, move || {
             send(Msg::Resident(id))
@@ -205,7 +206,7 @@ impl MdfileApp {
         if (!bookmark || self.details.pending())
             && matches!(
                 self.window().active_tab().active_pane().map(|p| &p.descriptor),
-                Some(TabDescriptor::Folder(t)) if t.folder == *folder && t.sort == view.sort
+                Some(TabDescriptor::Folder(t)) if t.folder == *folder && t.sort == view.sort && t.view == self.details.view()
             )
         {
             return;
@@ -213,7 +214,7 @@ impl MdfileApp {
         let tab = Tab {
             folder: folder.clone(),
             sort: view.sort,
-            view: View::Details,
+            view: self.details.view(),
         };
         let mut state = if bookmark && !self.details.pending() {
             self.details.tab_state(pane, tab)

@@ -222,15 +222,13 @@ impl Details {
         covered
     }
 
-    pub fn draw(
+    fn paint_table(
         &mut self,
         p: &mut Painter,
         pal: &Palette,
         pane: Option<&RealPaneListing>,
         focus: bool,
-        notice: Option<&str>,
     ) {
-        let s = self.skin;
         let sort = pane.and_then(|p| p.displayed_view()).map(|v| v.sort);
         self.paint_header(p, pal, sort, focus);
         // Refresh a stationary band before painting selected backgrounds,
@@ -239,11 +237,6 @@ impl Details {
             self.preview_band();
         }
         let clip = p.clip(self.body);
-        self.hits.clear();
-        #[cfg(feature = "measure-m1")]
-        {
-            self.painted_files = 0;
-        }
         if let Some(pane) = pane {
             for i in self.rows.visible() {
                 if let Some(entry) = pane.row(i) {
@@ -278,7 +271,26 @@ impl Details {
                 self.hthumb.is_some() || track.contains(self.pointer.0, self.pointer.1),
             );
         }
+    }
+
+    pub fn draw(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        pane: Option<&RealPaneListing>,
+        focus: bool,
+        notice: Option<&str>,
+    ) {
+        let s = self.skin;
+        self.hits.clear();
+        #[cfg(feature = "measure-m1")]
+        {
+            self.painted_files = 0;
+        }
         let grid = self.paint_grid(p, pal, pane);
+        if !grid {
+            self.paint_table(p, pal, pane, focus);
+        }
         let r = self.status;
         p.fill(r, pal.bar);
         p.fill(Rect::new(r.x, r.y, r.w, p.px()), pal.line);

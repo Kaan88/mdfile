@@ -45,6 +45,7 @@ enum InputOutcome {
 }
 
 pub struct Bookmark {
+    grid_scroll: f64,
     top: Option<std::path::PathBuf>,
     scroll: f32,
     offset: f32,
@@ -187,6 +188,7 @@ impl Details {
     }
 
     pub fn suspend(&mut self) {
+        self.grid.valid = false;
         self.blur();
         self.clear_hover();
         self.hits.clear();
@@ -348,6 +350,7 @@ impl Details {
     // Reflow is not a focus change. Keep keyboard edits in order, including
     // the boundary between previously blurred input and newly queued keys.
     fn invalidate_coordinates(&mut self) {
+        self.grid.valid = false;
         self.pointer_epoch = self.pointer_epoch.wrapping_add(1);
         let mut discarded = false;
         self.replay.retain(|input| {
@@ -413,7 +416,7 @@ impl Details {
 
     pub fn focus(&mut self, header: bool) {
         self.keyboard = true;
-        if header {
+        if header && self.grid.shown.is_none() {
             self.focus_column(0)
         } else {
             self.focus_rows()
@@ -551,6 +554,7 @@ impl Details {
         let rows = pane.listing()?;
         let top = self.rows.visible().start;
         Some(Bookmark {
+            grid_scroll: self.grid.scroll,
             top: rows.path_at(top),
             scroll: self.rows.scroll,
             offset: self.rows.scroll - top as f32 * self.rows.row_h,
@@ -574,6 +578,7 @@ impl Details {
             });
         self.rows.scroll = self.rows.clamp_scroll(scroll);
         self.scroll_x(saved.across);
+        self.grid.scroll = saved.grid_scroll;
         if let Some(column) = self.header_focus {
             self.focus_column(column);
         }
@@ -603,8 +608,6 @@ impl Details {
     }
 
     pub fn reset_for_target(&mut self, count: usize) {
-        self.grid.scroll = 0.;
-        self.grid.valid = false;
         // A snapshot install is not a focus change. The IME may still own
         // the next Enter even when the cursor has just been restored.
         let composing = self.composing;
@@ -616,6 +619,9 @@ impl Details {
     }
 
     pub fn navigation(&mut self) {
+        self.grid.valid = false;
+        self.grid.shown = None;
+        self.grid.scroll = 0.;
         self.previous_viewport = false;
         self.reveal_pending = false;
         self.blur();
@@ -649,6 +655,9 @@ impl Details {
 
     pub fn update(&mut self, pane: &RealPaneListing, update: ListingUpdate) {
         self.grid.valid = false;
+        if self.grid.shown.is_some() {
+            self.first = None;
+        }
         // A small folder can go straight from Quiet to Ready, with no
         // intermediate empty layout to clamp the previous scroll offsets.
         if self.previous_viewport && !pane.is_showing_previous() {
@@ -708,6 +717,7 @@ impl Details {
     }
 
     pub fn reveal_target(&mut self, row: usize) {
+        self.reveal_grid(row);
         self.reveal_pending = false;
         self.selected.edit().select_only(row);
         self.rows.scroll = self.rows.reveal(row);
@@ -1034,6 +1044,9 @@ impl Details {
     }
 
     pub fn cursor(&self) -> Option<Cursor> {
+        if self.grid.shown.is_some() {
+            return None;
+        }
         if matches!(self.hit(), Some(HeaderHit::Title(2))) {
             return None;
         }

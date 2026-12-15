@@ -84,6 +84,31 @@ fn exercise(explorer: bool) {
 }
 
 #[test]
+fn grid_and_details_reject_actions_from_prior_view_epochs() {
+    let (fixture, mut app, rx, base, _) = isolated("grid-stale-action");
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    let details = painted_target(&mut host, &mut app, "alpha");
+    host.event(&mut app, key(KeyName::F(2), Mods::default()));
+    host.paint_rows(&mut app);
+    host.event(&mut app, click(details));
+    assert!(app.details.selection().is_empty());
+    let grid = painted_target(&mut host, &mut app, "alpha");
+    assert_ne!(grid, details);
+    host.event(&mut app, click(grid));
+    assert_eq!(app.details.activation_row(), Some(1));
+    host.event(&mut app, key(KeyName::F(1), Mods::default()));
+    host.paint_rows(&mut app);
+    host.click(&mut app, 0, 1);
+    host.event(&mut app, click(grid));
+    assert_eq!(app.details.activation_row(), Some(0));
+    no_launch(app, calls);
+}
+
+#[test]
 fn delayed_tab_row_click_cannot_select_after_switch_or_return() {
     exercise(false);
 }

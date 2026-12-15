@@ -28,6 +28,126 @@ fn title_only(app: &mut MdfileApp, host: &mut Host) {
 }
 
 #[test]
+fn grid_view_and_zoom_follow_the_tab_through_switch_and_eviction() {
+    use crate::gridview::Size::*;
+    use mdfile_core::state::TabDescriptor;
+    let (fixture, mut app, rx, base, drives) = isolated("tabs-grid");
+    // Re-created panes need the same synthetic local classification as
+    // the initial fixture. Discovery is disabled in these tests.
+    app.state.process.caches.net = mdfile_core::net::NetServices::with_classifier(drives);
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.paint_rows(&mut app);
+    host.click(&mut app, 1, 1);
+    ctrl(&mut host, &mut app, KeyName::Char('2'), true);
+    assert!(matches!(
+        &app.window().active_tab().active_pane().unwrap().descriptor,
+        TabDescriptor::Folder(t) if t.view == View::Grid
+    ));
+    host.paint_rows(&mut app);
+    let stale = input(&mut app, enter()).unwrap();
+    host.event(
+        &mut app,
+        Event::Press {
+            x: 300.,
+            y: 155.,
+            button: Button::Right,
+            clicks: 1,
+        },
+    );
+    host.event(
+        &mut app,
+        Event::Release {
+            x: 300.,
+            y: 155.,
+            button: Button::Right,
+        },
+    );
+    host.event(&mut app, enter());
+    assert!(app.details_disarmed);
+    assert!(!app.tabs.file_pending);
+    host.event(&mut app, key(KeyName::End, Mods::default()));
+    host.paint_rows(&mut app);
+    host.event(&mut app, Event::PointerMove { x: 300., y: 155. });
+    for (dy, expected) in [
+        (-1., Small),
+        (-1., Small),
+        (1., Medium),
+        (1., Large),
+        (1., Huge),
+        (1., Huge),
+    ] {
+        host.mods.ctrl = true;
+        app.route_event(
+            &mut host,
+            &Event::Wheel {
+                dx: 0.,
+                dy,
+                precise: false,
+            },
+        );
+        host.paint_rows(&mut app);
+        assert_eq!(app.details.grid_size(), expected);
+    }
+    let id = app.window().active_tab().id();
+    app.tab_command(&mut host, TabCommand::Duplicate(id));
+    host.drain_until(&mut app, ready);
+    host.paint_rows(&mut app);
+    assert_eq!(app.details.view(), View::Grid);
+    assert_eq!(app.details.grid_size(), Medium);
+    assert!(stale.matches(app.pane.as_ref().unwrap(), app.details.activation_row()));
+    assert!(!app.details.current_hit(&stale));
+    app.activate_file(stale, true, host.sender()).unwrap();
+    assert!(!app.tabs.file_pending);
+    ctrl(&mut host, &mut app, KeyName::Char('1'), true);
+    assert_eq!(app.details.view(), View::Details);
+    host.paint_rows(&mut app);
+    ctrl(&mut host, &mut app, KeyName::Char('@'), true);
+    assert_eq!(app.details.view(), View::Grid);
+    host.paint_rows(&mut app);
+    ctrl(&mut host, &mut app, KeyName::Char('!'), true);
+    ctrl(&mut host, &mut app, KeyName::Tab, true);
+    title_only(&mut app, &mut host);
+    host.click(&mut app, 0, 1);
+    host.paint_rows(&mut app);
+    assert_eq!(app.details.grid_size(), Huge);
+    assert_eq!(app.details.view(), View::Grid);
+    host.event(&mut app, enter());
+    assert!(app.details_disarmed);
+    ctrl(&mut host, &mut app, KeyName::Tab, false);
+    assert_eq!(app.details.view(), View::Details);
+    let deadline = app.window().next_eviction().unwrap();
+    app.sync_tabs(&mut host, deadline, false);
+    assert!(!app.window().tabs()[0].is_resident());
+    ctrl(&mut host, &mut app, KeyName::Tab, true);
+    host.drain_until(&mut app, ready);
+    host.paint_rows(&mut app);
+    assert_eq!(app.details.view(), View::Grid);
+    assert_eq!(app.details.grid_size(), Huge);
+    assert_eq!(app.details.activation_row(), Some(1));
+    host.event(&mut app, enter());
+    assert!(!app.tabs.file_pending);
+    host.event(&mut app, key(KeyName::End, Mods::default()));
+    assert!(!app.details_disarmed);
+    assert_eq!(app.details.activation_row(), Some(1));
+    host.paint_rows(&mut app);
+    host.event(&mut app, enter());
+    assert!(
+        app.tabs.file_pending,
+        "toast: {:?}, disarmed: {}",
+        app.toast, app.details_disarmed
+    );
+    assert_eq!(
+        calls.recv_timeout(STORE_WAIT).unwrap(),
+        fixture.0.join("alpha")
+    );
+    no_launch(app, calls);
+}
+
+#[test]
 fn title_only_redraw_does_not_enable_unpainted_tab_targets() {
     let (_fixture, mut app, rx, base, _) = isolated("tabs-title-only");
     let calls = fake(&mut app);
