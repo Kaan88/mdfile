@@ -19,6 +19,11 @@ fn folder(raw: &str) -> Option<FolderPath> {
     }
     let location = parse_address(&raw.replace('%', "%%"), None, &NoEnv).ok()?;
     let path = location.as_folder()?;
+    // Windows interprets a leading slash relative to the current drive.
+    #[cfg(windows)]
+    if !path.is_windows() {
+        return None;
+    }
     // Reject alternate spellings (including URLs, relative and device paths)
     // rather than silently restoring a different folder.
     (path.segments().len() <= MAX_DEPTH && path.to_path_string() == raw).then(|| path.clone())

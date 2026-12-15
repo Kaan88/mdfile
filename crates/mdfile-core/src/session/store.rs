@@ -1,7 +1,7 @@
 use super::{Preferences, Snapshot, Tab, codec};
 use mdshared_app::settings;
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
     sync::{
@@ -12,12 +12,33 @@ use std::{
     time::Duration,
 };
 
-fn read(path: &Path) -> io::Result<Option<String>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+/// Only an absent directory entry counts as first run. In particular, a
+/// dangling symlink can report NotFound when opened through its target.
+fn regular_entry(path: &Path) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+    }
+    if !metadata.is_file() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(true)
+}
+
+fn read(path: &Path) -> io::Result<Option<String>> {
+    if !regular_entry(path)? {
+        return Ok(None);
+    }
+    let file = File::open(path)?;
     let mut text = String::new();
     file.take(codec::MAX_BYTES as u64 + 1)
         .read_to_string(&mut text)?;
@@ -25,6 +46,23 @@ fn read(path: &Path) -> io::Result<Option<String>> {
         return Err(ErrorKind::InvalidData.into());
     }
     Ok(Some(text))
+}
+
+/// Lock a stable sibling: the settings file itself is replaced by rename.
+/// Never unlink the lock file; other writers may already have it open.
+fn lock_writer(path: &Path) -> io::Result<File> {
+    let mut name = path.file_name().ok_or(ErrorKind::InvalidInput)?.to_owned();
+    name.push(".lock");
+    let sibling = path.with_file_name(name);
+    fs::create_dir_all(sibling.parent().ok_or(ErrorKind::InvalidInput)?)?;
+    regular_entry(&sibling)?;
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(sibling)?;
+    file.try_lock()?;
+    Ok(file)
 }
 
 fn wait<T>(rx: &Receiver<io::Result<T>>, budget: Duration) -> io::Result<T> {
@@ -98,7 +136,9 @@ impl Store {
                         if previous.as_ref() == Some(&text) {
                             continue;
                         }
-                        // Don't overwrite external changes or a now-unreadable file.
+                        // One nonblocking attempt. Serialize the comparison
+                        // and replacement, including across mdfile processes.
+                        let _lock = lock_writer(&path)?;
                         if load(&path)? != previous {
                             return Err(io::Error::other("settings changed on disk"));
                         }

@@ -17,7 +17,7 @@ windows. Neither routing nor shell registration happens here.
    must be pure. Choose a small startup budget within PLAN §1; timeout means
    use `Snapshot::default()` in memory for the entire run. Treat all other
    open errors the same way. Only a missing file enables first-run saves.
-   A successful open alone never creates a file.
+   Opening for restore neither creates a file nor takes a writer lock.
 2. Apply valid saved placement via `Cx::restore_place`. Give `set_placement`
    the toolkit Saver's normal-bounds/maximize setting on change. Skip absent
    captures. Toolkit restore handles monitor and DPI changes.
@@ -52,13 +52,26 @@ Reject the entire file on unknown, duplicate, missing or invalid records.
 Read at most 64 KiB plus one overflow byte. Placement is limited to 8192
 bytes. Folders are canonical absolute `FolderPath` strings (32 KiB, 256
 segments to bound breadcrumb expansion); literal `%` survives parsing with
-`NoEnv`. No existence, metadata, drive, environment or network lookup.
+`NoEnv`. On Windows both restore and save require drive-absolute or UNC
+roots: `/Users/example` would resolve against the current drive. Parsing
+never looks up the target's existence, metadata, drive or network status.
 
 The worker keeps one in-flight write and one replaceable pending snapshot.
-It rereads the bounded file before replacement and stops on errors or changed
-bytes. `mdshared_app::settings::write_atomic` syncs a sibling temporary and
-renames it. This is not cross-process locking: simultaneous writers between
-the check and rename can still race. Use one writer per file.
+For each changed snapshot the worker makes one nonblocking `File::try_lock`
+attempt on a stable sibling (`settings.ini.lock`). It holds that exclusive
+lock across the bounded reread, byte comparison and `settings::write_atomic`
+(sync sibling temporary, then rename). Closing the handle releases the lock.
+Leave the empty sibling in place so all cooperating processes lock the same
+file even as the settings file is replaced. Contention, unsupported locking,
+changed bytes or any I/O error stops the writer; shutdown reports the error.
+There is no merge or retry. The lock attempt does not wait for another
+writer, but filesystem operations can still stall on the worker.
+
+`symlink_metadata` checks the final settings and lock entries. Refuse
+non-regular files, including dangling symlinks and Windows reparse points.
+This assumes a trusted app-data directory and writers using the same lock.
+It does not protect against ancestor redirection, entry swaps between checks
+and use, or external editors that ignore the lock.
 
 `details.ini` remains the Details width store; `sidebar.state` stays with
 the sidebar cache. Each keeps its existing timing and writer. No import,

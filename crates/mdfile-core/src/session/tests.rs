@@ -155,6 +155,102 @@ fn external_change_after_load_stops_writer() {
 }
 
 #[test]
+fn cooperating_writers_exclude_each_other_from_reread_through_replace() {
+    let dir = Temp::new();
+    let original = codec::encode(&Snapshot::default());
+    fs::write(dir.file(), &original).unwrap();
+    let (paused, checked) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
+    let reads = AtomicUsize::new(0);
+    let mut first = Store::spawn(
+        dir.file(),
+        validate,
+        BUDGET,
+        move |path| {
+            let bytes = fs::read_to_string(path)?;
+            if reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                paused.send(()).unwrap();
+                gate.recv_timeout(BUDGET).unwrap();
+            }
+            Ok(Some(bytes))
+        },
+        mdshared_app::settings::write_atomic,
+    )
+    .unwrap();
+    let mut stale = Store::open(dir.file(), validate, BUDGET).unwrap();
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    first.set_placement(PLACE.into()).unwrap();
+    checked.recv_timeout(BUDGET).unwrap();
+    // Startup is read-only even while the exclusive writer lock is held.
+    let mut contender = Store::open(dir.file(), validate, BUDGET).unwrap();
+    contender.set_committed(Some(tab())).unwrap();
+    let result = contender.shutdown(BUDGET);
+    let during = fs::read_to_string(dir.file()).unwrap();
+    resume.send(()).unwrap();
+    let expected = codec::encode(first.snapshot());
+    first.shutdown(BUDGET).unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(during, original);
+    stale.set_committed(Some(tab())).unwrap();
+    assert!(stale.shutdown(BUDGET).is_err());
+    assert_eq!(fs::read_to_string(dir.file()).unwrap(), expected);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_refuses_posix_folder_on_read_and_save() {
+    let dir = Temp::new();
+    let mut store = Store::open(dir.file(), validate, BUDGET).unwrap();
+    let mut visit = tab();
+    visit.folder = FolderPath::new(PathRoot::Posix, vec!["Users".into(), "example".into()]);
+    let mut state = Snapshot::default();
+    state.window.tab = Some(visit.clone());
+    let decoded = codec::decode(&codec::encode(&state), validate);
+    let save = store.set_committed(Some(visit));
+    store.shutdown(BUDGET).unwrap();
+    assert_eq!((decoded.is_none(), save.is_err()), (true, true));
+    assert!(!dir.file().exists());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn refuse_dangling_and_readable_settings_links_even_after_startup() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+
+    let dir = Temp::new();
+    let target = dir.0.join("target");
+    let mut store = Store::open(dir.file(), validate, BUDGET).unwrap();
+    let linked = symlink(&target, dir.file());
+    #[cfg(windows)]
+    if linked
+        .as_ref()
+        .is_err_and(|e| e.raw_os_error() == Some(1314))
+    {
+        eprintln!("Skipping link fixture: Windows symlink privilege unavailable");
+        return;
+    }
+    linked.unwrap();
+    assert!(Store::open(dir.file(), validate, BUDGET).is_err());
+    store.set_committed(Some(tab())).unwrap();
+    assert!(store.shutdown(BUDGET).is_err());
+    assert_eq!(fs::read_link(dir.file()).unwrap(), target);
+    fs::write(&target, codec::encode(&Snapshot::default())).unwrap();
+    assert!(Store::open(dir.file(), validate, BUDGET).is_err());
+    fs::remove_file(dir.file()).unwrap();
+    fs::remove_file(dir.0.join("settings.ini.lock")).unwrap();
+    let missing = dir.0.join("missing");
+    symlink(&missing, dir.0.join("settings.ini.lock")).unwrap();
+    let mut store = Store::open(dir.file(), validate, BUDGET).unwrap();
+    store.set_committed(Some(tab())).unwrap();
+    assert!(store.shutdown(BUDGET).is_err());
+    assert!(!missing.exists());
+    assert!(!dir.file().exists());
+}
+
+#[test]
 fn slow_save_keeps_only_last_pending_snapshot() {
     let dir = Temp::new();
     let (sent, writes) = mpsc::channel();
