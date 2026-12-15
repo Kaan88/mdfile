@@ -1,6 +1,8 @@
 # mdfile: working notes for agents
 
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
+`m1/12-activation` combines navigation `8617abe` and reviewed task 12 `cee347b`.
+Details draws file families. File activation remains disabled pending navigation review.
 `m1/07-navigation` builds on `m1/06-details` (`0fd0f4e`), unified toolkit main
 `cd17c64e`. Windows `test.ps1` passed formatting, Clippy, no-default-features and
 170 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
@@ -22,9 +24,25 @@ profile/settings, `MDFILE_NO_STATE=1`, Cargo offline). See README for the previe
 |---|---|---|
 | 1–4, 9 | Workspace and window, parser, pane listing, streaming and network protections | Carry the common toolkit pin forward as the remaining toolkit changes merge |
 | 5 | Compact scans and views, lazy remaps, native watch invalidation and compact local reconciliation | Task 14: measure Details in the real window. |
-| 6 | `crates/mdfile/src/details/` renders the active pane. Tab moves between rows and header, Left/Right chooses a header, Shift+Left/Right sizes it, Enter sorts. Double-click an edge to reset. | Task 12: replace generic glyphs in `paint.rs`. |
+| 6 | `crates/mdfile/src/details/` renders the active pane. Tab moves between rows and header, Left/Right chooses a header, Shift+Left/Right sizes it, Enter sorts. Double-click an edge to reset. | Task 14: measure in the real window. |
 | 7 | Folder activation, initial directory, navigation buttons, shortcuts and per-pane history with selection and scroll. | Task 11: feed sidebar destinations through `navigate`. Task 12: handle files beside folder activation in `schedule_details`. |
 | 8 | PathBar (#395), asynchronous folder menus/completion and typed destinations. | Task 10 supplies mapped-drive classification. |
+| 12 | `icons.rs` supplies cached drawn icons to Details. `mdfile_win::open::OpenController` dispatches one local file at a time on a worker. | Task 7 activation wiring; M5 embedded/system pixels. |
+
+Task 12 integration: keep one `OpenController::default()` in the app. Only on explicit
+Enter or double-click of a file, pass `activate(pane, row, wake)` the current committed
+row and host wake callback. Show immediate errors (including busy); call `poll()` on
+host wakes independently of listing progress and surface `Some(Err(...))`. No retries.
+The worker rechecks the drive and every component immediately before `ShellExecuteExW`,
+rejecting reparse points, offline and recall hints. Path checks cannot prevent concurrent
+replacement between queries or during shell resolution, or control shortcut targets.
+Tests use fake final dispatch and local fixtures. The toolkit already supplies `glyph::TREE_VIEW`.
+
+M5: keep the drawn lookup allocation-free on cache hits. Supply lazy exact file identity
+only for visible embedded-icon candidates (OS path plus modified time); key association
+icons by extension, both with size and scale. On helper completion invalidate the affected
+rows/grid cells, discarding stale identities; invalidate on file or association changes.
+Until then programs, `.ico` and shortcuts use kit.js's original drawn OWN fallbacks.
 
 Task 6 fixture: set `MDFILE_DETAILS_SPECIMEN` to an absolute scratch PNG path and run
 `cargo test --locked -p mdfile look_a_fixture_and_real_hit_boxes`. The test uses a real
@@ -46,18 +64,24 @@ replays completed modifier gestures. Cancelled or replaced receivers cannot inst
 The Details timer also advances bounded type-to-jump slices. `accessible.rs` creates
 nodes for the viewport and off-screen cursor; avoid `a11y::list` here (all rows).
 
-2026-12-15: compared all six renders to headless Chrome `03-details.html?thumb=1&look=a`
+2026-12-15, task 12: compared all six renders to headless Chrome `03-details.html?thumb=1&look=a`
 on Windows. The header rule, row fills, size right edge and status rule align. At 1×,
 selection is `#dce7f6` and starts at x=244/y=340 for row 8. Differences: toolkit text
 rasterization and proportional digits, device-pixel focus outline at fractional scales,
-generic icons, dimmed Type heading, and the natural order of `mdfile.ico`, the zip
+dimmed Type heading, and the natural order of `mdfile.ico`, the zip
 and shortcut versus the hand-authored order. Excluding the dates and those three
 rows, exact pixel agreement in the Details pane and left 320 px of status was:
 
 | `cd17c64e` | 100% | 125% | 150% |
 |---|---:|---:|---:|
-| Light | 95.885% | 96.152% | 96.456% |
-| Dark | 95.897% | 96.135% | 96.452% |
+| Light | 95.905% | 96.179% | 96.487% |
+| Dark | 95.991% | 96.213% | 96.528% |
+
+Compared individual 16 logical px crops by family, matching the archive by name and
+rounding half-device-pixel positions up. Mean absolute RGB channel differences on a
+0–255 scale: folder 0.10–0.55; blank, Markdown, code, image, sheet and archive
+1.42–4.11 (mainly antialiasing). The `.ico` and shortcut differ intentionally:
+mockup 03 substitutes sample embedded artwork for those two.
 
 Sidebar, title/address chrome and status controls aren't in this fixture. Task 7 adds
 the four production navigation buttons (Back enabled, Forward disabled) at x=8/46/84/122,
