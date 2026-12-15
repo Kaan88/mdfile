@@ -11,6 +11,8 @@ mod preview;
 mod remap;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod tree_tests;
 mod widths;
 
 use crate::skin::Skin;

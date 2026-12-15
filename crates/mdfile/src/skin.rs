@@ -82,6 +82,10 @@ pub struct Skin {
     pub secondary_size: f32,
     pub sort_size: f32,
     pub row_hover: [Rgb; 2],
+    pub tree_indent: f32,
+    pub tree_chevron: f32,
+    pub tree_chevron_gap: f32,
+    pub tree_status_offset: f32,
     pub sidebar_row_h: f32,
     pub sidebar_drive_h: f32,
     pub sidebar_inset: f32,
@@ -168,6 +172,10 @@ impl Skin {
             secondary_size: 12.,
             sort_size: 10.,
             row_hover: [rgb(0xececec), rgb(0x2b2b2b)],
+            tree_indent: 16.0,
+            tree_chevron: 12.0,
+            tree_chevron_gap: 6.0,
+            tree_status_offset: 20.0,
             sidebar_row_h: 28.0,
             sidebar_drive_h: 42.0,
             sidebar_inset: 6.0,
@@ -323,6 +331,10 @@ mod tests {
         assert_eq!(s.sidebar_w, 240.0);
         assert_eq!(s.header_h, 30.0);
         assert_eq!(s.row_h, 28.0);
+        assert_eq!(s.tree_indent, 16.0);
+        assert_eq!(s.tree_chevron, 12.0);
+        assert_eq!(s.tree_chevron_gap, 6.0);
+        assert_eq!(s.tree_status_offset, 20.0);
         assert_eq!(s.radius, 6.0);
         assert_eq!(s.tab_shape, TabShape::Curved);
         assert_eq!(s.selection_style, SelectionStyle::Fill);

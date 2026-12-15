@@ -1,12 +1,101 @@
 use super::*;
-use mdfile_core::listing::{CompactEntry, Sort};
+use mdfile_core::{
+    listing::{CompactEntry, Sort},
+    treelist,
+};
 use mdshared_app::{dirlist::Kind, fmt};
 use mdshared_ui::{
-    gfx::{Face, Painter, mix},
-    glyph, select,
+    gfx::{Face, Painter, Rgb, mix},
+    glyph,
+    richtext::block::{BlockStyle, BlockText, RichLayouts, RunStyle, Span, draw_text},
+    select,
     theme::Palette,
 };
-use std::path::Path;
+use std::{cell::RefCell, path::Path};
+
+thread_local! {
+    #[allow(dead_code)] // Used by the headless Tree slice until live Tree wiring lands.
+    static ITALIC: RefCell<RichLayouts> = RefCell::default();
+}
+
+#[allow(dead_code)]
+fn italic_key(text: &str) -> u64 {
+    text.as_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+}
+
+#[allow(dead_code)]
+fn draw_italic_text(
+    p: &mut Painter,
+    size: f32,
+    pos: (f32, f32),
+    text: &str,
+    color: Rgb,
+    max: f32,
+) -> f32 {
+    if text.is_empty() || max <= 0. {
+        return 0.;
+    }
+    let style = BlockStyle::new(size, color, color).line_height(1.25);
+    let shape = |p: &mut Painter, s: &str| {
+        let spans = [Span::new(0..s.len(), RunStyle::default().italic())];
+        let block = BlockText::new(s, style).spans(&spans);
+        ITALIC.with_borrow_mut(|layouts| {
+            layouts.layout(
+                p.gfx,
+                italic_key(s),
+                s.len() as u64,
+                f32::INFINITY,
+                p.scale,
+                &block,
+            )
+        })
+    };
+    let mut block = shape(p, text);
+    if max.is_finite() && block.width() > max {
+        let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        let (mut lo, mut hi) = (0, ends.len().saturating_sub(1));
+        let mut best = None;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let candidate = format!("{}…", &text[..ends[mid]]);
+            let measured = shape(p, &candidate);
+            if measured.width() <= max {
+                best = Some(measured);
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        block = best.unwrap_or_else(|| shape(p, "…"));
+    }
+    let (line_h, upright_baseline) = p.text_metrics(Face::Ui, size);
+    let italic_baseline = block
+        .lines()
+        .first()
+        .map_or(block.height() * 0.8, |line| line.baseline);
+    let y = pos.1 - line_h / 2. + upright_baseline - italic_baseline;
+    draw_text(p, &block, pos.0, y);
+    block.width()
+}
+
+#[derive(Clone, Copy)]
+struct TreeLead {
+    depth: usize,
+    expanded: bool,
+}
+
+#[allow(dead_code)] // Headless Tree slice geometry shared with the Tree render fixture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TreeRowGeometry {
+    pub chevron: Rect,
+    pub icon: Rect,
+    pub name_x: f32,
+    pub status_x: f32,
+}
 
 fn kb(bytes: u64) -> String {
     format!("{} KB", fmt::count(bytes.div_ceil(1024)))
@@ -130,13 +219,38 @@ impl Details {
         p.restore(clip);
     }
 
-    fn paint_row(
+    #[allow(dead_code)]
+    pub(crate) fn tree_row_geometry(&self, row: Rect, depth: usize) -> TreeRowGeometry {
+        let s = self.skin;
+        let chevron_x = row.x + s.name_pad + depth as f32 * s.tree_indent;
+        let chevron = Rect::new(
+            chevron_x,
+            row.cy() - s.tree_chevron / 2.,
+            s.tree_chevron,
+            s.tree_chevron,
+        );
+        let icon = Rect::new(
+            chevron.right() + s.tree_chevron_gap,
+            row.cy() - s.icon_size / 2.,
+            s.icon_size,
+            s.icon_size,
+        );
+        TreeRowGeometry {
+            chevron,
+            icon,
+            name_x: icon.right() + s.name_pad,
+            status_x: chevron_x + s.tree_status_offset,
+        }
+    }
+
+    fn paint_entry_row(
         &mut self,
         p: &mut Painter,
         pal: &Palette,
         i: usize,
         entry: CompactEntry<'_>,
         focus: bool,
+        tree: Option<TreeLead>,
     ) {
         let s = self.skin;
         let row = self.rows.rect(self.body, i);
@@ -157,17 +271,42 @@ impl Details {
                 color
             }
         };
-        let icon = Rect::new(
-            row.x + s.name_pad,
-            row.cy() - s.icon_size / 2.,
-            s.icon_size,
-            s.icon_size,
-        );
-        crate::icons::icon_for(&entry).draw(p, icon, pal, &s);
         let folder = entry.kind == Kind::Folder;
+        let cell0 = self.table.cell(row, 0);
+        let name_clip = p.clip(Rect::new(cell0.x, row.y, cell0.w, row.h));
+        let (icon, x) = match tree {
+            None => {
+                let icon = Rect::new(
+                    row.x + s.name_pad,
+                    row.cy() - s.icon_size / 2.,
+                    s.icon_size,
+                    s.icon_size,
+                );
+                (icon, icon.right() + s.name_pad)
+            }
+            Some(lead) => {
+                let geo = self.tree_row_geometry(row, lead.depth);
+                if folder && geo.chevron.x < cell0.right() {
+                    p.icon(
+                        if lead.expanded {
+                            glyph::DOWN
+                        } else {
+                            glyph::RIGHT
+                        },
+                        s.tree_chevron,
+                        geo.chevron.cx(),
+                        row.cy(),
+                        ink(pal.faint),
+                    );
+                }
+                (geo.icon, geo.name_x)
+            }
+        };
+        if icon.x < cell0.right() {
+            crate::icons::icon_for(&entry).draw(p, icon, pal, &s);
+        }
         // Align the UI baseline with Look A's 1.25 line-height.
         let text_y = row.cy() - 0.5 * p.px();
-        let x = icon.right() + s.name_pad;
         let w = p.text(
             Face::Ui,
             s.font_size,
@@ -175,9 +314,16 @@ impl Details {
             text_y,
             &entry.name.to_string_lossy(),
             ink(pal.text),
-            self.table.cell(row, 0).right() - s.cell_pad - x,
+            (cell0.right() - s.cell_pad - x).max(0.),
         );
-        self.hits.push((i, icon, Rect::new(x, icon.y, w, icon.h)));
+        p.restore(name_clip);
+        let clamp_x = |r: Rect| {
+            let left = r.x.clamp(cell0.x, cell0.right());
+            let right = r.right().clamp(left, cell0.right());
+            Rect::new(left, r.y, right - left, r.h)
+        };
+        self.hits
+            .push((i, clamp_x(icon), clamp_x(Rect::new(x, icon.y, w, icon.h))));
         let cells = [
             entry.modified.and_then(local_time).unwrap_or_default(),
             kind(&entry),
@@ -203,6 +349,65 @@ impl Details {
                 &text,
                 ink(pal.muted),
                 room,
+            );
+        }
+    }
+
+    #[allow(dead_code)]
+    fn paint_status_row(
+        &self,
+        p: &mut Painter,
+        pal: &Palette,
+        i: usize,
+        depth: usize,
+        status: treelist::Status<'_>,
+    ) {
+        let s = self.skin;
+        let row = self.grid(self.rows.rect(self.body, i));
+        let cell0 = self.table.cell(row, 0);
+        let geo = self.tree_row_geometry(row, depth);
+        let text_y = row.cy() - 0.5 * p.px();
+        let name_clip = p.clip(Rect::new(cell0.x, row.y, cell0.w, row.h));
+        match status {
+            treelist::Status::Loading => {
+                let x = geo.status_x;
+                let room = (cell0.right() - s.cell_pad - x).max(0.);
+                draw_italic_text(p, s.font_size, (x, text_y), "Loading…", pal.faint, room);
+            }
+            treelist::Status::Failed(message) => {
+                if geo.icon.x < cell0.right() {
+                    p.icon(glyph::WARN, s.icon_size, geo.icon.cx(), row.cy(), pal.warn);
+                }
+                let x = geo.name_x;
+                let room = (cell0.right() - s.cell_pad - x).max(0.);
+                let label = if message.trim().is_empty() {
+                    "Could not read folder"
+                } else {
+                    message
+                };
+                p.text(Face::Ui, s.font_size, x, text_y, label, pal.warn, room);
+            }
+        }
+        p.restore(name_clip);
+    }
+
+    fn paint_scrollbars(&self, p: &mut Painter, pal: &Palette) {
+        if let Some((track, thumb)) = self.track() {
+            scroll::draw_scrollbar(
+                p,
+                pal,
+                track,
+                thumb,
+                self.thumb.is_some() || track.contains(self.pointer.0, self.pointer.1),
+            );
+        }
+        if let Some((track, thumb)) = self.horizontal() {
+            scroll::draw_hscrollbar(
+                p,
+                pal,
+                track,
+                thumb,
+                self.hthumb.is_some() || track.contains(self.pointer.0, self.pointer.1),
             );
         }
     }
@@ -244,7 +449,7 @@ impl Details {
                     if entry.kind == Kind::File {
                         self.painted_files += 1;
                     }
-                    self.paint_row(p, pal, i, entry, focus);
+                    self.paint_entry_row(p, pal, i, entry, focus, None);
                 }
             }
         }
@@ -253,24 +458,60 @@ impl Details {
             p.fill_a(self.body, pal.page, 0.55);
         }
         p.restore(clip);
-        if let Some((track, thumb)) = self.track() {
-            scroll::draw_scrollbar(
-                p,
-                pal,
-                track,
-                thumb,
-                self.thumb.is_some() || track.contains(self.pointer.0, self.pointer.1),
-            );
+        self.paint_scrollbars(p, pal);
+    }
+
+    /// Paint a projected Tree view using Details' header, column layout, row
+    /// fills, icons and scrollbars. Status rows stay unselectable and inert.
+    #[allow(dead_code)]
+    pub(crate) fn paint_tree(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        projection: &treelist::Projection<'_>,
+        sort: Option<Sort>,
+        focus: bool,
+    ) {
+        self.hits.clear();
+        #[cfg(feature = "measure-m1")]
+        {
+            self.painted_files = 0;
         }
-        if let Some((track, thumb)) = self.horizontal() {
-            scroll::draw_hscrollbar(
-                p,
-                pal,
-                track,
-                thumb,
-                self.hthumb.is_some() || track.contains(self.pointer.0, self.pointer.1),
-            );
+        self.paint_header(p, pal, sort, focus);
+        let clip = p.clip(self.body);
+        for i in self.rows.visible() {
+            match projection.row(i) {
+                Some(treelist::Row::Entry {
+                    entry,
+                    depth,
+                    expanded,
+                    ..
+                }) => {
+                    #[cfg(feature = "measure-m1")]
+                    if entry.kind == Kind::File {
+                        self.painted_files += 1;
+                    }
+                    self.paint_entry_row(
+                        p,
+                        pal,
+                        i,
+                        entry,
+                        focus,
+                        Some(TreeLead { depth, expanded }),
+                    );
+                }
+                Some(treelist::Row::Status { depth, status, .. }) => {
+                    self.paint_status_row(p, pal, i, depth, status);
+                }
+                None => {}
+            }
         }
+        select::draw_marquee(p, pal, &self.rows, self.band_area(), &self.marquee);
+        if self.dimmed {
+            p.fill_a(self.body, pal.page, 0.55);
+        }
+        p.restore(clip);
+        self.paint_scrollbars(p, pal);
     }
 
     pub fn draw(
