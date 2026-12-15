@@ -27,10 +27,18 @@ use std::time::Instant;
 const SORT: [Column; 4] = [Column::Name, Column::Modified, Column::Kind, Column::Size];
 
 pub struct InputEffect {
-    pub changed: bool,
+    pub redraw: bool,
+    pub accepted: bool,
     pub reschedule: bool,
     /// Only live input can hand a file to the app. Never replay an external action.
     pub file: Option<Activation>,
+}
+
+#[derive(PartialEq)]
+enum InputOutcome {
+    Ignored,
+    Accepted,
+    QueueFull,
 }
 
 pub struct Bookmark {
@@ -82,6 +90,7 @@ struct FirstPress {
 }
 
 struct DeferredInput {
+    header_only: bool,
     event: Event,
     mods: Mods,
     at: Instant,
@@ -652,7 +661,9 @@ impl Details {
                         self.header_focus = input.header;
                     }
                 }
-                self.apply_input(pane, &input.event, input.mods, input.at, input.double);
+                if !input.header_only || self.header_focus.is_some() {
+                    self.apply_input(pane, &input.event, input.mods, input.at, input.double);
+                }
                 // Deferred input may navigate folders, never dispatch files.
                 self.take_file();
                 if epoch != self.focus_epoch {
@@ -942,12 +953,13 @@ impl Details {
         self.input_revision
     }
 
-    pub fn route_input(
+    pub fn route_owned_input(
         &mut self,
         pane: &mut RealPaneListing,
         event: &Event,
         mods: Mods,
         now: Instant,
+        rows_disarmed: bool,
     ) -> InputEffect {
         let blocked = self.blocks_listing();
         // Count row intent at arrival, including deferred gestures. A redraw
@@ -979,35 +991,44 @@ impl Details {
                 ..
             } => self.band_area().contains(*x, *y),
             #[cfg(feature = "a11y")]
-            // Snapshot page buttons use Invoke/Click only for scrolling.
-            Event::Action(req) => self.action_takes_focus(req),
+            // Neither header actions nor snapshot paging rearm row activation.
+            Event::Action(req) => !Self::is_header(req.target_node) && self.action_takes_focus(req),
             _ => false,
         };
-        let changed = self.input(pane, event, mods, now);
-        if changed && intent {
+        // A queued header click may not have set header_focus yet. Retain the
+        // restriction through replay even if a later row gesture rearms Enter.
+        let header_only =
+            rows_disarmed && matches!(event, Event::Key(k) if k.name == Some(KeyName::Enter));
+        let outcome = self.process_input(pane, event, mods, now, header_only);
+        let redraw = outcome != InputOutcome::Ignored;
+        let accepted = outcome == InputOutcome::Accepted;
+        if accepted && intent {
             self.input_revision = self.input_revision.wrapping_add(1);
         }
         InputEffect {
-            changed,
-            reschedule: changed || blocked != self.blocks_listing(),
+            redraw,
+            accepted,
+            reschedule: redraw || blocked != self.blocks_listing(),
             file: self.take_file(),
         }
     }
 
-    fn input(
+    fn process_input(
         &mut self,
         pane: &mut RealPaneListing,
         event: &Event,
         mods: Mods,
         now: Instant,
-    ) -> bool {
+        header_only: bool,
+    ) -> InputOutcome {
+        use InputOutcome::*;
         if matches!(event, Event::Focus(false)) {
             self.blur();
-            return true;
+            return Accepted;
         }
         if matches!(event, Event::PressLost { .. } | Event::Scale(_)) {
             self.release_press();
-            return true;
+            return Accepted;
         }
         // Observe composition before queueing input. Enter can precede the
         // committed text, and must never be replayed against the old cursor.
@@ -1018,20 +1039,20 @@ impl Details {
                 self.composing = true;
                 self.first = None;
                 self.open = None;
-                return false;
+                return Ignored;
             }
             Event::Preedit(preedit) => {
                 self.composing = preedit.is_some();
                 self.first = None;
                 self.open = None;
-                return false;
+                return Ignored;
             }
             Event::ImeDisabled | Event::Text(_) => self.composing = false,
-            Event::Key(k) if self.composing && k.name == Some(KeyName::Enter) => return false,
+            Event::Key(k) if self.composing && k.name == Some(KeyName::Enter) => return Ignored,
             _ => {}
         }
         if pane.is_showing_previous() {
-            return false;
+            return Ignored;
         }
         if matches!(pane.phase(), PanePhase::Disconnected { .. }) {
             // Read-only snapshot: allow inspection, never header edits,
@@ -1064,19 +1085,19 @@ impl Details {
                     ) => {}
                 #[cfg(feature = "a11y")]
                 Event::Action(_) => {}
-                _ => return false,
+                _ => return Ignored,
             }
         }
         if matches!(event,Event::Key(k) if k.name==Some(KeyName::Escape)) {
             self.blur();
             self.focus_rows();
-            return true;
+            return Accepted;
         }
         #[cfg(feature = "a11y")]
         if let Event::Action(req) = event
             && !self.accepts(pane, req.target_node, req.action)
         {
-            return false;
+            return Ignored;
         }
         let double = if self.composing {
             None
@@ -1118,6 +1139,7 @@ impl Details {
                 }
                 if self.replay.len() < 128 {
                     self.replay.push(DeferredInput {
+                        header_only,
                         event: event.clone(),
                         mods,
                         at: now,
@@ -1126,13 +1148,21 @@ impl Details {
                         header: self.header_focus,
                     });
                 } else {
+                    self.first = None;
                     self.cancel_queued_press();
                     self.selected.error = Some("Selection input queue full · Try again");
+                    return QueueFull;
                 }
-                return true;
+                return Accepted;
             }
         }
-        self.apply_input(pane, event, mods, now, double)
+        if (!header_only || self.header_focus.is_some())
+            && self.apply_input(pane, event, mods, now, double)
+        {
+            Accepted
+        } else {
+            Ignored
+        }
     }
 
     // Bind presses before coalescing motion or replaying a deferred gesture:

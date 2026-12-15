@@ -78,8 +78,8 @@ impl Details {
             dy: if *down { -distance } else { distance },
             precise: false,
         };
-        let effect = self.route_input(pane, &event, Mods::default(), now);
-        (effect.changed && before != self.rows.scroll && self.rows.scroll >= top)
+        let effect = self.route_owned_input(pane, &event, Mods::default(), now, false);
+        (effect.accepted && before != self.rows.scroll && self.rows.scroll >= top)
             .then_some(self.rows.scroll)
     }
 }

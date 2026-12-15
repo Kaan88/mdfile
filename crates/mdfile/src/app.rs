@@ -489,7 +489,7 @@ impl MdfileApp {
         else {
             return;
         };
-        if self.inspect_input(event, effect.changed) {
+        if self.inspect_input(event, effect.accepted) {
             cx.request_redraw_all();
         }
         if let Some(intent) = effect.file {
@@ -503,9 +503,11 @@ impl MdfileApp {
         {
             cx.set_cursor(cursor);
         }
-        if effect.changed {
+        if effect.redraw {
             #[cfg(feature = "a11y")]
-            if matches!(event, Event::Action(request) if self.details.action_takes_focus(request)) {
+            if effect.accepted
+                && matches!(event, Event::Action(request) if self.details.action_takes_focus(request))
+            {
                 self.address.blur();
                 self.sidebar.blur();
                 cx.cancel_ime_composition();
@@ -1058,14 +1060,14 @@ impl MdfileApp {
         now: Instant,
         rows_active: bool,
     ) -> Option<crate::details::InputEffect> {
-        if self.details_disarmed && matches!(event, Event::Key(k) if k.name == Some(KeyName::Enter))
-        {
-            return None;
-        }
         let previous = self.details.input_revision();
-        let mut effect = self
-            .details
-            .route_input(self.pane.as_mut()?, event, mods, now);
+        let mut effect = self.details.route_owned_input(
+            self.pane.as_mut()?,
+            event,
+            mods,
+            now,
+            self.details_disarmed,
+        );
         if rows_active && self.details.input_revision() != previous {
             self.details_disarmed = false;
         }

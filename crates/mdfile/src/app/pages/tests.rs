@@ -169,7 +169,7 @@ fn dropped_share_keeps_scan_stamp_and_blocks_row_activation() {
         let effect = app
             .details_input(&event, Mods::default(), Instant::now(), true)
             .unwrap();
-        app.inspect_input(&event, effect.changed);
+        app.inspect_input(&event, effect.accepted);
     };
     let over = Event::PointerMove {
         x: rect.cx(),
