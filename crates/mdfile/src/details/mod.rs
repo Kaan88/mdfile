@@ -76,6 +76,7 @@ struct FirstPress {
 pub struct Details {
     reveal_pending: bool,
     input_revision: u64,
+    composing: bool,
     open: Option<Activation>,
     first: Option<FirstPress>,
     skin: Skin,
@@ -111,6 +112,7 @@ impl Details {
         let mut result = Self {
             reveal_pending: false,
             input_revision: 0,
+            composing: false,
             open: None,
             first: None,
             skin,
@@ -307,7 +309,7 @@ impl Details {
         self.open.take()
     }
     pub fn activation_row(&self) -> Option<usize> {
-        if self.header_focus.is_some() {
+        if self.header_focus.is_some() || self.composing {
             return None;
         }
         let selection = self.selection();
@@ -317,7 +319,11 @@ impl Details {
     }
 
     pub fn reset_for_target(&mut self, count: usize) {
+        // A snapshot install is not a focus change. The IME may still own
+        // the next Enter even when the cursor has just been restored.
+        let composing = self.composing;
         self.navigation();
+        self.composing = composing;
         self.rows.count = count;
     }
 
@@ -359,7 +365,7 @@ impl Details {
         } else if self.provisional != pane.is_provisional()
             || matches!(pane.phase(), PanePhase::Failed(_))
         {
-            self.navigation();
+            self.reset_for_target(pane.row_count());
         }
         self.provisional = pane.is_provisional();
         self.rows.count = pane.row_count();
@@ -521,6 +527,7 @@ impl Details {
     }
 
     pub fn blur(&mut self) {
+        self.composing = false;
         self.open = None;
         self.first = None;
         self.cancel_queued_press();
@@ -807,6 +814,19 @@ impl Details {
             self.blur();
             return true;
         }
+        // Observe composition before queueing input. Enter can precede the
+        // committed text, and must never be replayed against the old cursor.
+        match event {
+            Event::Preedit(preedit) => {
+                self.composing = preedit.is_some();
+                self.first = None;
+                self.open = None;
+                return false;
+            }
+            Event::ImeDisabled | Event::Text(_) => self.composing = false,
+            Event::Key(k) if self.composing && k.name == Some(KeyName::Enter) => return false,
+            _ => {}
+        }
         if pane.is_showing_previous() {
             return false;
         }
@@ -821,7 +841,11 @@ impl Details {
         {
             return false;
         }
-        let double = self.track_click(pane, event, mods);
+        let double = if self.composing {
+            None
+        } else {
+            self.track_click(pane, event, mods)
+        };
         // These actions need the mapped runs, cursor or range anchor. Keep
         // their input order, coalescing motion during a pending band gesture.
         if self.pending() || self.typeahead.pending() || !self.replay.is_empty() {

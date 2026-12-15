@@ -1,0 +1,379 @@
+use super::*;
+use mdshared_ui::{cursor::Cursor, gfx::Gfx, textfield::Preedit};
+
+struct Host {
+    gfx: Gfx,
+    tx: mpsc::Sender<Msg>,
+    rx: mpsc::Receiver<Msg>,
+    mods: Mods,
+    focused: bool,
+}
+
+impl InputHost for Host {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn size(&self) -> (f32, f32) {
+        (1280., 800.)
+    }
+    fn focused(&self) -> bool {
+        self.focused
+    }
+    fn mods(&self) -> Mods {
+        self.mods
+    }
+    fn sender(&self) -> impl FnOnce(Msg) + Send + 'static {
+        let tx = self.tx.clone();
+        move |msg| {
+            let _ = tx.send(msg);
+        }
+    }
+    fn address_input(&mut self, address: &mut AddressBar, event: &Event) -> (bool, Option<Action>) {
+        let (taken, _, action) = address.route(&mut self.gfx, 1., self.mods, event, Instant::now());
+        (taken, action)
+    }
+    fn schedule_address(&mut self, _: &AddressBar) {}
+    fn request_redraw(&mut self, _: Rect) {}
+    fn request_redraw_all(&mut self) {}
+    fn cancel_ime_composition(&mut self) {}
+    fn set_cursor(&mut self, _: Cursor) {}
+    fn set_dark(&mut self, _: bool) {}
+    fn timer_at(&mut self, _: &str, _: Instant) {}
+    fn cancel_timer(&mut self, _: &str) {}
+}
+
+impl Host {
+    fn new(app: &mut MdfileApp) -> Self {
+        app.post_first_frame_started = true;
+        let (tx, rx) = mpsc::channel();
+        let sender = tx.clone();
+        app.address.start(move || {
+            let _ = sender.send(Msg::Address);
+        });
+        Self {
+            gfx: Gfx::new(),
+            tx,
+            rx,
+            mods: Mods::default(),
+            focused: true,
+        }
+    }
+
+    fn event(&mut self, app: &mut MdfileApp, event: Event) {
+        self.mods = match &event {
+            Event::Key(k) => k.mods,
+            _ => Mods::default(),
+        };
+        if let Event::Focus(focused) = event {
+            self.focused = focused;
+        }
+        app.route_event(self, &event);
+    }
+
+    fn click(&mut self, app: &mut MdfileApp, row: usize, clicks: u32) {
+        let (x, y, button) = (530., 130. + 28. * row as f32, Button::Left);
+        self.event(
+            app,
+            Event::Press {
+                x,
+                y,
+                button,
+                clicks,
+            },
+        );
+        self.event(app, Event::Release { x, y, button });
+    }
+
+    fn drain_until(&mut self, app: &mut MdfileApp, done: impl Fn(&MdfileApp) -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done(app) {
+            assert!(
+                Instant::now() < end,
+                "{:?}",
+                app.pane.as_ref().unwrap().phase()
+            );
+            app.route_message(self, Msg::Listing);
+            std::thread::yield_now();
+        }
+    }
+
+    fn failed_open(&mut self, app: &mut MdfileApp) {
+        let msg = self.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(msg, Msg::FileOpen(_)));
+        app.route_message(self, msg);
+        assert!(app.toast.as_deref().unwrap().contains("Could not open"));
+    }
+
+    fn edit_address(&mut self, app: &mut MdfileApp) {
+        self.event(
+            app,
+            key(
+                KeyName::Char('l'),
+                Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            ),
+        );
+        assert!(app.address.active());
+        let mut image = mdshared_text::Bitmap::new(1280, 800);
+        let mut painter = Painter::new(&mut image, &mut self.gfx, 1.);
+        app.address.draw(
+            &mut painter,
+            &LIGHT,
+            app.skin,
+            Rect::new(0., 0., 1280., 800.),
+            true,
+        );
+    }
+
+    fn submit(&mut self, app: &mut MdfileApp, path: PathBuf) {
+        self.edit_address(app);
+        self.event(
+            app,
+            Event::Text(path.into_os_string().into_string().unwrap()),
+        );
+        self.event(app, enter());
+        let message = self.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(message, Msg::Address));
+        app.route_message(self, message);
+        assert!(!app.address.active());
+        assert_eq!(app.select_name.as_deref(), Some("alpha"));
+    }
+}
+
+fn preedit() -> Event {
+    Event::Preedit(Preedit::new("かな".into(), None))
+}
+
+#[test]
+fn composition_enter_does_not_activate_old_cursor() {
+    let (fixture, mut app, rx, base, _) = isolated("ime-commit");
+    let calls = fake(&mut app);
+    for name in ["alpha", "beta"] {
+        fs::write(fixture.0.join(name), []).unwrap();
+    }
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.click(&mut app, 1, 1);
+    host.event(&mut app, preedit());
+    host.event(&mut app, enter());
+    host.event(&mut app, Event::Text("b".into()));
+    app.schedule_details(&mut host);
+    assert_eq!(app.details.activation_row(), Some(2));
+    host.event(&mut app, enter());
+    host.failed_open(&mut app);
+    assert_eq!(calls.try_recv().unwrap(), fixture.0.join("beta"));
+    no_launch(app, calls);
+}
+
+#[test]
+fn composition_cancel_blur_and_navigation_restore_plain_enter() {
+    let (fixture, mut app, rx, base, _) = isolated("ime-reset");
+    let calls = fake(&mut app);
+    let file = fixture.0.join("alpha");
+    fs::write(&file, []).unwrap();
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.click(&mut app, 1, 1);
+    for cancel in [
+        Event::Preedit(None),
+        Event::ImeDisabled,
+        Event::Focus(false),
+        key(KeyName::Escape, Mods::default()),
+    ] {
+        host.event(&mut app, preedit());
+        host.click(&mut app, 1, 1);
+        host.click(&mut app, 1, 2);
+        host.event(&mut app, enter());
+        host.event(&mut app, cancel);
+        host.event(&mut app, Event::Focus(true));
+        assert!(app.files.poll().is_none());
+        host.event(&mut app, enter());
+        assert!(
+            app.toast
+                .as_deref()
+                .is_none_or(|s| !s.contains("still opening"))
+        );
+        host.failed_open(&mut app);
+        assert_eq!(calls.try_recv().unwrap(), file);
+    }
+    host.event(&mut app, preedit());
+    app.navigate(&mut host, folder(base));
+    finish(&mut app, &rx);
+    host.click(&mut app, 1, 1);
+    host.event(&mut app, enter());
+    host.failed_open(&mut app);
+    assert_eq!(calls.try_recv().unwrap(), file);
+    no_launch(app, calls);
+}
+
+#[cfg(windows)]
+#[test]
+fn history_owns_enter_across_async_completion_and_consumes_dismissal() {
+    for dismiss in [true, false] {
+        let (_fixture, mut app, base) = hidden_pending_with(
+            if dismiss {
+                "files-dismiss"
+            } else {
+                "files-history"
+            },
+            |root| {
+                fs::write(root.join("alpha"), []).unwrap();
+            },
+        );
+        let calls = fake(&mut app);
+        let mut host = Host::new(&mut app);
+        host.event(&mut app, key(KeyName::Home, Mods::default()));
+        app.open_history(&mut host);
+        host.drain_until(&mut app, |a| !a.pane.as_ref().unwrap().view_pending());
+        assert_eq!(app.details.activation_row(), Some(1));
+        assert!(app.history_menu.is_some());
+        if dismiss {
+            host.click(&mut app, 1, 1);
+            assert!(app.history_menu.is_none());
+            host.click(&mut app, 1, 2);
+        } else {
+            host.event(&mut app, enter());
+            assert_eq!(
+                app.address.base().as_folder(),
+                Some(&base.join_segment("child"))
+            );
+        }
+        no_launch(app, calls);
+    }
+}
+
+#[test]
+fn address_submission_and_dismissal_never_open_files() {
+    let (fixture, mut app, rx, base, _) = isolated("files-outside");
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.click(&mut app, 1, 1);
+    host.submit(&mut app, fixture.0.join("alpha"));
+    host.drain_until(&mut app, |a| {
+        matches!(a.pane.as_ref().unwrap().phase(), PanePhase::Ready { .. })
+    });
+    assert_eq!(app.details.activation_row(), Some(1));
+    for clicks in [1, 2] {
+        if clicks == 2 {
+            host.click(&mut app, 1, 1);
+        }
+        host.edit_address(&mut app);
+        host.click(&mut app, 1, clicks);
+        assert!(!app.address.active());
+        host.click(&mut app, 1, 2);
+    }
+    no_launch(app, calls);
+}
+
+#[cfg(feature = "a11y")]
+#[test]
+fn accessible_click_selects_without_opening() {
+    let (fixture, mut app, rx, base, _) = isolated("files-access");
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    let mut tree = a11y::Tree::new(a11y::id("root"));
+    let focus = app.build_nodes(&mut tree, "Files", 1.);
+    let target_node = tree
+        .end(focus)
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("alpha"))
+        .unwrap()
+        .0;
+    host.edit_address(&mut app);
+    host.event(
+        &mut app,
+        Event::Action(accesskit::ActionRequest {
+            target_node,
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            data: None,
+        }),
+    );
+    assert!(!app.address.active());
+    assert_eq!(app.details.activation_row(), Some(1));
+    no_launch(app, calls);
+}
+
+fn streamed_selection(back: bool) {
+    let (fixture, mut app, rx, base, _) =
+        isolated(if back { "stream-back" } else { "stream-target" });
+    let calls = fake(&mut app);
+    let mut host = Host::new(&mut app);
+    for name in ["alpha", "beta", "gamma", "delta"] {
+        fs::write(fixture.0.join(name), []).unwrap();
+    }
+    let target = Destination {
+        folder: base.clone(),
+        select: Some(FileTarget {
+            name: "alpha".into(),
+            hidden: false,
+        }),
+    };
+    if back {
+        app.begin_navigation(target.clone(), None, Instant::now());
+        finish(&mut app, &rx);
+        assert_eq!(app.details.activation_row(), Some(1));
+        app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
+        finish(&mut app, &rx);
+    }
+    app.pane.as_mut().unwrap().set_batch_options(
+        mdshared_app::dirlist::BatchOptions::new()
+            .with_max_entries(1)
+            .with_max_pending_batches(1),
+    );
+    if back {
+        host.event(
+            &mut app,
+            key(
+                KeyName::Left,
+                Mods {
+                    alt: true,
+                    ..Default::default()
+                },
+            ),
+        );
+    } else {
+        host.submit(&mut app, fixture.0.join("alpha"));
+    }
+    host.drain_until(&mut app, |a| {
+        a.pane.as_ref().unwrap().row_count() >= 3 && a.pane.as_ref().unwrap().is_provisional()
+    });
+    let pane = app.pane.as_ref().unwrap();
+    let row = (0..3)
+        .find(|&i| {
+            let e = pane.row(i).unwrap();
+            e.kind == mdshared_app::dirlist::Kind::File && e.name != "alpha"
+        })
+        .unwrap();
+    let selected = pane.path_at(row).unwrap();
+    host.click(&mut app, row, 1);
+    assert_eq!(app.details.activation_row(), Some(row));
+    host.drain_until(&mut app, |a| {
+        matches!(a.pane.as_ref().unwrap().phase(), PanePhase::Ready { .. })
+    });
+    host.event(&mut app, enter());
+    host.failed_open(&mut app);
+    assert_eq!(calls.try_recv().unwrap(), selected);
+    no_launch(app, calls);
+}
+
+#[test]
+fn streamed_input_supersedes_back_bookmark() {
+    streamed_selection(true);
+}
+
+#[test]
+fn streamed_input_supersedes_address_target() {
+    streamed_selection(false);
+}

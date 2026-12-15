@@ -5,7 +5,7 @@ A file manager to replace Windows Explorer, built on markdown-shared-rs. **Statu
 Details draws file families and supports explicit local file activation.
 `m1/07-navigation` builds on `m1/06-details` (`0fd0f4e`), unified toolkit main
 `cd17c64e`. Windows `test.ps1` passed formatting, Clippy, no-default-features and
-192 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
+197 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
 profile/settings, `MDFILE_NO_STATE=1`, Cargo offline). See README for the preview.**
 
 ## Read first
@@ -34,7 +34,10 @@ disabled and inject a fake dispatcher. Only live, plain Enter on the sole select
 cursor or a matching double-click can supply `InputEffect::file`. Replay drops file
 intents. `activate_file` rechecks focus, overlays and committed identity; `Msg::FileOpen`
 polls independently of listing progress. Immediate and worker errors appear in the
-status line. No retries. No real file associations exercised in verification.
+status line. No retries. `route_event` and `route_message` run against a headless
+`InputHost` in the routing regressions. Details consumes composition Enter before
+replay and clears preedit on commit, cancellation, blur or travel. No real file
+associations exercised in verification.
 The worker rechecks the drive and every component immediately before `ShellExecuteExW`,
 rejecting reparse points, offline and recall hints. Path checks cannot prevent concurrent
 replacement between queries or during shell resolution, or control shortcut targets.
@@ -107,7 +110,10 @@ Unicode, so unrepresentable input is reported rather than silently redirected.
 `navigation.rs` keeps 64 visits. Queued travel resolves the visit's original generation
 at execution, discarding evicted or truncated targets. `begin_navigation` captures before resetting Details.
 `poll_listing` resolves matching Ready and Disconnected snapshots after update and
-layout. Explicit targets take precedence. Up commits the parent before trying one
+layout. Each pending generation records the incoming Details input revision. Newer
+streamed input keeps its remapped selection and scroll at commit, superseding both
+explicit targets and Back/Forward bookmarks. Otherwise explicit targets take
+precedence over bookmarks. Up commits the parent before trying one
 hidden view of the same scan. Newer Details input supersedes that reveal. An open
 history menu keeps its visit IDs across commits. A failed visit keeps the prior stack for Back. Escape
 restores the previous snapshot, or leaves the pane idle for explicit F5 recovery.

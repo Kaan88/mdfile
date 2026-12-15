@@ -34,6 +34,9 @@ use crate::navigation::{self, CONTROLS, Control, History};
 use crate::pathbar::{Action, AddressBar};
 use crate::skin::Skin;
 
+mod input_host;
+use input_host::InputHost;
+
 /// Messages sent from worker threads to the window loop.
 pub enum Msg {
     /// The system's light or dark setting may have changed (Linux's settings portal).
@@ -242,7 +245,7 @@ impl MdfileApp {
         }
     }
 
-    fn redraw_target(&self, cx: &mut Cx<'_, Msg>, t: Option<Target>) {
+    fn redraw_target(&self, cx: &mut impl InputHost, t: Option<Target>) {
         let w = cx.size().0;
         if let Some(Target::Caption(b)) = t {
             cx.request_redraw(self.caption_rect(w, b));
@@ -251,7 +254,7 @@ impl MdfileApp {
         }
     }
 
-    fn let_go(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn let_go(&mut self, cx: &mut impl InputHost) {
         cx.cancel_timer("history");
         self.history_menu = None;
         let held = self.pressed.held().copied();
@@ -346,11 +349,11 @@ impl MdfileApp {
                 .is_some_and(|base| self.history.enabled(control, base))
     }
 
-    fn navigate(&mut self, cx: &mut Cx<'_, Msg>, dest: Destination) {
+    fn navigate(&mut self, cx: &mut impl InputHost, dest: Destination) {
         self.visit(cx, dest, None);
     }
 
-    fn visit(&mut self, cx: &mut Cx<'_, Msg>, dest: Destination, index: Option<usize>) {
+    fn visit(&mut self, cx: &mut impl InputHost, dest: Destination, index: Option<usize>) {
         cx.cancel_ime_composition();
         self.let_go(cx);
         self.begin_navigation(dest, index, cx.now());
@@ -388,10 +391,11 @@ impl MdfileApp {
         self.toast = None;
         self.details.navigation();
         pane.navigate_with_hidden(self.address.base().clone(), reveal, now);
-        self.history.request(pane, index, dest.folder);
+        self.history
+            .request(pane, index, dest.folder, self.details.input_revision());
     }
 
-    fn control(&mut self, cx: &mut Cx<'_, Msg>, control: Control) {
+    fn control(&mut self, cx: &mut impl InputHost, control: Control) {
         if control == Control::Refresh {
             if self
                 .pane
@@ -410,7 +414,7 @@ impl MdfileApp {
             }
             if let Some(pane) = &mut self.pane {
                 pane.refresh_visible(cx.now());
-                self.history.retry(pane);
+                self.history.retry(pane, self.details.input_revision());
                 self.schedule_listing(cx);
                 cx.request_redraw_all();
             }
@@ -436,7 +440,8 @@ impl MdfileApp {
             if pane.listing().is_some()
                 && pane.content_location().and_then(|l| l.as_folder()) == Some(&dest.folder)
             {
-                self.history.request(pane, Some(i), dest.folder);
+                self.history
+                    .request(pane, Some(i), dest.folder, self.details.input_revision());
                 self.resolve_selection();
                 return;
             }
@@ -449,7 +454,7 @@ impl MdfileApp {
         }
     }
 
-    fn schedule_listing(&self, cx: &mut Cx<'_, Msg>) {
+    fn schedule_listing(&self, cx: &mut impl InputHost) {
         if let Some(at) = self.pane.as_ref().and_then(|p| {
             self.listing_wake
                 .deadline(p, self.details.blocks_listing(), cx.now())
@@ -460,7 +465,7 @@ impl MdfileApp {
         }
     }
 
-    fn address_action(&mut self, cx: &mut Cx<'_, Msg>, action: Action) {
+    fn address_action(&mut self, cx: &mut impl InputHost, action: Action) {
         match action {
             Action::Navigate(dest) => self.navigate(cx, dest),
             Action::Explorer => {
@@ -501,8 +506,17 @@ impl MdfileApp {
         };
         // Commit the interactive parent before trying to reveal its child.
         // A later cancellation must restore this pane and this address together.
+        let superseded = self
+            .history
+            .selection_superseded(self.details.input_revision());
         let saved = self.history.commit(pane);
         self.hidden_reveal = None;
+        // Details already mapped the user's streamed selection to the final
+        // sort. Commit the visit but leave that selection and its scroll alone.
+        if superseded {
+            self.select_name = None;
+            return;
+        }
         if !retry
             && self.select_parent_entry
             && listing.total() > listing.len()
@@ -629,13 +643,13 @@ impl MdfileApp {
             .map(|error| open_error(name, error))
     }
 
-    fn file_error(&mut self, cx: &mut Cx<'_, Msg>, error: std::io::Error) {
+    fn file_error(&mut self, cx: &mut impl InputHost, error: std::io::Error) {
         self.toast = Some(error.to_string());
         cx.timer_at("toast", cx.now() + Duration::from_secs(3));
         cx.request_redraw_all();
     }
 
-    fn schedule_details(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn schedule_details(&mut self, cx: &mut impl InputHost) {
         if self.advance_details(cx.now()) {
             cx.timer_at("details", cx.now() + mdshared_ui::dnd::FRAME);
         } else {
@@ -667,7 +681,7 @@ impl MdfileApp {
         self.schedule_listing(cx);
     }
 
-    fn poll_listing(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn poll_listing(&mut self, cx: &mut impl InputHost) {
         // Backpressure: drain the listing again on remap completion, even if
         // the last wake was consumed while the worker held the old snapshots.
         if let Some(pane) = self.pane.as_mut() {
@@ -692,7 +706,7 @@ impl MdfileApp {
         self.schedule_listing(cx);
     }
 
-    fn history_input(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+    fn history_input(&mut self, cx: &mut impl InputHost, event: &Event) -> bool {
         let Some((choice, close)) = self.route_history(event) else {
             return false;
         };
@@ -715,7 +729,7 @@ impl MdfileApp {
         }
     }
 
-    fn open_history(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn open_history(&mut self, cx: &mut impl InputHost) {
         self.let_go(cx);
         cx.cancel_ime_composition();
         self.show_history();
@@ -816,33 +830,21 @@ impl MdfileApp {
     }
 }
 
-impl App for MdfileApp {
-    type Message = Msg;
-
-    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.trace.mark_now("window");
-        if let Some(s) = self.opts.seconds
-            && let Some(deadline) = cx.now().checked_add(Duration::from_secs(s))
-        {
-            cx.timer_at("close", deadline);
-        }
-    }
-
-    fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        let w = cx.size().0;
-        if press::is_lost(&event) {
+impl MdfileApp {
+    fn route_event(&mut self, cx: &mut impl InputHost, event: &Event) -> bool {
+        if press::is_lost(event) {
             self.let_go(cx);
             self.details.blur();
             self.schedule_listing(cx);
             cx.request_redraw_all();
         }
         if self.post_first_frame_started {
-            if self.history_input(cx, &event) {
-                return;
+            if self.history_input(cx, event) {
+                return true;
             }
             let address_before = self.address.active();
             #[cfg(feature = "a11y")]
-            if let Event::Action(req) = &event
+            if let Event::Action(req) = event
                 && matches!(
                     req.action,
                     accesskit::Action::Click | accesskit::Action::Expand
@@ -861,9 +863,9 @@ impl App for MdfileApp {
                     self.details.blur();
                     self.control(cx, control);
                 }
-                return;
+                return true;
             }
-            let (taken, action) = self.address.input(cx, &event);
+            let (taken, action) = cx.address_input(&mut self.address, event);
             if !address_before && self.address.active() {
                 self.queued_visit = None;
             }
@@ -884,29 +886,29 @@ impl App for MdfileApp {
             let captured = self.details.captured()
                 && matches!(event, Event::PointerMove { .. } | Event::Release { .. });
             if !taken
-                && self.address.permits_shortcut(&event)
+                && self.address.permits_shortcut(event)
                 && !self.details.captured()
                 && self.pressed.held().is_none()
             {
-                if let Some(control) = navigation::shortcut(&event) {
+                if let Some(control) = navigation::shortcut(event) {
                     if self.enabled(control) {
                         self.address.blur();
                         self.control(cx, control);
                     }
-                    return;
+                    return true;
                 }
                 if matches!(&event,Event::Key(k) if k.mods.none() && !k.repeat && k.name==Some(KeyName::Escape))
                 {
                     if self.cancel_queued_visit() {
                         self.schedule_listing(cx);
                         cx.request_redraw_all();
-                        return;
+                        return true;
                     }
                     if self.pane.as_ref().is_some_and(|p| p.phase().is_loading()) {
                         self.cancel_navigation(cx.now(), cx.size());
                         self.schedule_details(cx);
                         cx.request_redraw_all();
-                        return;
+                        return true;
                     }
                 }
             }
@@ -919,19 +921,16 @@ impl App for MdfileApp {
             }
             if (captured || !(taken || address_key))
                 && let Some(effect) = self.details_input(
-                    &event,
+                    event,
                     cx.mods(),
                     cx.now(),
                     cx.focused() && !address_before && !taken,
                 )
             {
-                if let Some(intent) = effect.file {
-                    let proxy = cx.proxy();
-                    if let Err(error) = self.activate_file(intent, cx.focused(), move |msg| {
-                        proxy.send(msg);
-                    }) {
-                        self.file_error(cx, error);
-                    }
+                if let Some(intent) = effect.file
+                    && let Err(error) = self.activate_file(intent, cx.focused(), cx.sender())
+                {
+                    self.file_error(cx, error);
                 }
                 if matches!(event, Event::PointerMove { .. })
                     && let Some(cursor) = self.details.cursor()
@@ -959,9 +958,14 @@ impl App for MdfileApp {
                     Event::PointerMove { .. } | Event::PointerLeave | Event::Release { .. }
                 )
             {
-                return;
+                return true;
             }
         }
+        false
+    }
+
+    fn window_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        let w = cx.size().0;
         match event {
             Event::PointerMove { x, y } => {
                 let t = self.target(w, x, y);
@@ -1034,7 +1038,7 @@ impl App for MdfileApp {
             Event::Focus(true) => {
                 if let Some(pane) = &mut self.pane {
                     pane.recover_remote(cx.now());
-                    self.history.retry(pane);
+                    self.history.retry(pane, self.details.input_revision());
                 }
                 self.schedule_listing(cx);
                 cx.request_redraw_all();
@@ -1049,13 +1053,13 @@ impl App for MdfileApp {
         }
     }
 
-    fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
+    fn route_message(&mut self, cx: &mut impl InputHost, message: Msg) {
         match message {
             Msg::Address => {
                 if let Some(action) = self.address.poll(cx.now()) {
                     self.address_action(cx, action);
                 }
-                self.address.schedule(cx);
+                cx.schedule_address(&self.address);
                 cx.request_redraw_all();
             }
             Msg::Widths => {
@@ -1079,6 +1083,29 @@ impl App for MdfileApp {
                 }
             }
         }
+    }
+}
+
+impl App for MdfileApp {
+    type Message = Msg;
+
+    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.trace.mark_now("window");
+        if let Some(s) = self.opts.seconds
+            && let Some(deadline) = cx.now().checked_add(Duration::from_secs(s))
+        {
+            cx.timer_at("close", deadline);
+        }
+    }
+
+    fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if !self.route_event(cx, &event) {
+            self.window_event(cx, event);
+        }
+    }
+
+    fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
+        self.route_message(cx, message);
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {

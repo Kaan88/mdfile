@@ -632,7 +632,7 @@ impl AddressBar {
         (taken, action)
     }
 
-    fn route(
+    pub(crate) fn route(
         &mut self,
         gfx: &mut mdshared_ui::gfx::Gfx,
         scale: f32,

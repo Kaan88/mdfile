@@ -4,6 +4,8 @@ use super::*;
 use crate::details::Activation;
 use std::io;
 
+mod routing;
+
 fn fake(app: &mut MdfileApp) -> mpsc::Receiver<PathBuf> {
     let (tx, rx) = mpsc::channel();
     app.files = OpenController::with_dispatch(move |path| {
@@ -77,66 +79,6 @@ fn transient_reveal_and_context_selection_cannot_redirect_activation() {
     reject(&mut app, context(186.));
     assert_eq!(app.details.activation_row(), Some(2));
     app.activate_file(stale, true, |_| {}).unwrap();
-    no_launch(app, calls);
-}
-
-#[cfg(windows)]
-#[test]
-fn history_owns_enter_across_async_completion_and_consumes_dismissal() {
-    let (_fixture, mut app, _) = hidden_pending_with("files-history", |root| {
-        fs::write(root.join("alpha"), []).unwrap();
-    });
-    let calls = fake(&mut app);
-    reject(&mut app, key(KeyName::Home, Mods::default()));
-    app.show_history();
-    finish_reveal(&mut app);
-    assert_eq!(app.details.activation_row(), Some(1));
-    assert_eq!(app.route_history(&enter()), Some((Some(0), false)));
-    reject(&mut app, enter());
-    let dismiss = Event::Press {
-        x: 530.,
-        y: 158.,
-        button: Button::Left,
-        clicks: 1,
-    };
-    assert_eq!(app.route_history(&dismiss), Some((None, true)));
-    app.history_menu = None;
-    assert!(click(&mut app, 1, 2).is_none());
-    no_launch(app, calls);
-}
-
-#[test]
-fn outside_address_press_cannot_start_or_finish_a_file_double_click() {
-    let (fixture, mut app, rx, base, _) = isolated("files-outside");
-    let calls = fake(&mut app);
-    fs::write(fixture.0.join("alpha"), []).unwrap();
-    app.begin_navigation(folder(base), None, Instant::now());
-    finish(&mut app, &rx);
-    for clicks in [1, 2] {
-        if clicks == 2 {
-            assert!(click(&mut app, 1, 1).is_none());
-        }
-        let event = Event::Press {
-            x: 530.,
-            y: 158.,
-            button: Button::Left,
-            clicks,
-        };
-        // PathBar just dismissed: inactive now but active at event entry.
-        let effect = app
-            .details_input(&event, Mods::default(), Instant::now(), false)
-            .unwrap();
-        assert!(effect.file.is_none());
-        reject(
-            &mut app,
-            Event::Release {
-                x: 530.,
-                y: 158.,
-                button: Button::Left,
-            },
-        );
-        assert!(click(&mut app, 1, 2).is_none());
-    }
     no_launch(app, calls);
 }
 
