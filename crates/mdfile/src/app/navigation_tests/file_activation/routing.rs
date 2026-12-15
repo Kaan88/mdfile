@@ -1,5 +1,6 @@
 use super::*;
 mod ownership;
+mod page_barrier;
 mod reconcile;
 #[cfg(feature = "a11y")]
 mod tabs_a11y;

@@ -731,11 +731,15 @@ impl MdfileApp {
         let Some(pane) = self.pane.as_ref() else {
             return;
         };
-        if self.pages.barrier
-            || !self.pages.matches(pane)
-            || self.queued_visit.is_some()
-            || self.address.modal_popup()
-            || self.history_menu.is_some()
+        if self.pages.barrier || !self.pages.matches(pane) {
+            // A loading frame may already have released the tab barrier.
+            // A discarded press cannot authorize Enter on restored rows.
+            if matches!(event, Event::Press { .. }) {
+                self.details_disarmed = true;
+            }
+            return;
+        }
+        if self.queued_visit.is_some() || self.address.modal_popup() || self.history_menu.is_some()
         {
             return;
         }
