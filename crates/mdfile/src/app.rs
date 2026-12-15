@@ -166,7 +166,9 @@ pub struct MdfileApp {
     queued_visit: Option<(Destination, Option<mdfile_core::listing::Generation>)>,
     hidden_reveal: Option<(mdfile_core::listing::Generation, u64)>,
     history_menu: Option<mdshared_ui::menu::Menu<mdfile_core::listing::Generation>>,
-    history_invalidated: bool,
+    // Losing an input owner asynchronously is not consent to activate the
+    // selection underneath. Only fresh Details intent can rearm it.
+    details_disarmed: bool,
     places: Places,
     sidebar: Sidebar,
     address: AddressBar,
@@ -204,7 +206,12 @@ impl MdfileApp {
     }
 
     fn layout_content(&mut self, size: (f32, f32)) -> Rect {
+        let owned = self.sidebar.has_focus() || self.sidebar.captures_pointer();
         let area = self.sidebar.layout(Rect::new(0., 0., size.0, size.1));
+        if owned && area.w == 0. {
+            self.details_disarmed = true;
+            self.details.blur();
+        }
         self.details.reserve(
             size,
             area.w,
@@ -308,7 +315,7 @@ impl MdfileApp {
             }
             Address => self.address.focus_trail(),
             r => {
-                self.history_invalidated = false;
+                self.details_disarmed = false;
                 self.details.focus(r == Header);
             }
         }
@@ -335,7 +342,7 @@ impl MdfileApp {
             queued_visit: None,
             hidden_reveal: None,
             history_menu: None,
-            history_invalidated: false,
+            details_disarmed: false,
             places,
             sidebar: Sidebar::new(skin, Default::default(), &[]),
             address: AddressBar::new(skin, state.process.caches.net.clone()),
@@ -655,7 +662,7 @@ impl MdfileApp {
     }
 
     fn begin_navigation(&mut self, dest: Destination, index: Option<usize>, now: Instant) {
-        self.history_invalidated = false;
+        self.details_disarmed = false;
         self.sidebar.blur();
         self.address.blur();
         self.details.blur();
@@ -785,7 +792,7 @@ impl MdfileApp {
             // The removal may arrive on an earlier wake than the menu's
             // confirming key. Do not hand that key to the selection below.
             if self.history_menu.take().is_some() {
-                self.history_invalidated = true;
+                self.details_disarmed = true;
                 self.details.blur();
             }
             if matches!(self.pressed.held(), Some(Target::Nav(_))) {
@@ -955,8 +962,7 @@ impl MdfileApp {
         now: Instant,
         rows_active: bool,
     ) -> Option<crate::details::InputEffect> {
-        if self.history_invalidated
-            && matches!(event, Event::Key(k) if k.name == Some(KeyName::Enter))
+        if self.details_disarmed && matches!(event, Event::Key(k) if k.name == Some(KeyName::Enter))
         {
             return None;
         }
@@ -965,7 +971,7 @@ impl MdfileApp {
             .details
             .route_input(self.pane.as_mut()?, event, mods, now);
         if rows_active && self.details.input_revision() != previous {
-            self.history_invalidated = false;
+            self.details_disarmed = false;
         }
         // An outside press can both dismiss PathBar and select a row. It
         // must not count as either half of a file double-click.
@@ -990,7 +996,7 @@ impl MdfileApp {
         send: impl FnOnce(Msg) + Send + 'static,
     ) -> std::io::Result<()> {
         if focused
-            && !self.history_invalidated
+            && !self.details_disarmed
             && !self.address.active()
             && !self.sidebar.has_focus()
             && !self.sidebar.captures_pointer()
@@ -1042,7 +1048,7 @@ impl MdfileApp {
             cx.cancel_timer("details");
         }
         if let Some(intent) = self.details.take_open()
-            && !self.history_invalidated
+            && !self.details_disarmed
             && cx.focused()
             && !self.address.active()
             && !self.sidebar.has_focus()
@@ -1282,6 +1288,11 @@ impl MdfileApp {
             // Scale and capture loss invalidate hit geometry, not keyboard
             // ownership. Details and PathBar release their own gestures below.
             self.release_press(cx);
+            if matches!(event, Event::Focus(false))
+                && (self.sidebar.has_focus() || self.history_menu.is_some())
+            {
+                self.details_disarmed = true;
+            }
             self.sidebar.input(event);
             if matches!(event, Event::Focus(false)) {
                 self.history_menu = None;
@@ -1330,6 +1341,7 @@ impl MdfileApp {
                 None => {}
             }
             if matches!(event, Event::Press { .. }) && self.sidebar.has_focus() {
+                self.details_disarmed = true;
                 self.sidebar.blur();
                 cx.request_redraw_all();
             }
@@ -1419,6 +1431,9 @@ impl MdfileApp {
                     let handled = self.dispatch_sidebar(cx, event, area);
                     if handled && !motion {
                         if matches!(event, Event::Press { .. }) {
+                            // Blank space and scrollbar tracks can take the
+                            // press without supplying a destination.
+                            self.details_disarmed = true;
                             self.queued_visit = None;
                             self.address.blur();
                             cx.cancel_ime_composition();
