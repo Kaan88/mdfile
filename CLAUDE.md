@@ -40,7 +40,7 @@ Remote watches reconcile once on activation; there is no periodic share read. Fo
 `recover_remote(now)` and plain F5 calls `refresh_visible(now)` after PathBar handling. A lost
 connection gets one recovery attempt after 30 s, subject to shared quarantine. Cancellation
 restores that deadline and attempt state. A recovered watch must stay up for 30 s after
-catch-up to earn a new attempt; the pane checks its age only on disconnect. Task 10 can
+catch-up to earn a new attempt; the pane checks its age on disconnect or navigation. Task 10 can
 also call `recover_remote` on an explicit reconnect from the volume feed; the current host
 has no OS network-change event. Reschedule the pane deadline after either call.
 

@@ -752,7 +752,10 @@ pub struct ListingUpdate {
 /// incomplete or disconnected content to [`PanePhase::Ready`].
 enum PreviousContent {
     /// Complete listing held in `self.listing`.
-    Ready { location: Location },
+    Ready {
+        location: Location,
+        reconnect_used: bool,
+    },
     /// Last complete listing of a dropped remote share held in `self.listing`.
     Disconnected {
         location: Location,
@@ -771,7 +774,7 @@ enum PreviousContent {
 impl PreviousContent {
     fn location(&self) -> &Location {
         match self {
-            Self::Ready { location }
+            Self::Ready { location, .. }
             | Self::Disconnected { location, .. }
             | Self::Incomplete { location, .. } => location,
         }
@@ -1166,7 +1169,7 @@ where
         show_hidden: bool,
         now: Instant,
     ) -> ListingUpdate {
-        let prev = self.capture_previous_content();
+        let prev = self.capture_previous_content(now);
         self.start_generation(location, now, prev, show_hidden)
     }
 
@@ -1216,7 +1219,12 @@ where
         self.target_view = self.committed_view.clone();
         let previous = self.previous.take();
         match previous {
-            Some(PreviousContent::Ready { location }) => {
+            Some(PreviousContent::Ready {
+                location,
+                reconnect_used,
+            }) => {
+                // Registration can fail synchronously and disconnect immediately.
+                self.reconnect_used = reconnect_used;
                 self.phase = PanePhase::Ready {
                     location: location.clone(),
                 };
@@ -1383,10 +1391,11 @@ where
         }
     }
 
-    fn capture_previous_content(&mut self) -> Option<PreviousContent> {
+    fn capture_previous_content(&mut self, now: Instant) -> Option<PreviousContent> {
         match &self.phase {
             PanePhase::Ready { location } => Some(PreviousContent::Ready {
                 location: location.clone(),
+                reconnect_used: self.recovery_spent(now),
             }),
             PanePhase::Disconnected { location, since } => Some(PreviousContent::Disconnected {
                 location: location.clone(),
@@ -1715,7 +1724,9 @@ where
         self.record_watch_failure(err.to_string(), attempt, now);
     }
 
-    fn disconnect_remote(&mut self, location: Location, now: Instant) {
+    /// Evaluate before retiring a watch, so time spent away never counts
+    /// toward its stability window when navigation is cancelled.
+    fn recovery_spent(&self, now: Instant) -> bool {
         // A successful scan can race a queued Lost on the very same poll.
         // Only a watch that stayed up for a full quarantine interval earns
         // a fresh recovery attempt.
@@ -1724,7 +1735,11 @@ where
             .as_ref()
             .and_then(|watch| watch.caught_up_at)
             .is_some_and(|at| now.saturating_duration_since(at) >= crate::net::UNREACHABLE_TTL);
-        let reconnect_used = self.reconnect_used && !stable;
+        self.reconnect_used && !stable
+    }
+
+    fn disconnect_remote(&mut self, location: Location, now: Instant) {
+        let reconnect_used = self.recovery_spent(now);
         self.cancel_active_read();
         self.clear_watch();
         self.reconnect_used = reconnect_used;

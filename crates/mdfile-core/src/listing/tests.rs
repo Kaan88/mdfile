@@ -1920,6 +1920,38 @@ fn immediate_watch_losses_after_successful_catchups_do_not_poll_remote_forever()
 }
 
 #[test]
+fn cancel_back_to_ready_preserves_recovery_budget_at_navigation_time() {
+    for (away, earned) in [(63, false), (64, true)] {
+        let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+        pane.navigate(unc_folder("nas", "music", &[]), at_secs(0));
+        pane.reader().latest().complete_ok(vec![]);
+        pane.poll(at_secs(1));
+        pane.watcher().latest().push_signal(Signal::Lost);
+        pane.poll(at_secs(2));
+        pane.tick(at_secs(32));
+        pane.reader().latest().complete_ok(vec![]);
+        pane.poll(at_secs(33));
+        pane.reader().latest().complete_ok(vec![]);
+        pane.poll(at_secs(34));
+        assert!(matches!(pane.phase(), PanePhase::Ready { .. }));
+
+        // Time away, including superseding the first pending navigation,
+        // cannot contribute to the old registration's stability window.
+        pane.navigate(local_folder(&["first"]), at_secs(away));
+        pane.navigate(local_folder(&["second"]), at_secs(65));
+        pane.cancel(at_secs(66));
+        pane.poll(at_secs(67));
+        pane.watcher().latest().push_signal(Signal::Lost);
+        pane.poll(at_secs(68));
+        assert!(matches!(pane.phase(), PanePhase::Disconnected { .. }));
+        assert_eq!(pane.next_deadline(), earned.then(|| at_secs(98)));
+        let before = pane.reader().start_count();
+        pane.tick(at_secs(98));
+        assert_eq!(pane.reader().start_count(), before + usize::from(earned));
+    }
+}
+
+#[test]
 fn cancel_restores_original_reconnect_deadline_and_spent_attempt() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let share = unc_folder("nas", "music", &[]);
