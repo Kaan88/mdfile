@@ -85,6 +85,7 @@ pub fn shortcut(event: &Event) -> Option<Control> {
 }
 
 struct Visit {
+    retired: bool,
     id: Generation,
     folder: FolderPath,
     bookmark: Option<Bookmark>,
@@ -115,12 +116,46 @@ impl History {
         self.visits.iter().position(|visit| visit.id == id)
     }
     pub fn origin(&self) -> Option<usize> {
-        self.current
+        self.current.filter(|&i| !self.visits[i].retired)
+    }
+
+    // Keep paths for explicit travel, never their old view state or rollback rights.
+    pub fn retire(&mut self, changed: &impl Fn(&FolderPath) -> bool) -> bool {
+        let mut affected = false;
+        for visit in &mut self.visits {
+            if changed(&visit.folder) {
+                affected = true;
+                visit.bookmark = None;
+                visit.hidden = false;
+                visit.retired = true;
+            }
+        }
+        affected
+    }
+
+    pub fn replaced_target(&mut self, pane: &RealPaneListing, input_revision: u64) {
+        // Rebind only the path. A restart of a committed visit reuses its slot.
+        let Some(folder) = pane.target_location().and_then(|l| l.as_folder()) else {
+            return;
+        };
+        let index = self
+            .pending
+            .as_ref()
+            .map(|p| p.index)
+            .unwrap_or_else(|| self.current.filter(|&i| self.visits[i].folder == *folder));
+        self.request(pane, index, folder.clone(), input_revision);
     }
 
     fn adjacent(&self, forward: bool) -> Option<usize> {
         let current = self.current?;
         let at = match &self.pending {
+            // A retired current visit still occupies its slot. Its failed
+            // reopen is not a new visit from which Back should return here.
+            Some(Pending { index: Some(i), .. })
+                if *i == current && self.visits[current].retired =>
+            {
+                current
+            }
             Some(Pending { failed: true, .. }) => return (!forward).then_some(current),
             Some(Pending { index: None, .. }) => return (!forward).then_some(current),
             Some(Pending {
@@ -190,7 +225,7 @@ impl History {
 
     pub fn depart(&mut self, pane: &RealPaneListing, details: &mut Details) {
         if self.pending.is_none()
-            && let Some(i) = self.current
+            && let Some(i) = self.origin()
             && matches!(
                 pane.phase(),
                 PanePhase::Ready { .. } | PanePhase::Disconnected { .. }
@@ -259,6 +294,7 @@ impl History {
                 self.visits.remove(0);
             }
             self.visits.push(Visit {
+                retired: false,
                 id: pane.generation(),
                 folder: request.folder,
                 bookmark: None,
@@ -267,6 +303,7 @@ impl History {
             self.visits.len() - 1
         };
         self.current = Some(index);
+        self.visits[index].retired = false;
         self.visits[index].bookmark.take()
     }
 }

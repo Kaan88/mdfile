@@ -91,6 +91,10 @@ impl Session {
         self.state_enabled
     }
 
+    pub fn retire_visit(&mut self) {
+        self.awaiting_ready = None;
+    }
+
     pub fn trace_bounds(&self, cx: &Cx<'_, Msg>) {
         if self.trace_first_visit
             && let Some(state) = mdshared_ui::window_state::capture(cx.window())

@@ -115,17 +115,21 @@ impl Widths {
         });
     }
 
-    pub fn apply(&mut self, table: &mut Table) {
+    pub fn apply(&mut self, table: &mut Table) -> bool {
+        let mut changed = false;
         if let Some(saved) = self.load.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.load = None;
             for (k, width) in saved.into_iter().enumerate() {
                 if !self.edits.touched[k]
                     && let Some(w) = width
                 {
+                    let column = &table.columns()[k];
+                    changed |= column.width != w || column.flex != 0.;
                     table.set_width(k, w);
                 }
             }
         }
+        changed
     }
 
     pub fn save(&mut self, table: &Table, k: usize) {

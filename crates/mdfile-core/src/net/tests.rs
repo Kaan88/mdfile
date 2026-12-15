@@ -760,6 +760,28 @@ fn op_slot_drops_superseded_generation_and_triggers_cancel_without_marking_unrea
 }
 
 #[test]
+fn retired_mapping_epochs_are_bounded_even_when_old_timeouts_arrive_last() {
+    let cache = ReachabilityCache::unc_only();
+    let now = Instant::now();
+    for i in 1..=1000 {
+        cache.record_timeout_server(&ServerKey::mapping('Z', i), now)
+    }
+    let current = ServerKey::mapping('Z', 1000);
+    let stale = ServerKey::mapping('Z', 1);
+    cache.record_timeout_server(&stale, now);
+    assert!(cache.check_server(&current, now).is_some());
+    assert_eq!(cache.active_unreachable_count(now), 1);
+    cache.prune_expired(now + UNREACHABLE_TTL);
+    assert!(cache.state.lock().unwrap().epochs.len() <= 1);
+    cache.record_timeout_server(&stale, now + UNREACHABLE_TTL);
+    assert!(
+        cache
+            .check_server(&current, now + UNREACHABLE_TTL)
+            .is_none()
+    );
+}
+
+#[test]
 fn poll_io_only_marks_unreachable_on_timeout_or_network_errors() {
     let net = NetServices::default();
     let loc = unc_dir("nas", "docs", &[]);

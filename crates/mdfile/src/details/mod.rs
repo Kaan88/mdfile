@@ -5,7 +5,7 @@ mod jump;
 mod paint;
 mod remap;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod widths;
 
 use crate::skin::Skin;
@@ -92,6 +92,8 @@ pub struct Details {
     typeahead: jump::Jump,
     replay: Vec<(Event, Mods, Instant, Option<Activation>)>,
     blurred_events: usize,
+    // Initial keyboard region of commands queued before traversal.
+    replay_header: Option<usize>,
     preview_count: Option<usize>,
     pointer: (f32, f32),
     keyboard: bool,
@@ -128,6 +130,7 @@ impl Details {
             typeahead: Default::default(),
             replay: vec![],
             blurred_events: 0,
+            replay_header: None,
             preview_count: None,
             pointer: (-1., -1.),
             keyboard: false,
@@ -145,21 +148,89 @@ impl Details {
     }
 
     pub fn start(&mut self, wake: impl FnOnce() + Send + 'static) {
+        if std::env::var_os("MDFILE_NO_STATE").is_some() {
+            return;
+        }
         if let Some(dir) = mdshared_app::settings::data_dir("mdfile") {
             self.widths.start(dir.join("details.ini"), wake);
         }
     }
 
     pub fn loaded(&mut self) {
-        if self.table.dragging().is_none() {
-            self.widths.apply(&mut self.table);
+        if self.table.dragging().is_none() && self.widths.apply(&mut self.table) {
+            self.invalidate_coordinates();
         }
+    }
+
+    // Reflow is not a focus change. Keep keyboard edits in order, including
+    // the boundary between previously blurred input and newly queued keys.
+    fn invalidate_coordinates(&mut self) {
+        let mut index = 0;
+        let mut discarded = false;
+        let blurred = self.blurred_events;
+        self.replay.retain(|(event, ..)| {
+            let pointer = matches!(
+                event,
+                Event::Press { .. }
+                    | Event::Release { .. }
+                    | Event::PointerMove { .. }
+                    | Event::Wheel { .. }
+            );
+            discarded |= pointer;
+            // Enter following a discarded click could now open another item.
+            let remove = pointer
+                || (discarded && matches!(event,Event::Key(k) if k.name==Some(KeyName::Enter)));
+            if remove && index < blurred {
+                self.blurred_events -= 1;
+            }
+            index += 1;
+            !remove
+        });
+        self.cancel();
+        self.hits.clear();
+        self.clear_hover();
     }
 
     pub fn close(&mut self) {
         self.blur();
         if !self.widths.close() {
             eprintln!("mdfile: final column widths not confirmed");
+        }
+    }
+
+    pub fn reserve(&mut self, size: (f32, f32), sidebar: f32, count: usize) {
+        let resized =
+            self.skin.sidebar_w != sidebar || (self.status.w, self.status.bottom()) != size;
+        let cursor = self
+            .selection()
+            .cursor()
+            .filter(|row| self.rows.visible().contains(row));
+        if resized {
+            self.invalidate_coordinates();
+        }
+        self.skin.sidebar_w = sidebar;
+        self.layout(size, count);
+        if resized {
+            if let Some(k) = self.header_focus {
+                self.focus_column(k);
+            }
+            if let Some(row) = cursor.filter(|i| *i < count) {
+                self.rows.scroll = self.rows.reveal(row);
+            }
+        }
+    }
+
+    pub fn header_active(&self) -> bool {
+        self.header_focus.is_some()
+    }
+
+    pub fn focus(&mut self, header: bool) {
+        self.input_revision = self.input_revision.wrapping_add(1);
+        self.keyboard = true;
+        if header {
+            self.focus_column(0)
+        } else {
+            self.focus_rows()
         }
     }
 
@@ -480,6 +551,9 @@ impl Details {
         if !self.pending() && !self.typeahead.pending() && !self.replay.is_empty() {
             let focus = (self.header_focus, self.keyboard, self.pointer);
             let blurred = std::mem::take(&mut self.blurred_events);
+            if blurred != 0 {
+                self.header_focus = self.replay_header;
+            }
             let mut events = std::mem::take(&mut self.replay).into_iter().enumerate();
             while let Some((i, (event, mods, at, double))) = events.next() {
                 self.apply_input(pane, &event, mods, at, double);
@@ -894,6 +968,9 @@ impl Details {
                     self.replay.pop();
                 }
                 if self.replay.len() < 128 {
+                    if self.replay.is_empty() {
+                        self.replay_header = self.header_focus;
+                    }
                     self.replay.push((event.clone(), mods, now, double));
                 } else {
                     self.cancel_queued_press();

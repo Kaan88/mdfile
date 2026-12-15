@@ -314,6 +314,22 @@ pub trait Reachability {
     fn record_timeout(&mut self, location: &Location, now: Instant) {
         let _ = (location, now);
     }
+
+    /// A late completion belongs to the mapping at admission, even after a remap.
+    fn timeout_for(&mut self, location: &Location, _server: Option<&str>, now: Instant) {
+        self.record_timeout(location, now);
+    }
+
+    fn reachable_for(
+        &mut self,
+        location: &Location,
+        _server: Option<&str>,
+        at: Instant,
+        token: u64,
+        now: Instant,
+    ) {
+        self.record_reachable_since(location, at, token, now);
+    }
 }
 
 /// Default reachability implementation that classifies only UNC paths as remote
@@ -373,6 +389,8 @@ pub enum LoadStage {
 /// Classification of a folder load failure for the error page (PLAN §3.10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListingErrorKind {
+    /// The path may now name another device. Never retry on activation.
+    DriveChanged,
     NotFound,
     PermissionDenied,
     TimedOut,
@@ -787,6 +805,7 @@ struct ActiveRead<H> {
     target: Location,
     admitted_at: Instant,
     admission_token: u64,
+    server_key: Option<String>,
     handle: H,
     stream: StreamBuffer,
     batches_received: usize,
@@ -1161,6 +1180,57 @@ where
         self.navigate_with_hidden(location, self.show_hidden(), now)
     }
 
+    /// Apply after installing the classifier and before polling reads or watches.
+    /// Return true when the current destination lost its selection identity.
+    pub fn drives_changed(&mut self, update: &crate::sidebar::DriveUpdate, now: Instant) -> bool {
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|p| update.replaced(p.location()))
+        {
+            // A navigation to another drive still owns its own read. Only its
+            // cancellation snapshot and quiet-interval rows have gone stale.
+            self.previous = None;
+            self.listing = None;
+        }
+        let Some(target) = self
+            .target_location()
+            .filter(|loc| update.replaced(loc))
+            .cloned()
+        else {
+            return false;
+        };
+        if self.previous.is_none() {
+            self.listing = None;
+        }
+        // A reveal granted to the retired generation must not carry over to
+        // an identically named file on a replacement drive, even on later F5.
+        self.target_view.show_hidden = false;
+        if matches!(target.as_folder().map(FolderPath::root),Some(PathRoot::Drive(c)) if update.arrived(*c))
+        {
+            let previous = self.previous.take();
+            self.start_generation(target, now, previous, false);
+        } else {
+            // Removal or ambiguous topology is not permission to open a new
+            // mapping. Retire every source of results before returning to input.
+            self.bump_generation();
+            self.cancel_active_read();
+            self.clear_watch();
+            self.cancel_view();
+            self.previous = None;
+            self.listing = None;
+            self.phase = PanePhase::Failed(ListingError {
+                location: target,
+                kind: ListingErrorKind::DriveChanged,
+                summary: "Drive changed or disconnected. Press F5 to reopen.".into(),
+                system_message: None,
+                offer_network_settings: false,
+                offer_open_in_explorer: false,
+            });
+        }
+        true
+    }
+
     /// Apply a visibility choice to the incoming generation only. During the quiet interval
     /// the previous rows keep their own visibility; cancelling restores that view unchanged.
     pub fn navigate_with_hidden(
@@ -1177,7 +1247,11 @@ where
     ///
     /// The old index survives until completion for lazy selection and scroll remapping.
     pub fn refresh(&mut self, now: Instant) -> ListingUpdate {
-        let Some(target) = self.target_location().cloned() else {
+        let Some(target) = self
+            .target_location()
+            .filter(|_| !self.drive_changed())
+            .cloned()
+        else {
             return ListingUpdate {
                 changed: false,
                 remaps: Vec::new(),
@@ -1188,8 +1262,11 @@ where
         self.navigate(target, now)
     }
 
-    /// Retries loading the current location (from [`PanePhase::Failed`],
-    /// [`PanePhase::Disconnected`], or any non-idle state).
+    fn drive_changed(&self) -> bool {
+        matches!(&self.phase, PanePhase::Failed(e) if e.kind == ListingErrorKind::DriveChanged)
+    }
+
+    /// Retry never implicitly opens a replacement. F5 uses `refresh_visible`.
     pub fn retry(&mut self, now: Instant) -> ListingUpdate {
         self.refresh(now)
     }
@@ -1508,7 +1585,8 @@ where
             };
         };
 
-        let is_remote = self.reachability.is_remote(&location);
+        let server_key = self.reachability.remote_key(&location);
+        let is_remote = server_key.is_some();
         let admission_token = self.reachability.admission_token(&location);
         match self
             .reader
@@ -1522,6 +1600,7 @@ where
                     target: location.clone(),
                     admitted_at: now,
                     admission_token,
+                    server_key,
                     handle,
                     stream: StreamBuffer::default(),
                     view: self.target_view.clone(),
@@ -1542,7 +1621,8 @@ where
             }
             Err(err) => {
                 if is_timeout_or_unreachable_io(&err) {
-                    self.reachability.record_timeout(&location, now);
+                    self.reachability
+                        .timeout_for(&location, server_key.as_deref(), now);
                 }
                 self.previous = None;
                 self.listing = None;
@@ -1618,7 +1698,13 @@ where
                 self.defer_watch_for_busy_slot(attempt, now);
             }
             Err(err) => {
-                self.handle_watch_registration_error(location, &err, attempt, now);
+                self.handle_watch_registration_error(
+                    location,
+                    server_key.as_deref(),
+                    &err,
+                    attempt,
+                    now,
+                );
             }
         }
     }
@@ -1702,7 +1788,13 @@ where
                     self.dropped_stale_events += 1;
                     return false;
                 }
-                self.handle_watch_registration_error(&pending.location, &err, pending.attempt, now);
+                self.handle_watch_registration_error(
+                    &pending.location,
+                    pending.server_key.as_deref(),
+                    &err,
+                    pending.attempt,
+                    now,
+                );
                 true
             }
         }
@@ -1711,13 +1803,13 @@ where
     fn handle_watch_registration_error(
         &mut self,
         location: &Location,
+        server_key: Option<&str>,
         err: &io::Error,
         attempt: u32,
         now: Instant,
     ) {
-        let is_remote = self.reachability.is_remote(location);
-        if is_remote && is_timeout_or_unreachable_io(err) {
-            self.reachability.record_timeout(location, now);
+        if server_key.is_some() && is_timeout_or_unreachable_io(err) {
+            self.reachability.timeout_for(location, server_key, now);
             self.disconnect_remote(location.clone(), now);
             return;
         }
@@ -1774,6 +1866,18 @@ where
         };
     }
 
+    fn read_timed_out(&mut self, target: Location, now: Instant) {
+        let key = self
+            .active_read
+            .as_ref()
+            .and_then(|r| r.server_key.as_deref());
+        self.reachability.timeout_for(&target, key, now);
+        self.cancel_active_read();
+        self.previous = None;
+        self.listing = None;
+        self.phase = PanePhase::Failed(ListingError::timed_out(target));
+    }
+
     fn advance_timers(&mut self, now: Instant) -> bool {
         let mut changed = false;
         changed |= self.advance_jobs(now);
@@ -1788,11 +1892,7 @@ where
                 let elapsed = now.saturating_duration_since(*started_at);
                 if elapsed >= TIMEOUT_AFTER {
                     let target = target.clone();
-                    self.cancel_active_read();
-                    self.previous = None;
-                    self.listing = None;
-                    self.reachability.record_timeout(&target, now);
-                    self.phase = PanePhase::Failed(ListingError::timed_out(target));
+                    self.read_timed_out(target, now);
                     changed = true;
                 } else {
                     let next_stage = if elapsed >= CONNECTING_AFTER {
@@ -1814,11 +1914,7 @@ where
                 let elapsed = now.saturating_duration_since(*started_at);
                 if elapsed >= TIMEOUT_AFTER {
                     let target = target.clone();
-                    self.cancel_active_read();
-                    self.previous = None;
-                    self.listing = None;
-                    self.reachability.record_timeout(&target, now);
-                    self.phase = PanePhase::Failed(ListingError::timed_out(target));
+                    self.read_timed_out(target, now);
                     changed = true;
                 }
             }
@@ -1836,10 +1932,12 @@ where
             let generation = timed_out.generation;
             let location = timed_out.location.clone();
             let attempt = timed_out.attempt;
+            let server_key = timed_out.server_key.clone();
             self.abandon_pending_watch(timed_out);
             if generation == self.generation && matches!(self.phase, PanePhase::Ready { .. }) {
-                if self.reachability.is_remote(&location) {
-                    self.reachability.record_timeout(&location, now);
+                if server_key.is_some() {
+                    self.reachability
+                        .timeout_for(&location, server_key.as_deref(), now);
                     self.disconnect_remote(location, now);
                 } else {
                     self.record_watch_failure(

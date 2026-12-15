@@ -33,6 +33,7 @@ use crate::details::Details;
 use crate::navigation::{self, CONTROLS, Control, History};
 use crate::pathbar::{Action, AddressBar};
 use crate::session::Session;
+use crate::sidebar::{self, Places, Sidebar};
 use crate::skin::Skin;
 
 mod input_host;
@@ -45,6 +46,7 @@ pub enum Msg {
     Address,
     Listing,
     FileOpen(String),
+    Places,
     Widths,
 }
 
@@ -129,6 +131,14 @@ enum Target {
     Caption(WinButton),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Region {
+    Address,
+    Sidebar,
+    Rows,
+    Header,
+}
+
 /// Where to emit the startup trace JSON once the first visible frame is presented.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TraceOutput {
@@ -156,6 +166,8 @@ pub struct MdfileApp {
     queued_visit: Option<(Destination, Option<mdfile_core::listing::Generation>)>,
     hidden_reveal: Option<(mdfile_core::listing::Generation, u64)>,
     history_menu: Option<mdshared_ui::menu::Menu<mdfile_core::listing::Generation>>,
+    places: Places,
+    sidebar: Sidebar,
     address: AddressBar,
     pane: Option<RealPaneListing>,
     listing_wake: ListingWake,
@@ -178,6 +190,126 @@ pub struct MdfileApp {
 }
 
 impl MdfileApp {
+    fn region(&self) -> Region {
+        if self.address.active() {
+            Region::Address
+        } else if self.sidebar.has_focus() {
+            Region::Sidebar
+        } else if self.details.header_active() {
+            Region::Header
+        } else {
+            Region::Rows
+        }
+    }
+
+    fn layout_content(&mut self, size: (f32, f32)) -> Rect {
+        let area = self.sidebar.layout(Rect::new(0., 0., size.0, size.1));
+        self.details.reserve(
+            size,
+            area.w,
+            self.pane.as_ref().map_or(0, RealPaneListing::row_count),
+        );
+        area
+    }
+
+    fn capture_owner(&self, event: &Event) -> Option<Region> {
+        if !matches!(
+            event,
+            Event::PointerMove { .. }
+                | Event::PointerLeave
+                | Event::Release {
+                    button: Button::Left,
+                    ..
+                }
+        ) {
+            return None;
+        }
+        if self.sidebar.owns_event(event) {
+            Some(Region::Sidebar)
+        } else if self.details.captured() {
+            Some(Region::Rows)
+        } else if self.address.dragging() {
+            Some(Region::Address)
+        } else {
+            None
+        }
+    }
+
+    fn keyboard_owner(&self, event: &Event) -> Option<Region> {
+        matches!(
+            event,
+            Event::Key(_)
+                | Event::Text(_)
+                | Event::MenuKey { .. }
+                | Event::Preedit(_)
+                | Event::ImeEnabled
+                | Event::ImeDisabled
+        )
+        .then(|| self.region())
+    }
+
+    fn address_takeover(&mut self, event: &Event, before: bool, taken: bool) -> bool {
+        if (!before && self.address.active())
+            || (taken && matches!(event, Event::Press { .. } | Event::Key(_)))
+        {
+            self.sidebar.blur();
+            self.details.blur();
+            true
+        } else {
+            false
+        }
+    }
+
+    // Tab includes the column header. F6 treats the entire table as one region.
+    fn traverse(&mut self, event: &Event, visible: bool) -> bool {
+        // An IME notification after blurring the editor must not cancel the
+        // press. Actual commands take over capture and continue to their owner.
+        if matches!(
+            event,
+            Event::Key(_) | Event::Text(_) | Event::MenuKey { .. }
+        ) {
+            self.sidebar.cancel_pointer();
+        }
+        let Event::Key(k) = event else { return false };
+        if k.mods.ctrl || k.mods.control || k.mods.alt {
+            return false;
+        }
+        let tab = match k.name {
+            Some(KeyName::Tab) if !self.address.owns_tab(k.mods.shift) => true,
+            Some(KeyName::F(6)) => false,
+            _ => return false,
+        };
+        if k.repeat {
+            return true;
+        }
+        use Region::*;
+        let next = match (self.region(), k.mods.shift) {
+            (Address, false) | (Rows, true) if visible => Sidebar,
+            (Header, true) if !tab => {
+                if visible {
+                    Sidebar
+                } else {
+                    Address
+                }
+            }
+            (Address, false) | (Sidebar, false) | (Header, true) => Rows,
+            (Rows, false) | (Address, true) if tab => Header,
+            (Address, true) => Rows,
+            _ => Address,
+        };
+        self.address.blur();
+        self.sidebar.blur();
+        self.details.blur();
+        self.queued_visit = None;
+        match next {
+            Sidebar => {
+                self.sidebar.input(event);
+            }
+            Address => self.address.focus_trail(),
+            r => self.details.focus(r == Header),
+        }
+        true
+    }
     pub fn new(
         skin: Skin,
         dark: bool,
@@ -185,7 +317,12 @@ impl MdfileApp {
         opts: RunOptions,
         exit_code: Arc<AtomicI32>,
     ) -> Self {
-        let net = NetServices::with_canceller(Arc::new(mdfile_win::WinSyncIoCanceller));
+        let places = Places::default();
+        let net = NetServices::new(
+            Default::default(),
+            places.classifier.clone(),
+            Arc::new(mdfile_win::WinSyncIoCanceller),
+        );
         let mut state = AppState::with_net(net);
         let window_key = state.open_window();
         Self {
@@ -194,6 +331,8 @@ impl MdfileApp {
             queued_visit: None,
             hidden_reveal: None,
             history_menu: None,
+            places,
+            sidebar: Sidebar::new(skin, Default::default(), &[]),
             address: AddressBar::new(skin, state.process.caches.net.clone()),
             pane: None,
             listing_wake: Default::default(),
@@ -216,6 +355,131 @@ impl MdfileApp {
             post_first_frame_started: false,
             opts,
             exit_code,
+        }
+    }
+
+    pub fn load_sidebar(&mut self, store: mdfile_core::sidebar::SidebarStore) {
+        self.sidebar = self.places.load(self.skin, store);
+    }
+
+    fn sidebar_action(&mut self, cx: &mut impl InputHost, action: sidebar::Action) {
+        match action {
+            sidebar::Action::Changed(prefs) => self.places.store.save(prefs),
+            sidebar::Action::Open(target) => {
+                if let Some(dest) = self.places.destination(target) {
+                    self.navigate(cx, dest);
+                } else if let sidebar::Target::Known(alias) = target {
+                    self.address.open_pin(alias, cx.now());
+                    self.sidebar.blur();
+                }
+                cx.schedule_address(&self.address);
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    fn route_sidebar(&mut self, event: &Event) -> (bool, Option<sidebar::Action>, bool) {
+        let (handled, action) = self.sidebar.input(event);
+        let transfer = handled
+            && self.sidebar.has_focus()
+            && match event {
+                Event::Key(k) => matches!(k.name, Some(KeyName::F(6) | KeyName::Tab)) && !k.repeat,
+                #[cfg(feature = "a11y")]
+                Event::Action(req) => req.action != accesskit::Action::ScrollIntoView,
+                _ => false,
+            };
+        if transfer {
+            self.queued_visit = None;
+            self.details.blur();
+            self.address.blur();
+        }
+        (handled, action, transfer)
+    }
+
+    fn dispatch_sidebar(&mut self, cx: &mut impl InputHost, event: &Event, area: Rect) -> bool {
+        let (handled, action, transfer) = self.route_sidebar(event);
+        if transfer {
+            cx.cancel_ime_composition();
+            cx.clear_ime_focus();
+            cx.schedule_address(&self.address);
+            self.schedule_listing(cx);
+            cx.request_redraw_all();
+        }
+        if let Some(action) = action {
+            self.sidebar_action(cx, action);
+        } else if handled {
+            cx.request_redraw(area);
+        }
+        handled
+    }
+
+    fn dispatch_details(&mut self, cx: &mut impl InputHost, event: &Event, rows_active: bool) {
+        let Some(effect) =
+            self.details_input(event, cx.mods(), cx.now(), cx.focused() && rows_active)
+        else {
+            return;
+        };
+        if let Some(intent) = effect.file {
+            self.drain_drives(cx);
+            if let Err(error) = self.activate_file(intent, cx.focused(), cx.sender()) {
+                self.file_error(cx, error);
+            }
+        }
+        if matches!(event, Event::PointerMove { .. })
+            && let Some(cursor) = self.details.cursor()
+        {
+            cx.set_cursor(cursor);
+        }
+        if effect.changed {
+            #[cfg(feature = "a11y")]
+            if matches!(event, Event::Action(request) if matches!(request.action,accesskit::Action::Focus|accesskit::Action::Click))
+            {
+                self.address.blur();
+                self.sidebar.blur();
+                cx.cancel_ime_composition();
+                cx.clear_ime_focus();
+                cx.schedule_address(&self.address);
+            }
+            cx.request_redraw_all();
+        }
+        if effect.reschedule {
+            self.schedule_details(cx);
+        }
+    }
+
+    fn draw_content(&mut self, p: &mut Painter, size: (f32, f32), focused: bool) -> Option<Rect> {
+        self.layout_content(size);
+        self.details.draw(
+            p,
+            &self.pal,
+            self.pane.as_ref(),
+            focused
+                && matches!(self.region(), Region::Header | Region::Rows)
+                && self.history_menu.is_none(),
+            self.toast.as_deref(),
+        );
+        self.sidebar.draw(
+            p,
+            &self.pal,
+            self.sidebar.pointer(),
+            self.places.selected(self.address.base()),
+        );
+        let ime = self.address.draw(
+            p,
+            &self.pal,
+            self.skin,
+            Rect::new(0.0, 0.0, size.0, size.1),
+            focused,
+        );
+        if let Some(menu) = &mut self.history_menu {
+            menu.draw(p, &self.pal, size.0, size.1);
+        }
+        if self.history_menu.is_some() || self.sidebar.has_focus() {
+            None
+        } else if focused && !self.address.active() {
+            self.details.ime()
+        } else {
+            ime
         }
     }
 
@@ -323,6 +587,10 @@ impl MdfileApp {
         let pane = real_pane_listing(&self.state.process.caches.net, move || {
             proxy.send(Msg::Listing);
         });
+        let proxy = cx.proxy();
+        self.places.start(move || {
+            proxy.send(Msg::Places);
+        });
         self.session.trace_bounds(cx);
         self.start_visit(cx, pane);
     }
@@ -382,6 +650,7 @@ impl MdfileApp {
     }
 
     fn begin_navigation(&mut self, dest: Destination, index: Option<usize>, now: Instant) {
+        self.sidebar.blur();
         self.address.blur();
         self.details.blur();
         if self.details.defer_departure() {
@@ -450,7 +719,8 @@ impl MdfileApp {
         self.select_name = None;
         self.details.navigation();
         self.details.update(pane, update);
-        self.details.layout(size, pane.row_count());
+        let area = self.sidebar.layout(Rect::new(0., 0., size.0, size.1));
+        self.details.reserve(size, area.w, pane.row_count());
         if let Some(i) = self.history.origin() {
             let dest = self.history.destination(i);
             self.address.show(dest.folder.clone());
@@ -482,7 +752,71 @@ impl MdfileApp {
         }
     }
 
+    fn retire_drives(&mut self, update: &mdfile_core::sidebar::DriveUpdate, now: Instant) {
+        self.address.drives_changed(|c| update.changed(c));
+        let affected = |folder: &mdfile_core::location::FolderPath| matches!(folder.root(),mdfile_core::location::PathRoot::Drive(c) if update.changed(*c));
+        if self
+            .queued_visit
+            .as_ref()
+            .is_some_and(|(d, _)| affected(&d.folder))
+        {
+            self.queued_visit = None;
+        }
+        let history_changed = self.history.retire(&affected);
+        let addressed = self.address.base().as_folder().is_some_and(affected);
+        let mut target = false;
+        let mut displayed = false;
+        if let Some(pane) = &mut self.pane {
+            displayed = pane.content_location().is_some_and(|l| update.replaced(l));
+            target = pane.drives_changed(update, now);
+            if target {
+                self.history
+                    .replaced_target(pane, self.details.input_revision());
+            }
+        }
+        if history_changed || target || addressed {
+            self.history_menu = None;
+            if matches!(self.pressed.held(), Some(Target::Nav(_))) {
+                self.pressed.cancel();
+            }
+        }
+        if target || displayed || addressed {
+            self.session.retire_visit();
+            self.details.navigation();
+            self.listing_wake.dirty = true;
+        }
+        if target || addressed {
+            self.select_name = None;
+            self.select_parent_entry = false;
+            self.hidden_reveal = None;
+            self.toast = None;
+        }
+    }
+
+    // The coalesced feed is authoritative, not the ordering of independent host wakes.
+    fn drain_drives(
+        &mut self,
+        cx: &mut impl InputHost,
+    ) -> Option<mdfile_core::sidebar::DriveUpdate> {
+        let update = self.places.poll_drives(&mut self.sidebar)?;
+        if update.topology_changed() {
+            self.retire_drives(&update, cx.now());
+            cx.schedule_address(&self.address);
+            self.layout_content(cx.size());
+            self.schedule_listing(cx);
+        }
+        cx.request_redraw_all();
+        Some(update)
+    }
+
     fn address_action(&mut self, cx: &mut impl InputHost, action: Action) {
+        if let Some(update) = self.drain_drives(cx)
+            && let Action::Navigate(dest) = &action
+            && let mdfile_core::location::PathRoot::Drive(c) = dest.folder.root()
+            && update.changed(*c)
+        {
+            return;
+        }
         match action {
             Action::Navigate(dest) => self.navigate(cx, dest),
             Action::Explorer => {
@@ -616,6 +950,8 @@ impl MdfileApp {
         // must not count as either half of a file double-click.
         if !rows_active
             || self.address.active()
+            || self.sidebar.has_focus()
+            || self.sidebar.captures_pointer()
             || self.history_menu.is_some()
             || self.queued_visit.is_some()
             || self.pressed.held().is_some()
@@ -634,6 +970,8 @@ impl MdfileApp {
     ) -> std::io::Result<()> {
         if focused
             && !self.address.active()
+            && !self.sidebar.has_focus()
+            && !self.sidebar.captures_pointer()
             && self.history_menu.is_none()
             && self.queued_visit.is_none()
             && self.hidden_reveal.is_none()
@@ -669,6 +1007,7 @@ impl MdfileApp {
     }
 
     fn schedule_details(&mut self, cx: &mut impl InputHost) {
+        self.drain_drives(cx);
         if self.advance_details(cx.now()) {
             cx.timer_at("details", cx.now() + mdshared_ui::dnd::FRAME);
         } else {
@@ -677,6 +1016,7 @@ impl MdfileApp {
         if let Some(intent) = self.details.take_open()
             && cx.focused()
             && !self.address.active()
+            && !self.sidebar.has_focus()
             && self.history_menu.is_none()
             && self.queued_visit.is_none()
             && let Some(pane) = &self.pane
@@ -712,7 +1052,7 @@ impl MdfileApp {
             };
             if update.changed {
                 self.details.update(pane, update);
-                self.details.layout(cx.size(), pane.row_count());
+                self.layout_content(cx.size());
                 self.resolve_selection();
                 if self.toast.is_some() {
                     cx.timer_at("toast", cx.now() + Duration::from_secs(3));
@@ -740,6 +1080,7 @@ impl MdfileApp {
 
     fn show_history(&mut self) {
         self.queued_visit = None;
+        self.sidebar.cancel_pointer();
         self.details.blur();
         self.address.blur();
         self.history_menu = self.history.menu(self.skin);
@@ -751,7 +1092,9 @@ impl MdfileApp {
     fn open_history(&mut self, cx: &mut impl InputHost) {
         self.release_press(cx);
         cx.cancel_ime_composition();
+        cx.clear_ime_focus();
         self.show_history();
+        cx.schedule_address(&self.address);
         self.schedule_listing(cx);
         cx.request_redraw_all();
     }
@@ -781,7 +1124,7 @@ impl MdfileApp {
                 Some(KeyName::Escape) => close = true,
                 _ => {}
             },
-            Event::Release { .. } | Event::Text(_) | Event::Preedit(_) => {}
+            Event::Release { .. } | Event::Text(_) | Event::Preedit(_) | Event::MenuKey { .. } => {}
             #[cfg(feature = "a11y")]
             Event::Action(req) => {
                 use accesskit::Action;
@@ -839,12 +1182,34 @@ impl MdfileApp {
             tree.add(id, node);
             children.push(id);
         }
-        children.extend([nodes.bar, details]);
-        tree.add(root, a11y::window(title, scale, children));
-        if nodes.focus == nodes.bar && !self.address.active() {
-            focus
+        // Keep the menu owner in front too, so its Collapse action remains
+        // reachable. Completions are non-modal and keep focus in the field.
+        if let Some(popup) = nodes.popup
+            && self.address.modal_popup()
+        {
+            let front = a11y::id("AddressPopupGroup");
+            let mut group = accesskit::Node::new(accesskit::Role::Group);
+            group.set_children(vec![nodes.bar, popup.popup]);
+            tree.add(front, group);
+            children.push(front);
+            tree.hide_behind(front);
         } else {
-            nodes.focus
+            children.push(nodes.bar);
+            if let Some(popup) = nodes.popup {
+                children.push(popup.popup);
+            }
+        }
+        let side = self.sidebar.nodes(
+            tree,
+            &mut children,
+            self.places.selected(self.address.base()),
+        );
+        children.push(details);
+        tree.add(root, a11y::window(title, scale, children));
+        match self.region() {
+            Region::Address => nodes.focus,
+            Region::Sidebar => side.unwrap_or(root),
+            _ => focus,
         }
     }
 }
@@ -855,14 +1220,56 @@ impl MdfileApp {
             // Scale and capture loss invalidate hit geometry, not keyboard
             // ownership. Details and PathBar release their own gestures below.
             self.release_press(cx);
+            self.sidebar.input(event);
             if matches!(event, Event::Focus(false)) {
                 self.history_menu = None;
             }
             cx.request_redraw_all();
         }
         if self.post_first_frame_started {
+            self.drain_drives(cx);
+            let area = self.layout_content(cx.size());
             if self.history_input(cx, event) {
                 return true;
+            }
+            if self.traverse(event, area.w > 0.) {
+                self.release_press(cx);
+                cx.cancel_ime_composition();
+                cx.clear_ime_focus();
+                cx.schedule_address(&self.address);
+                self.schedule_listing(cx);
+                cx.request_redraw_all();
+                return true;
+            }
+            let motion = matches!(
+                event,
+                Event::PointerMove { .. }
+                    | Event::PointerLeave
+                    | Event::Release {
+                        button: Button::Left,
+                        ..
+                    }
+            );
+            match self.capture_owner(event) {
+                Some(Region::Sidebar) => {
+                    self.dispatch_sidebar(cx, event, area);
+                    return true;
+                }
+                Some(Region::Rows | Region::Header) => {
+                    self.dispatch_details(cx, event, true);
+                    return true;
+                }
+                Some(Region::Address) => {
+                    if let (_, Some(action)) = cx.address_input(&mut self.address, event) {
+                        self.address_action(cx, action);
+                    }
+                    return true;
+                }
+                None => {}
+            }
+            if matches!(event, Event::Press { .. }) && self.sidebar.has_focus() {
+                self.sidebar.blur();
+                cx.request_redraw_all();
             }
             let address_before = self.address.active();
             #[cfg(feature = "a11y")]
@@ -882,6 +1289,7 @@ impl MdfileApp {
                 } else if self.enabled(control) {
                     cx.cancel_ime_composition();
                     self.address.blur();
+                    self.sidebar.blur();
                     self.details.blur();
                     self.control(cx, control);
                 }
@@ -897,23 +1305,25 @@ impl MdfileApp {
             if address_before != self.address.active() {
                 cx.cancel_ime_composition();
             }
-            if (!address_before && self.address.active())
-                || (taken && matches!(event, Event::Press { .. } | Event::Key(_)))
-            {
-                self.details.blur();
+            if self.address_takeover(event, address_before, taken) {
                 self.schedule_listing(cx);
+                cx.request_redraw_all();
             }
-            let address_key = self.address.active()
-                && matches!(
-                    event,
-                    Event::Key(_)
-                        | Event::Text(_)
-                        | Event::ImeEnabled
-                        | Event::ImeDisabled
-                        | Event::Preedit(_)
-                );
-            let captured = self.details.captured()
-                && matches!(event, Event::PointerMove { .. } | Event::Release { .. });
+            if taken && matches!(event, Event::PointerMove { .. }) && self.details.clear_hover() {
+                cx.request_redraw_all();
+            }
+            if taken && !(motion && self.pressed.held().is_some()) {
+                return true;
+            }
+            if !taken
+                && let Event::Key(key) = event
+                && let Some(action) = self.sidebar.shortcut(key)
+            {
+                self.sidebar_action(cx, action);
+                self.layout_content(cx.size());
+                self.schedule_listing(cx);
+                return true;
+            }
             if !taken
                 && self.address.permits_shortcut(event)
                 && !self.details.captured()
@@ -941,53 +1351,27 @@ impl MdfileApp {
                     }
                 }
             }
-            if taken
-                && !captured
-                && matches!(event, Event::PointerMove { .. })
-                && self.details.clear_hover()
-            {
-                cx.request_redraw_all();
-            }
-            if (captured || !(taken || address_key))
-                && let Some(effect) = self.details_input(
-                    event,
-                    cx.mods(),
-                    cx.now(),
-                    cx.focused() && !address_before && !taken,
-                )
-            {
-                if let Some(intent) = effect.file
-                    && let Err(error) = self.activate_file(intent, cx.focused(), cx.sender())
-                {
-                    self.file_error(cx, error);
-                }
-                if matches!(event, Event::PointerMove { .. })
-                    && let Some(cursor) = self.details.cursor()
-                {
-                    cx.set_cursor(cursor);
-                }
-                if effect.changed {
-                    #[cfg(feature = "a11y")]
-                    if matches!(&event, Event::Action(request) if matches!(request.action,accesskit::Action::Focus|accesskit::Action::Click))
-                    {
-                        if self.address.active() {
+            if !(motion && self.pressed.held().is_some()) {
+                let owner = self.keyboard_owner(event);
+                if matches!(owner, None | Some(Region::Sidebar)) {
+                    let handled = self.dispatch_sidebar(cx, event, area);
+                    if handled && !motion {
+                        if matches!(event, Event::Press { .. }) {
+                            self.queued_visit = None;
+                            self.address.blur();
                             cx.cancel_ime_composition();
+                            cx.clear_ime_focus();
+                            cx.schedule_address(&self.address);
+                            self.details.blur();
+                            self.schedule_listing(cx);
+                            cx.request_redraw_all();
                         }
-                        self.address.blur();
+                        return true;
                     }
-                    cx.request_redraw_all();
                 }
-                if effect.reschedule {
-                    self.schedule_details(cx);
+                if matches!(owner, None | Some(Region::Rows | Region::Header)) {
+                    self.dispatch_details(cx, event, !address_before && !taken);
                 }
-            }
-            if taken
-                && !matches!(
-                    event,
-                    Event::PointerMove { .. } | Event::PointerLeave | Event::Release { .. }
-                )
-            {
-                return true;
             }
         }
         false
@@ -1075,7 +1459,14 @@ impl MdfileApp {
     }
 
     fn route_message(&mut self, cx: &mut impl InputHost, message: Msg) {
+        self.drain_drives(cx);
         match message {
+            Msg::Places => {
+                self.places.poll(&mut self.sidebar);
+                self.layout_content(cx.size());
+                self.schedule_listing(cx);
+                cx.request_redraw_all();
+            }
             Msg::Address => {
                 if let Some(action) = self.address.poll(cx.now()) {
                     self.address_action(cx, action);
@@ -1134,6 +1525,8 @@ impl App for MdfileApp {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        self.drain_drives(cx);
+        self.layout_content(cx.size());
         match name {
             "place" => self.session.settle(cx),
             "close" => self.close(cx),
@@ -1234,34 +1627,7 @@ impl App for MdfileApp {
             nav(self.hover),
             nav(self.pressed.held().copied()),
         );
-        self.details.layout(
-            cx.size(),
-            self.pane.as_ref().map_or(0, RealPaneListing::row_count),
-        );
-        self.details.draw(
-            p,
-            &pal,
-            self.pane.as_ref(),
-            cx.focused() && !self.address.active(),
-            self.toast.as_deref(),
-        );
-        let ime = self.address.draw(
-            p,
-            &pal,
-            skin,
-            Rect::new(0.0, 0.0, w, cx.size().1),
-            cx.focused(),
-        );
-        if let Some(menu) = &mut self.history_menu {
-            menu.draw(p, &pal, w, cx.size().1);
-        }
-        cx.set_ime_focus(if self.history_menu.is_some() {
-            None
-        } else if cx.focused() && !self.address.active() {
-            self.details.ime()
-        } else {
-            ime
-        });
+        cx.set_ime_focus(self.draw_content(p, cx.size(), cx.focused()));
     }
 
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
@@ -1272,6 +1638,7 @@ impl App for MdfileApp {
 
     #[cfg(feature = "a11y")]
     fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut a11y::Tree) -> accesskit::NodeId {
+        self.layout_content(cx.size());
         self.build_nodes(tree, cx.title(), cx.scale())
     }
 }
@@ -1281,6 +1648,77 @@ mod navigation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "a11y")]
+    #[test]
+    fn review_application_focus_with_populated_breadcrumb() {
+        use accesskit::{Action, ActionRequest, TreeId};
+        use mdfile_core::location::{FolderPath, PathRoot};
+        use mdshared_ui::host::KeyPress;
+        let mut app = MdfileApp::new(
+            Skin::look_a(),
+            false,
+            StartupTrace::new(Instant::now(), false),
+            RunOptions::default(),
+            Arc::new(AtomicI32::new(0)),
+        );
+        app.address.show(FolderPath::new(
+            PathRoot::Drive('C'),
+            vec!["example".into()],
+        ));
+        app.sidebar.layout(Rect::new(0., 0., 1280., 800.));
+        let mut image = mdshared_text::Bitmap::new(1280, 800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut image, &mut gfx, 1.);
+        app.address
+            .draw(&mut p, &app.pal, app.skin, app.skin.bar_rect(1280.), true);
+        let mut tree = a11y::Tree::new(a11y::id("root"));
+        let mut focus = |app: &MdfileApp| {
+            tree.begin();
+            app.build_nodes(&mut tree, "test", 1.)
+        };
+        let key = |name, shift| {
+            Event::Key(KeyPress {
+                name: Some(name),
+                mods: Mods {
+                    shift,
+                    ..Default::default()
+                },
+                repeat: false,
+                text: None,
+            })
+        };
+        let address = focus(&app);
+        for name in [KeyName::Tab, KeyName::F(6)] {
+            let enter = key(name.clone(), false);
+            assert_eq!(app.sidebar.owns_event(&enter), name == KeyName::F(6));
+            assert!(app.route_sidebar(&enter).2);
+            assert_eq!(focus(&app), a11y::id("Sidebar.Section.0"));
+            app.route_sidebar(&key(KeyName::Down, false));
+            assert_eq!(focus(&app), a11y::id("Sidebar.Pin.Home"));
+            app.route_sidebar(&Event::Scale(1.5));
+            assert_eq!(focus(&app), a11y::id("Sidebar.Pin.Home"));
+            app.route_sidebar(&key(name.clone(), false));
+            assert_eq!(focus(&app), address);
+            app.route_sidebar(&key(name.clone(), true));
+            assert_eq!(focus(&app), a11y::id("Sidebar.Section.1"));
+            app.route_sidebar(&key(name, true));
+        }
+        let id = a11y::id("Sidebar.Pin.Downloads");
+        for action in [Action::Focus, Action::Click] {
+            let event = Event::Action(ActionRequest {
+                target_node: id,
+                target_tree: TreeId::ROOT,
+                action,
+                data: None,
+            });
+            assert!(app.sidebar.owns_event(&event));
+            let (handled, open, transfer) = app.route_sidebar(&event);
+            assert!(handled && transfer);
+            assert_eq!(open.is_some(), action == Action::Click);
+            assert_eq!(focus(&app), id);
+        }
+    }
 
     #[test]
     fn only_plain_nonrepeating_f5_refreshes_the_listing() {

@@ -65,9 +65,8 @@ fn key(name: KeyName, mods: Mods) -> KeyPress {
     }
 }
 
-#[test]
-fn look_a_fixture_and_real_hit_boxes() {
-    let root = Fixture::new("render");
+pub(crate) fn specimen(label: &str) -> (impl Drop, Details, RealPaneListing) {
+    let root = Fixture::new(label);
     for dir in [
         ".git", ".github", "crates", "docs", "ref", "target", "tests",
     ] {
@@ -111,6 +110,13 @@ fn look_a_fixture_and_real_hit_boxes() {
     }
     d.keyboard = true;
     d.pointer = (500., 410.);
+    (root, d, pane)
+}
+
+#[test]
+fn look_a_fixture_and_real_hit_boxes() {
+    let (_root, mut d, mut pane) = specimen("render");
+    let skin = Skin::look_a();
     let mut gfx = Gfx::new();
     for pal in [LIGHT, mdshared_ui::theme::DARK] {
         for scale in [1., 1.25, 1.5] {
@@ -723,8 +729,36 @@ fn recheck_pending_sparse_selection_fits_its_own_budget() {
 }
 
 impl Details {
+    pub(crate) fn check_join_geometry(&self, left: f32, width: f32) {
+        let x = left + self.skin.row_inset;
+        assert_eq!(self.header.x, x);
+        assert_eq!(self.body.x, x);
+        assert_eq!(self.body.right(), width - self.skin.row_inset);
+        let (track, _) = self.track().unwrap();
+        assert_eq!(track.right(), self.body.right());
+        if let Some((track, _)) = self.horizontal() {
+            assert_eq!(track.x, x + 2.);
+            assert_eq!(track.right(), self.body.right() - 2.);
+            assert_eq!(self.body.bottom(), track.y);
+        } else {
+            assert!(self.table.width() <= self.body.w);
+        }
+    }
+
+    pub(crate) fn scroll_thumb(&self) -> Rect {
+        self.track().unwrap().1
+    }
+    pub(crate) fn scroll_offset(&self) -> f32 {
+        self.rows.scroll
+    }
+
     pub(crate) fn pause_worker(&mut self) -> mpsc::SyncSender<()> {
         self.selected.pause_worker()
+    }
+
+    pub(crate) fn queue_current_selection(&mut self) {
+        let selection = self.selected.value.clone();
+        self.selected.background(move |_| Some(selection));
     }
 }
 
@@ -1046,6 +1080,34 @@ fn review_scrollbar_does_not_discard_deferred_ctrl_click() {
         assert!(!d.selection().contains(0));
         assert!(d.rows.scroll > 0.);
     });
+}
+
+#[test]
+fn recheck_reflow_discards_old_hits_without_reordering_keys() {
+    for (label, width, left) in [("resize", 900., 240.), ("collapse", 1280., 0.)] {
+        with_pending(label, |d, pane, _| {
+            let plain = Mods::default();
+            d.input(
+                pane,
+                &Event::Key(key(KeyName::Home, plain)),
+                plain,
+                Instant::now(),
+            );
+            click(d, pane, 600., 214., plain);
+            d.input(
+                pane,
+                &Event::Key(key(KeyName::Down, plain)),
+                plain,
+                Instant::now(),
+            );
+            click(d, pane, 1230., 97., plain);
+            d.reserve((width, 800.), left, pane.row_count());
+            drain(d, pane);
+            assert_eq!(d.selection().single(), Some(1), "{label}");
+            assert_eq!(pane.sort().column, Column::Name);
+            assert!(!d.captured());
+        });
+    }
 }
 
 #[test]

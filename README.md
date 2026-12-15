@@ -10,12 +10,15 @@ the same family as mdview and mdedit.
 cargo run --locked -p mdfile -- "$PWD\docs"
 ```
 
-Omit the folder to start at the user directory. Double-click a folder or press Enter.
+Omit the folder to restore the last committed folder, or start in the user directory on first use.
+Double-click a folder or press Enter.
 Use Alt+Left/Right/Up, Backspace, mouse buttons 4/5, or the buttons beside the address.
 Right-click or hold Back for history. Ctrl+L edits the address, F5 refreshes, and Esc
 cancels a load. A typed file path selects the file in its folder. Double-click a local
 file or press Enter with just that file selected and focused to open it with its
 Windows default action. M1 skips remote files, reparse points and offline placeholders.
+Ctrl+B toggles Pinned and Drives. F6 moves between the address, sidebar and file list;
+Tab also visits the column headers. Hold Shift to go backwards.
 
 - [CLAUDE.md](CLAUDE.md): status, next step and working rules for agents
 - [docs/BRIEF.md](docs/BRIEF.md): the owner's decisions

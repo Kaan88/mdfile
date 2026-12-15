@@ -8,6 +8,7 @@ struct Host {
     rx: mpsc::Receiver<Msg>,
     mods: Mods,
     focused: bool,
+    ime_clears: usize,
 }
 
 impl InputHost for Host {
@@ -37,6 +38,9 @@ impl InputHost for Host {
     fn request_redraw(&mut self, _: Rect) {}
     fn request_redraw_all(&mut self) {}
     fn cancel_ime_composition(&mut self) {}
+    fn clear_ime_focus(&mut self) {
+        self.ime_clears += 1;
+    }
     fn set_cursor(&mut self, _: Cursor) {}
     fn set_dark(&mut self, _: bool) {}
     fn timer_at(&mut self, _: &str, _: Instant) {}
@@ -57,6 +61,7 @@ impl Host {
             rx,
             mods: Mods::default(),
             focused: true,
+            ime_clears: 0,
         }
     }
 
@@ -162,10 +167,131 @@ fn scale_keeps_history_in_charge_of_enter() {
     app.open_history(&mut host);
     assert!(app.history_menu.is_some());
     host.event(&mut app, Event::Scale(1.5));
+    host.event(
+        &mut app,
+        Event::PressLost {
+            button: Button::Left,
+        },
+    );
     host.event(&mut app, enter());
     let destination = app.address.base().as_folder().cloned();
     no_launch(app, calls);
     assert_eq!(destination, Some(child));
+}
+
+#[test]
+fn sidebar_and_address_own_enter_even_with_a_selected_file() {
+    let (fixture, mut app, rx, base, _) = isolated("sidebar-activation");
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.click(&mut app, 1, 1);
+    let stale = input(&mut app, enter()).unwrap();
+    host.edit_address(&mut app);
+    host.event(&mut app, Event::ImeEnabled);
+    host.event(&mut app, preedit());
+    host.event(&mut app, enter());
+    assert_eq!(app.region(), Region::Address);
+    let before = host.ime_clears;
+    host.event(&mut app, traversal(KeyName::F(6), false));
+    assert_eq!(host.ime_clears, before + 1);
+    assert_eq!(app.region(), Region::Sidebar);
+    app.activate_file(stale, true, host.sender()).unwrap();
+    host.event(&mut app, Event::ImeDisabled);
+    host.event(&mut app, Event::Scale(1.25));
+    host.event(
+        &mut app,
+        Event::PressLost {
+            button: Button::Left,
+        },
+    );
+    host.event(&mut app, enter()); // Toggle the section, not the file.
+    assert_eq!(app.region(), Region::Sidebar);
+    assert_eq!(app.details.activation_row(), Some(1));
+    no_launch(app, calls);
+}
+
+#[cfg(windows)]
+#[test]
+fn published_replacement_beats_enter_and_invalidates_pending_remap_and_recovery() {
+    use mdfile_core::{location::PathRoot, net::DriveRemote, sidebar::DriveUpdate};
+    let (fixture, mut app, rx, base, drives) = isolated("retire-activation");
+    let PathRoot::Drive(letter) = *base.root() else {
+        panic!()
+    };
+    let calls = fake(&mut app);
+    let mut host = Host::new(&mut app);
+    let child = base.join_segment("child");
+    let dir = fixture.0.with_extension("state");
+    fs::create_dir(&dir).unwrap();
+    let state = Fixture(dir);
+    *app.session.test_store() = Some(open_store(&state));
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    host.click(&mut app, 1, 1);
+    let stale = input(&mut app, enter()).unwrap();
+    app.places.fixture_update = DriveUpdate::disconnected(letter);
+    host.event(&mut app, enter());
+    assert!(matches!(
+        app.pane.as_ref().unwrap().phase(),
+        PanePhase::Failed(_)
+    ));
+    assert!(app.details.selection().is_empty());
+    // An explicit reopen can reuse the path and name, not the old intent.
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    host.click(&mut app, 1, 1);
+    app.activate_file(stale, true, host.sender()).unwrap();
+    app.begin_navigation(folder(child.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    go(&mut app, Control::Up);
+    let pane = app.pane.as_mut().unwrap();
+    let end = Instant::now() + STORE_WAIT;
+    while pane.phase().is_loading() {
+        assert!(Instant::now() < end);
+        let update = pane.poll(Instant::now());
+        app.details.update(pane, update);
+        std::thread::yield_now();
+    }
+    drives.set_remote_unknown(letter);
+    let lost = pane.handle_watch_report(
+        pane.generation(),
+        vec![mdshared_app::dirwatch::Signal::Lost],
+        Instant::now(),
+    );
+    app.details.update(pane, lost);
+    assert!(matches!(pane.phase(), PanePhase::Disconnected { .. }));
+    app.layout_content(host.size());
+    app.resolve_selection();
+    let release = app.details.pause_worker();
+    app.details.queue_current_selection();
+    assert!(app.details.pending());
+    drives.set_drive(letter, DriveRemote::Local);
+    app.pane.as_mut().unwrap().refresh_visible(Instant::now());
+    app.places.fixture_update = DriveUpdate::disconnected(letter);
+    host.event(&mut app, enter());
+    release.send(()).unwrap();
+    app.route_message(&mut host, Msg::Listing);
+    app.schedule_details(&mut host);
+    assert!(!app.details.pending());
+    assert!(app.details.selection().is_empty());
+    assert!(app.history.origin().is_none());
+    app.session
+        .test_store()
+        .take()
+        .unwrap()
+        .shutdown(STORE_WAIT)
+        .unwrap();
+    no_launch(app, calls);
+    let reopened = open_store(&state);
+    assert_eq!(
+        reopened.snapshot().window.tab.as_ref().unwrap().folder,
+        child
+    );
+    reopened.shutdown(STORE_WAIT).unwrap();
 }
 
 #[test]

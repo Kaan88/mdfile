@@ -5,6 +5,547 @@ use std::{fs, sync::mpsc};
 
 mod file_activation;
 
+fn traversal(name: KeyName, shift: bool) -> Event {
+    Event::Key(KeyPress {
+        name: Some(name),
+        mods: Mods {
+            shift,
+            ..Default::default()
+        },
+        text: None,
+        repeat: false,
+    })
+}
+
+#[test]
+fn sole_retired_visit_disables_back_and_keeps_forward_stack() {
+    let (_fixture, mut app, rx, base, _) = isolated("sole");
+    let mdfile_core::location::PathRoot::Drive(letter) = *base.root() else {
+        return;
+    };
+    let update = mdfile_core::sidebar::DriveUpdate::disconnected(letter).unwrap();
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    app.retire_drives(&update, Instant::now());
+    assert!(!app.enabled(Control::Back));
+    assert!(!app.enabled(Control::Forward));
+    assert!(app.history.menu(app.skin).is_none());
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
+    finish(&mut app, &rx);
+    go(&mut app, Control::Back);
+    finish(&mut app, &rx);
+    app.retire_drives(&update, Instant::now());
+    assert!(!app.enabled(Control::Back));
+    assert!(app.history.menu(app.skin).is_none());
+    assert_eq!(
+        app.history.travel(Control::Forward, &base).unwrap().1,
+        Some(1)
+    );
+}
+
+#[test]
+fn row_down_before_tab_replays_in_rows_then_restores_header() {
+    let (fixture, mut app, rx, base, _) = isolated("row-tab");
+    fs::write(fixture.0.join("item"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    app.details.reveal(0);
+    let resume = app.details.pause_worker();
+    app.details.queue_current_selection();
+    assert!(app.details.pending());
+    let down = traversal(KeyName::Down, false);
+    app.details.route_input(
+        app.pane.as_mut().unwrap(),
+        &down,
+        Mods::default(),
+        Instant::now(),
+    );
+    assert!(app.traverse(&traversal(KeyName::Tab, false), true));
+    resume.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while app.advance_details(Instant::now()) {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert_eq!(app.details.selection().single(), Some(1));
+    assert_eq!(app.region(), Region::Header);
+}
+
+#[test]
+fn sidebar_press_survives_ime_disable_but_delivers_first_command() {
+    let (_fixture, mut app, _, _, _) = isolated("pointer-ime");
+    app.layout_content((1280., 800.));
+    let press = Event::Press {
+        x: 42.,
+        y: 99.,
+        button: Button::Left,
+        clicks: 1,
+    };
+    app.route_sidebar(&press);
+    assert!(!app.traverse(&Event::ImeDisabled, true));
+    let release = Event::Release {
+        x: 42.,
+        y: 99.,
+        button: Button::Left,
+    };
+    assert_eq!(app.capture_owner(&release), Some(Region::Sidebar));
+    assert!(app.route_sidebar(&release).1.is_some());
+    assert_eq!(app.region(), Region::Sidebar);
+    app.route_sidebar(&press);
+    let down = traversal(KeyName::Down, false);
+    assert!(!app.traverse(&down, true));
+    assert!(app.route_sidebar(&down).0);
+    assert!(app.capture_owner(&release).is_none());
+    assert!(app.route_sidebar(&release).1.is_none());
+    app.sidebar.restore_preferences(Default::default());
+    app.layout_content((1280., 240.));
+    app.route_sidebar(&Event::Press {
+        x: 232.,
+        y: 91.,
+        button: Button::Left,
+        clicks: 1,
+    });
+    assert_eq!(app.region(), Region::Sidebar);
+}
+
+#[test]
+fn address_tab_respects_composition_completion_and_reverse_traversal() {
+    let (_fixture, mut app, _, _, _) = isolated("tabs");
+    app.layout_content((1280., 800.));
+    let tab = traversal(KeyName::Tab, false);
+    app.address.edit_for_test();
+    app.address.render_test();
+    app.address
+        .test_event(&Event::Preedit(mdshared_ui::textfield::Preedit::new(
+            "ime".into(),
+            None,
+        )));
+    assert!(!app.traverse(&tab, true));
+    app.address.test_event(&tab);
+    assert!(app.address.active());
+    assert!(app.traverse(&traversal(KeyName::F(6), false), true));
+    assert_eq!(app.region(), Region::Sidebar);
+    app.sidebar.blur();
+    app.address.show(FolderPath::new(
+        mdfile_core::location::PathRoot::Drive('D'),
+        vec!["Projects".into(), "mdfile".into()],
+    ));
+    app.address.completion_test();
+    app.address.test_event(&traversal(KeyName::Down, false));
+    assert!(!app.traverse(&tab, true));
+    assert!(app.address.test_event(&tab).0);
+    assert_eq!(app.address.draft_test(), r"D:\Projects\mdedit\");
+    app.address.completion_test();
+    assert!(app.traverse(&traversal(KeyName::Tab, true), true));
+    assert_eq!(app.region(), Region::Header);
+}
+
+#[cfg(feature = "a11y")]
+#[test]
+fn address_popups_are_rooted_and_accessible_focus_never_activates() {
+    use accesskit::{Action as A, ActionRequest, TreeId};
+    let (_fixture, mut app, _, _, _) = isolated("popup-tree");
+    app.layout_content((1280., 800.));
+    app.address.show(FolderPath::new(
+        mdfile_core::location::PathRoot::Drive('D'),
+        vec!["Projects".into(), "mdfile".into()],
+    ));
+    let action = |name: &str, action| {
+        Event::Action(ActionRequest {
+            action,
+            target_node: a11y::id(name),
+            target_tree: TreeId::ROOT,
+            data: None,
+        })
+    };
+    let frame = |app: &MdfileApp, modal: bool| {
+        let mut tree = a11y::Tree::new(a11y::id("root"));
+        let focus = app.build_nodes(&mut tree, "test", 1.);
+        tree.end(focus);
+        assert!(tree.accepts(focus));
+        assert_eq!(tree.accepts(a11y::id("Sidebar.Pin.Home")), !modal);
+        tree
+    };
+    app.address.completion_test();
+    assert!(frame(&app, false).accepts(a11y::id("AddressMenu")));
+    app.address.test_event(&Event::MenuKey {
+        mods: Mods::default(),
+        repeat: false,
+    });
+    app.address.render_test();
+    assert!(frame(&app, true).accepts(a11y::id("AddressEditMenu")));
+    app.address.blur();
+    app.address.render_test();
+    for segment in ["AddressSegment0", "AddressSegment1"] {
+        app.address.blur();
+        if segment == "AddressSegment1" {
+            app.route_sidebar(&traversal(KeyName::F(6), false));
+            assert_eq!(app.region(), Region::Sidebar);
+        }
+        let event = action(segment, A::Focus);
+        let (taken, nav) = app.address.test_event(&event);
+        assert!(taken && nav.is_none());
+        assert!(app.address_takeover(&event, false, taken));
+        assert!(!app.sidebar.has_focus());
+        let mut tree = a11y::Tree::new(a11y::id("root"));
+        let focus = app.build_nodes(&mut tree, "test", 1.);
+        tree.end(focus);
+        assert_eq!(focus, a11y::id(segment));
+    }
+    assert!(
+        app.address
+            .test_event(&action("AddressChevron2", A::Expand))
+            .0
+    );
+    app.address.test_chevron();
+    let tree = frame(&app, true);
+    assert!(tree.accepts(a11y::id("AddressMenu")));
+    assert!(tree.accepts(a11y::id("AddressChevron2")));
+    assert!(
+        app.address
+            .test_event(&action("AddressChevron2", A::Collapse))
+            .0
+    );
+    assert!(!frame(&app, false).accepts(a11y::id("AddressMenu")));
+    app.address.show(FolderPath::new(
+        mdfile_core::location::PathRoot::Drive('D'),
+        vec!["very long directory".into(); 10],
+    ));
+    app.address.render_test();
+    assert!(
+        app.address
+            .test_event(&action("AddressOverflow", A::Expand))
+            .0
+    );
+    app.address.render_test();
+    assert!(frame(&app, true).accepts(a11y::id("AddressMenu")));
+}
+
+#[test]
+fn traversal_is_exclusive_and_reversible_across_the_header_and_sidebar() {
+    let (_fixture, mut app, rx, base, _) = isolated("regions");
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    app.layout_content((1280., 800.));
+    use Region::*;
+    for (key, forward) in [
+        (KeyName::Tab, vec![Header, Address, Sidebar, Rows]),
+        (KeyName::F(6), vec![Address, Sidebar, Rows]),
+    ] {
+        for expected in &forward {
+            assert!(app.traverse(&traversal(key.clone(), false), true));
+            assert_eq!(app.region(), *expected);
+        }
+        for expected in forward.iter().rev().skip(1).chain([&Rows]) {
+            assert!(app.traverse(&traversal(key.clone(), true), true));
+            assert_eq!(app.region(), *expected);
+        }
+    }
+    app.address.edit_for_test();
+    assert!(app.traverse(&traversal(KeyName::F(6), false), true));
+    assert_eq!(app.region(), Sidebar);
+    assert!(app.traverse(&traversal(KeyName::F(6), false), true));
+    assert!(app.traverse(&traversal(KeyName::Tab, false), true));
+    assert_eq!(app.region(), Header);
+    assert!(app.traverse(&traversal(KeyName::F(6), true), true));
+    assert_eq!(app.region(), Sidebar);
+    #[cfg(feature = "a11y")]
+    {
+        let mut tree = a11y::Tree::new(a11y::id("root"));
+        let focus = app.build_nodes(&mut tree, "test", 1.);
+        assert_eq!(focus, a11y::id("Sidebar.Section.1"));
+    }
+    for event in [
+        Event::Text("child".into()),
+        traversal(KeyName::Right, false),
+        traversal(KeyName::Enter, false),
+    ] {
+        assert_eq!(app.keyboard_owner(&event), Some(Sidebar));
+    }
+    app.layout_content((699., 400.));
+    assert!(!app.sidebar.has_focus());
+    for _ in 0..4 {
+        assert!(app.traverse(&traversal(KeyName::Tab, false), false));
+        assert_ne!(app.region(), Sidebar);
+    }
+}
+
+#[test]
+fn reservation_reflows_input_scroll_reveal_and_accessible_bounds_before_paint() {
+    let (_fixture, mut app, rx, base, _) = isolated("reservation");
+    for i in 0..50 {
+        fs::write(_fixture.0.join(format!("file{i}")), []).unwrap();
+    }
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let press = |x, y| Event::Press {
+        x,
+        y,
+        button: Button::Left,
+        clicks: 1,
+    };
+    let toggle = KeyPress {
+        name: Some(KeyName::Char('b')),
+        mods: Mods {
+            ctrl: true,
+            ..Default::default()
+        },
+        text: None,
+        repeat: false,
+    };
+    for (width, left) in [(699., 0.), (700., 240.), (701., 0.), (702., 240.)] {
+        if width == 701. {
+            assert!(app.sidebar.shortcut(&toggle).is_some());
+        } else if width == 702. {
+            app.sidebar.restore_preferences(Default::default());
+        }
+        let area = app.layout_content((width, 360.));
+        assert_eq!(area.w, left);
+        app.details.check_join_geometry(left, width);
+        app.details.reveal(50);
+        let ime = app.details.ime().unwrap();
+        assert!(ime.x >= left && ime.y < 334.);
+        #[cfg(feature = "a11y")]
+        {
+            let mut tree = a11y::Tree::new(a11y::id("root"));
+            let focus = app.build_nodes(&mut tree, "test", 1.);
+            let update = tree.end(focus);
+            for id in ["Details.Name", "Details.Items"] {
+                let bounds = update
+                    .nodes
+                    .iter()
+                    .find(|(node, _)| *node == a11y::id(id))
+                    .unwrap()
+                    .1
+                    .bounds()
+                    .unwrap();
+                assert_eq!(bounds.x0, f64::from(left + app.skin.row_inset));
+                assert!(bounds.x1 <= f64::from(width));
+            }
+            assert_eq!(tree.accepts(a11y::id("Sidebar.Pin.Home")), left > 0.);
+        }
+        let thumb = app.details.scroll_thumb();
+        let outside = Event::Release {
+            x: 1.,
+            y: 100.,
+            button: Button::Left,
+        };
+        let now = Instant::now();
+        for down in [press(left + 32., 97.), press(thumb.cx(), thumb.cy())] {
+            app.details
+                .route_input(app.pane.as_mut().unwrap(), &down, Mods::default(), now);
+            assert_eq!(app.capture_owner(&outside), Some(Region::Rows));
+            app.details
+                .route_input(app.pane.as_mut().unwrap(), &outside, Mods::default(), now);
+            assert!(!app.details.captured());
+        }
+        if left > 0. {
+            app.route_sidebar(&press(30., 128.));
+            let across = Event::Release {
+                x: 490.,
+                y: 137.,
+                button: Button::Left,
+            };
+            assert_eq!(app.capture_owner(&across), Some(Region::Sidebar));
+            assert!(app.route_sidebar(&across).1.is_none());
+        }
+    }
+}
+
+#[test]
+fn joined_look_a() {
+    use mdshared_text::Bitmap;
+    use mdshared_ui::gfx::Gfx;
+    let (_root, details, pane) = crate::details::tests::specimen("joined");
+    let mut app = MdfileApp::new(
+        Skin::look_a(),
+        false,
+        StartupTrace::new(Instant::now(), false),
+        RunOptions::default(),
+        Arc::new(AtomicI32::new(0)),
+    );
+    app.details = details;
+    app.pane = Some(pane);
+    let folder = FolderPath::new(
+        mdfile_core::location::PathRoot::Drive('D'),
+        vec!["Projects".into(), "mdfile".into()],
+    );
+    app.address.show(folder.clone());
+    app.places.fixture_pin(folder);
+    app.sidebar.set_drives(&sidebar::tests::fixtures());
+    let mut gfx = Gfx::new();
+    for (theme, pal) in [("light", LIGHT), ("dark", DARK)] {
+        app.pal = pal;
+        for pct in [100, 125, 150] {
+            let scale = pct as f32 / 100.;
+            let mut image = Bitmap::new(1280 * pct / 100, 800 * pct / 100);
+            let mut p = Painter::new(&mut image, &mut gfx, scale);
+            p.fill(Rect::new(0., 0., 1280., 800.), pal.page);
+            p.fill(app.skin.bar_rect(1280.), pal.bar);
+            navigation::draw(
+                &mut p,
+                app.skin,
+                &pal,
+                [true, false, true, true],
+                None,
+                None,
+            );
+            app.draw_content(&mut p, (1280., 800.), true);
+            let pixel = |x: u32, y: u32| {
+                let at = 4 * ((y * pct / 100) * image.width + x * pct / 100) as usize;
+                [image.pixels[at + 2], image.pixels[at + 1], image.pixels[at]]
+            };
+            assert_eq!(pixel(230, 200), pal.pane);
+            assert_eq!(pixel(500, 350), pal.on);
+            assert_eq!(pixel(500, 410), app.skin.row_hover[usize::from(pal.dark)]);
+            if let Some(dir) = std::env::var_os("MDFILE_SIDEBAR_RENDERS") {
+                image
+                    .write_png(&PathBuf::from(dir).join(format!("app-{theme}-{pct}.png")))
+                    .unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn recheck_back_from_retired_commit_skips_it_but_incoming_failure_returns_to_origin() {
+    use mdfile_core::sidebar::DriveUpdate;
+    let (_fixture, mut app, rx, base, _) = isolated("retired-back");
+    let mdfile_core::location::PathRoot::Drive(letter) = *base.root() else {
+        return;
+    };
+    // Seed another drive in the stack only; all actual reads use the temp fixture.
+    let previous = FolderPath::new(
+        mdfile_core::location::PathRoot::Drive(if letter == 'Z' { 'Y' } else { 'Z' }),
+        vec!["previous".into()],
+    );
+    let pane = app.pane.as_ref().unwrap();
+    app.history
+        .request(pane, None, previous.clone(), app.details.input_revision());
+    app.history.commit(pane);
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    assert_eq!(app.history.origin(), Some(1));
+    app.begin_navigation(folder(base.join_segment("missing")), None, Instant::now());
+    finish(&mut app, &rx);
+    assert_eq!(app.history.travel(Control::Back, &base).unwrap().1, Some(1));
+    go(&mut app, Control::Back);
+    finish(&mut app, &rx);
+    app.retire_drives(&DriveUpdate::disconnected(letter).unwrap(), Instant::now());
+    assert_eq!(
+        app.history.travel(Control::Back, &base).unwrap().0.folder,
+        previous
+    );
+    assert_eq!(app.history.menu(app.skin).unwrap().items.len(), 1);
+}
+
+#[test]
+fn recheck_retirement_disarms_controls_before_first_commit() {
+    use mdfile_core::sidebar::DriveUpdate;
+    let (_fixture, mut app, _, base, _) = isolated("disarm");
+    let mdfile_core::location::PathRoot::Drive(letter) = *base.root() else {
+        return;
+    };
+    app.begin_navigation(folder(base), None, Instant::now());
+    let up = Target::Nav(Control::Up);
+    app.pressed.press(up);
+    app.retire_drives(
+        &DriveUpdate::disconnected(if letter == 'Z' { 'Y' } else { 'Z' }).unwrap(),
+        Instant::now(),
+    );
+    assert!(app.pressed.is(&up));
+    app.retire_drives(&DriveUpdate::disconnected(letter).unwrap(), Instant::now());
+    assert_eq!(app.pressed.release(Some(&up)), None);
+}
+
+#[test]
+fn retired_back_slot_cannot_restore_selection_scroll_or_hidden_view() {
+    use mdfile_core::{location::PathRoot, sidebar::DriveUpdate};
+    let (fixture, mut app, rx, base, _) = isolated("retire-back");
+    let PathRoot::Drive(letter) = *base.root() else {
+        return;
+    };
+    for n in 0..60 {
+        fs::write(fixture.0.join(format!("item{n}")), []).unwrap();
+    }
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    app.details.reveal(55);
+    app.pane
+        .as_mut()
+        .unwrap()
+        .set_show_hidden(true, Instant::now());
+    finish(&mut app, &rx);
+    app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
+    finish(&mut app, &rx);
+    assert!(app.history.hidden(Some(0)));
+    app.show_history();
+    assert!(app.history_menu.is_some());
+    // Retiring the history model does not depend on a pane or current target.
+    let pane = app.pane.take();
+    app.retire_drives(&DriveUpdate::disconnected(letter).unwrap(), Instant::now());
+    assert!(app.history_menu.is_none());
+    assert!(!app.history.hidden(Some(0)));
+    assert_eq!(app.history.origin(), None);
+    app.pane = pane;
+    go(&mut app, Control::Back);
+    finish(&mut app, &rx);
+    assert!(app.details.selection().is_empty());
+    assert_eq!(app.details.scroll_offset(), 0.);
+    assert_eq!(app.history.origin(), Some(0));
+    assert!(!app.pane.as_ref().unwrap().show_hidden());
+}
+
+#[test]
+fn drive_retirement_discards_queued_reveal_and_rollback_without_losing_unrelated_visit() {
+    use mdfile_core::{location::PathRoot, sidebar::DriveUpdate};
+    let (_fixture, mut app, rx, base, _) = isolated("retire");
+    let PathRoot::Drive(local) = *base.root() else {
+        return;
+    };
+    let other = if local == 'Z' { 'Y' } else { 'Z' };
+    let now = Instant::now();
+    app.begin_navigation(folder(base.clone()), None, now);
+    finish(&mut app, &rx);
+    app.details.reveal(0);
+    let pending = Destination {
+        folder: FolderPath::new(PathRoot::Drive(other), vec!["docs".into()]),
+        select: Some(FileTarget {
+            name: "file.txt".into(),
+            hidden: true,
+        }),
+    };
+    app.queued_visit = Some((pending, None));
+    app.retire_drives(&DriveUpdate::disconnected(other).unwrap(), now);
+    assert!(app.queued_visit.is_none());
+    assert_eq!(app.details.selection().single(), Some(0));
+    assert!(app.history.origin().is_some());
+    let release = app.details.pause_worker();
+    app.hidden_reveal = Some((
+        app.pane.as_ref().unwrap().generation(),
+        app.details.input_revision(),
+    ));
+    app.select_name = Some("child".into());
+    app.select_parent_entry = true;
+    app.retire_drives(&DriveUpdate::disconnected(local).unwrap(), now);
+    assert!(app.history.origin().is_none());
+    assert!(app.select_name.is_none() && app.hidden_reveal.is_none() && !app.select_parent_entry);
+    assert!(!app.details.pending());
+    let _ = release.send(());
+    app.advance_details(now);
+    assert!(app.details.selection().is_empty());
+    assert!(matches!(
+        app.pane.as_ref().unwrap().phase(),
+        PanePhase::Failed(_)
+    ));
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    assert!(app.details.selection().is_empty());
+    assert_eq!(app.history.origin(), Some(0));
+}
+
 struct Fixture(PathBuf);
 impl Drop for Fixture {
     fn drop(&mut self) {

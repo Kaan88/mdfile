@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! mdfile executable entry point.
+//!
+//! The host's drop target is disabled before window creation (M1 task 1b).
 
 mod app;
 mod details;
@@ -9,6 +11,7 @@ mod icons;
 mod navigation;
 mod pathbar;
 mod session;
+mod sidebar;
 mod skin;
 
 use std::path::PathBuf;
@@ -116,7 +119,9 @@ fn main() {
     let dark = mdshared_ui::platform::system_is_dark();
     let initial_exit_code = i32::from(opts.trace_output != TraceOutput::None);
     let exit_code = Arc::new(AtomicI32::new(initial_exit_code));
-    let app = MdfileApp::new(skin, dark, trace, opts, Arc::clone(&exit_code));
+    let mut app = MdfileApp::new(skin, dark, trace, opts, Arc::clone(&exit_code));
+    let store = mdfile_core::sidebar::SidebarStore::local();
+    app.load_sidebar(store.clone());
 
     let config = Config::new("mdfile")
         .winit_drop_target(false)
@@ -126,7 +131,9 @@ fn main() {
         .dark(dark)
         .background_from_env();
 
-    if let Err(e) = host::run(config, app) {
+    let result = host::run(config, app);
+    store.finish();
+    if let Err(e) = result {
         eprintln!("mdfile: {e}");
         std::process::exit(1);
     }

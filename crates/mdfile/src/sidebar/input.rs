@@ -1,0 +1,324 @@
+use super::*;
+#[cfg(feature = "a11y")]
+use mdshared_ui::a11y::{self, accesskit};
+use mdshared_ui::{
+    host::{Button, Event},
+    press,
+    rows::Nav,
+};
+
+#[derive(Default)]
+pub(super) struct Input {
+    pub(super) focus: Option<Entry>,
+    held: Option<Entry>,
+    pointer: (f32, f32),
+    drag: Option<f32>,
+}
+
+impl Input {
+    pub(super) fn cancel_pointer(&mut self) {
+        self.drag = None;
+        self.held = None;
+    }
+
+    pub(super) fn clear_drives(&mut self) {
+        self.drag = None;
+        // A hotplug can put a different drive under a stationary pointer.
+        for item in [&mut self.held, &mut self.focus] {
+            if matches!(item, Some(Entry::Row { group: 1, .. })) {
+                *item = None;
+            }
+        }
+    }
+}
+
+impl Sidebar {
+    pub fn cancel_pointer(&mut self) {
+        self.input.cancel_pointer();
+    }
+
+    pub fn has_focus(&self) -> bool {
+        self.input.focus.is_some()
+    }
+
+    pub fn captures_pointer(&self) -> bool {
+        self.input.drag.is_some() || self.input.held.is_some()
+    }
+
+    /// F6 traverses regions even while the address field is editing. Tab belongs
+    /// to the active editor first (completion), then the window's traversal order.
+    pub fn owns_event(&self, event: &Event) -> bool {
+        if self.area.w == 0. {
+            return false;
+        }
+        match event {
+            Event::Key(k) if !k.mods.alt && !k.mods.control && !k.mods.ctrl => {
+                self.has_focus() || matches!(k.name, Some(KeyName::F(6)))
+            }
+            Event::PointerMove { .. }
+            | Event::PointerLeave
+            | Event::Release {
+                button: Button::Left,
+                ..
+            } => self.captures_pointer(),
+            #[cfg(feature = "a11y")]
+            Event::Action(_) => true, // target lookup rejects requests for other regions
+            _ => false,
+        }
+    }
+
+    pub fn pointer(&self) -> (f32, f32) {
+        self.input.pointer
+    }
+
+    pub fn blur(&mut self) {
+        self.input.focus = None;
+        self.input.cancel_pointer();
+    }
+
+    fn reveal(&mut self, i: usize) {
+        self.sections.scroll = self.sections.reveal(i);
+    }
+
+    /// Returns (handled, action). Only the host decides when to change directories.
+    pub fn input(&mut self, event: &Event) -> (bool, Option<Action>) {
+        let old = self.input.pointer;
+        if press::is_lost(event) {
+            self.input.cancel_pointer();
+            self.input.pointer = (-1., -1.);
+            if matches!(event, Event::Focus(false)) {
+                self.blur()
+            }
+            return (false, None);
+        }
+        if self.area.w == 0.0 {
+            return (false, None);
+        }
+        match *event {
+            Event::PointerMove { x, y } => {
+                self.input.pointer = (x, y);
+                if let Some(grab) = self.input.drag
+                    && let Some((track, thumb)) = self.sections.thumb(self.view)
+                {
+                    self.sections.scroll = f64::from(scroll::offset_for_thumb(
+                        track,
+                        thumb.h,
+                        y - grab,
+                        self.sections.content() as f32,
+                        self.view.h,
+                    ));
+                } else if !self.captures_pointer()
+                    && !self.area.contains(old.0, old.1)
+                    && !self.area.contains(x, y)
+                {
+                    return (false, None);
+                }
+            }
+            Event::PointerLeave => {
+                self.input.pointer = (-1., -1.);
+                return (
+                    self.captures_pointer() || self.area.contains(old.0, old.1),
+                    None,
+                );
+            }
+            Event::Wheel { dy, .. } if self.area.contains(old.0, old.1) => self.scroll_by(-dy),
+            Event::Press {
+                x,
+                y,
+                button: Button::Left,
+                ..
+            } => {
+                self.blur();
+                if !self.area.contains(x, y) {
+                    return (false, None);
+                }
+                self.input.pointer = (x, y);
+                if let Some((track, thumb)) = self.sections.thumb(self.view)
+                    && track.contains(x, y)
+                {
+                    self.input.focus = self.sections.entry(0);
+                    if thumb.contains(x, y) {
+                        self.input.drag = Some(y - thumb.y);
+                    } else {
+                        self.scroll_by(if y < thumb.y {
+                            -self.view.h
+                        } else {
+                            self.view.h
+                        });
+                    }
+                } else {
+                    self.input.held = self.hit(x, y).filter(|entry| {
+                        !matches!(*entry, Entry::Row { group: 1, row } if self.drives[row].unresolved)
+                    });
+                    self.input.focus = self.input.held.filter(|e| matches!(e, Entry::Heading(_)));
+                }
+            }
+            Event::Release {
+                x,
+                y,
+                button: Button::Left,
+            } => {
+                if self.input.drag.take().is_some() {
+                    return (true, None);
+                }
+                let Some(held) = self.input.held.take() else {
+                    return (false, None);
+                };
+                if self.hit(x, y) == Some(held) {
+                    return (true, self.invoke(held));
+                }
+            }
+            Event::Key(ref k) if !k.mods.alt && !k.mods.control && !k.mods.ctrl => {
+                self.input.cancel_pointer();
+                if matches!(k.name, Some(KeyName::Tab | KeyName::F(6))) {
+                    if k.repeat {
+                        return (true, None);
+                    }
+                    if self.input.focus.is_none() {
+                        let i = if k.mods.shift {
+                            self.sections.nav(None, Nav::End).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        self.input.focus = self.sections.entry(i);
+                        self.reveal(i);
+                    } else {
+                        self.blur();
+                    }
+                    return (true, None);
+                }
+                if k.mods.shift {
+                    return (false, None);
+                }
+                let Some(entry) = self.input.focus else {
+                    return (false, None);
+                };
+                let nav = match k.name {
+                    Some(KeyName::Up) => Nav::Up,
+                    Some(KeyName::Down) => Nav::Down,
+                    Some(KeyName::Home) => Nav::Home,
+                    Some(KeyName::End) => Nav::End,
+                    Some(KeyName::PageDown) => Nav::PageDown,
+                    Some(KeyName::PageUp) => Nav::PageUp,
+                    Some(KeyName::Enter | KeyName::Space) if !k.repeat => {
+                        return (true, self.invoke(entry));
+                    }
+                    Some(KeyName::Escape) => {
+                        self.blur();
+                        return (true, None);
+                    }
+                    _ => return (false, None),
+                };
+                if let Some(i) = self.sections.nav(self.sections.index(entry), nav) {
+                    self.input.focus = self.sections.entry(i);
+                    self.reveal(i);
+                }
+            }
+            #[cfg(feature = "a11y")]
+            Event::Action(ref req) => return self.access(req),
+            _ => return (false, None),
+        }
+        (true, None)
+    }
+}
+
+#[cfg(feature = "a11y")]
+impl Sidebar {
+    fn author(&self, entry: Entry) -> String {
+        match entry {
+            Entry::Heading(group) => format!("Sidebar.Section.{group}"),
+            Entry::Row { group: 0, row } => format!("Sidebar.Pin.{}", PINS[row].1),
+            Entry::Row { row, .. } => format!("Sidebar.Drive.{}", self.drives[row].letter),
+        }
+    }
+
+    pub fn nodes(
+        &self,
+        tree: &mut a11y::Tree,
+        children: &mut Vec<accesskit::NodeId>,
+        selected: Option<Target>,
+    ) -> Option<accesskit::NodeId> {
+        if self.area.w == 0.0 {
+            return None;
+        }
+        let mut items = Vec::new();
+        for i in 0..self.sections.len() {
+            if !self.sections.is_shown(i) {
+                continue;
+            }
+            let entry = self.sections.entry(i).unwrap();
+            let author = self.author(entry);
+            let id = a11y::id(&author);
+            let bounds = a11y::clip(self.rect(i), self.view);
+            let r = bounds.unwrap_or(Rect::new(0., 0., 0., 0.));
+            let mut node = match entry {
+                Entry::Heading(group) => a11y::expander(
+                    ["Pinned", "Drives"][group],
+                    &author,
+                    r,
+                    !self.sections.is_collapsed(group),
+                ),
+                Entry::Row { group: 0, row } => {
+                    let mut n = a11y::button(PINS[row].1, &author, r, false);
+                    n.set_selected(selected == Some(Target::Known(PINS[row].0)));
+                    n
+                }
+                Entry::Row { row, .. } => {
+                    let d = &self.drives[row];
+                    let mut n = a11y::button(
+                        &format!("{}{} {}", d.label, d.suffix, d.detail),
+                        &author,
+                        r,
+                        d.unresolved,
+                    );
+                    n.set_selected(selected == Some(Target::Drive(d.letter)));
+                    n
+                }
+            };
+            if bounds.is_none() {
+                node.clear_bounds();
+            }
+            node.add_action(accesskit::Action::ScrollIntoView);
+            tree.add(id, node);
+            items.push(id);
+        }
+        let id = a11y::id("Sidebar");
+        tree.add(id, a11y::group("Sidebar", "Sidebar", self.area, items));
+        children.push(id);
+        self.input.focus.map(|e| a11y::id(&self.author(e)))
+    }
+
+    fn access(&mut self, req: &accesskit::ActionRequest) -> (bool, Option<Action>) {
+        use accesskit::Action as A;
+        for i in 0..self.sections.len() {
+            if !self.sections.is_shown(i) {
+                continue;
+            }
+            let entry = self.sections.entry(i).unwrap();
+            if a11y::id(&self.author(entry)) != req.target_node {
+                continue;
+            }
+            self.input.cancel_pointer();
+            self.reveal(i);
+            match req.action {
+                A::ScrollIntoView => return (true, None),
+                A::Focus => self.input.focus = Some(entry),
+                A::Click => {
+                    self.input.focus = Some(entry);
+                    return (true, self.invoke(entry));
+                }
+                A::Expand | A::Collapse => {
+                    if let Entry::Heading(group) = entry {
+                        self.input.focus = Some(entry);
+                        if self.sections.is_collapsed(group) == (req.action == A::Expand) {
+                            return (true, self.invoke(entry));
+                        }
+                    }
+                }
+                _ => return (false, None),
+            }
+            return (true, None);
+        }
+        (false, None)
+    }
+}
