@@ -15,6 +15,7 @@ mod widths;
 
 use crate::skin::Skin;
 use mdfile_core::listing::{Column, ListingUpdate, PanePhase, real::RealPaneListing};
+use mdfile_core::{session::View, state::ScrollState};
 use mdshared_ui::{
     cursor::{self, Cursor},
     gfx::Rect,
@@ -44,13 +45,29 @@ enum InputOutcome {
     QueueFull,
 }
 
+pub(crate) struct SavedScroll {
+    source: View,
+    position: ScrollState,
+}
+
+impl SavedScroll {
+    // Only the native name crosses views. Table pixels, Grid cell fractions
+    // and absolute fallback coordinates have different units.
+    fn into_view(self, view: View) -> ScrollState {
+        if (self.source == View::Grid) == (view == View::Grid) {
+            self.position
+        } else {
+            ScrollState {
+                top: self.position.top,
+                ..Default::default()
+            }
+        }
+    }
+}
+
 pub struct Bookmark {
     pub show_hidden: bool,
-    grid: Option<mdfile_core::state::ScrollState>,
-    top: Option<std::path::PathBuf>,
-    scroll: f32,
-    offset: f32,
-    across: f32,
+    scroll: SavedScroll,
     keyboard: bool,
     selected: remap::Saved,
 }
@@ -108,7 +125,7 @@ struct DeferredInput {
 
 pub struct Details {
     owner: u64,
-    pub(super) stream_scroll: Option<mdfile_core::state::ScrollState>,
+    pub(super) stream_scroll: Option<SavedScroll>,
     reveal_pending: bool,
     input_revision: u64,
     replay_claimed_rows: bool,
@@ -231,6 +248,7 @@ impl Details {
         } else {
             Default::default()
         };
+        let scroll = self.save_scroll(pane).into_view(tab.view);
         PaneState {
             descriptor: TabDescriptor::Folder(tab),
             activation_blocked: false,
@@ -240,28 +258,41 @@ impl Details {
                 cursor: selection.cursor().and_then(name),
                 anchor: selection.anchor().and_then(name),
             },
-            scroll: self.scroll_state(pane),
+            scroll,
         }
     }
 
-    fn scroll_state(&self, pane: &RealPaneListing) -> mdfile_core::state::ScrollState {
-        if let Some(position) = self.grid_position(pane) {
-            return position;
+    fn save_scroll(&self, pane: &RealPaneListing) -> SavedScroll {
+        if !self.provisional
+            && let Some(position) = self.grid_position(pane)
+        {
+            return SavedScroll {
+                source: View::Grid,
+                position,
+            };
         }
+        self.table_scroll(pane.row(self.rows.visible().start).map(|row| row.name))
+    }
+
+    fn table_scroll(&self, name: Option<&std::ffi::OsStr>) -> SavedScroll {
         let top = self.rows.visible().start;
-        mdfile_core::state::ScrollState {
-            top: pane.row(top).map(|row| row.name.to_owned()),
-            offset: self.rows.scroll - top as f32 * self.rows.row_h,
-            vertical: self.rows.scroll,
-            horizontal: self.across,
+        SavedScroll {
+            // Provisional rows and Tree fallback both use table geometry.
+            source: View::Details,
+            position: ScrollState {
+                top: name.map(ToOwned::to_owned),
+                offset: self.rows.scroll - top as f32 * self.rows.row_h,
+                vertical: self.rows.scroll,
+                horizontal: self.across,
+            },
         }
     }
 
-    pub fn restore_scroll(
-        &mut self,
-        pane: &RealPaneListing,
-        scroll: &mdfile_core::state::ScrollState,
-    ) {
+    pub fn restore_scroll(&mut self, pane: &RealPaneListing, saved: SavedScroll) {
+        self.apply_scroll(pane, &saved.into_view(self.view()));
+    }
+
+    fn apply_scroll(&mut self, pane: &RealPaneListing, scroll: &ScrollState) {
         let Some(rows) = pane.listing() else { return };
         let Some(folder) = pane.content_location().and_then(|l| l.as_folder()) else {
             return;
@@ -281,7 +312,7 @@ impl Details {
     }
 
     pub fn restore_tab(&mut self, pane: &RealPaneListing, saved: &mdfile_core::state::PaneState) {
-        self.restore_scroll(pane, &saved.scroll);
+        self.apply_scroll(pane, &saved.scroll);
         let Some(rows) = pane.listing() else { return };
         let Some(folder) = pane.content_location().and_then(|l| l.as_folder()) else {
             return;
@@ -577,14 +608,9 @@ impl Details {
 
     pub fn depart(&mut self, pane: &RealPaneListing) -> Option<Bookmark> {
         let rows = pane.listing()?;
-        let top = self.rows.visible().start;
         Some(Bookmark {
             show_hidden: pane.show_hidden(),
-            grid: self.grid_position(pane),
-            top: rows.path_at(top),
-            scroll: self.rows.scroll,
-            offset: self.rows.scroll - top as f32 * self.rows.row_h,
-            across: self.across,
+            scroll: self.save_scroll(pane),
             keyboard: self.keyboard,
             selected: self.selected.save(rows),
         })
@@ -602,11 +628,7 @@ impl Details {
         }
         Bookmark {
             show_hidden,
-            grid: None,
-            top: rows.path_at(top),
-            scroll: self.rows.scroll,
-            offset: self.rows.scroll - top as f32 * self.rows.row_h,
-            across: self.across,
+            scroll: self.table_scroll(rows.name(top)),
             keyboard: self.keyboard,
             selected: self.selected.save_rows(remap::SaveRows::Stream(rows)),
         }
@@ -618,25 +640,7 @@ impl Details {
         let Some(folder) = pane.content_location().and_then(|l| l.as_folder()) else {
             return;
         };
-        let top = saved.top.and_then(|p| rows.row_of(&p));
-        let scroll = top.map_or(saved.scroll, |top| {
-            top as f32 * self.rows.row_h + saved.offset
-        });
-        self.rows.scroll = self.rows.clamp_scroll(scroll);
-        self.scroll_x(saved.across);
-        if let Some(grid) = saved.grid {
-            let index = grid
-                .top
-                .as_ref()
-                .and_then(|name| rows.row_of(&folder.to_path_buf().join(name)));
-            self.restore_grid(&grid, index);
-        } else if self.grid_view()
-            && let Some(index) = top
-        {
-            // Streamed rows and visits originally in Details have no Grid
-            // geometry. Carry their named top into the first Grid frame.
-            self.restore_grid(&Default::default(), Some(index));
-        }
+        self.restore_scroll(pane, saved.scroll);
         if let Some(column) = self.header_focus {
             self.focus_column(column);
         }
@@ -1277,6 +1281,10 @@ impl Details {
         self.replay_claimed_rows
     }
 
+    pub fn row_key_intent(&self, event: &Event) -> bool {
+        !self.composing && matches!(event, Event::Key(_)) && self.row_intent(event)
+    }
+
     fn row_intent(&self, event: &Event) -> bool {
         let printable = |s: &str| s.chars().any(|c| !c.is_control());
         match event {
@@ -1291,6 +1299,7 @@ impl Details {
                             && !m.control
                             && match k.name {
                                 Some(Up | Down | Home | End | PageUp | PageDown) => true,
+                                Some(Left | Right) => self.grid_view(),
                                 Some(Char('a')) => m.ctrl && !m.shift,
                                 Some(Space) => m.ctrl,
                                 _ => false,
@@ -1670,7 +1679,7 @@ impl Details {
                 self.rows.scroll = self.rows.clamp_scroll(self.rows.scroll - dy);
                 self.scroll_x(self.across - dx);
                 if pane.is_provisional() && !pane.is_showing_previous() {
-                    self.stream_scroll = Some(self.scroll_state(pane));
+                    self.stream_scroll = Some(self.save_scroll(pane));
                 }
                 self.drag_band();
                 true

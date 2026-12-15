@@ -49,15 +49,7 @@ impl Details {
         if !self.grid_view() {
             return None;
         }
-        let Some(layout) = self.grid.layout.filter(|_| !self.provisional) else {
-            // A streamed table can become a Grid before its first full paint.
-            return Some(ScrollState {
-                top: pane
-                    .row(self.rows.visible().start)
-                    .map(|r| r.name.to_owned()),
-                ..Default::default()
-            });
-        };
+        let layout = self.grid.layout?;
         let anchor = layout.anchor();
         Some(ScrollState {
             top: pane.row(anchor.index).map(|entry| entry.name.to_owned()),
@@ -77,6 +69,14 @@ impl Details {
             });
         } else {
             layout.scroll_to(position.vertical.into());
+        }
+    }
+
+    // A selection made in the provisional table supersedes any incoming
+    // bookmark. The final sort remapped that table, but no Grid existed yet.
+    pub fn seed_stream_grid(&mut self) {
+        if self.grid_view() && self.grid.layout.is_none() {
+            self.restore_grid(&ScrollState::default(), Some(self.rows.visible().start));
         }
     }
 

@@ -64,6 +64,105 @@ fn press(host: &mut Host, app: &mut MdfileApp, x: f32, clicks: u32) {
 }
 
 #[test]
+fn rejected_grid_navigation_cannot_open_pre_reflow_file() {
+    for (view, key_name) in [(View::Grid, KeyName::Right), (View::Details, KeyName::Down)] {
+        for sidebar in [false, true] {
+            let (_fixture, mut app, mut host, calls) =
+                start(&format!("dropped-nav-{view:?}-{sidebar}"), 6);
+            if view == View::Details {
+                ctrl(&mut host, &mut app, KeyName::Char('1'), true);
+                host.paint_rows(&mut app);
+                host.click(&mut app, 1, 1);
+            } else {
+                press(&mut host, &mut app, 400., 1);
+            }
+            assert_eq!(app.details.activation_row(), Some(1));
+            assert!(!app.details_disarmed);
+            if sidebar {
+                ctrl(&mut host, &mut app, KeyName::Char('b'), false);
+            } else {
+                host.size.0 = 1140.;
+                host.event(&mut app, Event::Resize { w: 1140., h: 800. });
+            }
+            title_only(&mut app, &mut host);
+            host.event(&mut app, key(key_name.clone(), Mods::default()));
+            host.paint_rows(&mut app);
+            host.event(&mut app, enter());
+            assert!(!app.tabs.file_pending, "{view:?} sidebar={sidebar}");
+            assert!(app.details_disarmed);
+            assert_eq!(app.details.activation_row(), Some(1));
+            host.event(&mut app, key(key_name.clone(), Mods::default()));
+            assert_eq!(app.details.activation_row(), Some(2));
+            assert!(!app.details_disarmed);
+            no_launch(app, calls);
+        }
+    }
+}
+
+#[test]
+fn back_from_details_uses_departed_grid_name_without_grid_offsets() {
+    let (fixture, mut app, mut host, calls) = start("grid-back-details", 160);
+    fs::write(fixture.0.join("child").join("item"), []).unwrap();
+    wheel(&mut host, &mut app, -1593., false);
+    host.paint_rows(&mut app);
+    let grid = position(&app);
+    assert_ne!(grid.offset, 0.);
+    let base = app.address.base().as_folder().unwrap().clone();
+    app.navigate(&mut host, folder(base.join_segment("child")));
+    host.drain_until(&mut app, ready);
+    host.paint_rows(&mut app);
+    ctrl(&mut host, &mut app, KeyName::Char('1'), true);
+    assert_eq!(app.details.view(), View::Details);
+    app.control(&mut host, Control::Back);
+    host.drain_until(&mut app, ready);
+    host.paint_rows(&mut app);
+    let pane = app.pane.as_ref().unwrap();
+    let tab = Tab {
+        folder: base,
+        view: View::Details,
+        sort: pane.sort(),
+    };
+    let details = app.details.tab_state(pane, tab).scroll;
+    assert_eq!(details.top, grid.top);
+    assert_eq!(details.offset, 0.);
+    assert_eq!(details.vertical, 80. * 28.);
+    no_launch(app, calls);
+}
+
+#[test]
+fn injected_reader_restores_grid_before_the_first_batch() {
+    let (fixture, mut app, _, base, _) = isolated("injected-grid-view");
+    let calls = fake(&mut app);
+    let mut host = Host::new(&mut app);
+    let tab = Tab {
+        folder: base,
+        view: View::Grid,
+        sort: Sort {
+            column: Column::Name,
+            descending: true,
+        },
+    };
+    let mut store = open_store(&fixture);
+    store
+        .set_tabs(&[TabDescriptor::Folder(tab.clone())], 0)
+        .unwrap();
+    store.shutdown(STORE_WAIT).unwrap();
+    *app.session.test_store() = Some(open_store(&fixture));
+    app.start_visit(&mut host);
+    assert_eq!(app.details.view(), tab.view);
+    host.drain_until(&mut app, ready);
+    assert_eq!(app.pane.as_ref().unwrap().sort(), tab.sort);
+    assert_eq!(app.details.view(), tab.view);
+    app.session
+        .test_store()
+        .take()
+        .unwrap()
+        .shutdown(STORE_WAIT)
+        .unwrap();
+    no_launch(app, calls);
+}
+
+#[test]
 fn grid_bursts_accumulate_and_reflows_keep_the_original_anchor() {
     let (_fixture, mut app, mut host, calls) = start("grid-burst", 160);
     for _ in 0..4 {

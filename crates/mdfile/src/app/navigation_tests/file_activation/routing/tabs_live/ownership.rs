@@ -123,6 +123,104 @@ fn closed_and_duplicated_streams_cannot_dispatch_an_old_committed_identity() {
 }
 
 #[test]
+fn streamed_table_selection_seeds_first_grid_frame_after_sort() {
+    let (fixture, mut app, _, base, _) = isolated("grid-stream-anchor");
+    let calls = fake(&mut app);
+    fill(&fixture.0.join("child"), 240);
+    let mut host = Host::new(&mut app);
+    host.size.1 = 240.;
+    bounded(&mut app);
+    app.details.set_view(View::Grid);
+    let child = base.join_segment("child");
+    app.navigate(&mut host, target(child.clone()));
+    host.drain_until(&mut app, |a| a.pane.as_ref().unwrap().row_count() >= 120);
+    assert!(app.pane.as_ref().unwrap().is_provisional());
+    host.paint_rows(&mut app);
+    host.event(&mut app, Event::PointerMove { x: 450., y: 150. });
+    host.event(
+        &mut app,
+        Event::Wheel {
+            dx: 0.,
+            dy: -2240.,
+            precise: false,
+        },
+    );
+    host.paint_rows(&mut app);
+    let pane = app.pane.as_ref().unwrap();
+    let tab = Tab {
+        folder: child,
+        view: View::Grid,
+        sort: pane.sort(),
+    };
+    let before = app.details.tab_state(pane, tab.clone()).scroll;
+    assert_eq!(before.top.as_deref(), Some(pane.row(80).unwrap().name));
+    host.click(&mut app, 0, 1);
+    assert_eq!(app.details.activation_row(), Some(80));
+    assert!(app.details.stream_scroll.is_none());
+    host.drain_until(&mut app, ready);
+    host.paint_rows(&mut app);
+    let after = app.details.tab_state(app.pane.as_ref().unwrap(), tab);
+    assert_eq!(after.selection.cursor, before.top);
+    assert_eq!(after.scroll.top, before.top);
+    no_launch(app, calls);
+}
+
+#[test]
+#[cfg(windows)]
+fn deferred_stream_wheel_converts_details_pixels_to_grid_by_name() {
+    let (fixture, mut app, rx, base, _) = isolated("grid-hidden-wheel");
+    let calls = fake(&mut app);
+    fill(&fixture.0, 160);
+    let child = base.join_segment("child");
+    let attrib = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/attrib.exe");
+    assert!(
+        std::process::Command::new(attrib)
+            .arg("+H")
+            .arg(child.to_path_buf())
+            .status()
+            .unwrap()
+            .success()
+    );
+    app.begin_navigation(folder(child), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.size.1 = 240.;
+    bounded(&mut app);
+    app.control(&mut host, Control::Up);
+    stream(&mut host, &mut app);
+    host.event(&mut app, Event::PointerMove { x: 450., y: 150. });
+    host.event(
+        &mut app,
+        Event::Wheel {
+            dx: 0.,
+            dy: -120.,
+            precise: false,
+        },
+    );
+    let pane = app.pane.as_ref().unwrap();
+    let mut tab = Tab {
+        folder: base,
+        view: View::Details,
+        sort: pane.sort(),
+    };
+    let before = app.details.tab_state(pane, tab.clone()).scroll;
+    assert_eq!(before.offset, 8.);
+    host.drain_until(&mut app, ready);
+    assert!(app.hidden_reveal.is_some() && app.details.stream_scroll.is_some());
+    host.paint_rows(&mut app);
+    ctrl(&mut host, &mut app, KeyName::Char('2'), true);
+    assert_eq!(app.details.view(), View::Grid);
+    host.drain_until(&mut app, |a| a.hidden_reveal.is_none());
+    host.paint_rows(&mut app);
+    tab.view = View::Grid;
+    let after = app.details.tab_state(app.pane.as_ref().unwrap(), tab);
+    assert_eq!(after.selection.cursor.as_deref(), Some("child".as_ref()));
+    assert_eq!(after.scroll.top, before.top);
+    assert_eq!(after.scroll.offset, 0.);
+    no_launch(app, calls);
+}
+
+#[test]
 fn wheel_only_stream_restores_anchor_without_suppressing_target() {
     for explicit in [false, true] {
         let (fixture, mut app, _rx, base, drives) = isolated(&format!("tabs-wheel-{explicit}"));
