@@ -1,0 +1,299 @@
+use super::*;
+
+fn bounded(app: &mut MdfileApp) {
+    let pane = app.pane.as_mut().unwrap();
+    pane.set_batch_options(
+        pane.batch_options()
+            .with_max_entries(1)
+            .with_max_pending_batches(1),
+    );
+}
+
+fn stream(host: &mut Host, app: &mut MdfileApp) {
+    host.drain_until(app, |a| {
+        a.pane
+            .as_ref()
+            .is_some_and(|p| p.is_provisional() && p.row_count() >= 16)
+    });
+    assert!(app.pane.as_ref().unwrap().is_provisional());
+    host.paint_rows(app);
+}
+
+fn target(folder: FolderPath) -> Destination {
+    Destination {
+        folder,
+        select: Some(mdfile_core::completion::FileTarget {
+            name: "row00".into(),
+            hidden: false,
+        }),
+    }
+}
+
+fn fill(path: &std::path::Path, count: usize) {
+    for n in 0..count {
+        fs::write(path.join(format!("row{n:02}")), []).unwrap();
+    }
+}
+
+#[test]
+fn retry_after_stream_takeover_cannot_resurrect_previous_selection_or_explicit_target() {
+    for (switched, fresh) in [(true, false), (false, false), (true, true)] {
+        let (fixture, mut app, _rx, base, drives) =
+            isolated(&format!("tabs-retry-owner-{switched}-{fresh}"));
+        app.state.process.caches.net = NetServices::with_classifier(drives);
+        let calls = fake(&mut app);
+        fill(&fixture.0.join("child"), 60);
+        let mut host = Host::new(&mut app);
+        bounded(&mut app);
+        app.navigate(&mut host, target(base.join_segment("child")));
+        stream(&mut host, &mut app);
+        if switched {
+            host.click(&mut app, 0, 1);
+            ctrl(&mut host, &mut app, KeyName::Char('t'), false);
+            ctrl(&mut host, &mut app, KeyName::Tab, false);
+            stream(&mut host, &mut app);
+        }
+        host.click(&mut app, 1, 1);
+        assert_eq!(app.details.selection().single(), Some(1));
+        let pane = app.pane.as_mut().unwrap();
+        let update = pane.tick(Instant::now() + Duration::from_secs(16));
+        assert!(matches!(pane.phase(), PanePhase::Failed(_)));
+        app.pages.observe(pane);
+        app.details.update(pane, update);
+        app.resolve_selection();
+        host.event(&mut app, key(KeyName::F(5), Mods::default()));
+        let selected = fresh.then(|| {
+            stream(&mut host, &mut app);
+            host.click(&mut app, 2, 1);
+            app.pane.as_ref().unwrap().path_at(2).unwrap()
+        });
+        host.drain_until(&mut app, ready);
+        host.paint_rows(&mut app);
+        host.event(&mut app, enter());
+        if let Some(expected) = selected {
+            assert!(app.tabs.file_pending);
+            assert_eq!(calls.recv_timeout(STORE_WAIT).unwrap(), expected);
+        } else {
+            assert!(!app.tabs.file_pending);
+            assert!(app.details.selection().is_empty());
+            no_launch(app, calls);
+        }
+    }
+}
+
+#[test]
+fn closed_and_duplicated_streams_cannot_dispatch_an_old_committed_identity() {
+    for action in ["duplicate", "close", "others", "right"] {
+        let (fixture, mut app, _rx, base, drives) = isolated(&format!("tabs-stream-copy-{action}"));
+        app.state.process.caches.net = NetServices::with_classifier(drives);
+        let calls = fake(&mut app);
+        fill(&fixture.0.join("child"), 60);
+        let child = base.join_segment("child");
+        let mut host = Host::new(&mut app);
+        let home = app.window().active_tab().id();
+        ctrl(&mut host, &mut app, KeyName::Char('t'), false);
+        app.navigate(&mut host, folder(child.clone()));
+        host.drain_until(&mut app, ready);
+        host.paint_rows(&mut app);
+        host.click(&mut app, 0, 1);
+        let id = app.window().active_tab().id();
+        bounded(&mut app);
+        app.navigate(&mut host, folder(child));
+        stream(&mut host, &mut app);
+        let row = usize::from(app.pane.as_ref().unwrap().row(0).unwrap().name == "row00");
+        host.click(&mut app, row, 1);
+        assert_eq!(app.details.selection().single(), Some(row));
+        match action {
+            "duplicate" => app.tab_command(&mut host, TabCommand::Duplicate(id)),
+            "others" => app.tab_command(&mut host, TabCommand::CloseOthers(home)),
+            "right" => app.tab_command(&mut host, TabCommand::CloseRight(home)),
+            _ => ctrl(&mut host, &mut app, KeyName::Char('w'), false),
+        }
+        if action != "duplicate" {
+            ctrl(&mut host, &mut app, KeyName::Char('t'), true);
+        }
+        host.drain_until(&mut app, ready);
+        host.paint_rows(&mut app);
+        host.event(&mut app, enter());
+        assert!(!app.tabs.file_pending, "{action}");
+        assert!(app.details.selection().is_empty());
+        assert!(app.details_disarmed);
+        no_launch(app, calls);
+    }
+}
+
+#[test]
+fn wheel_only_stream_restores_anchor_without_suppressing_target() {
+    for explicit in [false, true] {
+        let (fixture, mut app, _rx, base, drives) = isolated(&format!("tabs-wheel-{explicit}"));
+        app.state.process.caches.net = NetServices::with_classifier(drives);
+        let calls = fake(&mut app);
+        let dir = fixture.0.join("child");
+        fill(&dir, 80);
+        let mut host = Host::new(&mut app);
+        host.size.1 = 240.;
+        bounded(&mut app);
+        let child = base.join_segment("child");
+        app.navigate(
+            &mut host,
+            if explicit {
+                target(child.clone())
+            } else {
+                folder(child.clone())
+            },
+        );
+        stream(&mut host, &mut app);
+        host.event(&mut app, Event::PointerMove { x: 450., y: 150. });
+        host.event(
+            &mut app,
+            Event::Wheel {
+                dx: 0.,
+                dy: -120.,
+                precise: false,
+            },
+        );
+        let pane = app.pane.as_ref().unwrap();
+        let tab = Tab {
+            folder: child,
+            view: View::Details,
+            sort: pane.sort(),
+        };
+        let before = app.details.tab_state(pane, tab.clone()).scroll;
+        assert!(before.vertical > 0.);
+        for expire in [true, false] {
+            ctrl(&mut host, &mut app, KeyName::Char('t'), false);
+            if expire {
+                app.sync_tabs(&mut host, app.window().next_eviction().unwrap(), false);
+                for n in 0..8 {
+                    fs::write(dir.join(format!("added{n}")), []).unwrap();
+                    fs::write(dir.join(format!("zzz{n}")), []).unwrap();
+                }
+            }
+            ctrl(&mut host, &mut app, KeyName::Tab, false);
+        }
+        host.drain_until(&mut app, ready);
+        let pane = app.pane.as_ref().unwrap();
+        let after = app.details.tab_state(pane, tab);
+        assert_eq!(after.scroll.top, before.top);
+        assert_eq!(after.scroll.offset, before.offset);
+        assert_eq!(after.selection.selected.len(), usize::from(explicit));
+        if explicit {
+            assert_eq!(after.selection.selected[0], "row00");
+        }
+        no_launch(app, calls);
+    }
+}
+
+#[test]
+fn large_stream_keeps_names_while_departed_visit_is_still_packing() {
+    let (fixture, mut app, rx, base, drives) = isolated("tabs-packing");
+    app.state.process.caches.net = NetServices::with_classifier(drives);
+    let calls = fake(&mut app);
+    fill(&fixture.0, 270);
+    fill(&fixture.0.join("child"), 310);
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.paint_rows(&mut app);
+    ctrl(&mut host, &mut app, KeyName::Char('a'), false);
+    assert!(app.details.selection().len() > 256);
+    let resume = app.details.pause_worker();
+    bounded(&mut app);
+    app.navigate(&mut host, folder(base.join_segment("child")));
+    host.drain_until(&mut app, |a| {
+        a.pane
+            .as_ref()
+            .is_some_and(|p| p.is_provisional() && p.row_count() >= 260)
+    });
+    host.paint_rows(&mut app);
+    ctrl(&mut host, &mut app, KeyName::Char('a'), false);
+    let count = app.details.selection().len();
+    assert!(count > 256 && count < 310);
+    ctrl(&mut host, &mut app, KeyName::Char('t'), false);
+    ctrl(&mut host, &mut app, KeyName::Tab, false);
+    host.drain_until(&mut app, ready);
+    // The receiver moves from the history slot to the queued restore before
+    // either pack has started. Dropping the slot must not cancel that job.
+    assert!(app.details.pending());
+    resume.send(()).unwrap();
+    let end = Instant::now() + STORE_WAIT;
+    while app.details.blocks_listing() {
+        assert!(Instant::now() < end);
+        app.schedule_details(&mut host);
+        std::thread::yield_now();
+    }
+    assert_eq!(app.details.selection().len(), count);
+    no_launch(app, calls);
+}
+
+#[cfg(windows)]
+fn replace(app: &mut MdfileApp, host: &mut Host, base: &FolderPath) {
+    let mdfile_core::location::PathRoot::Drive(letter) = *base.root() else {
+        panic!()
+    };
+    app.places.fixture_update = mdfile_core::sidebar::DriveUpdate::disconnected(letter);
+    app.route_message(host, Msg::Places);
+}
+
+#[cfg(windows)]
+#[test]
+fn retired_failed_new_visit_must_not_overwrite_its_origin_slot() {
+    for expire in [false, true] {
+        let (fixture, mut app, rx, base, drives) = isolated(&format!("tabs-retire-slot-{expire}"));
+        app.state.process.caches.net = NetServices::with_classifier(drives);
+        let calls = fake(&mut app);
+        app.begin_navigation(folder(base.clone()), None, Instant::now());
+        finish(&mut app, &rx);
+        let mut host = Host::new(&mut app);
+        let missing = base.join_segment("missing");
+        app.navigate(&mut host, folder(missing.clone()));
+        host.drain_until(&mut app, |a| {
+            matches!(a.pane.as_ref().unwrap().phase(), PanePhase::Failed(_))
+        });
+        ctrl(&mut host, &mut app, KeyName::Char('t'), false);
+        if expire {
+            app.sync_tabs(&mut host, app.window().next_eviction().unwrap(), false);
+        }
+        replace(&mut app, &mut host, &base);
+        fs::create_dir(fixture.0.join("missing")).unwrap();
+        ctrl(&mut host, &mut app, KeyName::Tab, false);
+        host.event(&mut app, key(KeyName::F(5), Mods::default()));
+        host.drain_until(&mut app, ready);
+        assert_eq!(
+            app.history
+                .destination(app.history.origin().unwrap())
+                .folder,
+            missing
+        );
+        assert!(app.enabled(Control::Back));
+        host.event(&mut app, key(KeyName::Backspace, Mods::default()));
+        host.drain_until(&mut app, ready);
+        assert_eq!(app.address.base().as_folder(), Some(&base));
+        no_launch(app, calls);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn retired_lazy_background_waits_for_explicit_reopen() {
+    let (_fixture, mut app, rx, base, drives) = isolated("tabs-retire-lazy");
+    app.state.process.caches.net = NetServices::with_classifier(drives);
+    let calls = fake(&mut app);
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    app.tab_command(
+        &mut host,
+        TabCommand::Background(base.join_segment("child")),
+    );
+    replace(&mut app, &mut host, &base);
+    ctrl(&mut host, &mut app, KeyName::Tab, false);
+    assert!(app.pane.as_ref().unwrap().active_read_id().is_none());
+    assert!(
+        matches!(app.pane.as_ref().unwrap().phase(), PanePhase::Failed(e)
+        if e.kind == mdfile_core::listing::ListingErrorKind::DriveChanged)
+    );
+    host.event(&mut app, key(KeyName::F(5), Mods::default()));
+    host.drain_until(&mut app, ready);
+    no_launch(app, calls);
+}

@@ -104,6 +104,7 @@ struct DeferredInput {
 
 pub struct Details {
     owner: u64,
+    pub(super) stream_scroll: Option<mdfile_core::state::ScrollState>,
     reveal_pending: bool,
     input_revision: u64,
     replay_claimed_rows: bool,
@@ -215,9 +216,8 @@ impl Details {
         pane: &RealPaneListing,
         tab: mdfile_core::session::Tab,
     ) -> mdfile_core::state::PaneState {
-        use mdfile_core::state::{PaneState, ScrollState, SelectionState, TabDescriptor};
+        use mdfile_core::state::{PaneState, SelectionState, TabDescriptor};
         let name = |i| pane.row(i).map(|r| r.name.to_owned());
-        let top = self.rows.visible().start;
         let selection = &self.selected.value;
         let selected = if selection.iter().nth(256).is_none() {
             selection.iter().filter_map(name).collect()
@@ -227,28 +227,37 @@ impl Details {
         PaneState {
             descriptor: TabDescriptor::Folder(tab),
             activation_blocked: false,
+            requires_refresh: false,
             selection: SelectionState {
                 selected,
                 cursor: selection.cursor().and_then(name),
                 anchor: selection.anchor().and_then(name),
             },
-            scroll: ScrollState {
-                top: name(top),
-                offset: self.rows.scroll - top as f32 * self.rows.row_h,
-                vertical: self.rows.scroll,
-                horizontal: self.across,
-            },
+            scroll: self.scroll_state(pane),
         }
     }
 
-    pub fn restore_tab(&mut self, pane: &RealPaneListing, saved: &mdfile_core::state::PaneState) {
+    fn scroll_state(&self, pane: &RealPaneListing) -> mdfile_core::state::ScrollState {
+        let top = self.rows.visible().start;
+        mdfile_core::state::ScrollState {
+            top: pane.row(top).map(|row| row.name.to_owned()),
+            offset: self.rows.scroll - top as f32 * self.rows.row_h,
+            vertical: self.rows.scroll,
+            horizontal: self.across,
+        }
+    }
+
+    pub fn restore_scroll(
+        &mut self,
+        pane: &RealPaneListing,
+        scroll: &mdfile_core::state::ScrollState,
+    ) {
         let Some(rows) = pane.listing() else { return };
         let Some(folder) = pane.content_location().and_then(|l| l.as_folder()) else {
             return;
         };
         let path = folder.to_path_buf();
         let row = |name: &std::ffi::OsString| rows.row_of(&path.join(name));
-        let scroll = &saved.scroll;
         let y = scroll
             .top
             .as_ref()
@@ -258,6 +267,16 @@ impl Details {
             });
         self.rows.scroll = self.rows.clamp_scroll(y);
         self.scroll_x(scroll.horizontal);
+    }
+
+    pub fn restore_tab(&mut self, pane: &RealPaneListing, saved: &mdfile_core::state::PaneState) {
+        self.restore_scroll(pane, &saved.scroll);
+        let Some(rows) = pane.listing() else { return };
+        let Some(folder) = pane.content_location().and_then(|l| l.as_folder()) else {
+            return;
+        };
+        let path = folder.to_path_buf();
+        let row = |name: &std::ffi::OsString| rows.row_of(&path.join(name));
         let s = &saved.selection;
         let selection = self.selected.edit();
         selection.reset();
@@ -280,6 +299,7 @@ impl Details {
         let empty = Rect::new(0., 0., 0., 0.);
         let mut result = Self {
             owner: 0,
+            stream_scroll: None,
             reveal_pending: false,
             input_revision: 0,
             replay_claimed_rows: false,
@@ -624,13 +644,16 @@ impl Details {
         // the next Enter even when the cursor has just been restored.
         let composing = self.composing;
         let header = self.header_focus;
+        let scroll = self.stream_scroll.take();
         self.navigation();
+        self.stream_scroll = scroll;
         self.composing = composing;
         self.header_focus = header;
         self.rows.count = count;
     }
 
     pub fn navigation(&mut self) {
+        self.stream_scroll = None;
         self.previous_viewport = false;
         self.reveal_pending = false;
         self.blur();
@@ -1525,6 +1548,7 @@ impl Details {
         let intent = self.row_intent(event);
         let applied = self.execute_input(pane, event, mods, now, double);
         if applied && intent && self.deferred.is_none() {
+            self.stream_scroll = None;
             self.input_revision = self.input_revision.wrapping_add(1);
         }
         applied
@@ -1602,6 +1626,9 @@ impl Details {
             {
                 self.rows.scroll = self.rows.clamp_scroll(self.rows.scroll - dy);
                 self.scroll_x(self.across - dx);
+                if pane.is_provisional() && !pane.is_showing_previous() {
+                    self.stream_scroll = Some(self.scroll_state(pane));
+                }
                 self.drag_band();
                 true
             }

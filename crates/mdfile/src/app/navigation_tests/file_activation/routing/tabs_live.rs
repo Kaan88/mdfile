@@ -1,6 +1,7 @@
 use super::*;
 use crate::app::tabs::TabCommand;
 mod lifetime;
+mod ownership;
 mod review;
 
 fn ctrl(host: &mut Host, app: &mut MdfileApp, name: KeyName, shift: bool) {

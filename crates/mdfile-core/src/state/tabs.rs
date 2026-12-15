@@ -59,6 +59,8 @@ pub struct PaneState {
     pub scroll: ScrollState,
     /// A selection survives lost focus, but authorization to open it does not.
     pub activation_blocked: bool,
+    /// A live path on a replaced drive must be explicitly reopened.
+    pub requires_refresh: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +105,9 @@ pub struct TabState {
     pub panes: Vec<PaneState>,
     pub active_pane: usize,
     listing: Option<Listing>,
+    // The live stream owns selection. Copies have no stream, so they must
+    // not inherit permission to activate a row from its previous snapshot.
+    uncommitted_input: bool,
 }
 
 impl TabState {
@@ -112,6 +117,7 @@ impl TabState {
             panes: vec![pane],
             active_pane: 0,
             listing: None,
+            uncommitted_input: false,
         }
     }
 
@@ -221,6 +227,15 @@ impl WindowState {
         tab.panes[tab.active_pane].activation_blocked = blocked;
     }
 
+    pub fn invalidate_active_bookmark(&mut self) {
+        let index = self.active_index();
+        let tab = &mut self.tabs[index];
+        tab.uncommitted_input = true;
+        let pane = &mut tab.panes[tab.active_pane];
+        pane.selection = SelectionState::default();
+        pane.scroll = ScrollState::default();
+    }
+
     /// Hidden replay may finish a selection edit but cannot navigate, grant
     /// activation, or publish into a replacement residency of the same tab.
     pub fn update_hidden_bookmark(&mut self, id: ResidencyId, saved: PaneState) -> bool {
@@ -243,17 +258,19 @@ impl WindowState {
     /// Keep the path available for explicit travel, but never apply old
     /// native identities to a new volume, including after Reopen or Duplicate.
     pub fn retire_bookmarks(&mut self, changed: impl Fn(&FolderPath) -> bool) {
-        for pane in self
-            .tabs
-            .iter_mut()
-            .flat_map(|tab| &mut tab.panes)
-            .chain(&mut self.closed_tabs)
-        {
+        let retire = |pane: &mut PaneState, live| {
             if matches!(&pane.descriptor, TabDescriptor::Folder(tab) if changed(&tab.folder)) {
                 pane.selection = SelectionState::default();
                 pane.scroll = ScrollState::default();
                 pane.activation_blocked = true;
+                pane.requires_refresh |= live;
             }
+        };
+        for pane in self.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
+            retire(pane, true);
+        }
+        for pane in &mut self.closed_tabs {
+            retire(pane, false);
         }
     }
 
@@ -278,6 +295,7 @@ impl WindowState {
             self.pending_release.push(id);
             tab.listing = None;
         }
+        tab.uncommitted_input = false;
         tab.panes[tab.active_pane] = pane;
         true
     }
@@ -361,7 +379,8 @@ impl WindowState {
 
     pub fn duplicate(&mut self, id: TabId, now: Instant) -> Option<TabId> {
         let index = self.index(id)?;
-        let pane = self.tabs[index].active_pane()?.clone();
+        let mut pane = self.tabs[index].active_pane()?.clone();
+        pane.activation_blocked |= self.tabs[index].uncommitted_input;
         let copy = self.append(pane);
         self.reorder(copy, index + 1);
         self.activate(copy, now);
@@ -399,8 +418,9 @@ impl WindowState {
             if let Some(listing) = tab.listing {
                 self.pending_release.push(listing.id);
             }
-            self.closed_tabs
-                .push(tab.panes.swap_remove(tab.active_pane));
+            let mut pane = tab.panes.swap_remove(tab.active_pane);
+            pane.activation_blocked |= tab.uncommitted_input;
+            self.closed_tabs.push(pane);
         }
         if self.index(self.active).is_none() {
             self.show(start.min(self.tabs.len() - 1), now);

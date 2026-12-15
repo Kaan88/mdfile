@@ -368,18 +368,24 @@ impl Selected {
         let Some(mut charge) = self.budget.reserve(size_of_val(value.ranges()), &weak) else {
             return slot;
         };
-        // Only one source snapshot per pane may wait for packing. The
-        // returned empty slot still supersedes any earlier automatic target.
-        if self.packing() {
+        // Normal departure waits for packing. A stream has to relinquish its
+        // reader immediately, so allow one additional source on the same FIFO.
+        // Share the liveness token: cleanup waits for both jobs even if one
+        // cannot be submitted. Never accumulate scans on repeated switching.
+        const MAX_PACKING: usize = 2;
+        if self.packing.strong_count() >= MAX_PACKING {
+            self.error = Some("Selection worker busy · Select items again");
             return slot;
         }
         let budget = self.budget.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         *slot.0.lock().unwrap() = Some(Payload::Large(rx));
-        let packing = Arc::new(());
+        let packing = self.packing.upgrade().unwrap_or_default();
         self.packing = Arc::downgrade(&packing);
         self.submit(Box::new(move || {
             let _packing = packing;
+            // Restore may already have moved the receiver out of its slot
+            // and queued it behind us; the weak slot is only for budgeting.
             let value = if tighten_on_worker {
                 value.clone()
             } else {

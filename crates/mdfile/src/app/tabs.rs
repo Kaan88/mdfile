@@ -45,6 +45,7 @@ struct Travel {
     parent: bool,
     restore: bool,
     streamed: Option<crate::details::Bookmark>,
+    scroll: Option<mdfile_core::state::ScrollState>,
     retired: bool,
 }
 
@@ -59,6 +60,7 @@ impl Travel {
             parent: false,
             restore: false,
             streamed: None,
+            scroll: None,
             retired: true,
         }
     }
@@ -66,6 +68,7 @@ impl Travel {
 
 struct Cold {
     address: FolderPath,
+    index: Option<usize>,
     history: History,
     details: Details,
     restart: Option<Travel>,
@@ -101,21 +104,25 @@ impl Runtime {
 
     pub(super) fn retire(&mut self, update: &DriveUpdate, now: Instant) {
         let changed = |f: &FolderPath| matches!(f.root(), PathRoot::Drive(c) if update.changed(*c));
-        let retire = |request: &mut Option<Travel>, address: &FolderPath, origin| {
+        let retire = |request: &mut Option<Travel>, address: &FolderPath, index| {
             if let Some(t) = request {
                 if changed(&t.dest.folder) {
                     *t = Travel::retired(t.dest.folder.clone(), t.index);
                 }
             } else if changed(address) {
-                *request = Some(Travel::retired(address.clone(), origin));
+                *request = Some(Travel::retired(address.clone(), index));
             }
         };
         for cold in self.cold.values_mut() {
-            retire(&mut cold.restart, &cold.address, cold.history.origin());
+            retire(&mut cold.restart, &cold.address, cold.index);
             cold.history.retire(&changed);
         }
         for r in self.parked.values_mut() {
-            retire(&mut r.restart, &r.address, r.history.origin());
+            retire(
+                &mut r.restart,
+                &r.address,
+                r.history.target_index(&r.address),
+            );
             r.history.retire(&changed);
             let displayed = r
                 .pane
@@ -222,15 +229,34 @@ impl MdfileApp {
         let (PanePhase::Ready { location } | PanePhase::Disconnected { location, .. }) =
             pane.phase()
         else {
+            // Tab commands snapshot the core before hide_tab can pack names.
+            // A copy may use the committed folder but not its obsolete cursor.
+            if self.history.has_streamed()
+                || self
+                    .history
+                    .selection_superseded(self.details.input_revision())
+                || self.details.queued_edits()
+            {
+                self.window_mut().invalidate_active_bookmark();
+            }
             return;
         };
         let (Some(folder), Some(view)) = (location.as_folder(), pane.displayed_view()) else {
             return;
         };
+        // Selection resolution can reveal a target or restore a bookmark.
+        // The wheel owns only the viewport, so apply its anchor afterwards.
+        if !bookmark
+            && self.hidden_reveal.is_none()
+            && let Some(scroll) = self.details.stream_scroll.take()
+        {
+            self.details.restore_scroll(pane, &scroll);
+        }
         if (!bookmark || self.details.pending())
             && matches!(
-                self.window().active_tab().active_pane().map(|p| &p.descriptor),
-                Some(TabDescriptor::Folder(t)) if t.folder == *folder && t.sort == view.sort
+                self.window().active_tab().active_pane(),
+                Some(PaneState { descriptor: TabDescriptor::Folder(t), requires_refresh: false, .. })
+                    if t.folder == *folder && t.sort == view.sort
             )
         {
             return;
@@ -427,6 +453,7 @@ impl MdfileApp {
                     parent: false,
                     restore: false,
                     streamed: None,
+                    scroll: None,
                     retired: false,
                 })
             } else if retired {
@@ -459,6 +486,7 @@ impl MdfileApp {
                     parent: self.select_parent_entry,
                     restore: self.tabs.restore == Some(generation),
                     streamed,
+                    scroll: self.details.stream_scroll.take(),
                     retired: false,
                 })
             } else {
@@ -526,11 +554,13 @@ impl MdfileApp {
                 && live(id.tab)
             {
                 r.history.depart(&r.pane, &mut r.details);
+                let index = r.history.target_index(&r.address);
                 r.history.clear_request();
                 r.details.navigation();
                 self.tabs.cold.insert(
                     id.tab,
                     Cold {
+                        index,
                         address: r.address,
                         history: r.history,
                         details: r.details,
@@ -556,13 +586,20 @@ impl MdfileApp {
             // A retired visit has lost its rollback rights. In particular,
             // don't fall back to the core copy of its old selection.
             let mut restore = true;
-            let mut restart = None;
-            if let Some(cold) = self.tabs.cold.remove(&id.tab) {
+            let restart = if let Some(cold) = self.tabs.cold.remove(&id.tab) {
                 restore = cold.history.origin().is_some();
                 self.history = cold.history;
                 self.details.exchange_tab(cold.details);
-                restart = cold.restart;
-            }
+                cold.restart
+            } else {
+                // Never-activated folders have neither a parked runtime nor
+                // cold history. The descriptor owns their retirement barrier.
+                self.window()
+                    .active_tab()
+                    .active_pane()
+                    .filter(|p| p.requires_refresh)
+                    .map(|_| Travel::retired(tab.folder.clone(), None))
+            };
             self.install_pane(cx, id, &tab, now);
             let index = self
                 .history
@@ -580,6 +617,7 @@ impl MdfileApp {
                     parent: false,
                     restore,
                     streamed: None,
+                    scroll: None,
                     retired: false,
                 }),
                 now,
@@ -648,6 +686,7 @@ impl MdfileApp {
             self.history.resume_streamed(saved);
         }
         self.prepare_visit(cx, travel.dest, travel.index, now);
+        self.details.stream_scroll = travel.scroll;
         self.select_parent_entry |= travel.parent;
         self.tabs.restore = travel
             .restore
