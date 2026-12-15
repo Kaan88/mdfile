@@ -1,0 +1,298 @@
+//! Instrumented host only. All timestamps use the process creation origin.
+mod request;
+#[cfg(test)]
+mod tests;
+
+use crate::details::Details;
+use mdfile_core::{
+    listing::{Column, Generation, PanePhase, real::RealPaneListing},
+    trace::StartupTrace,
+};
+use mdshared_ui::host::Presented;
+use request::Request;
+use serde::Serialize;
+use serde_json::json;
+use std::{
+    ffi::OsString,
+    fs::File,
+    io::{self, Write},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Paint {
+    pub rows: usize,
+    pub complete: bool,
+    pub drawn: usize,
+    pub files: usize,
+    pub offset: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Draw {
+    frame: u64,
+    start: Instant,
+    paint: Option<Paint>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct Mark {
+    frame: u64,
+    ms: f64,
+    rows: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+struct Scroll {
+    start_ms: f64,
+    end_ms: f64,
+    moved_frames: usize,
+    attempts_ms: Vec<Option<f64>>,
+    drawn_rows: usize,
+    file_rows: usize,
+    min_file_rows: Option<usize>,
+    #[serde(skip)]
+    top: f32,
+    #[serde(skip)]
+    down: bool,
+    #[serde(skip)]
+    pending: Option<(u64, f32)>,
+    #[serde(skip)]
+    last_visible: Option<f32>,
+}
+
+impl Scroll {
+    fn record(&mut self, attempt: Option<(Paint, Duration)>) -> io::Result<()> {
+        let Some((paint, elapsed)) = attempt else {
+            self.attempts_ms.push(None);
+            return Ok(());
+        };
+        if !paint.complete || paint.files == 0 || paint.files != paint.drawn {
+            return Err(io::Error::other("scroll outside file rows"));
+        }
+        if self.last_visible.replace(paint.offset) == Some(paint.offset) {
+            return Err(io::Error::other("unchanged visible scroll offset"));
+        }
+        self.moved_frames += 1;
+        self.file_rows += paint.files;
+        self.drawn_rows += paint.drawn;
+        self.min_file_rows = Some(self.min_file_rows.unwrap_or(usize::MAX).min(paint.files));
+        self.attempts_ms
+            .push(Some((elapsed.as_secs_f64() * 1e6).round() / 1000.));
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Session {
+    request: Request,
+    origin: Instant,
+    pub dir: PathBuf,
+    pub generation: Option<Generation>,
+    draw: Option<Draw>,
+    first: u64,
+    usable: Option<Mark>,
+    complete: Option<Mark>,
+    scroll: Option<Scroll>,
+}
+
+pub enum Next {
+    Wait,
+    Redraw,
+    Finish,
+}
+
+impl Session {
+    pub fn parse(args: &[OsString], json: &str, origin: Instant) -> Result<Self, String> {
+        let request = Request::decode(args, json)?;
+        let profile = PathBuf::from(std::env::var_os("APPDATA").ok_or("missing profile")?);
+        let dir = profile.parent().ok_or("invalid profile")?.to_path_buf();
+        if !cfg!(windows)
+            || ["APPDATA", "LOCALAPPDATA", "USERPROFILE"]
+                .iter()
+                .any(|k| std::env::var_os(k).as_deref() != Some(dir.join("profile").as_os_str()))
+        {
+            return Err("requires isolated Windows runner profile".into());
+        }
+        Ok(Self::new(request, origin, dir))
+    }
+
+    fn new(request: Request, origin: Instant, dir: PathBuf) -> Self {
+        Self {
+            request,
+            origin,
+            dir,
+            generation: None,
+            draw: None,
+            first: 0,
+            usable: None,
+            complete: None,
+            scroll: None,
+        }
+    }
+
+    pub fn fixture(&self) -> PathBuf {
+        self.request.fixture.clone().into()
+    }
+
+    pub fn first_visible(&mut self, frame: u64) -> io::Result<()> {
+        if self.draw.is_none_or(|d| d.frame != frame) || self.request.directory()? != self.dir {
+            return Err(io::Error::other("unmatched first presentation"));
+        }
+        self.first = frame;
+        Ok(())
+    }
+
+    pub fn idle_deadline(&self) -> Instant {
+        self.origin + Duration::from_millis(3500)
+    }
+
+    pub fn idle_done(&self, now: Instant) -> bool {
+        self.complete.is_some() && self.scroll.is_none() && now >= self.idle_deadline()
+    }
+
+    pub fn check(&self, pane: &RealPaneListing) -> io::Result<()> {
+        if Some(pane.generation()) != self.generation
+            || pane.is_showing_previous()
+            || pane.view_error().is_some()
+            || pane.refresh_error().is_some()
+            || pane.view_pending()
+            || pane.sort().column != Column::Name
+            || pane.sort().descending
+            || !pane.filter().is_empty()
+        {
+            return Err(io::Error::other("unexpected navigation or view"));
+        }
+        match pane.phase() {
+            PanePhase::Ready { .. }
+                if pane.row_count() == self.request.expected
+                    && pane.total_entries() == self.request.expected
+                    && pane.listing().is_some() =>
+            {
+                Ok(())
+            }
+            PanePhase::Loading { .. } | PanePhase::Streaming { .. }
+                if self.complete.is_none() && pane.row_count() <= self.request.expected =>
+            {
+                Ok(())
+            }
+            _ => Err(io::Error::other("failed listing or wrong entry count")),
+        }
+    }
+
+    pub fn drawn(&mut self, frame: u64, start: Instant, paint: Option<Paint>) {
+        self.draw = Some(Draw {
+            frame,
+            start,
+            paint,
+        });
+    }
+
+    fn rows_presented(&mut self, frame: u64, at: Instant, visible: bool) {
+        if !visible || self.complete.is_some() || frame <= self.first {
+            return;
+        }
+        if let Some(paint) = self.draw.filter(|d| d.frame == frame).and_then(|d| d.paint) {
+            let ms = ((at - self.origin).as_secs_f64() * 1e5).round() / 100.;
+            let mark = Mark {
+                frame,
+                ms,
+                rows: paint.rows,
+            };
+            self.usable.get_or_insert(mark);
+            if paint.complete {
+                self.complete = Some(mark);
+            }
+        }
+    }
+
+    pub fn presented(
+        &mut self,
+        report: &Presented,
+        next: u64,
+        pane: &mut RealPaneListing,
+        details: &mut Details,
+    ) -> io::Result<Next> {
+        self.check(pane)?;
+        let visible = report.on_screen && report.ok;
+        self.rows_presented(report.frame, report.at, visible);
+        if self.complete.is_none() {
+            return Ok(Next::Wait);
+        }
+        if !matches!(self.request.mode.as_str(), "scroll" | "smoke") {
+            return Ok(if self.idle_done(report.at) {
+                Next::Finish
+            } else {
+                Next::Wait
+            });
+        }
+        if self.scroll.is_none() {
+            let top = details
+                .position_files(pane)
+                .ok_or_else(|| io::Error::other("too few files"))?;
+            self.scroll = Some(Scroll {
+                top,
+                down: true,
+                start_ms: self.origin.elapsed().as_secs_f64() * 1000.,
+                ..Default::default()
+            });
+        }
+        let scroll = self.scroll.as_mut().unwrap();
+        if let Some((frame, offset)) = scroll.pending {
+            if report.repeat {
+                return Ok(Next::Wait);
+            }
+            if frame != report.frame {
+                return Err(io::Error::other("lost wheel frame"));
+            }
+            let attempt = if visible {
+                let (draw, paint) = self
+                    .draw
+                    .filter(|d| d.frame == frame)
+                    .and_then(|d| d.paint.map(|p| (d, p)))
+                    .filter(|(_, p)| p.offset == offset)
+                    .ok_or_else(|| io::Error::other("unmatched wheel draw"))?;
+                Some((paint, report.at - draw.start))
+            } else {
+                None
+            };
+            scroll.record(attempt)?;
+            scroll.end_ms = (report.at - self.origin).as_secs_f64() * 1000.;
+            if scroll.end_ms - scroll.start_ms >= 3000. {
+                return Ok(Next::Finish);
+            }
+        }
+        let offset = details
+            .wheel_step(pane, scroll.top, &mut scroll.down, Instant::now())
+            .ok_or_else(|| io::Error::other("wheel did not move"))?;
+        scroll.pending = Some((next, offset));
+        Ok(Next::Redraw)
+    }
+
+    pub fn finish(&self, trace: &StartupTrace) -> io::Result<()> {
+        let complete = self
+            .complete
+            .ok_or_else(|| io::Error::other("no complete frame"))?;
+        let usable = self
+            .usable
+            .ok_or_else(|| io::Error::other("no usable frame"))?;
+        let startup: serde_json::Value = serde_json::from_str(&trace.format_json())?;
+        let mut result = json!({
+            "schema":"mdfile-m1-v1", "status":"ok", "id":self.request.id, "mode":self.request.mode,
+            "startup":startup, "first_frame":self.first, "usable":usable, "complete":complete
+        });
+        result["usable"]["kind"] = if usable.frame == complete.frame {
+            "complete"
+        } else {
+            "streamed"
+        }
+        .into();
+        if let Some(scroll) = &self.scroll {
+            result["scroll"] = serde_json::to_value(scroll)?;
+        }
+        let mut file = File::create_new(self.dir.join("result.json"))?;
+        writeln!(file, "{result}")?;
+        file.flush()
+    }
+}

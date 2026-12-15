@@ -2,6 +2,8 @@
 #[cfg(feature = "a11y")]
 mod accessible;
 mod jump;
+#[cfg(feature = "measure-m1")]
+mod measurement;
 mod paint;
 mod remap;
 #[cfg(test)]
@@ -66,6 +68,8 @@ pub struct Details {
     deferred: Option<(Option<usize>, Mods)>,
     // Measured icon/name rectangles for just the last painted viewport.
     hits: Vec<(usize, Rect, Rect)>,
+    #[cfg(feature = "measure-m1")]
+    painted_files: usize,
 }
 
 impl Details {
@@ -98,13 +102,19 @@ impl Details {
             marquee: Default::default(),
             deferred: None,
             hits: vec![],
+            #[cfg(feature = "measure-m1")]
+            painted_files: 0,
         };
         result.layout((skin.window_default_w, skin.window_default_h), 0);
         result
     }
 
-    pub fn start(&mut self, wake: impl FnOnce() + Send + 'static) {
-        if let Some(dir) = mdshared_app::settings::data_dir("mdfile") {
+    pub fn start(
+        &mut self,
+        isolated: Option<std::path::PathBuf>,
+        wake: impl FnOnce() + Send + 'static,
+    ) {
+        if let Some(dir) = isolated.or_else(|| mdshared_app::settings::data_dir("mdfile")) {
             self.widths.start(dir.join("details.ini"), wake);
         }
     }

@@ -1,9 +1,19 @@
 # M1 Windows measurement protocol
 
-**Tooling only.** At `8081670` the app has `StartupTrace`, but no M1 measurement
-mode. Do not run `collect` against that build: unknown switches are ignored.
-Implement and verify the contract below first. The synthetic tests exercise the
-runner and arithmetic only. There are no M1 performance results here.
+**Opt-in Windows instrumentation.** Build with
+`cargo build --locked --release -p mdfile --features measure-m1`. Keep default
+features, including accessibility. The normal build rejects `--measure-m1`;
+older builds may silently ignore it. Only use the dedicated binary with this
+runner. There are no M1 performance results here.
+
+The harness reports the instrumented image's size and digest. The feature adds
+JSON parsing and serialization, validation, draw hooks and counters. It uses
+the production listing, Details paint, wheel and host present paths. The
+first-frame interval includes request parsing; row times include post-present
+directory checks. To evaluate the shipping 6 MB target, record the ordinary
+release size separately at the same revision and feature defaults. Building
+again can replace `target/release/mdfile.exe`: keep the campaign binary in its
+own fixed location before `prepare`.
 
 ## Operator procedure
 
@@ -96,7 +106,15 @@ run UUID. A stale directory copied into a different slot is invalid.
 ```powershell
 python -B $tool report after-reboot --expected 100000 --out $out
 python -B tools\measure-m1\test_measure.py -v
+cargo test --locked -p mdfile --features measure-m1 --bin mdfile measure::
 ```
+
+Debug builds with the feature also accept the non-reportable `smoke` mode
+only for index zero and exactly 64 entries (`smoke-64/warmup`, normal
+reservation and isolated profile). This exercises the scroll path on tiny
+disposable data. It is absent from release builds and the runner's series.
+The Windows debug smoke used four folders and 60 empty files. It checked
+presentation, movement and file-only coverage; it is not an acceptance run.
 
 ## Required app contract (v1)
 
@@ -107,12 +125,21 @@ one-based sample index or zero for warm-up, CLI mode, integer count,
 absolute path). Echo `id` and `mode` in the result. Require matching flag,
 request and positional path. Parse in
 memory; don't open the fixture or write a trace before first presentation.
-`APPDATA` and `LOCALAPPDATA` point at `cwd/profile`. Explicitly route **all**
+`APPDATA`, `LOCALAPPDATA` and `USERPROFILE` point at `cwd/profile`. Explicitly route **all**
 settings, caches, widths, session and history there, including known-folder
 API users. Skip real pins, drive/network probes, handoff and session restore.
 Use one normal visible Look A Details pane, Name ascending, no filter. Measure
 the production listing, drawing and input paths. Label the isolated empty
 profile and excluded services in the report.
+
+Use only the prepared runner. It verifies the fixed drive mapping before
+launch without opening the fixture. The child uses host background mode,
+ignores external interaction except Close, and requires the isolated profile
+before creating the initial address. After the first visible presentation
+it checks the exact slot name, fresh directory (`request.json`, `log.txt`,
+empty `profile`), matching request, campaign, boot reservation and fixture
+components. Widths use `profile/details.ini` explicitly. The sole result
+path is `result.json` in that run directory, opened with `create_new`.
 
 Write exactly one UTF-8 JSON object to `cwd/result.json` at the end and exit
 zero only on success. Keep startup mode alive and idle until both complete
@@ -141,7 +168,8 @@ helpers. Example **invented schema data**, with the request ID echoed:
   number**, not elapsed time.
 - At toolkit `cd17c64e`, `App::draw` gets damage, not a presentation report.
   Capture the actual painted Details state for the requested frame
-  (`Cx::next_frame()` when requesting redraw). Match it by `Presented.frame`
+  (`Cx::next_frame()` when requesting redraw; inside `draw`, the host has
+  already incremented the counter, so use `next_frame() - 1`). Match it by `Presented.frame`
   in `App::presented`; retain the snapshot for repeats. Require `report.ok &&
   report.on_screen`, timestamp `report.at`. The hidden first draw normally
   becomes visible on a **repeat** of that same number. Count it once. These
