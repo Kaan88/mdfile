@@ -1,4 +1,4 @@
-use super::{FocusState, PopupState, WindowPlacement};
+use super::{FocusState, PopupState, WindowKey, WindowPlacement};
 use crate::{
     listing::{Column, Sort},
     location::FolderPath,
@@ -74,11 +74,25 @@ pub enum CloseOutcome {
     LastTab,
 }
 
+/// Key host runtimes and their callbacks by the whole identity, never TabId alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResidencyId {
+    pub window: WindowKey,
+    pub tab: TabId,
+    generation: u64,
+}
+
 #[derive(Debug, PartialEq, Eq)]
-enum Listing {
-    Cold,
-    Active,
-    HiddenUntil(Instant),
+struct Listing {
+    id: ResidencyId,
+    deadline: Option<Instant>,
+}
+
+#[must_use = "release old runtimes before installing the requested listing"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct ListingChanges {
+    pub release: Vec<ResidencyId>,
+    pub load: Option<(ResidencyId, Tab)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -86,7 +100,7 @@ pub struct TabState {
     id: TabId,
     pub panes: Vec<PaneState>,
     pub active_pane: usize,
-    listing: Listing,
+    listing: Option<Listing>,
 }
 
 impl TabState {
@@ -95,7 +109,7 @@ impl TabState {
             id,
             panes: vec![pane],
             active_pane: 0,
-            listing: Listing::Cold,
+            listing: None,
         }
     }
 
@@ -108,13 +122,16 @@ impl TabState {
     }
 
     pub fn is_resident(&self) -> bool {
-        self.listing != Listing::Cold
+        self.listing.is_some()
     }
 }
 
 /// One ordered strip per window. Closed entries retain metadata only.
 #[derive(Debug, PartialEq)]
 pub struct WindowState {
+    key: WindowKey,
+    last_generation: u64,
+    pending_release: Vec<ResidencyId>,
     tabs: Vec<TabState>,
     active: TabId,
     last_id: u64,
@@ -124,15 +141,12 @@ pub struct WindowState {
     pub placement: WindowPlacement,
 }
 
-impl Default for WindowState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl WindowState {
-    pub fn new() -> Self {
+    pub fn new(key: WindowKey) -> Self {
         Self {
+            key,
+            last_generation: 0,
+            pending_release: Vec::new(),
             tabs: vec![TabState::new(TabId(1), PaneState::default())],
             active: TabId(1),
             last_id: 1,
@@ -151,7 +165,11 @@ impl WindowState {
         active_index: usize,
         explicit: Option<FolderPath>,
     ) {
-        self.tabs.clear();
+        self.pending_release.extend(
+            self.tabs
+                .drain(..)
+                .filter_map(|tab| tab.listing.map(|l| l.id)),
+        );
         self.closed_tabs.clear();
         for descriptor in saved {
             self.append(PaneState {
@@ -195,19 +213,44 @@ impl WindowState {
         &self.tabs[self.active_index()]
     }
 
+    /// Guard a foreground callback, including after a reload of the same path.
+    pub fn is_active_residency(&self, id: ResidencyId) -> bool {
+        self.active_tab()
+            .listing
+            .as_ref()
+            .is_some_and(|listing| listing.id == id)
+    }
+
     /// Capture the host's current pane after navigation or before switching.
-    /// A committed folder already has a listing; returning Home releases it.
-    pub fn commit_active_pane(&mut self, id: TabId, pane: PaneState) -> bool {
-        if self.active != id {
+    /// This guards residency, not separate navigations within the same runtime:
+    /// the host must also validate its own navigation generation.
+    pub fn commit_active_pane(&mut self, id: ResidencyId, pane: PaneState) -> bool {
+        if !self.is_active_residency(id) {
             return false;
         }
         let index = self.active_index();
         let tab = &mut self.tabs[index];
-        tab.listing = match pane.descriptor {
-            TabDescriptor::Home => Listing::Cold,
-            TabDescriptor::Folder(_) => Listing::Active,
-        };
+        if pane.descriptor == TabDescriptor::Home {
+            self.pending_release.push(id);
+            tab.listing = None;
+        }
         tab.panes[tab.active_pane] = pane;
+        true
+    }
+
+    /// Home has no residency to commit against. Start a folder load by intent
+    /// only; listing completions must use `commit_active_pane`.
+    pub fn open_from_home(&mut self, id: TabId, folder: Tab) -> bool {
+        let index = self.active_index();
+        let tab = &mut self.tabs[index];
+        let pane = &mut tab.panes[tab.active_pane];
+        if tab.id != id || pane.descriptor != TabDescriptor::Home {
+            return false;
+        }
+        *pane = PaneState {
+            descriptor: TabDescriptor::Folder(folder),
+            ..Default::default()
+        };
         true
     }
 
@@ -228,19 +271,21 @@ impl WindowState {
         };
         if self.active != id {
             let old = self.active_index();
-            if self.tabs[old].is_resident() {
-                self.tabs[old].listing = Listing::HiddenUntil(now + KEEP_INACTIVE);
+            if let Some(listing) = &mut self.tabs[old].listing {
+                listing.deadline = Some(now + KEEP_INACTIVE);
             }
-            self.show(next);
+            self.show(next, now);
         }
         true
     }
 
-    fn show(&mut self, index: usize) {
+    fn show(&mut self, index: usize, now: Instant) {
+        // Input may beat a delayed timer. Never cancel an already-due deadline.
+        self.expire(now);
         let tab = &mut self.tabs[index];
         self.active = tab.id;
-        if tab.is_resident() {
-            tab.listing = Listing::Active;
+        if let Some(listing) = &mut tab.listing {
+            listing.deadline = None;
         }
     }
 
@@ -279,39 +324,42 @@ impl WindowState {
         Some(copy)
     }
 
-    pub fn close_tab(&mut self, id: TabId) -> CloseOutcome {
+    pub fn close_tab(&mut self, id: TabId, now: Instant) -> CloseOutcome {
         let Some(index) = self.index(id) else {
             return CloseOutcome::Stale;
         };
         if self.tabs.len() == 1 {
             return CloseOutcome::LastTab;
         }
-        self.close_range(index..index + 1);
+        self.close_range(index..index + 1, now);
         CloseOutcome::Closed
     }
 
-    pub fn close_others(&mut self, id: TabId) {
+    pub fn close_others(&mut self, id: TabId, now: Instant) {
         if let Some(index) = self.index(id) {
-            self.close_range(index + 1..self.tabs.len());
-            self.close_range(0..index);
+            self.close_range(index + 1..self.tabs.len(), now);
+            self.close_range(0..index, now);
         }
     }
 
-    pub fn close_right(&mut self, id: TabId) {
+    pub fn close_right(&mut self, id: TabId, now: Instant) {
         if let Some(index) = self.index(id) {
-            self.close_range(index + 1..self.tabs.len());
+            self.close_range(index + 1..self.tabs.len(), now);
         }
     }
 
     // Close right-to-left so reopening a group visits it in strip order.
-    fn close_range(&mut self, range: std::ops::Range<usize>) {
+    fn close_range(&mut self, range: std::ops::Range<usize>, now: Instant) {
         let start = range.start;
         for mut tab in self.tabs.drain(range).rev() {
+            if let Some(listing) = tab.listing {
+                self.pending_release.push(listing.id);
+            }
             self.closed_tabs
                 .push(tab.panes.swap_remove(tab.active_pane));
         }
         if self.index(self.active).is_none() {
-            self.show(start.min(self.tabs.len() - 1));
+            self.show(start.min(self.tabs.len() - 1), now);
         }
     }
 
@@ -326,8 +374,17 @@ impl WindowState {
         Some(id)
     }
 
-    /// Claim a host listing exactly once per residency. Home has no listing.
-    pub fn take_active_load(&mut self) -> Option<(TabId, Tab)> {
+    /// After tab actions and on timer delivery, release all returned runtimes
+    /// before starting the optional active load. Reschedule `next_eviction`.
+    pub fn take_listing_changes(&mut self, now: Instant) -> ListingChanges {
+        self.expire(now);
+        ListingChanges {
+            release: std::mem::take(&mut self.pending_release),
+            load: self.take_active_load(),
+        }
+    }
+
+    fn take_active_load(&mut self) -> Option<(ResidencyId, Tab)> {
         let index = self.active_index();
         let tab = &mut self.tabs[index];
         if tab.is_resident() {
@@ -336,32 +393,36 @@ impl WindowState {
         let TabDescriptor::Folder(folder) = &tab.active_pane()?.descriptor else {
             return None;
         };
-        let request = (tab.id, folder.clone());
-        tab.listing = Listing::Active;
+        self.last_generation = self
+            .last_generation
+            .checked_add(1)
+            .expect("listing generations exhausted");
+        let id = ResidencyId {
+            window: self.key,
+            tab: tab.id,
+            generation: self.last_generation,
+        };
+        let request = (id, folder.clone());
+        tab.listing = Some(Listing { id, deadline: None });
         Some(request)
     }
 
     pub fn next_eviction(&self) -> Option<Instant> {
         self.tabs
             .iter()
-            .filter_map(|tab| match tab.listing {
-                Listing::HiddenUntil(deadline) => Some(deadline),
-                _ => None,
-            })
+            .filter_map(|tab| tab.listing.as_ref()?.deadline)
             .min()
     }
 
-    /// At the scheduled deadline, release the returned IDs' host listings.
-    #[must_use]
-    pub fn evict_inactive(&mut self, now: Instant) -> Vec<TabId> {
-        let mut expired = Vec::new();
+    fn expire(&mut self, now: Instant) {
         for tab in &mut self.tabs {
-            if matches!(tab.listing, Listing::HiddenUntil(deadline) if now >= deadline) {
-                tab.listing = Listing::Cold;
-                expired.push(tab.id);
+            if let Some(listing) = tab
+                .listing
+                .take_if(|l| l.deadline.is_some_and(|d| now >= d))
+            {
+                self.pending_release.push(listing.id);
             }
         }
-        expired
     }
 }
 

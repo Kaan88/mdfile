@@ -40,13 +40,17 @@ impl AppState {
 
     /// Registers a new window with its initial default state and returns its key.
     pub fn open_window(&mut self) -> WindowKey {
-        self.next_window_id += 1;
+        self.next_window_id = self
+            .next_window_id
+            .checked_add(1)
+            .expect("window IDs exhausted");
         let key = WindowKey(self.next_window_id);
-        self.windows.insert(key, WindowState::new());
+        self.windows.insert(key, WindowState::new(key));
         key
     }
 
     /// Removes a window's state when that window closes. Process-owned state is unaffected.
+    /// The host drops all runtimes keyed by this window, including pending releases.
     pub fn close_window(&mut self, key: WindowKey) -> Option<WindowState> {
         self.windows.remove(&key)
     }
@@ -188,7 +192,7 @@ mod tests {
 
     #[test]
     fn new_window_starts_with_one_tab_and_one_pane() {
-        let win = WindowState::new();
+        let win = WindowState::new(WindowKey(1));
         assert_eq!(win.tabs().len(), 1);
         let tab = win.active_tab();
         assert_eq!(tab.panes.len(), 1);
