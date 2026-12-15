@@ -134,7 +134,9 @@ impl Page {
                         String::new()
                     }
                 });
-                add(Retry);
+                if e.kind != ListingErrorKind::DriveChanged {
+                    add(Retry);
+                }
                 if back {
                     add(Back);
                 }
@@ -175,7 +177,7 @@ pub(super) struct Pages {
     // Actions only target a painted page in the current generation.
     painted: Option<(Generation, Page)>,
     // An installed replacement must not take the prior frame's input.
-    rows_visible: bool,
+    rows_visible: Option<Generation>,
     #[cfg(test)]
     pub(super) pause_recovery: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     previous: Option<Page>,
@@ -188,6 +190,24 @@ pub(super) struct Pages {
 }
 
 impl Pages {
+    fn quiet_header(&self, pane: Option<&RealPaneListing>) -> bool {
+        self.previous.is_none() && pane.and_then(kind) == Some(Kind::Quiet)
+    }
+
+    #[cfg(test)]
+    pub(super) fn explorer_center(&self) -> (f32, f32) {
+        let rect = self
+            .painted
+            .as_ref()
+            .unwrap()
+            .1
+            .buttons
+            .iter()
+            .find(|b| b.0 == Explorer)
+            .unwrap()
+            .1;
+        (rect.x + rect.w / 2., rect.y + rect.h / 2.)
+    }
     pub(super) fn has_controls(&self) -> bool {
         !self.barrier
             && self
@@ -197,7 +217,7 @@ impl Pages {
     }
 
     pub(super) fn rows_changed(&mut self) {
-        self.barrier |= self.rows_visible;
+        self.barrier |= self.rows_visible.is_some();
     }
 
     pub(super) fn retire(&mut self) {
@@ -216,7 +236,11 @@ impl Pages {
         self.pressed.is_some()
     }
 
-    #[cfg(all(test, windows, feature = "a11y"))]
+    pub(super) fn cancel_pointer(&mut self) -> bool {
+        self.pressed.take().is_some()
+    }
+
+    #[cfg(test)]
     pub(super) fn recovery_pending(&self) -> bool {
         self.worker.is_pending()
     }
@@ -354,11 +378,17 @@ impl Pages {
                         deadline,
                         retired.as_deref(),
                         |request| {
-                            if let Some((ready, release)) = pause {
+                            let handoff = pause.map(|(ready, release)| {
                                 ready.send(()).unwrap();
                                 release.recv_timeout(Duration::from_secs(5)).unwrap();
-                            }
-                            Ok(move || Err(io::Error::other(format!("fake: {request:?}"))))
+                                ready
+                            });
+                            Ok(move || {
+                                if let Some(sent) = handoff {
+                                    let _ = sent.send(());
+                                }
+                                Err(io::Error::other(format!("fake: {request:?}")))
+                            })
                         },
                     )
                 }
@@ -544,6 +574,20 @@ impl MdfileApp {
     }
 
     pub(super) fn route_to_details(&self, event: &Event) -> bool {
+        // A live reflow changes hit geometry, not composition ownership.
+        // Never pass a late IME event through a visit or page transition.
+        if self.pages.barrier
+            && self.pages.painted.is_none()
+            && matches!(
+                event,
+                Event::ImeEnabled | Event::Preedit(_) | Event::ImeDisabled | Event::Text(_)
+            )
+            && self.pane.as_ref().is_some_and(|p| {
+                self.pages.rows_visible == Some(p.generation()) && kind(p).is_none()
+            })
+        {
+            return true;
+        }
         // A live-to-live remap can replace the rows under an existing
         // scrollbar or header drag. Finish its gesture without accepting
         // a new press against the unpainted rows.
@@ -584,6 +628,11 @@ impl MdfileApp {
         &self,
         tree: &mut a11y::Tree,
     ) -> (accesskit::NodeId, accesskit::NodeId) {
+        if self.pages.quiet_header(self.pane.as_ref())
+            && let Some(header) = self.details.pending_header(tree)
+        {
+            return header;
+        }
         if self.page_blocks_details()
             && (self.pages.barrier || !self.pane.as_ref().is_some_and(|p| self.pages.matches(p)))
         {
@@ -614,7 +663,7 @@ impl MdfileApp {
 
     pub(super) fn page_input(&mut self, cx: &mut impl InputHost, event: &Event) {
         self.drain_drives(cx);
-        if self.history_invalidated
+        if self.details_disarmed
             && matches!(event, Event::Key(k) if matches!(k.name,Some(KeyName::Enter|KeyName::Space)))
         {
             return;
@@ -633,7 +682,7 @@ impl MdfileApp {
         let before = (self.pages.pressed, self.pages.focused, self.pages.hover);
         let action = self.pages.input(event);
         if action.is_some() || self.pages.focused != before.1 || self.pages.pressed.is_some() {
-            self.history_invalidated = false;
+            self.details_disarmed = false;
         }
         if before != (self.pages.pressed, self.pages.focused, self.pages.hover) {
             cx.request_redraw_all();

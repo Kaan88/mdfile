@@ -118,9 +118,16 @@ pub struct Sidebar {
 impl Sidebar {
     pub fn restore_preferences(&mut self, prefs: Preferences) {
         if self.prefs != prefs {
-            self.blur();
+            // A delayed read is not a focus transfer. A change below a held
+            // pin cannot move it, but collapsing its own group can.
+            if prefs.hidden || prefs.pinned_closed != self.prefs.pinned_closed {
+                self.input.cancel_pointer();
+            } else if prefs.drives_closed != self.prefs.drives_closed {
+                self.input.clear_drives();
+            }
             self.prefs = prefs;
             self.sync_sections();
+            self.reveal_focus();
         }
     }
 
@@ -150,12 +157,12 @@ impl Sidebar {
             Some(Entry::Row { group: 1, row }) => Some(self.drives[row].letter),
             _ => None,
         };
-        if !self
+        let reordered = !self
             .drives
             .iter()
             .map(|d| d.letter)
-            .eq(volumes.iter().filter_map(|v| v.letter))
-        {
+            .eq(volumes.iter().filter_map(|v| v.letter));
+        if reordered {
             self.input.clear_drives();
         }
         self.drives = volumes.iter().filter_map(Drive::new).collect();
@@ -183,6 +190,19 @@ impl Sidebar {
         self.sections = s;
         self.sync_sections();
         self.sections.scroll = self.sections.clamp_scroll(scroll);
+        if reordered || focused.is_some_and(retired) {
+            self.reveal_focus();
+        }
+    }
+
+    fn reveal_focus(&mut self) {
+        if let Some(i) = self
+            .input
+            .focus
+            .and_then(|entry| self.sections.index(entry))
+        {
+            self.sections.scroll = self.sections.reveal(i);
+        }
     }
 
     fn sync_sections(&mut self) {
@@ -201,7 +221,8 @@ impl Sidebar {
     /// Call before dispatch and paint. Returned width is the space reserved from Details.
     pub fn layout(&mut self, window: Rect) -> Rect {
         let area = self.skin.sidebar_rect(window, self.prefs.hidden);
-        if area != self.area {
+        let resized = area != self.area;
+        if resized {
             self.input.cancel_pointer();
         }
         self.area = area;
@@ -216,6 +237,9 @@ impl Sidebar {
         );
         self.sections.view = self.view.h;
         self.sections.scroll = self.sections.clamp_scroll(self.sections.scroll);
+        if resized {
+            self.reveal_focus();
+        }
         self.area
     }
 

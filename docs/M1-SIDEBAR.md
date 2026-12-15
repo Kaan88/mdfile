@@ -147,8 +147,13 @@ during loading retains the incoming bookmark or file selection and chosen region
 
 Pressed destinations own keyboard input before release. Changes to drive rows
 keep focus by letter or fall back to the Drives heading for a retired letter.
-When retirement dismisses history, Enter cannot activate the exposed selection
+Reconciliation reveals that focus. A cached drive press focuses the heading
+without arming a release. Late preferences retain unrelated focus and move
+collapsed rows to their heading. When retirement dismisses history or layout
+hides a focused sidebar, Enter cannot activate the exposed selection
 until fresh Details input, traversal back to Details or navigation.
+On Back the focused column takes precedence over a saved horizontal offset
+that would otherwise scroll the header out of the accessibility tree's viewport.
 
 File admission binds a cancellation flag to the original drive. Publication
 invalidates it before the host wake; the host also retires matching opens after

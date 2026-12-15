@@ -730,6 +730,11 @@ fn recheck_pending_sparse_selection_fits_its_own_budget() {
 }
 
 impl Details {
+    #[cfg(feature = "a11y")]
+    pub(crate) fn overflow_for_test(&mut self) {
+        self.table.set_width(3, 1700.);
+    }
+
     pub(crate) fn check_join_geometry(&self, left: f32, width: f32) {
         let x = left + self.skin.row_inset;
         assert_eq!(self.header.x, x);

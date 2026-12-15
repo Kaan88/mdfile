@@ -39,6 +39,19 @@ fn row_id(pane: Option<&RealPaneListing>, i: usize) -> NodeId {
 }
 
 impl Details {
+    /// During quiet Back travel the header can already own focus, but
+    /// previous rows and sort actions are not available until commit.
+    pub fn pending_header(&self, tree: &mut a11y::Tree) -> Option<(NodeId, NodeId)> {
+        let k = self.header_focus?;
+        let id = a11y::id(HEADERS[k]);
+        let cell = a11y::clip(self.table.cell(self.grid(self.header), k), self.header)?;
+        let mut node = Node::new(Role::ColumnHeader);
+        node.set_label(self.table.columns()[k].title.clone());
+        node.set_bounds(a11y::bounds(cell));
+        tree.add(id, node);
+        Some((id, id))
+    }
+
     pub fn action_takes_focus(&self, req: &a11y::accesskit::ActionRequest) -> bool {
         matches!(req.action, Action::Focus | Action::Click) && paging(req.target_node).is_none()
     }
