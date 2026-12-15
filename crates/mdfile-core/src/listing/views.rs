@@ -53,9 +53,10 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
     /// Shared by focus gain, remote watch activation (including reconnect)
     /// and explicit reconnect notifications. No polling of idle shares.
     pub fn recover_remote(&mut self, now: Instant) {
-        if self
-            .target_location()
-            .is_some_and(|loc| self.reachability.is_remote(loc))
+        if !self.drive_changed()
+            && self
+                .target_location()
+                .is_some_and(|loc| self.reachability.is_remote(loc))
         {
             self.refresh_visible(now);
         }
@@ -67,7 +68,7 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
         match &self.phase {
             PanePhase::Ready { .. } | PanePhase::Disconnected { .. } => self.invalidate(now),
             PanePhase::Failed(error) if self.reachability.check(&error.location, now).is_none() => {
-                self.retry(now);
+                self.navigate(error.location.clone(), now);
             }
             _ => {}
         }
@@ -198,8 +199,15 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
             && now >= read.admitted_at + TIMEOUT_AFTER
         {
             let location = read.target.clone();
+            let server_key = read.server_key.clone();
             self.cancel_active_read();
-            self.read_failed(location, io::ErrorKind::TimedOut.into(), true, now);
+            self.read_failed(
+                location,
+                server_key.as_deref(),
+                io::ErrorKind::TimedOut.into(),
+                true,
+                now,
+            );
             return true;
         }
         false
@@ -231,6 +239,7 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
         };
         self.reconnect_at = None;
         let admission_token = self.reachability.admission_token(&location);
+        let server_key = self.reachability.remote_key(&location);
         let view = self.target_view.clone();
         match self
             .reader
@@ -245,24 +254,26 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
                     generation: self.generation,
                     admitted_at: now,
                     admission_token,
+                    server_key,
                     view,
                     background: true,
                     stream: StreamBuffer::default(),
                     batches_received: 0,
                 });
             }
-            Err(error) => self.read_failed(location, error, true, now),
+            Err(error) => self.read_failed(location, server_key.as_deref(), error, true, now),
         }
     }
 
     fn read_failed(
         &mut self,
         location: Location,
+        server_key: Option<&str>,
         error: io::Error,
         background: bool,
         now: Instant,
     ) {
-        let remote = self.reachability.is_remote(&location);
+        let remote = server_key.is_some();
         if background && effective_io_kind(&error) == io::ErrorKind::WouldBlock {
             // Both a saturated server permit and exhausted compact disposal
             // credit can clear without touching the current rows or watch.
@@ -280,7 +291,7 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
             return;
         }
         if is_timeout_or_unreachable_io(&error) {
-            self.reachability.record_timeout(&location, now);
+            self.reachability.timeout_for(&location, server_key, now);
             if background && remote {
                 self.disconnect_remote(location, now);
                 return;
@@ -308,16 +319,15 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
             }
             match event {
                 ReaderEvent::Error { error, .. } => {
-                    if self.reachability.is_remote(&read.target)
-                        && is_timeout_or_unreachable_io(&error)
-                    {
+                    if read.server_key.is_some() && is_timeout_or_unreachable_io(&error) {
                         // A directory iterator may report a broken connection
                         // as an item error, then end with a successful prefix.
                         // Stop immediately, even if Complete is already queued.
                         let target = read.target.clone();
                         let background = read.background;
+                        let server_key = read.server_key.clone();
                         self.cancel_active_read();
-                        self.read_failed(target, error, background, now);
+                        self.read_failed(target, server_key.as_deref(), error, background, now);
                         changed = true;
                         break;
                     }
@@ -327,12 +337,19 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
                     let read = self.active_read.take().expect("completing scan");
                     let target = read.target;
                     match result {
-                        Err(error) => self.read_failed(target, error, read.background, now),
+                        Err(error) => self.read_failed(
+                            target,
+                            read.server_key.as_deref(),
+                            error,
+                            read.background,
+                            now,
+                        ),
                         Ok(next) => {
                             self.refresh_failures = 0;
                             self.refresh_error = None;
-                            self.reachability.record_reachable_since(
+                            self.reachability.reachable_for(
                                 &target,
+                                read.server_key.as_deref(),
                                 read.admitted_at,
                                 read.admission_token,
                                 now,

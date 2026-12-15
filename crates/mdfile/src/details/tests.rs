@@ -65,9 +65,8 @@ fn key(name: KeyName, mods: Mods) -> KeyPress {
     }
 }
 
-#[test]
-fn look_a_fixture_and_real_hit_boxes() {
-    let root = Fixture::new("render");
+pub(crate) fn specimen(label: &str) -> (impl Drop, Details, RealPaneListing) {
+    let root = Fixture::new(label);
     for dir in [
         ".git", ".github", "crates", "docs", "ref", "target", "tests",
     ] {
@@ -111,6 +110,13 @@ fn look_a_fixture_and_real_hit_boxes() {
     }
     d.keyboard = true;
     d.pointer = (500., 410.);
+    (root, d, pane)
+}
+
+#[test]
+fn look_a_fixture_and_real_hit_boxes() {
+    let (_root, mut d, mut pane) = specimen("render");
+    let skin = Skin::look_a();
     let mut gfx = Gfx::new();
     for pal in [LIGHT, mdshared_ui::theme::DARK] {
         for scale in [1., 1.25, 1.5] {
@@ -723,6 +729,29 @@ fn recheck_pending_sparse_selection_fits_its_own_budget() {
 }
 
 impl Details {
+    pub(crate) fn check_join_geometry(&self, left: f32, width: f32) {
+        let x = left + self.skin.row_inset;
+        assert_eq!(self.header.x, x);
+        assert_eq!(self.body.x, x);
+        assert_eq!(self.body.right(), width - self.skin.row_inset);
+        let (track, _) = self.track().unwrap();
+        assert_eq!(track.right(), self.body.right());
+        if let Some((track, _)) = self.horizontal() {
+            assert_eq!(track.x, x + 2.);
+            assert_eq!(track.right(), self.body.right() - 2.);
+            assert_eq!(self.body.bottom(), track.y);
+        } else {
+            assert!(self.table.width() <= self.body.w);
+        }
+    }
+
+    pub(crate) fn scroll_thumb(&self) -> Rect {
+        self.track().unwrap().1
+    }
+    pub(crate) fn scroll_offset(&self) -> f32 {
+        self.rows.scroll
+    }
+
     pub(crate) fn pause_worker(&mut self) -> mpsc::SyncSender<()> {
         self.selected.pause_worker()
     }

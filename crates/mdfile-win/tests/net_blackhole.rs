@@ -8,14 +8,14 @@
 //! strictly under 16 ms, that the 15 s deadline (or an earlier OS network error) marks the
 //! server unreachable for 30 s process-wide, and that a local folder still loads promptly.
 //!
-//! # Timing & skipping offline
+//! # Manual Windows network test (ignored by default)
 //! On a machine with a default route, `\\192.0.2.1\share` typically black-holes TCP SYN packets
 //! until mdfile's 15 s deadline fires (so this test takes ~15 s). On a machine with no route or
 //! immediate firewall rejection, Windows fails the SMB open in milliseconds.
 //!
-//! To skip this test in offline/fast runs:
-//! - set `MDFILE_SKIP_NET_TESTS=1`, or
-//! - pass `-- --skip blackhole` to `cargo test`.
+//! Only with explicit permission for a real SMB attempt and `MDFILE_SKIP_NET_TESTS` unset:
+//! `cargo test --locked -p mdfile-win --test net_blackhole -- --ignored --exact blackhole::blackhole_share_never_blocks_ui_thread_over_16ms`
+//! `MDFILE_SKIP_NET_TESTS=1` still suppresses it even with `--ignored`.
 
 #[cfg(windows)]
 mod blackhole {
@@ -40,6 +40,7 @@ mod blackhole {
     const BLACKHOLE_SERVER: &str = "192.0.2.1";
 
     #[test]
+    #[ignore = "manual opt-in only: attempts a real SMB connection to TEST-NET-1"]
     fn blackhole_share_never_blocks_ui_thread_over_16ms() {
         if std::env::var_os("MDFILE_SKIP_NET_TESTS").is_some() {
             eprintln!("skipping black-hole test because MDFILE_SKIP_NET_TESTS is set");

@@ -1,10 +1,9 @@
 # mdfile: working notes for agents
 
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
-`m1/07-navigation` builds on `m1/06-details` (`0fd0f4e`), unified toolkit main
-`cd17c64e`. Windows `test.ps1` passed formatting, Clippy, no-default-features and
-172 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
-profile/settings, `MDFILE_NO_STATE=1`, Cargo offline). See README for the preview.**
+`m1/11-join` integrates `m1/07-navigation` (`6f201d6`) with the sidebar (`3dede69`),
+unified toolkit main `cd17c64e`. For `test.ps1` use a temporary profile/settings,
+`MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, Cargo offline. See README for the preview.**
 
 ## Read first
 
@@ -23,8 +22,9 @@ profile/settings, `MDFILE_NO_STATE=1`, Cargo offline). See README for the previe
 | 1–4, 9 | Workspace and window, parser, pane listing, streaming and network protections | Carry the common toolkit pin forward as the remaining toolkit changes merge |
 | 5 | Compact scans and views, lazy remaps, native watch invalidation and compact local reconciliation | Task 14: measure Details in the real window. |
 | 6 | `crates/mdfile/src/details/` renders the active pane. Tab moves between rows and header, Left/Right chooses a header, Shift+Left/Right sizes it, Enter sorts. Double-click an edge to reset. | Task 12: replace generic glyphs in `paint.rs`. |
-| 7 | Folder activation, initial directory, navigation buttons, shortcuts and per-pane history with selection and scroll. | Task 11: feed sidebar destinations through `navigate`. Task 12: handle files beside folder activation in `schedule_details`. |
-| 8 | PathBar (#395), asynchronous folder menus/completion and typed destinations. | Task 10 supplies mapped-drive classification. |
+| 7 | Folder activation, initial directory, navigation buttons, shortcuts and per-pane history with selection and scroll. Sidebar destinations use `navigate`. | Task 12: handle files beside folder activation in `schedule_details`. |
+| 8 | PathBar (#395), asynchronous folder menus/completion and typed destinations. | Uses task 10 mapped-drive classification. |
+| 10–11 | F4 drive feed, known-folder pins, Ctrl+B, collapse state, shared classification, accessible actions. | [Sidebar handoff and render checks](docs/M1-SIDEBAR.md). Details starts after the width returned by `Sidebar::layout`. |
 
 Task 6 fixture: set `MDFILE_DETAILS_SPECIMEN` to an absolute scratch PNG path and run
 `cargo test --locked -p mdfile look_a_fixture_and_real_hit_boxes`. The test uses a real
@@ -117,8 +117,8 @@ catch-up to earn a new attempt; the pane checks its age on disconnect or navigat
 also call `recover_remote` on an explicit reconnect from the volume feed; the current host
 has no OS network-change event. Reschedule the pane deadline after either call.
 
-Task 8 review notes: until task 10 installs a classifier, unclassified address probes use
-independent per-letter permits without UNC quarantine. Known mappings share the server's
+Task 8 review notes: the app now shares `DriveMap` across address probes and listings.
+Unresolved mappings use per-letter limits. Confirmed targets share the server's
 UNC limits. `navigate_with_hidden` reveals a hidden target on the incoming generation while
 retaining the previous view for up to 150 ms. Address fallback to search is still deferred.
 At 1280×800, `breadcrumb::MENU_GAP` is fixed at 4 px, placing

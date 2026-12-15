@@ -1799,6 +1799,176 @@ fn review_network_error_during_scan_rejects_later_success() {
 }
 
 #[test]
+fn remap_retires_stream_refresh_pending_and_active_watch_before_old_outcomes() {
+    use crate::sidebar::DriveUpdate;
+    let z = drive_folder('Z', &["media"]);
+    for stage in 0..4 {
+        let mut pane = PaneListing::with_reachability(
+            FakeReader::new(),
+            FakeWatcher::manual(),
+            FakeReachability::default().with_remote_drive('Z'),
+        );
+        pane.navigate(z.clone(), at_ms(0));
+        let old = pane.reader().latest();
+        let rows = || vec![make_entry(&z, "old", Kind::File)];
+        if stage == 0 {
+            old.push_batch(rows())
+        } else {
+            old.complete_ok(rows())
+        }
+        pane.poll(at_ms(1));
+        let watch = (stage != 0).then(|| pane.watcher().latest());
+        if stage >= 2 {
+            watch.as_ref().unwrap().finish_ok();
+            pane.poll(at_ms(2));
+        }
+        let retired = pane.reader().latest();
+        let generation = pane.generation();
+        assert!(pane.drives_changed(&DriveUpdate::replacement('Z', true), at_ms(3)));
+        assert_ne!(pane.generation(), generation);
+        assert_eq!(pane.row_count(), 0);
+        assert!(pane.phase().is_loading());
+        if stage != 1 {
+            assert!(retired.is_cancelled())
+        }
+        if let Some(w) = watch {
+            if stage == 1 {
+                assert!(w.is_pending_cancelled());
+                w.finish_err(io::ErrorKind::TimedOut.into());
+            } else {
+                assert!(w.is_dropped())
+            }
+        }
+        if stage == 3 {
+            retired.complete_err(io::ErrorKind::TimedOut.into())
+        } else {
+            retired.complete_ok(rows())
+        }
+        pane.handle_watch_report(generation, vec![Signal::Lost], at_ms(4));
+        pane.poll(at_ms(5));
+        assert!(pane.phase().is_loading());
+        assert_eq!(pane.row_count(), 0);
+        pane.reader()
+            .latest()
+            .complete_ok(vec![make_entry(&z, "new", Kind::File)]);
+        pane.poll(at_ms(6));
+        assert_eq!(visible_names(&pane), ["new"]);
+    }
+}
+
+#[test]
+fn replaced_drive_requires_explicit_open_or_confirmed_arrival() {
+    use crate::sidebar::DriveUpdate;
+    for arrival in [false, true] {
+        let mut pane = PaneListing::with_reachability(
+            FakeReader::new(),
+            FakeWatcher::manual(),
+            FakeReachability::default().with_remote_drive('Z'),
+        );
+        let z = drive_folder('Z', &["media"]);
+        pane.navigate(z.clone(), at_ms(0));
+        pane.drives_changed(&DriveUpdate::replacement('Z', false), at_ms(1));
+        pane.recover_remote(at_secs(1));
+        pane.retry(at_secs(2));
+        pane.poll(at_secs(60));
+        pane.drives_changed(&DriveUpdate::replacement('X', true), at_secs(61));
+        assert_eq!(pane.reader().start_count(), 1);
+        assert!(matches!(pane.phase(), PanePhase::Failed(_)));
+        if arrival {
+            pane.drives_changed(&DriveUpdate::replacement('Z', true), at_secs(62));
+        } else {
+            pane.refresh_visible(at_secs(62));
+        }
+        assert_eq!(pane.reader().start_count(), 2);
+        pane.cancel(at_secs(63));
+        pane.recover_remote(at_secs(64));
+        assert_eq!(pane.reader().start_count(), 2);
+        assert!(matches!(pane.phase(), PanePhase::Idle));
+    }
+}
+
+#[test]
+fn split_remap_cancels_old_registration_before_rediscovery_and_reloads_once() {
+    use crate::sidebar::DriveUpdate;
+    let z = drive_folder('Z', &["media"]);
+    let mut pane = PaneListing::with_reachability(
+        FakeReader::new(),
+        FakeWatcher::manual(),
+        FakeReachability::default().with_remote_drive('Z'),
+    );
+    pane.navigate(z.clone(), at_ms(0));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&z, "old", Kind::File)]);
+    pane.poll(at_ms(1));
+    let old = pane.watcher().latest();
+    assert!(!pane.drives_changed(&DriveUpdate::replacement('X', true), at_ms(2)));
+    assert!(!old.is_pending_cancelled());
+    assert!(pane.drives_changed(&DriveUpdate::replacement('Z', false), at_ms(3)));
+    assert!(old.is_pending_cancelled());
+    assert_eq!(pane.in_flight_watches_for_server("drive:Z"), 1);
+    assert_eq!(pane.row_count(), 0);
+    assert_eq!(pane.reader().start_count(), 1);
+    old.finish_ok();
+    pane.poll(at_ms(4));
+    assert!(!pane.is_watching());
+    assert!(pane.drives_changed(&DriveUpdate::replacement('Z', true), at_ms(5)));
+    assert_eq!(pane.reader().start_count(), 2);
+    assert!(pane.phase().is_loading());
+}
+
+#[test]
+fn remap_during_navigation_never_restores_old_letter_on_cancel() {
+    use crate::sidebar::DriveUpdate;
+    let z = drive_folder('Z', &["old"]);
+    for letter in ['C', 'Z'] {
+        let mut pane = PaneListing::with_reachability(
+            FakeReader::new(),
+            FakeWatcher::manual(),
+            FakeReachability::default().with_remote_drive('Z'),
+        );
+        pane.navigate(z.clone(), at_ms(0));
+        pane.reader()
+            .latest()
+            .complete_ok(vec![make_entry(&z, "old", Kind::File)]);
+        pane.poll(at_ms(1));
+        pane.navigate(drive_folder(letter, &["new"]), at_ms(2));
+        assert!(pane.is_showing_previous());
+        let pending = pane.reader().latest();
+        pane.drives_changed(&DriveUpdate::replacement('Z', true), at_ms(3));
+        assert!(!pane.is_showing_previous());
+        assert_eq!(pending.is_cancelled(), letter == 'Z');
+        pane.cancel(at_ms(4));
+        assert!(matches!(pane.phase(), PanePhase::Idle));
+        assert_eq!(pane.row_count(), 0);
+    }
+}
+
+#[test]
+fn review_read_and_watch_failures_use_mapping_at_admission() {
+    use crate::net::{MappedDriveTable, ReachabilityCache, ServerKey};
+    let drives = std::sync::Arc::new(MappedDriveTable::default());
+    let cache = ReachabilityCache::new(drives.clone());
+    let z = drive_folder('Z', &[]);
+    for watch in [false, true] {
+        drives.set_mapped_unc('Z', "old");
+        let mut pane =
+            PaneListing::with_reachability(FakeReader::new(), FakeWatcher::manual(), cache.clone());
+        let start = if watch { at_secs(60) } else { at_secs(0) };
+        pane.navigate(z.clone(), start);
+        if watch {
+            pane.reader().latest().complete_ok(vec![]);
+            pane.poll(start);
+        }
+        drives.set_mapped_unc('Z', "new");
+        let end = start + TIMEOUT_AFTER + WATCH_START_TIMEOUT;
+        pane.tick(end);
+        assert!(cache.check_location(&z, end).is_none());
+        assert!(cache.check_server(&ServerKey::unc("old"), end).is_some());
+    }
+}
+
+#[test]
 fn review_dirty_quarantined_refresh_resumes_deferred_view() {
     let cache = crate::net::ReachabilityCache::unc_only();
     let dir = unc_folder("nas", "media", &[]);

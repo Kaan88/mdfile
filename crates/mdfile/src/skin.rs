@@ -83,6 +83,16 @@ pub struct Skin {
     pub sort_size: f32,
     pub row_hover: [Rgb; 2],
     pub sidebar_row_h: f32,
+    pub sidebar_drive_h: f32,
+    pub sidebar_inset: f32,
+    pub sidebar_pad: f32,
+    pub sidebar_gap: f32,
+    pub sidebar_icon: f32,
+    pub sidebar_meter_w: f32,
+    pub sidebar_meter_h: f32,
+    pub sidebar_title_y: f32,
+    pub sidebar_space_y: f32,
+    pub sidebar_meter_y: f32,
 
     // Typography
     pub font_size: f32,
@@ -153,6 +163,16 @@ impl Skin {
             sort_size: 10.,
             row_hover: [rgb(0xececec), rgb(0x2b2b2b)],
             sidebar_row_h: 28.0,
+            sidebar_drive_h: 42.0,
+            sidebar_inset: 6.0,
+            sidebar_pad: 12.0,
+            sidebar_gap: 8.0,
+            sidebar_icon: 16.0,
+            sidebar_meter_w: 118.0,
+            sidebar_meter_h: 3.0,
+            sidebar_title_y: 13.0,
+            sidebar_space_y: 29.375,
+            sidebar_meter_y: 32.0,
 
             font_size: 13.0,
             title_font_size: 13.0,
@@ -166,6 +186,31 @@ impl Skin {
             content_rounded_layer: false,
             backdrop: false,
         }
+    }
+
+    pub fn sidebar_metrics(self) -> mdshared_ui::pane::Metrics {
+        mdshared_ui::pane::Metrics::new()
+            .with_head_h(self.sidebar_row_h)
+            .with_row_pitch(self.sidebar_row_h + 1.0)
+            .with_row_h(self.sidebar_row_h)
+            .with_row_radius(self.radius - 1.0)
+            .with_accent_inset(self.radius)
+            .with_accent_radius(2.0)
+    }
+
+    pub fn sidebar_rect(self, window: Rect, hidden: bool) -> Rect {
+        let top = self.title_h + self.bar_h;
+        let w = if hidden || window.w < 700.0 {
+            0.0
+        } else {
+            self.sidebar_w
+        };
+        Rect::new(
+            window.x,
+            window.y + top,
+            w,
+            (window.h - top - self.status_h).max(0.0),
+        )
     }
 
     /// Title row rectangle across the top of a window `w` logical px wide.

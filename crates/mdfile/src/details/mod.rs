@@ -5,7 +5,7 @@ mod jump;
 mod paint;
 mod remap;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod widths;
 
 use crate::skin::Skin;
@@ -136,6 +136,9 @@ impl Details {
     }
 
     pub fn start(&mut self, wake: impl FnOnce() + Send + 'static) {
+        if std::env::var_os("MDFILE_NO_STATE").is_some() {
+            return;
+        }
         if let Some(dir) = mdshared_app::settings::data_dir("mdfile") {
             self.widths.start(dir.join("details.ini"), wake);
         }
@@ -151,6 +154,44 @@ impl Details {
         self.blur();
         if !self.widths.close() {
             eprintln!("mdfile: final column widths not confirmed");
+        }
+    }
+
+    pub fn reserve(&mut self, size: (f32, f32), sidebar: f32, count: usize) {
+        let resized =
+            self.skin.sidebar_w != sidebar || (self.status.w, self.status.bottom()) != size;
+        let cursor = self
+            .selection()
+            .cursor()
+            .filter(|row| self.rows.visible().contains(row));
+        if resized {
+            self.blur();
+            self.hits.clear();
+            self.clear_hover();
+        }
+        self.skin.sidebar_w = sidebar;
+        self.layout(size, count);
+        if resized {
+            if let Some(k) = self.header_focus {
+                self.focus_column(k);
+            }
+            if let Some(row) = cursor.filter(|i| *i < count) {
+                self.rows.scroll = self.rows.reveal(row);
+            }
+        }
+    }
+
+    pub fn header_active(&self) -> bool {
+        self.header_focus.is_some()
+    }
+
+    pub fn focus(&mut self, header: bool) {
+        self.input_revision = self.input_revision.wrapping_add(1);
+        self.keyboard = true;
+        if header {
+            self.focus_column(0)
+        } else {
+            self.focus_rows()
         }
     }
 

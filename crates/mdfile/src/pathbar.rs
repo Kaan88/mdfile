@@ -1,6 +1,6 @@
 //! Window-local controller for the address field. One draft, menu or submitted address owns
 //! the worker at a time. The pane supplies the base, and takes back a validated destination.
-//! Until task 10 provides drive classification, probes isolate unclassified drive letters.
+//! The shared classifier isolates unclassified drive letters until F4 discovery.
 
 use std::io;
 use std::sync::Arc;
@@ -43,6 +43,25 @@ enum Request {
     Submit,
 }
 
+// Retained after delivery: a popup or Retry row still belongs to the same mapping.
+#[derive(Default)]
+enum Origin {
+    #[default]
+    None,
+    Drive(char),
+    Shell, // Redirected known folders have no proven root until resolution.
+}
+
+impl Origin {
+    fn query(query: &Query) -> Self {
+        let (Query::Children { folder, .. } | Query::Submit(folder)) = query;
+        match folder.root() {
+            PathRoot::Drive(c) => Self::Drive(*c),
+            _ => Self::None,
+        }
+    }
+}
+
 type Bar = PathBar<usize, String>;
 type Response = Outcome<usize, String>;
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -69,6 +88,7 @@ pub struct AddressBar {
     net: NetServices,
     wake: Option<Wake>,
     request: Option<Request>,
+    origin: Origin,
     pending: Option<(Instant, LoadStage)>,
     prompt: Option<Prompt>,
     debounce: Option<Instant>,
@@ -152,6 +172,32 @@ fn initial_folder() -> FolderPath {
 }
 
 impl AddressBar {
+    /// Called only for topology changes. Cancelling drops the slot's receiver,
+    /// including a reply already sent before the host processes its wake.
+    pub fn drives_changed(&mut self, changed: impl Fn(char) -> bool) {
+        if self.debounce.is_some() {
+            self.origin = Query::complete(self.bar.text(), &self.base, &bounded_env())
+                .as_ref()
+                .map(Origin::query)
+                .unwrap_or_default();
+        }
+        let affected = match self.origin {
+            Origin::Drive(c) => changed(c),
+            Origin::Shell => true,
+            Origin::None => {
+                !self.bar.is_editing()
+                    && matches!(self.base.as_folder().map(FolderPath::root),Some(PathRoot::Drive(c)) if changed(*c))
+            }
+        };
+        if affected {
+            self.cancel_work();
+            self.bar.cancel();
+            self.bar.replace_completions(vec![]);
+            self.bar.set_extra_row(None);
+            self.bar.clear_message();
+        }
+    }
+
     pub fn new(skin: Skin, net: NetServices) -> Self {
         let mut sizes = Sizes::DEFAULT;
         sizes.text = skin.font_size;
@@ -171,6 +217,7 @@ impl AddressBar {
             net,
             wake: None,
             request: None,
+            origin: Origin::None,
             pending: None,
             prompt: None,
             debounce: None,
@@ -222,7 +269,16 @@ impl AddressBar {
         ))
     }
 
+    pub fn blur(&mut self) {
+        self.bar.preedit(None);
+        self.bar.cancel();
+        self.bar.end_edit();
+        self.bar.set_focused_item(None);
+        self.cancel_work();
+    }
+
     fn cancel_work(&mut self) {
+        self.origin = Origin::None;
         self.pending = None;
         self.prompt = None;
         self.debounce = None;
@@ -304,6 +360,7 @@ impl AddressBar {
     }
 
     fn launch(&mut self, request: Request, query: Query, now: Instant) {
+        self.origin = Origin::query(&query);
         let Some(wake) = self.wake.clone() else {
             return;
         };
@@ -379,6 +436,7 @@ impl AddressBar {
         now: Instant,
         work: impl FnOnce(&mdfile_core::net::CancelSignal) -> ShellReply + Send + 'static,
     ) {
+        self.origin = Origin::Shell;
         let Some(wake) = self.wake.clone() else {
             return;
         };
@@ -402,6 +460,15 @@ impl AddressBar {
             Ok(_) => self.started(request, now),
             Err(e) => self.fail(request, &e.to_string()),
         }
+    }
+
+    /// Fallback for clicks before redirected known-folder paths have arrived.
+    pub fn open_pin(&mut self, alias: Alias, now: Instant) {
+        self.cancel_work();
+        let text = alias.address();
+        self.bar.begin_edit();
+        self.bar.set_field_text(&text);
+        self.submit(&text, now);
     }
 
     fn submit(&mut self, text: &str, now: Instant) {
@@ -559,6 +626,10 @@ impl AddressBar {
             }
         }
         let result = self.lookup.poll(now)?;
+        self.finish_lookup(result)
+    }
+
+    fn finish_lookup(&mut self, result: io::Result<Reply>) -> Option<Action> {
         let request = self.request.take()?;
         self.receive(request, result)
     }
@@ -607,11 +678,19 @@ impl AddressBar {
                 && (!self.bar.is_popup_open() || self.bar.is_completion_open()))
     }
 
-    pub fn blur(&mut self) {
-        self.bar.cancel();
-        self.bar.end_edit();
-        self.bar.set_focused_item(None);
-        self.cancel_work();
+    pub fn focus_trail(&mut self) {
+        self.bar
+            .set_focused_item(Some(breadcrumb::FocusTarget::Segment(
+                self.bar.segments().len().saturating_sub(1),
+            )));
+    }
+
+    pub fn owns_tab(&self) -> bool {
+        self.bar.is_completion_open() || self.bar.field_input().menu_open()
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.bar.field_input().is_dragging()
     }
 
     pub fn input(&mut self, cx: &mut Cx<'_, Msg>, event: &host::Event) -> (bool, Option<Action>) {
