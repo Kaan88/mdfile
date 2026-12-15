@@ -174,8 +174,9 @@ fn preedit() -> Event {
 fn joined_pages_paused_explorer_checks_published_drive_before_host_wake() {
     use mdfile_core::location::PathRoot;
     use std::sync::atomic::AtomicBool;
-    for replaced in [false, true] {
-        let (_fixture, mut app, rx, base, _) = isolated(&format!("paused-recovery-{replaced}"));
+    for (replaced, closing) in [(false, false), (true, false), (false, true)] {
+        let (_fixture, mut app, rx, base, _) =
+            isolated(&format!("paused-recovery-{replaced}-{closing}"));
         let PathRoot::Drive(letter) = *base.root() else {
             panic!()
         };
@@ -197,6 +198,19 @@ fn joined_pages_paused_explorer_checks_published_drive_before_host_wake() {
         // DriveFeed publication precedes Msg::Places. No cancellation or
         // other host action can explain rejection during this interval.
         token.store(replaced, Ordering::Release);
+        if closing {
+            app.cancel_launches();
+            resume.send(()).unwrap();
+            // Cancellation detaches the result receiver, so observe the
+            // worker's final handoff directly while the app is still alive.
+            assert_eq!(
+                started.recv_timeout(STORE_WAIT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+            assert!(!token.load(Ordering::Acquire));
+            no_launch(app, calls);
+            continue;
+        }
         resume.send(()).unwrap();
         let message = host.rx.recv_timeout(STORE_WAIT).unwrap();
         assert!(matches!(message, Msg::Recovery));
@@ -206,6 +220,43 @@ fn joined_pages_paused_explorer_checks_published_drive_before_host_wake() {
         assert_eq!(toast.contains("fake: Explorer"), !replaced, "{toast}");
         no_launch(app, calls);
     }
+}
+
+#[test]
+fn joined_pages_close_retires_file_preflight_before_persistence() {
+    let (fixture, mut app, rx, base, _) = isolated("closing-open");
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    let (ready, started) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let paused = std::sync::Mutex::new(paused);
+    let (sent, calls) = mpsc::channel();
+    app.files = OpenController::with_preflight(
+        move || {
+            ready.send(()).unwrap();
+            paused.lock().unwrap().recv_timeout(STORE_WAIT).unwrap();
+        },
+        move |path| {
+            sent.send(path.to_owned()).unwrap();
+            Ok(())
+        },
+    );
+    host.click(&mut app, 1, 1);
+    host.event(&mut app, enter());
+    started.recv_timeout(STORE_WAIT).unwrap();
+    app.cancel_launches();
+    resume.send(()).unwrap();
+    assert!(matches!(
+        host.rx.recv_timeout(STORE_WAIT).unwrap(),
+        Msg::FileOpen(_)
+    ));
+    assert_eq!(
+        app.files.poll().unwrap().unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    no_launch(app, calls);
 }
 
 #[test]

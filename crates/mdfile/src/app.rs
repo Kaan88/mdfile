@@ -665,7 +665,13 @@ impl MdfileApp {
         }
     }
 
+    fn cancel_launches(&mut self) {
+        self.pages.cancel();
+        self.files.close();
+    }
+
     fn close(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.cancel_launches();
         self.session.close(cx, self.pane.is_some());
         self.details.close();
         self.state.close_window(self.window_key);

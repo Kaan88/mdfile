@@ -16,10 +16,18 @@ use std::{
     thread,
 };
 
-type Dispatcher = dyn Fn(&Path, &AtomicBool) -> io::Result<()> + Send + Sync;
+type Dispatcher = dyn Fn(&Path, &OpenGuard) -> io::Result<()> + Send + Sync;
 
-fn check_root(retired: &AtomicBool) -> io::Result<()> {
-    if retired.load(Ordering::Acquire) {
+struct OpenGuard {
+    retired: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
+}
+
+fn check_root(guard: &OpenGuard) -> io::Result<()> {
+    if guard.closing.load(Ordering::Acquire) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    if guard.retired.load(Ordering::Acquire) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "Drive changed before opening",
@@ -31,12 +39,19 @@ fn check_root(retired: &AtomicBool) -> io::Result<()> {
 /// Disabled by default. Shell dispatch requires explicit opt-in at construction.
 #[derive(Default)]
 pub struct OpenController {
+    closing: Arc<AtomicBool>,
     pending: Option<mpsc::Receiver<io::Result<()>>>,
     dispatcher: Option<Arc<Dispatcher>>,
     root: Option<(char, Arc<AtomicBool>)>,
 }
 
 impl OpenController {
+    /// Stop admission and invalidate preflight without retiring the shared
+    /// drive identity for other users or waiting for a shell handoff.
+    pub fn close(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
     pub fn system() -> Self {
         Self {
             dispatcher: Some(Arc::new(dispatch)),
@@ -96,14 +111,18 @@ impl OpenController {
             Some(mdfile_core::location::PathRoot::Drive(c)) => Some((*c, retirement(*c))),
             _ => None,
         };
-        let flag = root
+        let retired = root
             .as_ref()
             .map(|(_, flag)| flag.clone())
             .unwrap_or_default();
-        check_root(&flag)?;
+        let guard = OpenGuard {
+            retired,
+            closing: self.closing.clone(),
+        };
+        check_root(&guard)?;
         self.start(path, wake, move |path| {
-            check_root(&flag)?;
-            run(path, &flag)
+            check_root(&guard)?;
+            run(path, &guard)
         })?;
         self.root = root;
         Ok(())
@@ -172,7 +191,7 @@ fn activation_path(pane: &RealPaneListing, row: usize) -> io::Result<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn dispatch(_: &Path, _: &AtomicBool) -> io::Result<()> {
+fn dispatch(_: &Path, _: &OpenGuard) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -274,7 +293,7 @@ fn checked_dispatch(
 }
 
 #[cfg(windows)]
-fn dispatch(path: &Path, retired: &AtomicBool) -> io::Result<()> {
+fn dispatch(path: &Path, retired: &OpenGuard) -> io::Result<()> {
     use windows_sys::Win32::{
         System::Com::{
             COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,

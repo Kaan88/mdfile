@@ -354,11 +354,17 @@ impl Pages {
                         deadline,
                         retired.as_deref(),
                         |request| {
-                            if let Some((ready, release)) = pause {
+                            let handoff = pause.map(|(ready, release)| {
                                 ready.send(()).unwrap();
                                 release.recv_timeout(Duration::from_secs(5)).unwrap();
-                            }
-                            Ok(move || Err(io::Error::other(format!("fake: {request:?}"))))
+                                ready
+                            });
+                            Ok(move || {
+                                if let Some(sent) = handoff {
+                                    let _ = sent.send(());
+                                }
+                                Err(io::Error::other(format!("fake: {request:?}")))
+                            })
                         },
                     )
                 }
