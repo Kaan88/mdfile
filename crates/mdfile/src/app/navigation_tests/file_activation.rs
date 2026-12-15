@@ -39,8 +39,8 @@ fn input(app: &mut MdfileApp, event: Event) -> Option<Activation> {
         Event::Key(k) => k.mods,
         _ => Mods::default(),
     };
-    app.details
-        .route_input(app.pane.as_mut().unwrap(), &event, mods, Instant::now())
+    app.details_input(&event, mods, Instant::now(), true)
+        .unwrap()
         .file
 }
 
@@ -48,6 +48,96 @@ fn reject(app: &mut MdfileApp, event: Event) {
     if let Some(intent) = input(app, event) {
         app.activate_file(intent, true, |_| {}).unwrap();
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn transient_reveal_and_context_selection_cannot_redirect_activation() {
+    let (_fixture, mut app, _) = hidden_pending_with("files-reveal", |root| {
+        for name in ["alpha", "beta"] {
+            fs::write(root.join(name), []).unwrap();
+        }
+    });
+    let calls = fake(&mut app);
+    let context = |y| Event::Press {
+        x: 530.,
+        y,
+        button: Button::Right,
+        clicks: 1,
+    };
+    reject(&mut app, context(130.));
+    assert_eq!(app.details.activation_row(), Some(0));
+    reject(&mut app, enter());
+    assert!(click(&mut app, 0, 1).is_none());
+    finish_reveal(&mut app);
+    assert_eq!(app.details.activation_row(), Some(1));
+    assert_eq!(app.pane.as_ref().unwrap().row(1).unwrap().name, "alpha");
+    assert!(click(&mut app, 1, 2).is_none());
+    let stale = input(&mut app, enter()).unwrap();
+    reject(&mut app, context(186.));
+    assert_eq!(app.details.activation_row(), Some(2));
+    app.activate_file(stale, true, |_| {}).unwrap();
+    no_launch(app, calls);
+}
+
+#[cfg(windows)]
+#[test]
+fn history_owns_enter_across_async_completion_and_consumes_dismissal() {
+    let (_fixture, mut app, _) = hidden_pending_with("files-history", |root| {
+        fs::write(root.join("alpha"), []).unwrap();
+    });
+    let calls = fake(&mut app);
+    reject(&mut app, key(KeyName::Home, Mods::default()));
+    app.show_history();
+    finish_reveal(&mut app);
+    assert_eq!(app.details.activation_row(), Some(1));
+    assert_eq!(app.route_history(&enter()), Some((Some(0), false)));
+    reject(&mut app, enter());
+    let dismiss = Event::Press {
+        x: 530.,
+        y: 158.,
+        button: Button::Left,
+        clicks: 1,
+    };
+    assert_eq!(app.route_history(&dismiss), Some((None, true)));
+    app.history_menu = None;
+    assert!(click(&mut app, 1, 2).is_none());
+    no_launch(app, calls);
+}
+
+#[test]
+fn outside_address_press_cannot_start_or_finish_a_file_double_click() {
+    let (fixture, mut app, rx, base, _) = isolated("files-outside");
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    for clicks in [1, 2] {
+        if clicks == 2 {
+            assert!(click(&mut app, 1, 1).is_none());
+        }
+        let event = Event::Press {
+            x: 530.,
+            y: 158.,
+            button: Button::Left,
+            clicks,
+        };
+        // PathBar just dismissed: inactive now but active at event entry.
+        let effect = app
+            .details_input(&event, Mods::default(), Instant::now(), false)
+            .unwrap();
+        assert!(effect.file.is_none());
+        reject(
+            &mut app,
+            Event::Release {
+                x: 530.,
+                y: 158.,
+                button: Button::Left,
+            },
+        );
+        assert!(click(&mut app, 1, 2).is_none());
+    }
+    no_launch(app, calls);
 }
 
 fn click(app: &mut MdfileApp, row: usize, clicks: u32) -> Option<Activation> {

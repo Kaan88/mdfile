@@ -1,11 +1,11 @@
 # mdfile: working notes for agents
 
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
-`m1/12-activation` combines navigation `8617abe` and reviewed task 12 `cee347b`.
-Details draws file families. File activation remains disabled pending navigation review.
+`m1/12-activation` combines navigation `6f201d6` and reviewed task 12 `cee347b`.
+Details draws file families and supports explicit local file activation.
 `m1/07-navigation` builds on `m1/06-details` (`0fd0f4e`), unified toolkit main
 `cd17c64e`. Windows `test.ps1` passed formatting, Clippy, no-default-features and
-172 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
+190 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
 profile/settings, `MDFILE_NO_STATE=1`, Cargo offline). See README for the preview.**
 
 ## Read first
@@ -25,14 +25,16 @@ profile/settings, `MDFILE_NO_STATE=1`, Cargo offline). See README for the previe
 | 1–4, 9 | Workspace and window, parser, pane listing, streaming and network protections | Carry the common toolkit pin forward as the remaining toolkit changes merge |
 | 5 | Compact scans and views, lazy remaps, native watch invalidation and compact local reconciliation | Task 14: measure Details in the real window. |
 | 6 | `crates/mdfile/src/details/` renders the active pane. Tab moves between rows and header, Left/Right chooses a header, Shift+Left/Right sizes it, Enter sorts. Double-click an edge to reset. | Task 14: measure in the real window. |
-| 7 | Folder activation, initial directory, navigation buttons, shortcuts and per-pane history with selection and scroll. | Task 11: feed sidebar destinations through `navigate`. Task 12: handle files beside folder activation in `schedule_details`. |
+| 7 | Folder activation, initial directory, navigation buttons, shortcuts and per-pane history with selection and scroll. | Task 11: feed sidebar destinations through `navigate`. |
 | 8 | PathBar (#395), asynchronous folder menus/completion and typed destinations. | Task 10 supplies mapped-drive classification. |
-| 12 | `icons.rs` supplies cached drawn icons to Details. `mdfile_win::open::OpenController` dispatches one local file at a time on a worker. | Task 7 activation wiring; M5 embedded/system pixels. |
+| 12 | `icons.rs` supplies cached drawn icons to Details. `mdfile_win::open::OpenController` dispatches one local file at a time on a worker. | M5 embedded/system pixels. |
 
-Task 12 integration: keep one `OpenController::default()` in the app. Only on explicit
-Enter or double-click of a file, pass `activate(pane, row, wake)` the current committed
-row and host wake callback. Show immediate errors (including busy); call `poll()` on
-host wakes independently of listing progress and surface `Some(Err(...))`. No retries.
+Task 12: the app uses `OpenController::system()` in production. App unit tests start
+disabled and inject a fake dispatcher. Only live, plain Enter on the sole selected
+cursor or a matching double-click can supply `InputEffect::file`. Replay drops file
+intents. `activate_file` rechecks focus, overlays and committed identity; `Msg::FileOpen`
+polls independently of listing progress. Immediate and worker errors appear in the
+status line. No retries. No real file associations exercised in verification.
 The worker rechecks the drive and every component immediately before `ShellExecuteExW`,
 rejecting reparse points, offline and recall hints. Path checks cannot prevent concurrent
 replacement between queries or during shell resolution, or control shortcut targets.
@@ -115,7 +117,7 @@ of folder size; copy more than 256 runs only on the worker. Eviction preserves v
 waits asynchronously for queued edits and prior packing; only one packing job retains
 a source snapshot. Enter requires the cursor to be the sole selected row. Details
 activation carries the generation, native name and kind;
-task 12 should consume the validated intent in `schedule_details`. History is a modal
+`schedule_details` handles folder travel only. History is a modal
 menu for both ordinary input and AccessKit. Review tests use local temporary fixtures,
 including simulated watch loss; physical mouse/IME and screen reader checks are open.
 

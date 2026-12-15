@@ -307,6 +307,9 @@ impl Details {
         self.open.take()
     }
     pub fn activation_row(&self) -> Option<usize> {
+        if self.header_focus.is_some() {
+            return None;
+        }
         let selection = self.selection();
         selection
             .single()
@@ -747,6 +750,16 @@ impl Details {
             .take_if(|item| item.kind == mdshared_app::dirlist::Kind::File)
     }
 
+    pub fn disarm_file_click(&mut self) {
+        if self
+            .first
+            .as_ref()
+            .is_some_and(|p| p.item.kind == mdshared_app::dirlist::Kind::File)
+        {
+            self.first = None;
+        }
+    }
+
     pub fn input_revision(&self) -> u64 {
         self.input_revision
     }
@@ -813,13 +826,7 @@ impl Details {
         // their input order, coalescing motion during a pending band gesture.
         if self.pending() || self.typeahead.pending() || !self.replay.is_empty() {
             // Don't pair a deferred first press with a later live file press.
-            if self
-                .first
-                .as_ref()
-                .is_some_and(|p| p.item.kind == mdshared_app::dirlist::Kind::File)
-            {
-                self.first = None;
-            }
+            self.disarm_file_click();
             let queue = match event {
                 // Replay scrollbar and header presses too: their releases
                 // must not cross a queued selection or change its hit geometry.

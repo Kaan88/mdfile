@@ -159,7 +159,10 @@ impl MdfileApp {
             address: AddressBar::new(skin, state.process.caches.net.clone()),
             pane: None,
             listing_wake: Default::default(),
-            // Enable OpenController::system() only after navigation review.
+            #[cfg(not(test))]
+            files: OpenController::system(),
+            // Tests must explicitly inject a fake to admit any opens.
+            #[cfg(test)]
             files: OpenController::default(),
             select_name: None,
             select_parent_entry: false,
@@ -534,6 +537,30 @@ impl MdfileApp {
         true
     }
 
+    fn details_input(
+        &mut self,
+        event: &Event,
+        mods: Mods,
+        now: Instant,
+        rows_active: bool,
+    ) -> Option<crate::details::InputEffect> {
+        let mut effect = self
+            .details
+            .route_input(self.pane.as_mut()?, event, mods, now);
+        // An outside press can both dismiss PathBar and select a row. It
+        // must not count as either half of a file double-click.
+        if !rows_active
+            || self.address.active()
+            || self.history_menu.is_some()
+            || self.queued_visit.is_some()
+            || self.pressed.held().is_some()
+        {
+            self.details.disarm_file_click();
+            effect.file = None;
+        }
+        Some(effect)
+    }
+
     fn activate_file(
         &mut self,
         intent: crate::details::Activation,
@@ -544,6 +571,7 @@ impl MdfileApp {
             && !self.address.active()
             && self.history_menu.is_none()
             && self.queued_visit.is_none()
+            && self.hidden_reveal.is_none()
             && self.pressed.held().is_none()
             && !self.details.captured()
             && !self.details.blocks_listing()
@@ -846,9 +874,13 @@ impl App for MdfileApp {
                 cx.request_redraw_all();
             }
             if (captured || !(taken || address_key))
-                && let Some(pane) = self.pane.as_mut()
+                && let Some(effect) = self.details_input(
+                    &event,
+                    cx.mods(),
+                    cx.now(),
+                    cx.focused() && !address_before && !taken,
+                )
             {
-                let effect = self.details.route_input(pane, &event, cx.mods(), cx.now());
                 if let Some(intent) = effect.file {
                     let proxy = cx.proxy();
                     if let Err(error) = self.activate_file(intent, cx.focused(), move |msg| {
