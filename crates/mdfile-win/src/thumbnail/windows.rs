@@ -335,6 +335,19 @@ fn ticks(time: Option<SystemTime>) -> io::Result<i64> {
     i64::try_from(ns / 100).map_err(|_| denied())
 }
 
+fn verify_opened(
+    opened: Identity,
+    volume: u64,
+    entry_id: [u8; 16],
+    leaf: Option<(Stamp, i64)>,
+) -> io::Result<()> {
+    require(opened.volume == volume && opened.id == entry_id)?;
+    if let Some((expected, change)) = leaf {
+        require(opened.stamp == expected && opened.change > 0 && opened.change == change)?;
+    }
+    Ok(())
+}
+
 pub(super) fn read(
     path: &Path,
     size: u64,
@@ -362,6 +375,7 @@ pub(super) fn read(
     while let Some(name) = parts.next() {
         check(&cancelled)?;
         let directory = parts.peek().is_some();
+        require(!directory || parents.len() < 256)?;
         let parent = parents.last().ok_or_else(denied)?;
         require(inspect(parent, true)?.volume == volume)?;
         let entry = lookup(parent, name, directory)?;
@@ -379,15 +393,16 @@ pub(super) fn read(
         require(inspect(parent, true)?.volume == volume)?;
         let mut file = open(Some(parent), name, directory)?;
         let before = inspect(&file, directory)?;
-        require(before.volume == volume && before.id == entry.FileId.Identifier)?;
+        verify_opened(
+            before,
+            volume,
+            entry.FileId.Identifier,
+            (!directory).then_some((expected, entry.ChangeTime)),
+        )?;
         if directory {
-            require(parents.len() < 256)?;
             parents.push(file);
             continue;
         }
-        require(
-            before.stamp == expected && before.change > 0 && before.change == entry.ChangeTime,
-        )?;
         let validate_parents = || -> io::Result<()> {
             for parent in &parents {
                 check(&cancelled)?;

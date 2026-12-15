@@ -130,6 +130,86 @@ fn reads_fixture_rejects_wrong_stamp_size_and_cancellation() {
 }
 
 #[test]
+fn same_stamp_different_opened_id_is_rejected() {
+    let original = Identity {
+        volume: 7,
+        id: [1; 16],
+        bits: FILE_ATTRIBUTE_ARCHIVE,
+        change: 60,
+        stamp: Stamp {
+            size: 3,
+            modified: 50,
+            created: 30,
+        },
+    };
+    let replacement = Identity {
+        id: [2; 16],
+        ..original
+    };
+    let leaf = Some((original.stamp, original.change));
+    assert!(verify_opened(original, original.volume, original.id, leaf).is_ok());
+    assert!(verify_opened(replacement, original.volume, original.id, leaf).is_err());
+}
+
+fn reject_link(directory: bool) {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    let fixture = Fixture::new();
+    let folder = fixture.0.join("target");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("image.png");
+    fs::write(&file, b"fixture").unwrap();
+    let meta = fs::metadata(&file).unwrap();
+    let read = |path: &Path| {
+        read_local(
+            path,
+            meta.len(),
+            meta.modified().ok(),
+            meta.created().ok(),
+            7,
+            || false,
+        )
+    };
+    assert_eq!(read(&file).unwrap(), b"fixture");
+    let link = fixture.0.join("link");
+    let created = if directory {
+        symlink_dir(&folder, &link)
+    } else {
+        symlink_file(&file, &link)
+    };
+    if let Err(err) = created {
+        if matches!(err.raw_os_error(), Some(1314 | 50)) {
+            eprintln!("SKIP symlink directory={directory}: {err}");
+            return;
+        }
+        panic!("creating local fixture link: {err}");
+    }
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    let result = if directory {
+        read(&link.join("image.png"))
+    } else {
+        read(&link)
+    };
+    if directory {
+        fs::remove_dir(&link).unwrap();
+    } else {
+        fs::remove_file(&link).unwrap();
+    }
+    assert!(result.is_err());
+    assert_eq!(fs::read(file).unwrap(), b"fixture");
+}
+
+#[test]
+fn rejects_reparse_ancestor() {
+    reject_link(true);
+}
+
+#[test]
+fn rejects_reparse_leaf() {
+    reject_link(false);
+}
+
+#[test]
 fn replacement_between_lookup_and_open_is_rejected() {
     let fixture = Fixture::new();
     let path = fixture.0.join("original");

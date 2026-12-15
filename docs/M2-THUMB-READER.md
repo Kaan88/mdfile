@@ -44,11 +44,21 @@ after reading. No decoding, cache, shell dispatch or persistent state.
 
 ## Remaining limits
 
+**Production stays blocked on both scan identity and placeholder safety.**
+
 - A matching size and two timestamps do not prove the scanned object was
   the object found at the **first** lookup. `CompactEntry` lacks the scan
-  volume/file ID and change time. A same-stamp swap before lookup or a
+  volume/file ID and change time. The ID comparison covers the interval
+  from directory lookup to handle open only. A same-stamp swap before lookup or a
   change after return requires stronger scan identity and caller-side
   invalidation. A returned byte vector is not a perpetual identity token.
+- `FILE_ATTRIBUTE_RECALL_ON_OPEN` is an enumeration-only indication. A
+  later `FileBasicInfo` query cannot be relied on to repeat it. Reject both
+  that bit and `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` wherever reported.
+  Windows placeholder compatibility mode can mask placeholder attributes
+  and reparse information from an application. The reader neither changes
+  nor verifies process/thread compatibility mode. A clean directory record
+  and clean handle metadata therefore do not prove local residency.
 - Name lookup and opening are distinct operations. A replacement can reach
   a no-recall, no-follow open before its ID/attributes are rejected. No user
   mode check atomically binds attribute validation to each read. Sharing
@@ -61,11 +71,15 @@ after reading. No decoding, cache, shell dispatch or persistent state.
 
 ## Verification (Windows, 2026-12-15)
 
-Six targeted tests passed: literal path policy, simulated unsafe attributes
+Nine targeted tests passed: literal path policy, simulated unsafe attributes
 and drive redirections, a multi-chunk file with cancellation at every check,
 stamp/size and writer denial, replacement between lookup and open, simulated
 mid-read and post-read identity changes, and background restoration after
-unwind. The two real file tests used newly created disposable local fixtures.
+unwind. A separate control holds all stamps and the volume equal and changes
+only the opened file ID. Both real reparse tests ran without skips: one file
+symlink and one directory symlink, each pointing inside its own disposable
+fixture. On hosts lacking symlink privilege or support, check `--show-output`
+for `SKIP` (Windows errors 1314 or 50); the harness counts early returns as passes.
 No live providers, network mappings, registry changes or shell launches.
 
 With fresh temporary `LOCALAPPDATA` and `APPDATA`, disposable test `TEMP`
@@ -73,6 +87,6 @@ and `TMP`, and `MDFILE_NO_STATE`, `MDFILE_SKIP_NET_TESTS` and
 `MDFILE_SKIP_DISCOVERY` all set to `1`:
 
 ```text
-cargo test --offline --locked -p mdfile-win --lib thumbnail
+cargo test --offline --locked -p mdfile-win --lib thumbnail -- --show-output
 cargo clippy --offline --locked -p mdfile-win --tests -- -D warnings
 ```
