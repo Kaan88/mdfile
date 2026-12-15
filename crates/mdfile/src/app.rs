@@ -207,14 +207,34 @@ impl MdfileApp {
         .then(|| self.region())
     }
 
+    fn address_takeover(&mut self, event: &Event, before: bool, taken: bool) -> bool {
+        if (!before && self.address.active())
+            || (taken && matches!(event, Event::Press { .. } | Event::Key(_)))
+        {
+            self.sidebar.blur();
+            self.details.blur();
+            true
+        } else {
+            false
+        }
+    }
+
     // Tab includes the column header. F6 treats the entire table as one region.
     fn traverse(&mut self, event: &Event, visible: bool) -> bool {
+        // An IME notification after blurring the editor must not cancel the
+        // press. Actual commands take over capture and continue to their owner.
+        if matches!(
+            event,
+            Event::Key(_) | Event::Text(_) | Event::MenuKey { .. }
+        ) {
+            self.sidebar.cancel_pointer();
+        }
         let Event::Key(k) = event else { return false };
         if k.mods.ctrl || k.mods.control || k.mods.alt {
             return false;
         }
         let tab = match k.name {
-            Some(KeyName::Tab) if !self.address.owns_tab() => true,
+            Some(KeyName::Tab) if !self.address.owns_tab(k.mods.shift) => true,
             Some(KeyName::F(6)) => false,
             _ => return false,
         };
@@ -671,10 +691,7 @@ impl MdfileApp {
         {
             self.queued_visit = None;
         }
-        if self.history.retire(&affected) {
-            self.history_menu = None;
-            self.pressed.cancel();
-        }
+        let history_changed = self.history.retire(&affected);
         let addressed = self.address.base().as_folder().is_some_and(affected);
         let mut target = false;
         let mut displayed = false;
@@ -683,6 +700,12 @@ impl MdfileApp {
             target = pane.drives_changed(update, now);
             if target {
                 self.history.replaced_target(pane);
+            }
+        }
+        if history_changed || target || addressed {
+            self.history_menu = None;
+            if matches!(self.pressed.held(), Some(Target::Nav(_))) {
+                self.pressed.cancel();
             }
         }
         if target || displayed || addressed {
@@ -1001,7 +1024,23 @@ impl MdfileApp {
             tree.add(id, node);
             children.push(id);
         }
-        children.push(nodes.bar);
+        // Keep the menu owner in front too, so its Collapse action remains
+        // reachable. Completions are non-modal and keep focus in the field.
+        if let Some(popup) = nodes.popup
+            && self.address.modal_popup()
+        {
+            let front = a11y::id("AddressPopupGroup");
+            let mut group = accesskit::Node::new(accesskit::Role::Group);
+            group.set_children(vec![nodes.bar, popup.popup]);
+            tree.add(front, group);
+            children.push(front);
+            tree.hide_behind(front);
+        } else {
+            children.push(nodes.bar);
+            if let Some(popup) = nodes.popup {
+                children.push(popup.popup);
+            }
+        }
         let side = self.sidebar.nodes(
             tree,
             &mut children,
@@ -1051,11 +1090,6 @@ impl App for MdfileApp {
                 self.address.schedule(cx);
                 self.schedule_listing(cx);
                 cx.request_redraw_all();
-                return;
-            }
-            if self.sidebar.captures_pointer() && self.keyboard_owner(&event).is_some() {
-                self.sidebar.cancel_pointer();
-                cx.request_redraw(area);
                 return;
             }
             let motion = matches!(
@@ -1122,11 +1156,7 @@ impl App for MdfileApp {
             if address_before != self.address.active() {
                 cx.cancel_ime_composition();
             }
-            if (!address_before && self.address.active())
-                || (taken && matches!(event, Event::Press { .. } | Event::Key(_)))
-            {
-                self.sidebar.blur();
-                self.details.blur();
+            if self.address_takeover(&event, address_before, taken) {
                 self.schedule_listing(cx);
                 cx.request_redraw_all();
             }

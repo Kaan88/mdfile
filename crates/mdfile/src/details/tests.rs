@@ -755,6 +755,11 @@ impl Details {
     pub(crate) fn pause_worker(&mut self) -> mpsc::SyncSender<()> {
         self.selected.pause_worker()
     }
+
+    pub(crate) fn queue_current_selection(&mut self) {
+        let selection = self.selected.value.clone();
+        self.selected.background(move |_| Some(selection));
+    }
 }
 
 #[test]
@@ -1075,6 +1080,34 @@ fn review_scrollbar_does_not_discard_deferred_ctrl_click() {
         assert!(!d.selection().contains(0));
         assert!(d.rows.scroll > 0.);
     });
+}
+
+#[test]
+fn recheck_reflow_discards_old_hits_without_reordering_keys() {
+    for (label, width, left) in [("resize", 900., 240.), ("collapse", 1280., 0.)] {
+        with_pending(label, |d, pane, _| {
+            let plain = Mods::default();
+            d.input(
+                pane,
+                &Event::Key(key(KeyName::Home, plain)),
+                plain,
+                Instant::now(),
+            );
+            click(d, pane, 600., 214., plain);
+            d.input(
+                pane,
+                &Event::Key(key(KeyName::Down, plain)),
+                plain,
+                Instant::now(),
+            );
+            click(d, pane, 1230., 97., plain);
+            d.reserve((width, 800.), left, pane.row_count());
+            drain(d, pane);
+            assert_eq!(d.selection().single(), Some(1), "{label}");
+            assert_eq!(pane.sort().column, Column::Name);
+            assert!(!d.captured());
+        });
+    }
 }
 
 #[test]

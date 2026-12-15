@@ -79,14 +79,14 @@ fn takeover_cancels_heading_press_and_hidden_focus_returns_to_heading() {
         button: Button::Left,
         clicks: 1,
     });
-    for name in [KeyName::F(6), KeyName::Down] {
-        s.input(&Event::Key(KeyPress {
-            name: Some(name),
-            mods: Mods::default(),
-            text: None,
-            repeat: false,
-        }));
-    }
+    assert_eq!(s.input.focus, Some(Entry::Heading(0)));
+    s.input(&Event::Key(KeyPress {
+        name: Some(KeyName::Down),
+        mods: Mods::default(),
+        text: None,
+        repeat: false,
+    }));
+    assert_eq!(s.input.focus, Some(Entry::Row { group: 0, row: 0 }));
     assert_eq!(
         s.input(&Event::Release {
             x: 50.,

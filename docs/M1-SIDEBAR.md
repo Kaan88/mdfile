@@ -106,6 +106,23 @@ header; F6 treats rows/header as one stop. Reverse traversal skips hidden stops.
 recovery. Explicit history travel can reuse the path, never its retired bookmark,
 rollback rights or hidden state.
 
+A failed reopen of a retired current visit stays at its committed history index;
+Back and Forward are relative to that index. An uncommitted failure instead offers
+Back to the prior commit. Geometry changes discard queued pointer coordinates,
+including completed gestures awaiting a remap. Retain the original keyboard
+region during replay and restore the traversal target afterward.
+
+**Address routing and toolkit limits (`cd17c64e`).** Attach the PathBar popup and
+owner together for modal chevron, overflow and edit menus. Completion stays
+non-modal, with accessible focus in the field. Active preedit gets Tab first;
+otherwise plain Tab accepts a completion, Shift+Tab traverses and F6 leaves editing.
+The toolkit exposes no separate chevron focus stop, arbitrary popup-row focus
+setter or direct command to expand a field's completions. Suppress those unsupported
+actions in the app tree. Segments and overflow support Focus without activation;
+chevrons and overflow support Expand/Collapse. No toolkit change is required.
+When integrating dispatcher changes, preserve these priorities and run the
+`app::navigation_tests` popup, traversal, IME and held-press regressions.
+
 ## Look A comparison
 
 Chrome headless, actual `docs/mockups/03-details.html?thumb=1&look=a&icons=own&theme=light`

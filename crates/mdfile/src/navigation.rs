@@ -148,6 +148,13 @@ impl History {
     fn adjacent(&self, forward: bool) -> Option<usize> {
         let current = self.current?;
         let at = match &self.pending {
+            // A retired current visit still occupies its slot. Its failed
+            // reopen is not a new visit from which Back should return here.
+            Some(Pending { index: Some(i), .. })
+                if *i == current && self.visits[current].retired =>
+            {
+                current
+            }
             Some(Pending { failed: true, .. }) => return (!forward).then_some(current),
             Some(Pending { index: None, .. }) => return (!forward).then_some(current),
             Some(Pending {

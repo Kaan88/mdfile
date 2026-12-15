@@ -136,6 +136,7 @@ impl Sidebar {
                 if let Some((track, thumb)) = self.sections.thumb(self.view)
                     && track.contains(x, y)
                 {
+                    self.input.focus = self.sections.entry(0);
                     if thumb.contains(x, y) {
                         self.input.drag = Some(y - thumb.y);
                     } else {
@@ -149,6 +150,7 @@ impl Sidebar {
                     self.input.held = self.hit(x, y).filter(|entry| {
                         !matches!(*entry, Entry::Row { group: 1, row } if self.drives[row].unresolved)
                     });
+                    self.input.focus = self.input.held.filter(|e| matches!(e, Entry::Heading(_)));
                 }
             }
             Event::Release {

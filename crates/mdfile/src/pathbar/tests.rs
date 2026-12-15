@@ -3,6 +3,34 @@ use mdshared_text::Bitmap;
 use mdshared_ui::{gfx::Gfx, theme::LIGHT};
 
 impl AddressBar {
+    pub(crate) fn render_test(&mut self) {
+        render(self);
+    }
+    pub(crate) fn test_event(&mut self, event: &host::Event) -> (bool, Option<Action>) {
+        let (taken, _, action) =
+            self.route(&mut Gfx::new(), 1., Mods::default(), event, Instant::now());
+        (taken, action)
+    }
+    pub(crate) fn completion_test(&mut self) {
+        self.bar.begin_edit_with(r"D:\Projects\md");
+        suggestions(self);
+        render(self);
+    }
+    pub(crate) fn draft_test(&self) -> &str {
+        self.bar.text()
+    }
+    #[cfg(feature = "a11y")]
+    pub(crate) fn test_chevron(&mut self) {
+        let id = self.bar.pending_menu_request().unwrap();
+        self.receive(
+            Request::Menu(id),
+            Ok(Reply::Children {
+                folder: self.segment(1).unwrap(),
+                names: vec!["child".into()],
+            }),
+        );
+        render(self);
+    }
     pub(crate) fn edit_for_test(&mut self) {
         self.bar.begin_edit();
     }

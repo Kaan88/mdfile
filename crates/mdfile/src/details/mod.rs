@@ -84,6 +84,8 @@ pub struct Details {
     typeahead: jump::Jump,
     replay: Vec<(Event, Mods, Instant, Option<Activation>)>,
     blurred_events: usize,
+    // Initial keyboard region of commands queued before traversal.
+    replay_header: Option<usize>,
     preview_count: Option<usize>,
     pointer: (f32, f32),
     keyboard: bool,
@@ -119,6 +121,7 @@ impl Details {
             typeahead: Default::default(),
             replay: vec![],
             blurred_events: 0,
+            replay_header: None,
             preview_count: None,
             pointer: (-1., -1.),
             keyboard: false,
@@ -145,9 +148,38 @@ impl Details {
     }
 
     pub fn loaded(&mut self) {
-        if self.table.dragging().is_none() {
-            self.widths.apply(&mut self.table);
+        if self.table.dragging().is_none() && self.widths.apply(&mut self.table) {
+            self.invalidate_coordinates();
         }
+    }
+
+    // Reflow is not a focus change. Keep keyboard edits in order, including
+    // the boundary between previously blurred input and newly queued keys.
+    fn invalidate_coordinates(&mut self) {
+        let mut index = 0;
+        let mut discarded = false;
+        let blurred = self.blurred_events;
+        self.replay.retain(|(event, ..)| {
+            let pointer = matches!(
+                event,
+                Event::Press { .. }
+                    | Event::Release { .. }
+                    | Event::PointerMove { .. }
+                    | Event::Wheel { .. }
+            );
+            discarded |= pointer;
+            // Enter following a discarded click could now open another item.
+            let remove = pointer
+                || (discarded && matches!(event,Event::Key(k) if k.name==Some(KeyName::Enter)));
+            if remove && index < blurred {
+                self.blurred_events -= 1;
+            }
+            index += 1;
+            !remove
+        });
+        self.cancel();
+        self.hits.clear();
+        self.clear_hover();
     }
 
     pub fn close(&mut self) {
@@ -165,9 +197,7 @@ impl Details {
             .cursor()
             .filter(|row| self.rows.visible().contains(row));
         if resized {
-            self.blur();
-            self.hits.clear();
-            self.clear_hover();
+            self.invalidate_coordinates();
         }
         self.skin.sidebar_w = sidebar;
         self.layout(size, count);
@@ -505,6 +535,9 @@ impl Details {
         if !self.pending() && !self.typeahead.pending() && !self.replay.is_empty() {
             let focus = (self.header_focus, self.keyboard, self.pointer);
             let blurred = std::mem::take(&mut self.blurred_events);
+            if blurred != 0 {
+                self.header_focus = self.replay_header;
+            }
             let mut events = std::mem::take(&mut self.replay).into_iter().enumerate();
             while let Some((i, (event, mods, at, double))) = events.next() {
                 self.apply_input(pane, &event, mods, at, double);
@@ -863,6 +896,9 @@ impl Details {
                     self.replay.pop();
                 }
                 if self.replay.len() < 128 {
+                    if self.replay.is_empty() {
+                        self.replay_header = self.header_focus;
+                    }
                     self.replay.push((event.clone(), mods, now, double));
                 } else {
                     self.cancel_queued_press();

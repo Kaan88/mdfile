@@ -685,8 +685,16 @@ impl AddressBar {
             )));
     }
 
-    pub fn owns_tab(&self) -> bool {
-        self.bar.is_completion_open() || self.bar.field_input().menu_open()
+    pub fn owns_tab(&self, reverse: bool) -> bool {
+        self.bar.field().preedit().is_some()
+            || self.bar.field_input().menu_open()
+            || (!reverse && self.bar.is_completion_open())
+    }
+
+    #[cfg(feature = "a11y")]
+    pub fn modal_popup(&self) -> bool {
+        self.bar.field_input().menu_open()
+            || (self.bar.is_popup_open() && !self.bar.is_completion_open())
     }
 
     pub fn dragging(&self) -> bool {
@@ -805,11 +813,39 @@ impl AddressBar {
             E::Wheel { dx, dy, .. } => bar.wheel(layout, self.pointer.0, self.pointer.1, *dx, *dy),
             #[cfg(feature = "a11y")]
             E::Action(req) => {
+                use breadcrumb::{A11yTarget as T, FocusTarget as F};
                 use mdshared_ui::a11y::accesskit::{Action as A, ActionData};
                 let Some(target) = bar.a11y_target(layout, "Address", req.target_node) else {
                     return (false, false, None);
                 };
                 match (&req.action, &req.data) {
+                    (A::Focus, _) => {
+                        let focus = match target {
+                            T::Segment(i) => F::Segment(i),
+                            T::Overflow => F::Overflow,
+                            T::Field => return (true, true, None),
+                            _ => return (false, false, None),
+                        };
+                        bar.close_popup();
+                        bar.set_focused_item(Some(focus));
+                        Outcome::Redraw
+                    }
+                    (A::Expand | A::Collapse, _) => {
+                        let open = match target {
+                            T::Chevron(i) => bar.open_chevron_index() == Some(i),
+                            T::Overflow => bar.is_overflow_open(),
+                            T::Field if req.action == A::Collapse => bar.is_completion_open(),
+                            _ => return (false, false, None),
+                        };
+                        if open == (req.action == A::Expand) {
+                            Outcome::Redraw
+                        } else if open {
+                            bar.close_popup();
+                            Outcome::Redraw
+                        } else {
+                            bar.activate_a11y(layout, target)
+                        }
+                    }
                     (A::Click, _) => bar.activate_a11y(layout, target),
                     (A::SetValue, Some(ActionData::Value(s)))
                         if bar.is_editing() && target == breadcrumb::A11yTarget::Field =>
@@ -984,6 +1020,29 @@ impl AddressBar {
 
     #[cfg(feature = "a11y")]
     pub fn nodes(&self, tree: &mut mdshared_ui::a11y::Tree) -> breadcrumb::PathBarNodes {
-        self.bar.a11y(tree, &self.layout, "Address", "Address")
+        use mdshared_ui::a11y::{accesskit::Action, id};
+        let nodes = self.bar.a11y(tree, &self.layout, "Address", "Address");
+        // PathBar focuses a chevron's segment, not a separate chevron stop.
+        for segment in self.layout.visible_segments() {
+            if let Some(node) = tree.get_mut(id(&format!("AddressChevron{}", segment.index))) {
+                node.remove_action(Action::Focus);
+            }
+        }
+        if let Some(field) = tree.get_mut(id("AddressField")) {
+            field.remove_action(Action::Expand);
+        }
+        // PathBar exports popup activation but no public setter for the
+        // highlighted row. Do not advertise row operations we cannot honor.
+        if let Some(popup) = nodes.popup
+            && let Some(menu) = tree.get_mut(popup.popup)
+        {
+            for child in menu.children().to_vec() {
+                if let Some(row) = tree.get_mut(child) {
+                    row.remove_action(Action::Focus);
+                    row.remove_action(Action::ScrollIntoView);
+                }
+            }
+        }
+        nodes
     }
 }
