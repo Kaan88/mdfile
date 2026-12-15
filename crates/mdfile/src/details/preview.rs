@@ -146,15 +146,26 @@ impl Details {
         self.grid.size
     }
 
-    pub(super) fn reveal_grid(&mut self, row: usize) {
+    // A hidden-child reveal can still reset the viewport. Replace an
+    // outstanding wheel bookmark without taking ownership of selection.
+    pub(super) fn grid_scrolled(&mut self, pane: &RealPaneListing) {
+        self.grid.valid = false;
+        if self.stream_scroll.is_some() {
+            self.stream_scroll = Some(self.save_scroll(pane));
+        }
+    }
+
+    pub(super) fn reveal_grid(&mut self, row: usize) -> bool {
         if self.grid_view() && !self.provisional {
             let layout = self.sync_grid();
             let before = layout.offset();
             layout.reveal(row);
             if before != layout.offset() {
                 self.grid.valid = false;
+                return true;
             }
         }
+        false
     }
 
     fn grid_area(&self) -> Rect {
@@ -279,16 +290,23 @@ impl Details {
                 self.pointer = (-1., -1.);
             }
             Event::Wheel { dy, .. } => {
-                if area.contains(self.pointer.0, self.pointer.1) {
-                    if mods.ctrl && dy != 0. {
+                self.first = None;
+                if dy != 0. && area.contains(self.pointer.0, self.pointer.1) {
+                    let before = *layout;
+                    let size = self.grid.size;
+                    if mods.ctrl {
                         self.grid.size = self.grid.size.step(dy > 0.);
                         layout.resize(area, self.grid.size);
                     } else {
                         layout.scroll_to(layout.offset() - f64::from(dy));
                     }
-                    self.grid.valid = false;
+                    if self.grid.size != size || layout.offset() != before.offset() {
+                        self.grid_scrolled(pane);
+                    } else {
+                        // A clamped wheel must not drop the reflow anchor.
+                        *layout = before;
+                    }
                 }
-                self.first = None;
             }
             Event::Press {
                 button,
@@ -321,10 +339,12 @@ impl Details {
                             });
                         }
                     }
-                } else {
+                } else if !self.selection().is_empty() {
                     self.selected.edit().clear();
+                } else {
+                    return true;
                 }
-                self.input_revision = self.input_revision.wrapping_add(1);
+                self.claim_rows();
             }
             Event::Release {
                 button: Button::Left,
@@ -369,7 +389,7 @@ impl Details {
                 if let Some(i) = layout.navigate(cursor, nav) {
                     self.selected.edit().click(i, k.mods);
                     self.grid.valid = false;
-                    self.input_revision = self.input_revision.wrapping_add(1);
+                    self.claim_rows();
                 }
             }
             Event::Text(_) => self.first = None,
