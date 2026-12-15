@@ -82,6 +82,17 @@ def check_client(app, mode):
         require(type(during) is int and 0 <= during <= calls, "invalid scroll accessibility count")
 
 
+def check_interval(app, key, before, after):
+    interval = app.get(key)
+    require(isinstance(interval, dict), f"missing {key}")
+    start, end, duration = [positive(interval.get(k), key)
+                            for k in ("start_ms", "end_ms", "duration_ms")]
+    # Surrounding startup and presentation marks round to 0.01 ms.
+    require(before - 0.005 <= start < end <= after + 0.005
+            and math.isclose(end - start, duration, rel_tol=0, abs_tol=1e-8),
+            f"invalid {key} interval")
+
+
 def validate(record, mode, expected):
     require(record["mode"] == mode and expected in SIZES, "wrong series")
     require(mode != "scroll" or expected == 100000, "scroll needs 100k")
@@ -115,6 +126,8 @@ def validate(record, mode, expected):
         positive(mark["rows"], "rows", True)
     require(usable["rows"] <= expected == complete["rows"], "wrong visible row count")
     require(first < usable["frame"] and times[-1] <= usable["ms"], "rows before navigation")
+    check_interval(app, "preflight", times[0], times[1])
+    check_interval(app, "post_present_checks", times[-1], usable["ms"])
     if usable["kind"] == "streamed":
         require(usable["frame"] < complete["frame"] and usable["ms"] < complete["ms"],
                 "stream did not precede completion")
@@ -161,6 +174,9 @@ def summarize(records, mode, expected):
                   state=records[0]["state"], campaign=records[0]["campaign"],
                   client=client, accessibility=accessibility,
                   exe_bytes=records[0]["exe_bytes"], sha256=records[0]["sha256"])
+    for key in ("preflight", "post_present_checks"):
+        per_run = [app[key] for app in apps]
+        result[key] = dict(per_run=per_run, duration_ms=stats([i["duration_ms"] for i in per_run]))
     if result["state"] == "empty":
         marks = [a["startup"]["marks"] for a in apps]
         result["window_to_settings_ms"] = stats([round(m[2]["ms"] - m[1]["ms"], 2) for m in marks])

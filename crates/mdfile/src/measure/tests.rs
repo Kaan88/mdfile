@@ -76,11 +76,22 @@ fn empty_state_requires_private_system_profile_and_both_workers() {
 }
 
 fn session() -> Session {
+    let origin = Instant::now();
     let mut s = Session::new(
         Request::decode(&args(), &request().to_string()).unwrap(),
-        Instant::now(),
+        origin,
         PathBuf::new(),
+        Interval::between(
+            origin,
+            origin + Duration::from_millis(1),
+            origin + Duration::from_millis(3),
+        ),
     );
+    s.post_present_checks = Some(Interval::between(
+        origin,
+        origin + Duration::from_millis(5),
+        origin + Duration::from_millis(6),
+    ));
     s.first = 1;
     s.observe_client(Client {
         logical_size: (1280., 800.),
@@ -144,6 +155,8 @@ fn coalesced_view_and_create_new_result() {
     let result: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(result["usable"]["kind"], "complete");
     assert_eq!(result["client"]["background"], true);
+    assert_eq!(result["preflight"]["duration_ms"], 2.);
+    assert_eq!(result["post_present_checks"]["duration_ms"], 1.);
     assert_eq!(result["client"]["logical_size"][0], 1280.);
     let client = s.client.unwrap();
     assert!(

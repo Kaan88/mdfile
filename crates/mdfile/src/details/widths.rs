@@ -195,8 +195,8 @@ impl Widths {
     pub(super) fn drain(&mut self) -> Result<(), CloseError> {
         self.stop()
             .expect("widths worker not started")
-            .recv()
-            .map_err(|_| CloseError::Disconnected)?
+            .recv_timeout(Duration::from_secs(30))
+            .expect("widths worker disconnected or exceeded the 30 s test watchdog")
     }
 }
 

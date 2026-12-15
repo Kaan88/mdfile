@@ -43,6 +43,24 @@ struct Mark {
     rows: usize,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+struct Interval {
+    start_ms: f64,
+    end_ms: f64,
+    duration_ms: f64,
+}
+
+impl Interval {
+    fn between(origin: Instant, start: Instant, end: Instant) -> Self {
+        let ms = |elapsed: Duration| elapsed.as_secs_f64() * 1000.;
+        Self {
+            start_ms: ms(start.duration_since(origin)),
+            end_ms: ms(end.duration_since(origin)),
+            duration_ms: ms(end.duration_since(start)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 struct Scroll {
     accessibility_tree_calls: usize,
@@ -91,6 +109,8 @@ pub struct Session {
     tree_calls: usize,
     request: Request,
     workers: (bool, bool),
+    preflight: Interval,
+    post_present_checks: Option<Interval>,
     origin: Instant,
     pub dir: PathBuf,
     pub generation: Option<Generation>,
@@ -118,6 +138,7 @@ pub enum Next {
 
 impl Session {
     pub fn parse(args: &[OsString], json: &str, origin: Instant) -> Result<Self, String> {
+        let start = Instant::now();
         let request = Request::decode(args, json)?;
         let profile = PathBuf::from(std::env::var_os("APPDATA").ok_or("missing profile")?);
         let dir = profile.parent().ok_or("invalid profile")?.to_path_buf();
@@ -139,15 +160,22 @@ impl Session {
                 return Err("wrong state directory".into());
             }
         }
-        Ok(Self::new(request, origin, dir))
+        Ok(Self::new(
+            request,
+            origin,
+            dir,
+            Interval::between(origin, start, Instant::now()),
+        ))
     }
 
-    fn new(request: Request, origin: Instant, dir: PathBuf) -> Self {
+    fn new(request: Request, origin: Instant, dir: PathBuf, preflight: Interval) -> Self {
         Self {
             client: None,
             tree_calls: 0,
             request,
             workers: (false, false),
+            preflight,
+            post_present_checks: None,
             origin,
             dir,
             generation: None,
@@ -193,12 +221,14 @@ impl Session {
     }
 
     pub fn first_visible(&mut self, frame: u64) -> io::Result<()> {
+        let start = Instant::now();
         if self.draw.is_none_or(|d| d.frame != frame)
             || (!self.with_state() && self.request.directory()? != self.dir)
         {
             return Err(io::Error::other("unmatched first presentation"));
         }
         self.request.check_fixture(&self.dir)?;
+        self.post_present_checks = Some(Interval::between(self.origin, start, Instant::now()));
         self.first = frame;
         Ok(())
     }
@@ -347,6 +377,8 @@ impl Session {
             .ok_or_else(|| io::Error::other("no usable frame"))?;
         let startup: serde_json::Value = serde_json::from_str(&trace.format_json())?;
         let mut result = json!({
+            "preflight": self.preflight,
+            "post_present_checks": self.post_present_checks.ok_or_else(|| io::Error::other("missing post-present checks"))?,
             "state":self.request.state, "session_open":self.workers.0, "widths_started":self.workers.1,
             "client": self.client.ok_or_else(|| io::Error::other("missing client conditions"))?,
             "accessibility_tree_calls":self.tree_calls,

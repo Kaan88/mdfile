@@ -67,8 +67,9 @@ selecting fast samples.
 
 ### Paired state comparison
 
-To collect both campaigns, **instead** prepare a single new output root on
-the Windows system drive before running either. Use the same executable,
+For the PLAN series, **instead** prepare a single new output root on
+the Windows system drive with `--with-state`, even when collecting only
+the enabled series. Use the same executable,
 fixtures and conditions. `--with-state` adds a separate campaign UUID for
 `empty`; omitting `--state` still selects `disabled`. Examples:
 
@@ -88,30 +89,44 @@ may receive `mdfile/settings.ini` and its lock. The normal Details worker
 looks for `details.ini`; scrolling alone does not resize a column or save it.
 No profile is reused. Retain the run directories as local evidence.
 
-The `empty` first-frame time also includes preflight checks of the run
-directory that the baseline performs after presentation. Compare the whole
+**Before comparing campaigns**, verify matching SHA-256 and executable size,
+fixture paths and contents, series type and entry count, client dimensions,
+theme, display scale, background and accessibility flags. Check the recorded
+machine, OS, power, antivirus, assistive clients and quiet conditions as well.
+Do not compare if any differ or are unknown. Reports validate each series
+independently; they do not establish comparability across series.
+
+Each sample records `preflight` from request decoding through profile checks
+before the window, plus `post_present_checks` from the first visible callback's
+frame check through fixture validation. The `empty` preflight includes run
+directory, manifest and reservation checks; `disabled` does those after
+presentation. Both intervals give process-relative `start_ms`, `end_ms` and
+elapsed `duration_ms`. Reports retain each sample in order and summarize
+duration by median and worst. **Never subtract these costs** from process,
+external launch or row timings. Compare the whole
 launch and `window_to_settings_ms` (window mark to completion of the session
 open attempt); the difference between launches does not isolate worker CPU
 time. The widths worker starts after first presentation. Session open (10 ms),
 session shutdown (200 ms) and widths shutdown (300 ms) keep production
-budgets. Open errors, missing workers or unconfirmed saves reject the run;
+budgets. Open errors, missing workers, rejected visit or placement updates
+(even with clean worker shutdown), and unconfirmed saves reject the run;
 retain timeout diagnostics, including failed cold boots, alongside results.
 
 ### Manual cold schedule
 
 After a full restart, log in, wait two quiet minutes, restore the variables
-above and run **one** of these commands, once. Use five boots for the first,
-then five additional boots for the second:
+above and run **one** of these commands, once. The PLAN cold goal is five
+accepted boots per size with state enabled (ten total, plus rejected attempts):
 
 ```powershell
-python -B $tool collect after-reboot --expected 1000 --out $out
-python -B $tool collect after-reboot --expected 100000 --out $out
+python -B $tool collect after-reboot --state empty --expected 1000 --out $out
+python -B $tool collect after-reboot --state empty --expected 100000 --out $out
 ```
 
-For a paired series, alternate baseline and `--state empty` on **separate**
-boots for each size: five accepted boots per size per campaign (20 total,
-plus rejected attempts). Use `--state empty` on the corresponding `report`
-too. Never run another series, prepare, build or inspect fixtures first.
+Disabled cold starts are optional diagnostics on separate boots. Only the
+instrumented fresh-profile series includes startup persistence, and it does
+not test parsing returning settings, restoring placement or reopening tabs.
+Never run another series, prepare, build or inspect fixtures first.
 
 No warm-up, fixture stat/count or exe content read by the runner before the
 cold launch. For every launch the runner opens the executable with read
@@ -149,7 +164,7 @@ request and result against the accepted record, including the deterministic
 run UUID. A stale directory copied into a different slot is invalid.
 
 ```powershell
-python -B $tool report after-reboot --expected 100000 --out $out
+python -B $tool report after-reboot --state empty --expected 100000 --out $out
 python -B tools\measure-m1\test_measure.py -v
 cargo test --locked -p mdfile --features measure-m1 --bin mdfile measure::
 ```
@@ -204,6 +219,8 @@ helpers. Example **invented schema data**, with the request ID echoed:
   "client": {"logical_size":[1280,800], "scale":1.25, "dark":false,
              "background":true, "a11y_compiled":true},
   "accessibility_tree_calls": 1,
+  "preflight": {"start_ms":5.1,"end_ms":5.3,"duration_ms":0.2},
+  "post_present_checks": {"start_ms":40.1,"end_ms":41.6,"duration_ms":1.5},
   "startup": {"origin":"process_start","marks":[
     {"stage":"main","ms":5},{"stage":"window","ms":20},
     {"stage":"first_draw","ms":30},{"stage":"first_frame","ms":40}]},

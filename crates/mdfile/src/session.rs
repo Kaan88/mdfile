@@ -38,6 +38,8 @@ pub struct Session {
     store: Option<Store>,
     #[cfg(feature = "measure-m1")]
     open_error: Option<std::io::Error>,
+    #[cfg(feature = "measure-m1")]
+    setter_error: Option<std::io::Error>,
     awaiting_ready: Option<Generation>,
     state_enabled: bool,
     place: Saver,
@@ -180,7 +182,7 @@ impl Session {
             }
         }
         if let Err(e) = store.set_committed(Tab::committed(pane)) {
-            eprintln!("mdfile: cannot queue session: {e}");
+            self.queue_failed("session", e);
         }
     }
 
@@ -200,8 +202,32 @@ impl Session {
         if let Some(store) = &mut self.store
             && let Err(e) = store.set_placement(value)
         {
-            eprintln!("mdfile: cannot queue placement: {e}");
+            self.queue_failed("placement", e);
         }
+    }
+
+    fn queue_failed(&mut self, field: &str, error: std::io::Error) {
+        eprintln!("mdfile: cannot queue {field}: {error}");
+        #[cfg(feature = "measure-m1")]
+        self.setter_error.get_or_insert_with(|| {
+            std::io::Error::new(error.kind(), format!("cannot queue {field}: {error}"))
+        });
+    }
+
+    // A rejected setter never reaches the worker. Drain it regardless, then
+    // check the latch, including placement captured during close itself.
+    #[cfg(feature = "measure-m1")]
+    pub fn measured_close(&mut self, shutdown: std::io::Result<()>) -> std::io::Result<()> {
+        if let Some(error) = self.setter_error.take() {
+            if let Err(other) = shutdown {
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!("{error}; shutdown: {other}"),
+                ));
+            }
+            return Err(error);
+        }
+        shutdown
     }
 
     pub fn close(&mut self, cx: &Cx<'_, Msg>, presented: bool) -> std::io::Result<()> {
@@ -226,6 +252,19 @@ mod tests {
         net::NetServices,
     };
     use std::{fs, sync::mpsc, time::Instant};
+
+    #[cfg(feature = "measure-m1")]
+    #[test]
+    fn measured_close_rejects_setter_failures_even_if_writer_succeeded() {
+        for field in ["session", "placement"] {
+            let mut s = Session::default();
+            s.queue_failed(field, std::io::ErrorKind::InvalidInput.into());
+            s.queue_failed("placement", std::io::ErrorKind::BrokenPipe.into());
+            let error = s.measured_close(Ok(())).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains(field));
+        }
+    }
 
     #[cfg(feature = "measure-m1")]
     #[test]

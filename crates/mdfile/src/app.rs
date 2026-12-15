@@ -916,9 +916,10 @@ impl MdfileApp {
 
     fn finish_measurement(&mut self, cx: &mut Cx<'_, Msg>) {
         let session = self.opts.measurement.as_ref().unwrap();
+        let shutdown = self.session.close(cx, self.pane.is_some());
         let stored = self
             .session
-            .close(cx, self.pane.is_some())
+            .measured_close(shutdown)
             .map_err(|e| std::io::Error::new(e.kind(), format!("session close: {e}")));
         let widths = self
             .details

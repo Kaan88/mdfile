@@ -26,6 +26,8 @@ def synthetic(mode="warm", expected=100000, state="disabled"):
         marks.insert(2, dict(stage="settings", ms=32))
     app = dict(schema="mdfile-m1-v1", id=token, status="ok", mode=mode,
                state=state, session_open=enabled, widths_started=enabled,
+               preflight=dict(start_ms=5, end_ms=7, duration_ms=2),
+               post_present_checks=dict(start_ms=51, end_ms=52, duration_ms=1),
                client=dict(logical_size=[1280, 800], scale=1.25, dark=False,
                            background=True, a11y_compiled=True),
                accessibility_tree_calls=0,
@@ -40,6 +42,27 @@ def synthetic(mode="warm", expected=100000, state="disabled"):
 
 
 class Series(unittest.TestCase):
+    def test_preflight_evidence_and_unadjusted_times(self):
+        for state in ("disabled", "empty"):
+            rows = [synthetic("after-reboot", state=state) for _ in range(5)]
+            for i, row in enumerate(rows):
+                row["app"]["preflight"].update(end_ms=7+i, duration_ms=2+i)
+            result = summarize(rows, "after-reboot", 100000)
+            self.assertEqual(result["preflight"]["duration_ms"], dict(median=4, worst=6))
+            self.assertEqual(result["preflight"]["per_run"], [r["app"]["preflight"] for r in rows])
+            self.assertEqual(result["post_present_checks"]["duration_ms"]["worst"], 1)
+            self.assertEqual(result["first_frame_ms"]["median"], 50)
+            self.assertEqual(result["launch_to_first_host_visible_ms"]["median"], 50.005)
+            for key, start, end, duration in [
+                ("preflight", 3, 7, 4), ("preflight", 5, 31, 26), ("preflight", 8, 7, 1),
+                ("preflight", 5, 7, 3), ("preflight", 5, 7, True),
+                ("post_present_checks", 49, 51, 2), ("post_present_checks", 52, 71, 19),
+            ]:
+                row = synthetic(state=state)
+                row["app"][key] = dict(start_ms=start, end_ms=end, duration_ms=duration)
+                with self.assertRaisesRegex(ValueError, key):
+                    validate(row, "warm", 100000)
+
     def test_state_evidence(self):
         rows = [synthetic("after-reboot", state="empty") for _ in range(5)]
         result = summarize(rows, "after-reboot", 100000)
@@ -213,9 +236,11 @@ class Campaign(unittest.TestCase):
         args.out = args.out.with_name("paired")
         args.with_state = True
         boot.return_value = str(uuid4())
-        with patch.dict(measure.os.environ, SystemRoot=r"Z:\Windows"):
+        other = "Y:" if args.out.drive.upper() == "Z:" else "Z:"
+        with patch.dict(measure.os.environ, SystemRoot=other + r"\Windows"):
             with self.assertRaisesRegex(ValueError, "system drive"):
                 measure.prepare(args)
+        self.enterContext(patch.dict(measure.os.environ, SystemRoot=args.out.drive + r"\Windows"))
         measure.prepare(args)
         boot.return_value = str(uuid4())
         series = measure.series_path(args, 1000)
