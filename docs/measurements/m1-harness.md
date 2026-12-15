@@ -190,7 +190,7 @@ run UUID. A stale directory copied into a different slot is invalid.
 ```powershell
 python -B $tool report after-reboot --state empty --expected 100000 --out $out
 python -B tools\measure-m1\test_measure.py -v
-cargo test --locked -p mdfile --features measure-m1 --bin mdfile measure::
+cargo test --locked -p mdfile --features measure-m1 --bin mdfile
 ```
 
 Debug builds with the feature also accept the non-reportable `smoke` mode

@@ -438,6 +438,14 @@ fn header_enter_sorts_without_rearming_rows_even_when_deferred() {
                     source != "focus"
                 );
             }
+            host.event(&mut app, key(KeyName::Up, Mods::default()));
+            host.event(&mut app, Event::Text("a".into()));
+            assert_eq!(
+                app.details.input_revision(),
+                revision,
+                "{source} deferred={deferred}"
+            );
+            assert!(app.details_disarmed);
             host.event(&mut app, enter());
             if let Some(pause) = paused {
                 assert!(app.details.queued_edits());
@@ -468,41 +476,99 @@ fn header_enter_sorts_without_rearming_rows_even_when_deferred() {
 
 #[cfg(feature = "a11y")]
 #[test]
+fn queued_row_takeover_and_new_focus_epoch_classify_the_next_key_as_row_input() {
+    for source in ["pointer", "accessible", "traversal"] {
+        let (fixture, mut app, rx, base, _) = isolated(&format!("projected-{source}"));
+        let calls = fake(&mut app);
+        fs::write(fixture.0.join("alpha"), []).unwrap();
+        app.begin_navigation(folder(base), None, Instant::now());
+        finish(&mut app, &rx);
+        let mut host = Host::new(&mut app);
+        let pause = app.details.pause_worker();
+        app.details.queue_current_selection();
+        host.event(&mut app, traversal(KeyName::Tab, false));
+        assert_eq!(app.region(), Region::Header);
+        match source {
+            "pointer" => host.click(&mut app, 1, 1),
+            "accessible" => {
+                let mut request = scroll_to(&app, &mut host, "alpha");
+                if let Event::Action(req) = &mut request {
+                    req.action = accesskit::Action::Focus;
+                }
+                host.event(&mut app, request);
+            }
+            _ => {
+                host.event(&mut app, press(300., 97.));
+                host.event(&mut app, release(300., 97.));
+                host.event(&mut app, traversal(KeyName::Tab, true));
+                assert_eq!(app.region(), Region::Rows);
+            }
+        }
+        let revision = app.details.input_revision();
+        host.event(&mut app, key(KeyName::Home, Mods::default()));
+        pause.send(()).unwrap();
+        let deadline = Instant::now() + STORE_WAIT;
+        while app.details.pending() || app.details.queued_edits() {
+            assert!(Instant::now() < deadline);
+            app.schedule_details(&mut host);
+            std::thread::yield_now();
+        }
+        assert!(app.details.input_revision() > revision, "{source}");
+        assert_eq!(app.region(), Region::Rows);
+        assert_eq!(app.details.selection().single(), Some(0));
+        no_launch(app, calls);
+    }
+}
+
+#[cfg(feature = "a11y")]
+#[test]
 fn rejected_selection_at_capacity_cannot_rearm_or_pair_a_folder_click() {
-    let (fixture, mut app, rx, base, _) = isolated("queue-capacity");
-    let calls = fake(&mut app);
-    fs::write(fixture.0.join("alpha"), []).unwrap();
-    app.begin_navigation(folder(base.clone()), None, Instant::now());
-    finish(&mut app, &rx);
-    let mut host = Host::new(&mut app);
-    host.click(&mut app, 1, 1);
-    host.event(&mut app, traversal(KeyName::F(6), true));
-    host.size = (699., 800.);
-    host.event(&mut app, Event::Resize { w: 699., h: 800. });
-    assert!(app.details_disarmed);
-    let revision = app.details.input_revision();
-    let release = app.details.pause_worker();
-    app.details.queue_current_selection();
-    let scroll = scroll_to(&app, &mut host, "alpha");
-    for _ in 0..128 {
-        host.event(&mut app, scroll.clone());
+    for (count, motion) in [(126, true), (127, false), (127, true), (128, false)] {
+        let (fixture, mut app, rx, base, _) = isolated(&format!("queue-capacity-{count}-{motion}"));
+        let calls = fake(&mut app);
+        fs::write(fixture.0.join("alpha"), []).unwrap();
+        app.begin_navigation(folder(base.clone()), None, Instant::now());
+        finish(&mut app, &rx);
+        let mut host = Host::new(&mut app);
+        host.click(&mut app, 1, 1);
+        host.event(&mut app, traversal(KeyName::F(6), true));
+        host.size = (699., 800.);
+        host.event(&mut app, Event::Resize { w: 699., h: 800. });
+        assert!(app.details_disarmed);
+        let revision = app.details.input_revision();
+        let resume = app.details.pause_worker();
+        app.details.queue_current_selection();
+        let scroll = scroll_to(&app, &mut host, "alpha");
+        for _ in 0..count {
+            host.event(&mut app, scroll.clone());
+        }
+        if count == 128 {
+            host.event(&mut app, key(KeyName::Home, Mods::default()));
+        }
+        host.event(&mut app, press(530., 130.));
+        if motion {
+            host.event(&mut app, Event::PointerMove { x: 531., y: 130. });
+        }
+        host.event(&mut app, release(531., 130.));
+        assert_eq!(app.details.input_revision(), revision);
+        assert!(app.details_disarmed);
+        if count == 128 {
+            app.details.check_full_queue();
+        }
+        resume.send(()).unwrap();
+        let deadline = Instant::now() + STORE_WAIT;
+        while app.details.pending() || app.details.queued_edits() {
+            assert!(Instant::now() < deadline);
+            app.schedule_details(&mut host);
+        }
+        assert_eq!(app.details.input_revision(), revision);
+        assert!(app.details_disarmed);
+        host.event(&mut app, enter());
+        assert_eq!(app.details.activation_row(), Some(1));
+        host.click(&mut app, 0, 2);
+        assert_eq!(app.address.base().as_folder(), Some(&base));
+        no_launch(app, calls);
     }
-    host.event(&mut app, key(KeyName::Home, Mods::default()));
-    assert_eq!(app.details.input_revision(), revision);
-    assert!(app.details_disarmed);
-    host.click(&mut app, 0, 1);
-    app.details.check_full_queue();
-    release.send(()).unwrap();
-    let deadline = Instant::now() + STORE_WAIT;
-    while app.details.pending() || app.details.queued_edits() {
-        assert!(Instant::now() < deadline);
-        app.schedule_details(&mut host);
-    }
-    host.event(&mut app, enter());
-    assert_eq!(app.details.activation_row(), Some(1));
-    host.click(&mut app, 0, 2);
-    assert_eq!(app.address.base().as_folder(), Some(&base));
-    no_launch(app, calls);
 }
 
 #[cfg(all(windows, feature = "a11y"))]

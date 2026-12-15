@@ -1025,10 +1025,13 @@ impl MdfileApp {
     }
 
     fn advance_details(&mut self, now: Instant) -> bool {
-        let active = self
-            .pane
-            .as_mut()
-            .is_some_and(|pane| self.details.tick(pane, now));
+        let active = self.pane.as_mut().is_some_and(|pane| {
+            let active = self.details.tick(pane, now);
+            if self.details.replay_claimed_rows() {
+                self.details_disarmed = false;
+            }
+            active
+        });
         if self.address.active() {
             self.queued_visit = None;
         }

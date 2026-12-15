@@ -102,6 +102,7 @@ struct DeferredInput {
 pub struct Details {
     reveal_pending: bool,
     input_revision: u64,
+    replay_claimed_rows: bool,
     composing: bool,
     open: Option<Activation>,
     first: Option<FirstPress>,
@@ -143,6 +144,7 @@ impl Details {
         let mut result = Self {
             reveal_pending: false,
             input_revision: 0,
+            replay_claimed_rows: false,
             composing: false,
             open: None,
             first: None,
@@ -635,6 +637,7 @@ impl Details {
     }
 
     pub fn tick(&mut self, pane: &mut RealPaneListing, now: Instant) -> bool {
+        self.replay_claimed_rows = false;
         if !self.selected.poll() {
             self.replay.clear();
             self.reveal_pending = false;
@@ -662,7 +665,13 @@ impl Details {
                     }
                 }
                 if !input.header_only || self.header_focus.is_some() {
+                    let before = self.input_revision;
                     self.apply_input(pane, &input.event, input.mods, input.at, input.double);
+                    // Older focus epochs may finish selection edits, but cannot
+                    // reclaim activation from a subsequent focus transfer.
+                    if epoch == self.focus_epoch && before != self.input_revision {
+                        self.replay_claimed_rows = true;
+                    }
                 }
                 // Deferred input may navigate folders, never dispatch files.
                 self.take_file();
@@ -953,19 +962,13 @@ impl Details {
         self.input_revision
     }
 
-    pub fn route_owned_input(
-        &mut self,
-        pane: &mut RealPaneListing,
-        event: &Event,
-        mods: Mods,
-        now: Instant,
-        rows_disarmed: bool,
-    ) -> InputEffect {
-        let blocked = self.blocks_listing();
-        // Count row intent at arrival, including deferred gestures. A redraw
-        // or queue insertion alone doesn't claim focus or supersede a target.
+    pub fn replay_claimed_rows(&self) -> bool {
+        self.replay_claimed_rows
+    }
+
+    fn row_intent(&self, event: &Event) -> bool {
         let printable = |s: &str| s.chars().any(|c| !c.is_control());
-        let intent = match event {
+        match event {
             Event::Key(k) => {
                 use KeyName::*;
                 let m = k.mods;
@@ -990,11 +993,26 @@ impl Details {
                 button: Button::Left | Button::Right,
                 ..
             } => self.band_area().contains(*x, *y),
+            Event::Release {
+                button: Button::Left,
+                ..
+            } => self.deferred.is_some(),
             #[cfg(feature = "a11y")]
             // Neither header actions nor snapshot paging rearm row activation.
             Event::Action(req) => !Self::is_header(req.target_node) && self.action_takes_focus(req),
             _ => false,
-        };
+        }
+    }
+
+    pub fn route_owned_input(
+        &mut self,
+        pane: &mut RealPaneListing,
+        event: &Event,
+        mods: Mods,
+        now: Instant,
+        rows_disarmed: bool,
+    ) -> InputEffect {
+        let blocked = self.blocks_listing();
         // A queued header click may not have set header_focus yet. Retain the
         // restriction through replay even if a later row gesture rearms Enter.
         let header_only =
@@ -1002,9 +1020,6 @@ impl Details {
         let outcome = self.process_input(pane, event, mods, now, header_only);
         let redraw = outcome != InputOutcome::Ignored;
         let accepted = outcome == InputOutcome::Accepted;
-        if accepted && intent {
-            self.input_revision = self.input_revision.wrapping_add(1);
-        }
         InputEffect {
             redraw,
             accepted,
@@ -1227,6 +1242,25 @@ impl Details {
     }
 
     fn apply_input(
+        &mut self,
+        pane: &mut RealPaneListing,
+        event: &Event,
+        mods: Mods,
+        now: Instant,
+        double: Option<Activation>,
+    ) -> bool {
+        // Classify at execution, after preceding queued focus changes. Listing
+        // installation waits for replay, so cancelled presses never supersede
+        // a bookmark. A pending marquee commits its selection on release.
+        let intent = self.row_intent(event);
+        let applied = self.execute_input(pane, event, mods, now, double);
+        if applied && intent && self.deferred.is_none() {
+            self.input_revision = self.input_revision.wrapping_add(1);
+        }
+        applied
+    }
+
+    fn execute_input(
         &mut self,
         pane: &mut RealPaneListing,
         event: &Event,
