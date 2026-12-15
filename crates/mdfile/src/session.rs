@@ -192,7 +192,8 @@ impl Session {
 
     pub fn moved(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.store.is_some() {
-            cx.timer_at("place", self.place.changed(cx.now()));
+            // The initial presentation can still carry the pre-start host tick.
+            cx.timer_at("place", self.place.changed(std::time::Instant::now()));
         }
     }
 
