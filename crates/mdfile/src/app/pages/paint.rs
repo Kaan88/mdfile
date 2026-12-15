@@ -10,6 +10,7 @@ impl MdfileApp {
         now: Instant,
     ) -> Option<Instant> {
         let mut expires = None;
+        let quiet_header = self.pages.quiet_header(self.pane.as_ref());
         let page = self.pane.as_ref().and_then(|pane| {
             let kind = kind(pane)?;
             let stamp = if kind == Kind::Lost {
@@ -67,7 +68,7 @@ impl MdfileApp {
             .is_some_and(|pane| self.pages.matches(pane))
         {
             self.pages.blur();
-            if page.is_some() {
+            if page.is_some() && !quiet_header {
                 self.details.reset_page_input();
             }
         }
@@ -102,6 +103,7 @@ impl MdfileApp {
             self.pane.as_ref(),
             focus
                 && (self.pages.painted.is_none()
+                    || quiet_header
                     || (current == Some(Kind::Lost) && self.pages.focused.is_none())),
             self.toast.as_deref().or(status),
         );

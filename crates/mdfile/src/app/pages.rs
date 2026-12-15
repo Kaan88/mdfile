@@ -190,6 +190,10 @@ pub(super) struct Pages {
 }
 
 impl Pages {
+    fn quiet_header(&self, pane: Option<&RealPaneListing>) -> bool {
+        self.previous.is_none() && pane.and_then(kind) == Some(Kind::Quiet)
+    }
+
     #[cfg(test)]
     pub(super) fn explorer_center(&self) -> (f32, f32) {
         let rect = self
@@ -624,6 +628,11 @@ impl MdfileApp {
         &self,
         tree: &mut a11y::Tree,
     ) -> (accesskit::NodeId, accesskit::NodeId) {
+        if self.pages.quiet_header(self.pane.as_ref())
+            && let Some(header) = self.details.pending_header(tree)
+        {
+            return header;
+        }
         if self.page_blocks_details()
             && (self.pages.barrier || !self.pane.as_ref().is_some_and(|p| self.pages.matches(p)))
         {

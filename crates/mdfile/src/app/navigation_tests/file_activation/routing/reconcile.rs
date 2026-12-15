@@ -322,6 +322,76 @@ fn cached_press_stays_on_the_heading_through_confirmation_and_release() {
 }
 
 #[cfg(feature = "a11y")]
+fn scroll_to(app: &MdfileApp, host: &mut Host, label: &str) -> Event {
+    let mut tree = a11y::Tree::new(a11y::id("root"));
+    let focus = app.build_nodes(&mut tree, "Files", 1.);
+    let target_node = tree
+        .end(focus)
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some(label))
+        .unwrap()
+        .0;
+    assert!(tree.accepts(target_node));
+    host.tree = tree;
+    Event::Action(accesskit::ActionRequest {
+        target_node,
+        action: accesskit::Action::ScrollIntoView,
+        target_tree: accesskit::TreeId::ROOT,
+        data: None,
+    })
+}
+
+#[cfg(all(windows, feature = "a11y"))]
+#[test]
+fn scrolling_visible_row_preserves_pending_parent_selection() {
+    let (_fixture, mut app, _) = hidden_pending("scroll-reveal");
+    let calls = fake(&mut app);
+    let mut host = Host::new(&mut app);
+    let scroll = scroll_to(&app, &mut host, "visible");
+    host.event(&mut app, scroll);
+    finish_reveal(&mut app);
+    let selected = app.details.selection().single().unwrap();
+    assert_eq!(
+        app.pane.as_ref().unwrap().row(selected).unwrap().name,
+        "child"
+    );
+    no_launch(app, calls);
+}
+
+#[cfg(feature = "a11y")]
+#[test]
+fn scroll_requests_cannot_rearm_an_exposed_selection() {
+    let (fixture, mut app, rx, base, _) = isolated("scroll-ownership");
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.click(&mut app, 1, 1);
+    host.event(&mut app, traversal(KeyName::F(6), true));
+    assert_eq!(app.region(), Region::Sidebar);
+    host.size = (699., 800.);
+    host.event(&mut app, Event::Resize { w: 699., h: 800. });
+    assert!(app.details_disarmed);
+    let revision = app.details.input_revision();
+    let mut request = scroll_to(&app, &mut host, "alpha");
+    host.event(&mut app, request.clone());
+    host.event(&mut app, enter());
+    assert!(calls.try_recv().is_err());
+    assert_eq!(app.details.input_revision(), revision);
+    assert!(app.details_disarmed);
+    if let Event::Action(req) = &mut request {
+        req.action = accesskit::Action::Focus;
+    }
+    host.event(&mut app, request);
+    host.event(&mut app, enter());
+    host.failed_open(&mut app);
+    assert_eq!(calls.try_recv().unwrap(), fixture.0.join("alpha"));
+    no_launch(app, calls);
+}
+
+#[cfg(feature = "a11y")]
 #[test]
 fn reordered_drive_and_retired_heading_remain_visible() {
     let (_fixture, mut app, _, _, _) = isolated("drive-reveal");
@@ -368,6 +438,9 @@ fn back_restore_keeps_current_header_visible_despite_saved_horizontal_scroll() {
     go(&mut app, Control::Back);
     host.event(&mut app, traversal(KeyName::Tab, false));
     visible_focus(&app, "Details.Name", host.size());
+    paint(&mut app, &mut host);
+    visible_focus(&app, "Details.Name", host.size());
+    assert!(!host.tree.accepts(a11y::id("Details.Items")));
     host.drain_until(&mut app, |a| !a.pane.as_ref().unwrap().phase().is_loading());
     assert_eq!(app.history.origin(), Some(0));
     let deadline = Instant::now() + STORE_WAIT;
@@ -377,5 +450,6 @@ fn back_restore_keeps_current_header_visible_despite_saved_horizontal_scroll() {
         std::thread::yield_now();
     }
     assert_eq!(app.details.selection().single(), Some(0));
+    paint(&mut app, &mut host);
     visible_focus(&app, "Details.Name", host.size());
 }

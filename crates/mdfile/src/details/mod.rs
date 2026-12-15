@@ -941,20 +941,40 @@ impl Details {
         now: Instant,
     ) -> InputEffect {
         let blocked = self.blocks_listing();
-        let changed = self.input(pane, event, mods, now);
-        // Count accepted input at arrival, including queued gestures, rather
-        // than watching selection changes (which also occur on view remaps).
+        // Count row intent at arrival, including deferred gestures. A redraw
+        // or queue insertion alone doesn't claim focus or supersede a target.
+        let printable = |s: &str| s.chars().any(|c| !c.is_control());
         let intent = match event {
-            Event::Key(_)
-            | Event::Text(_)
-            | Event::Press {
+            Event::Key(k) => {
+                use KeyName::*;
+                let m = k.mods;
+                if self.header_focus.is_some() {
+                    k.name == Some(Down) && m.none()
+                } else {
+                    (keys::types_text(m) && k.text.as_deref().is_some_and(printable))
+                        || (!m.alt
+                            && !m.control
+                            && match k.name {
+                                Some(Up | Down | Home | End | PageUp | PageDown) => true,
+                                Some(Char('a')) => m.ctrl && !m.shift,
+                                Some(Space) => m.ctrl,
+                                _ => false,
+                            })
+                }
+            }
+            Event::Text(s) => self.header_focus.is_none() && printable(s),
+            Event::Press {
+                x,
+                y,
                 button: Button::Left | Button::Right,
                 ..
-            } => true,
+            } => self.band_area().contains(*x, *y),
             #[cfg(feature = "a11y")]
-            Event::Action(_) => true,
+            // Snapshot page buttons use Invoke/Click only for scrolling.
+            Event::Action(req) => self.action_takes_focus(req),
             _ => false,
         };
+        let changed = self.input(pane, event, mods, now);
         if changed && intent {
             self.input_revision = self.input_revision.wrapping_add(1);
         }

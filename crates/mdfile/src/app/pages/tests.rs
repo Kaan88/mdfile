@@ -166,12 +166,9 @@ fn dropped_share_keeps_scan_stamp_and_blocks_row_activation() {
     assert_eq!(app.pages.input(&key(KeyName::Enter)), Some(Retry));
     let inspect = |app: &mut MdfileApp, event: Event| {
         assert!(app.route_to_details(&event));
-        let effect = app.details.route_input(
-            app.pane.as_mut().unwrap(),
-            &event,
-            Mods::default(),
-            Instant::now(),
-        );
+        let effect = app
+            .details_input(&event, Mods::default(), Instant::now(), true)
+            .unwrap();
         app.inspect_input(&event, effect.changed);
     };
     let over = Event::PointerMove {
@@ -283,6 +280,8 @@ fn dropped_share_keeps_scan_stamp_and_blocks_row_activation() {
         assert_eq!(app.pages.focused, Some(Retry));
         let after = nodes(&app).0;
         assert_ne!(before, after);
+        let revision = app.details.input_revision();
+        app.details_disarmed = true;
         inspect(
             &mut app,
             action(a11y::id("Details.NextPage"), accesskit::Action::Click),
@@ -293,8 +292,11 @@ fn dropped_share_keeps_scan_stamp_and_blocks_row_activation() {
             action(a11y::id("Details.PreviousPage"), accesskit::Action::Click),
         );
         assert_eq!(nodes(&app).0, after);
+        assert!(app.details_disarmed);
+        assert_eq!(app.details.input_revision(), revision);
         assert_eq!(app.pages.focused, Some(Retry));
         inspect(&mut app, action(after[0], accesskit::Action::Focus));
+        assert!(!app.details_disarmed);
         assert_eq!(app.pages.focused, None);
         assert!(app.details.take_open().is_none());
         app.toast = Some("Could not open: test".into());
