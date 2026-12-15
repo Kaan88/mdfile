@@ -61,6 +61,16 @@ struct Anchor {
 }
 
 impl Layout {
+    pub fn visible_item(&self, i: usize) -> bool {
+        i < self.grid.count
+            && self.cell(i).y < self.area.bottom()
+            && self.cell(i).bottom() > self.area.y
+    }
+
+    pub fn offset(&self) -> f64 {
+        self.scroll
+    }
+
     pub fn new(pane: Rect, size: Size, count: usize, scroll: f64) -> Self {
         let area = Rect::new(
             pane.x + 14.,
@@ -265,6 +275,7 @@ pub struct Style<'a> {
     pub hover: Option<usize>,
 }
 
+#[allow(dead_code)]
 pub enum Thumbnail<'a> {
     Ready(&'a mut Picture),
     Pending,

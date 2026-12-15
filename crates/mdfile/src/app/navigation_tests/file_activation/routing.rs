@@ -188,6 +188,77 @@ fn preedit() -> Event {
 }
 
 #[test]
+fn grid_preview_routes_real_cells_and_switches_back() {
+    let (fixture, mut app, rx, base, _) = isolated("grid-preview");
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    let calls = fake(&mut app);
+    app.details.enable_preview();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.paint_rows(&mut app);
+    let button = Button::Left;
+    for clicks in [1, 2] {
+        host.event(
+            &mut app,
+            Event::Press {
+                x: 400.,
+                y: 155.,
+                button,
+                clicks,
+            },
+        );
+        host.event(
+            &mut app,
+            Event::Release {
+                x: 400.,
+                y: 155.,
+                button,
+            },
+        );
+        assert_eq!(app.details.activation_row(), Some(1));
+    }
+    assert_eq!(
+        calls.recv_timeout(STORE_WAIT).unwrap(),
+        fixture.0.join("alpha")
+    );
+    host.failed_open(&mut app);
+    host.event(&mut app, key(KeyName::End, Mods::default()));
+    host.event(
+        &mut app,
+        Event::Press {
+            x: 300.,
+            y: 155.,
+            button,
+            clicks: 1,
+        },
+    );
+    host.event(
+        &mut app,
+        Event::Release {
+            x: 300.,
+            y: 155.,
+            button,
+        },
+    );
+    host.paint_rows(&mut app);
+    host.event(&mut app, enter());
+    assert!(app.details_disarmed);
+    host.event(&mut app, key(KeyName::Left, Mods::default()));
+    assert_eq!(app.details.activation_row(), Some(0));
+    host.paint_rows(&mut app);
+    host.event(&mut app, key(KeyName::F(1), Mods::default()));
+    host.paint_rows(&mut app);
+    host.click(&mut app, 1, 1);
+    assert_eq!(app.details.activation_row(), Some(1));
+    host.event(&mut app, key(KeyName::F(2), Mods::default()));
+    host.paint_rows(&mut app);
+    host.event(&mut app, key(KeyName::Left, Mods::default()));
+    assert_eq!(app.details.activation_row(), Some(0));
+    no_launch(app, calls);
+}
+
+#[test]
 fn joined_pages_virtual_preflight_observes_close_travel_and_timeout() {
     use mdfile_win::shell_address::Alias;
     for mode in ["close", "travel", "timeout", "complete"] {

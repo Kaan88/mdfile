@@ -7,6 +7,7 @@ mod jump;
 #[cfg(feature = "measure-m1")]
 mod measurement;
 mod paint;
+mod preview;
 mod remap;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -130,6 +131,7 @@ pub struct Details {
     replay: Vec<DeferredInput>,
     pointer_epoch: u64,
     focus_epoch: u64,
+    grid: preview::Preview,
     preview_count: Option<usize>,
     pointer: (f32, f32),
     keyboard: bool,
@@ -305,6 +307,7 @@ impl Details {
             replay: vec![],
             pointer_epoch: 0,
             focus_epoch: 0,
+            grid: Default::default(),
             preview_count: None,
             pointer: (-1., -1.),
             keyboard: false,
@@ -600,6 +603,8 @@ impl Details {
     }
 
     pub fn reset_for_target(&mut self, count: usize) {
+        self.grid.scroll = 0.;
+        self.grid.valid = false;
         // A snapshot install is not a focus change. The IME may still own
         // the next Enter even when the cursor has just been restored.
         let composing = self.composing;
@@ -643,6 +648,7 @@ impl Details {
     }
 
     pub fn update(&mut self, pane: &RealPaneListing, update: ListingUpdate) {
+        self.grid.valid = false;
         // A small folder can go straight from Quiet to Ready, with no
         // intermediate empty layout to clamp the previous scroll offsets.
         if self.previous_viewport && !pane.is_showing_previous() {
@@ -1300,6 +1306,9 @@ impl Details {
         if self.unpainted_press(event) {
             self.first = None;
             return Ignored;
+        }
+        if self.grid_input(pane, event, mods, header_only) {
+            return Accepted;
         }
         if matches!(pane.phase(), PanePhase::Disconnected { .. }) {
             // Read-only snapshot: allow inspection, never header edits,

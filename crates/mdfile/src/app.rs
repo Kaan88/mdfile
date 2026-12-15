@@ -1197,6 +1197,12 @@ impl MdfileApp {
         rows_active: bool,
     ) -> Option<crate::details::InputEffect> {
         let previous = self.details.input_revision();
+        if self
+            .details
+            .grid_blocks_selection(self.pane.as_ref()?, event)
+        {
+            self.details_disarmed = true;
+        }
         let mut effect = self.details.route_owned_input(
             self.pane.as_mut()?,
             event,
@@ -1992,6 +1998,7 @@ impl App for MdfileApp {
     type Message = Msg;
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.details.enable_preview();
         self.trace.mark_now("window");
         #[cfg(feature = "measure-m1")]
         let open = self
