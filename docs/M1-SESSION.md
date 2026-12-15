@@ -1,6 +1,6 @@
 # M1 session storage
 
-`mdfile_core::session` is a headless API. This phase does not wire it to the host.
+`crates/mdfile/src/session.rs` connects `mdfile_core::session` to `MdfileApp`.
 The process owns one `Store` and `Preferences` (Win+E and the pinned Explorer
 button share `NewTab` by default). Assign `WindowSession` to the initial
 `WindowKey`: placement and one committed tab belong to that window. Do not
@@ -9,18 +9,22 @@ windows. Neither routing nor shell registration happens here.
 
 ## Host contract
 
-1. For `MDFILE_NO_STATE`, tests without explicit fixtures, or no absolute
-   app data path, skip the store. Otherwise inject
+1. If `MDFILE_NO_STATE` is present or no absolute app data path exists,
+   skip both the store and the Details width worker. Otherwise `App::start` injects
    `mdshared_app::settings::default_settings_path("mdfile")` into
    `Store::open(path, |s| WindowState::from_setting(s).is_some(), budget)`,
    using `mdshared_ui::window_state::WindowState`. The placement predicate
-   must be pure. Choose a small startup budget within PLAN §1; timeout means
+   must be pure. Allow 10 ms for the worker reply; timeout means
    use `Snapshot::default()` in memory for the entire run. Treat all other
    open errors the same way. Only a missing file enables first-run saves.
-   Opening for restore neither creates a file nor takes a writer lock.
+   Opening for restore neither creates a file nor takes a writer lock. The
+   `settings` trace mark follows that wait, before placement and first draw.
+   An invalid session does not disable the independent `details.ini` worker.
 2. Apply valid saved placement via `Cx::restore_place`. Give `set_placement`
    the toolkit Saver's normal-bounds/maximize setting on change. Skip absent
-   captures. Toolkit restore handles monitor and DPI changes.
+   captures. Toolkit restore handles monitor and DPI changes. Movement and
+   resize restart the Saver's 500 ms timer. Capture once more on close after
+   presentation. First-frame-only exits never start listing or save state.
 3. Call `window.start(opts.start_folder.as_deref())`. `Explicit` wins even
    when unrepresentable: use `navigation::start_folder` and its error path.
    `Default` uses the existing address base until Home lands. `Restore`
@@ -36,7 +40,9 @@ windows. Neither routing nor shell registration happens here.
    selection, history or scroll is saved. With one M1 tab a successful CLI
    visit replaces the saved visit; M2 should keep the restored tabs and add
    a separate CLI tab (PLAN §3).
-5. Call `shutdown(budget)` once at process exit. Setters acknowledge queueing,
+5. Caption close, system close and `--seconds` share one close path. Allow
+   200 ms for session shutdown, separately from the existing 300 ms bound
+   for Details. Setters acknowledge queueing,
    not durability. Shutdown reports the worker error or timeout. Drop alone
    signals exit without waiting. A timed-out worker may finish outstanding
    work; never start a replacement writer in the same run.
@@ -76,3 +82,22 @@ and use, or external editors that ignore the lock.
 `details.ini` remains the Details width store; `sidebar.state` stays with
 the sidebar cache. Each keeps its existing timing and writer. No import,
 deletion or duplication here. No extra session file before first frame.
+
+## Verification
+
+`cargo test --locked -p mdfile --test startup_trace -- --nocapture` uses
+background windows, temporary profile and app-data directories and local
+fixtures. `MDFILE_SESSION_TRACE=1` opts into one stderr line with the first
+committed folder, installed sort, row count and first visible entry name.
+This is separate from startup JSON. The integration test enables persistence
+only for isolated child processes and checks the no-state child separately.
+
+Windows run, 2026-12-15: the first CLI visit saved `saved %literal%` and a
+parseable placement. The two files listed with `a.txt` first by name. After
+changing only the fixture's sort to size descending, a no-argument restart
+reported the same folder and `z.txt` first. Settings bytes stayed identical
+and no lock was recreated. The no-state run showed `default.txt` from the
+disposable profile; an explicit second folder showed `override.txt` and
+replaced the saved visit. The host unit test separately changes sort through
+the real pane and verifies that pending sort and failed navigation do not
+replace the installed view.

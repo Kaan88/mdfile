@@ -31,6 +31,7 @@ use mdshared_ui::theme::{DARK, LIGHT, Palette};
 use crate::details::Details;
 use crate::navigation::{self, CONTROLS, Control, History};
 use crate::pathbar::{Action, AddressBar};
+use crate::session::Session;
 use crate::skin::Skin;
 
 /// Messages sent from worker threads to the window loop.
@@ -113,6 +114,7 @@ pub struct RunOptions {
 }
 
 pub struct MdfileApp {
+    session: Session,
     history: History,
     history_menu: Option<mdshared_ui::menu::Menu<usize>>,
     address: AddressBar,
@@ -147,6 +149,7 @@ impl MdfileApp {
         let mut state = AppState::with_net(net);
         let window_key = state.open_window();
         Self {
+            session: Session::default(),
             history: Default::default(),
             history_menu: None,
             address: AddressBar::new(skin, state.process.caches.net.clone()),
@@ -260,25 +263,27 @@ impl MdfileApp {
         mdshared_ui::platform::watch_system_dark(move || {
             proxy.send(Msg::Theme);
         });
-        let proxy = cx.proxy();
-        self.details.start(move || {
-            proxy.send(Msg::Widths);
-        });
+        if self.session.state_enabled() {
+            let proxy = cx.proxy();
+            self.details.start(move || {
+                proxy.send(Msg::Widths);
+            });
+        }
         let proxy = cx.proxy();
         self.address.start(move || {
             proxy.send(Msg::Address);
         });
         let proxy = cx.proxy();
-        self.pane = Some(real_pane_listing(
-            &self.state.process.caches.net,
-            move || {
-                proxy.send(Msg::Listing);
-            },
-        ));
-        let folder = match &self.opts.start_folder {
-            Some(path) => navigation::start_folder(path),
-            None => self.address.base().as_folder().cloned(),
-        };
+        let mut pane = real_pane_listing(&self.state.process.caches.net, move || {
+            proxy.send(Msg::Listing);
+        });
+        let folder = self.session.start_folder(
+            self.opts.start_folder.as_deref(),
+            self.address.base(),
+            &mut pane,
+            cx.now(),
+        );
+        self.pane = Some(pane);
         if let Some(folder) = folder {
             self.navigate(
                 cx,
@@ -291,6 +296,13 @@ impl MdfileApp {
             self.toast = Some("Cannot represent this start folder".into());
             cx.request_redraw_all();
         }
+    }
+
+    fn close(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.session.close(cx, self.pane.is_some());
+        self.details.close();
+        self.state.close_window(self.window_key);
+        cx.exit();
     }
 
     fn enabled(&self, control: Control) -> bool {
@@ -423,6 +435,7 @@ impl MdfileApp {
     fn resolve_selection(&mut self) {
         let Some(pane) = &self.pane else { return };
         if !self.history.ready(pane) {
+            self.session.installed(pane, false);
             return;
         }
         let PanePhase::Ready { location } = pane.phase() else {
@@ -435,6 +448,7 @@ impl MdfileApp {
             return;
         };
         let saved = self.history.commit(pane);
+        self.session.installed(pane, true);
         self.history_menu = None;
         let Some(name) = self.select_name.take() else {
             if let Some(saved) = saved {
@@ -561,6 +575,7 @@ impl App for MdfileApp {
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         self.trace.mark_now("window");
+        self.session = Session::open(cx, &mut self.trace);
         if let Some(s) = self.opts.seconds
             && let Some(deadline) = cx.now().checked_add(Duration::from_secs(s))
         {
@@ -569,6 +584,9 @@ impl App for MdfileApp {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if self.pane.is_some() && matches!(event, Event::Moved { .. } | Event::Resize { .. }) {
+            self.session.moved(cx);
+        }
         let w = cx.size().0;
         if press::is_lost(&event) {
             self.let_go(cx);
@@ -717,11 +735,7 @@ impl App for MdfileApp {
                 };
                 match t {
                     Target::Nav(control) => self.control(cx, control),
-                    Target::Caption(WinButton::Close) => {
-                        self.details.close();
-                        self.state.close_window(self.window_key);
-                        cx.exit();
-                    }
+                    Target::Caption(WinButton::Close) => self.close(cx),
                     Target::Caption(WinButton::Max) => cx.toggle_maximize(),
                     Target::Caption(WinButton::Min) => cx.minimize(),
                     Target::Title => {}
@@ -744,11 +758,7 @@ impl App for MdfileApp {
                 cx.request_redraw_all();
             }
             Event::Focus(false) => cx.request_redraw_all(),
-            Event::CloseRequested => {
-                self.details.close();
-                self.state.close_window(self.window_key);
-                cx.exit();
-            }
+            Event::CloseRequested => self.close(cx),
             _ => {}
         }
     }
@@ -780,6 +790,8 @@ impl App for MdfileApp {
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         match name {
+            "place" => self.session.settle(cx),
+            "close" => self.close(cx),
             "history"
                 if self.pressed.is(&Target::Nav(Control::Back))
                     && self.hover == Some(Target::Nav(Control::Back)) =>
@@ -802,11 +814,6 @@ impl App for MdfileApp {
                 cx.request_redraw_all();
             }
             _ => {}
-        }
-        if name == "close" {
-            self.details.close();
-            self.state.close_window(self.window_key);
-            cx.exit();
         }
     }
 

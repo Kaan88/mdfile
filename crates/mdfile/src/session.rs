@@ -1,0 +1,236 @@
+//! M1 bridge between the process store and the single window's placement
+//! and committed visit. See docs/M1-SESSION.md for startup and error policy.
+use crate::{app::Msg, navigation};
+use mdfile_core::{
+    listing::{PanePhase, real::RealPaneListing},
+    location::{FolderPath, Location},
+    session::{Start, Store, Tab, WindowSession},
+    trace::StartupTrace,
+};
+use mdshared_ui::{
+    host::Cx,
+    window_state::{Saver, WindowState},
+};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const STARTUP_WAIT: Duration = Duration::from_millis(10);
+const CLOSE_WAIT: Duration = Duration::from_millis(200);
+
+#[derive(Default)]
+pub struct Session {
+    store: Option<Store>,
+    state_enabled: bool,
+    place: Saver,
+    trace_first_visit: bool,
+}
+
+impl Session {
+    pub fn open(cx: &mut Cx<'_, Msg>, trace: &mut StartupTrace) -> Self {
+        let mut session = Self {
+            trace_first_visit: std::env::var_os("MDFILE_SESSION_TRACE").as_deref()
+                == Some("1".as_ref()),
+            ..Self::default()
+        };
+        if std::env::var_os("MDFILE_NO_STATE").is_some() {
+            return session;
+        }
+        let Some(path) = mdshared_app::settings::default_settings_path("mdfile") else {
+            return session;
+        };
+        session.state_enabled = true; // Details has its own file and error policy.
+        let result = Store::open(
+            path,
+            |s| WindowState::from_setting(s).is_some(),
+            STARTUP_WAIT,
+        );
+        trace.mark_now("settings");
+        match result {
+            Ok(store) => {
+                if let Some(saved) = &store.snapshot().window.placement {
+                    cx.restore_place(saved);
+                    session.place = Saver::new().with_saved(saved);
+                }
+                session.store = Some(store);
+            }
+            Err(e) => eprintln!("mdfile: session disabled: {e}"),
+        }
+        session
+    }
+
+    pub fn state_enabled(&self) -> bool {
+        self.state_enabled
+    }
+
+    /// Only after presentation. A saved path never enters address submission
+    /// or file activation, even if what used to be a directory is now a file.
+    pub fn start_folder(
+        &self,
+        explicit: Option<&Path>,
+        base: &Location,
+        pane: &mut RealPaneListing,
+        now: Instant,
+    ) -> Option<FolderPath> {
+        let empty = WindowSession::default();
+        let window = self.store.as_ref().map_or(&empty, |s| &s.snapshot().window);
+        match window.start(explicit) {
+            Start::Explicit(path) => navigation::start_folder(path),
+            Start::Default => base.as_folder().cloned(),
+            Start::Restore(tab) => {
+                pane.set_sort(tab.sort, now);
+                Some(tab.folder.clone())
+            }
+        }
+    }
+
+    /// A new folder must pass History's generation check. Subsequent view
+    /// changes can only update the sort for that same committed folder.
+    pub fn installed(&mut self, pane: &RealPaneListing, new_visit: bool) {
+        let PanePhase::Ready { location } = pane.phase() else {
+            return;
+        };
+        if new_visit && self.trace_first_visit {
+            self.trace_first_visit = false;
+            if let Some(view) = pane.displayed_view() {
+                eprintln!(
+                    "mdfile: ready folder={location} sort={:?} descending={} rows={} first={:?}",
+                    view.sort.column,
+                    view.sort.descending,
+                    pane.row_count(),
+                    pane.row(0).map(|e| e.name)
+                );
+            }
+        }
+        let Some(store) = &mut self.store else { return };
+        if !new_visit {
+            let Some(tab) = &store.snapshot().window.tab else {
+                return;
+            };
+            if location.as_folder() != Some(&tab.folder)
+                || pane
+                    .displayed_view()
+                    .is_none_or(|view| view.sort == tab.sort)
+            {
+                return;
+            }
+        }
+        if let Err(e) = store.set_committed(Tab::committed(pane)) {
+            eprintln!("mdfile: cannot queue session: {e}");
+        }
+    }
+
+    pub fn moved(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.store.is_some() {
+            cx.timer_at("place", self.place.changed(cx.now()));
+        }
+    }
+
+    pub fn settle(&mut self, cx: &Cx<'_, Msg>) {
+        if let Some(value) = self.place.capture(cx.now(), cx.window()) {
+            self.placement(value);
+        }
+    }
+
+    fn placement(&mut self, value: String) {
+        if let Some(store) = &mut self.store
+            && let Err(e) = store.set_placement(value)
+        {
+            eprintln!("mdfile: cannot queue placement: {e}");
+        }
+    }
+
+    pub fn close(&mut self, cx: &Cx<'_, Msg>, presented: bool) {
+        if presented
+            && self.store.is_some()
+            && let Some(value) = self.place.capture_now(cx.window())
+        {
+            self.placement(value);
+        }
+        if let Some(store) = self.store.take()
+            && let Err(e) = store.shutdown(CLOSE_WAIT)
+        {
+            eprintln!("mdfile: session save not confirmed: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdfile_core::{
+        listing::{Column, Sort, real::real_pane_listing},
+        net::NetServices,
+    };
+    use std::{fs, sync::mpsc};
+
+    #[test]
+    fn only_installed_sorts_and_successful_visits_reach_disk() {
+        let root = std::env::temp_dir().join(format!("mdfile-host-session-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("settings.ini");
+        let folder = root.join("listing");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a"), b"small").unwrap();
+        fs::write(folder.join("b"), b"much larger").unwrap();
+        let base = navigation::start_folder(&folder).unwrap();
+        let budget = Duration::from_secs(5);
+        let open = || Store::open(path.clone(), |_| false, budget).unwrap();
+        let mut session = Session {
+            store: Some(open()),
+            ..Session::default()
+        };
+        let (wake, events) = mpsc::sync_channel(1);
+        let mut pane = real_pane_listing(&NetServices::default(), move || {
+            let _ = wake.try_send(());
+        });
+        let finish = |pane: &mut RealPaneListing| {
+            let end = Instant::now() + budget;
+            loop {
+                pane.poll(Instant::now());
+                if !pane.phase().is_loading() && !pane.view_pending() {
+                    return;
+                }
+                assert!(Instant::now() < end);
+                let until = pane.next_deadline().unwrap_or(end).min(end);
+                let _ = events.recv_timeout(until.saturating_duration_since(Instant::now()));
+            }
+        };
+        pane.navigate(base.clone().into(), Instant::now());
+        finish(&mut pane);
+        session.installed(&pane, true);
+        let sorted = Sort {
+            column: Column::Size,
+            descending: true,
+        };
+        pane.set_sort(sorted, Instant::now());
+        session.installed(&pane, false);
+        let saved = |session: &Session| {
+            session
+                .store
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .window
+                .tab
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(saved(&session).sort, Sort::DEFAULT);
+        finish(&mut pane);
+        session.installed(&pane, false);
+        assert_eq!(saved(&session).sort, sorted);
+        pane.navigate(base.join_segment("missing").into(), Instant::now());
+        finish(&mut pane);
+        assert!(matches!(pane.phase(), PanePhase::Failed(_)));
+        session.installed(&pane, false);
+        drop(pane);
+        session.store.take().unwrap().shutdown(budget).unwrap();
+        let reopened = open();
+        let tab = reopened.snapshot().window.tab.as_ref().unwrap();
+        assert_eq!((&tab.folder, tab.sort), (&base, sorted));
+        reopened.shutdown(budget).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+}

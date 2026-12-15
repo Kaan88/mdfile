@@ -7,6 +7,7 @@ mod app;
 mod details;
 mod navigation;
 mod pathbar;
+mod session;
 mod skin;
 
 use std::path::PathBuf;

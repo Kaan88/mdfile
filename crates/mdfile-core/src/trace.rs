@@ -10,11 +10,11 @@ use std::time::Instant;
 /// The stage name marking the first visible presented frame.
 pub const FIRST_FRAME: &str = "first_frame";
 
-/// Stages permitted before [`FIRST_FRAME`] in M1 task 1.
+/// Stages permitted before [`FIRST_FRAME`] through M1 task 13.
 ///
-/// Later M1 tasks that add settings, sidebar cache, or icon cache reads (the only pre-first-frame
+/// Later M1 tasks that add sidebar cache or icon cache reads (the remaining pre-first-frame
 /// I/O permitted by PLAN §1) must explicitly extend this list and review its cost.
-pub const ALLOWED_BEFORE_FIRST_FRAME: &[&str] = &["main", "window", "first_draw"];
+pub const ALLOWED_BEFORE_FIRST_FRAME: &[&str] = &["main", "window", "settings", "first_draw"];
 
 /// Returns true if `stage` is a valid trace identifier (`[a-z0-9_]+`).
 pub fn is_valid_stage(stage: &str) -> bool {
