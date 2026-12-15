@@ -65,6 +65,23 @@ def check_scroll(scroll, complete_ms):
     }
 
 
+def check_client(app, mode):
+    client = app.get("client")
+    require(isinstance(client, dict), "missing client conditions")
+    size = client.get("logical_size")
+    require(isinstance(size, list) and len(size) == 2, "invalid logical size")
+    for dimension in size:
+        positive(dimension, "invalid client dimension")
+    positive(client.get("scale"), "invalid client scale")
+    require(type(client.get("dark")) is bool and client.get("background") is True
+            and client.get("a11y_compiled") is True, "invalid client flags")
+    calls = app.get("accessibility_tree_calls")
+    require(type(calls) is int and calls >= 0, "invalid accessibility tree count")
+    if mode == "scroll":
+        during = app["scroll"].get("accessibility_tree_calls")
+        require(type(during) is int and 0 <= during <= calls, "invalid scroll accessibility count")
+
+
 def validate(record, mode, expected):
     require(record["mode"] == mode and expected in SIZES, "wrong series")
     require(mode != "scroll" or expected == 100000, "scroll needs 100k")
@@ -76,6 +93,7 @@ def validate(record, mode, expected):
     app = record["app"]
     require(app["schema"] == "mdfile-m1-v1" and app["status"] == "ok"
             and app["id"] == record["id"] and app["mode"] == mode, "bad app result")
+    check_client(app, mode)
     trace = app["startup"]
     require(trace["origin"] == "process_start", "missing creation clock")
     marks = trace["marks"]
@@ -116,6 +134,11 @@ def stats(values):
     return {"median": median(values), "worst": max(values)}
 
 
+def callback_stats(samples):
+    counts = [sample["accessibility_tree_calls"] for sample in samples]
+    return dict(per_run=counts, total=sum(counts), median=median(counts), maximum=max(counts))
+
+
 def summarize(records, mode, expected):
     require(len(records) == COUNTS[mode], f"need exactly {COUNTS[mode]} {mode} samples")
     runs = [validate(r, mode, expected) for r in records]
@@ -124,16 +147,21 @@ def summarize(records, mode, expected):
     require(len(boots) == (len(records) if mode == "after-reboot" else 1), "boot count")
     for key in ("exe_bytes", "sha256", "fixture"):
         require(len({r[key] for r in records}) == 1, f"mixed {key}")
+    apps = [r["app"] for r in records]
+    client = apps[0]["client"]
+    require(all(app["client"] == client for app in apps), "mixed client conditions")
+    accessibility = dict(tree_calls=callback_stats(apps))
     result = dict(mode=mode, expected=expected, samples=len(records),
+                  client=client, accessibility=accessibility,
                   exe_bytes=records[0]["exe_bytes"], sha256=records[0]["sha256"])
     if mode == "scroll":
+        accessibility["scroll_tree_calls"] = callback_stats(a["scroll"] for a in apps)
         result.update(runs=runs, lowest_percent=min(r["percent"] for r in runs),
                       p95_ms=stats([r["p95_ms"] for r in runs]),
                       max_ms=stats([r["max_ms"] for r in runs]),
                       passing_runs=sum(r["percent"] >= 95 for r in runs))
         return result
 
-    apps = [r["app"] for r in records]
     frames = [a["startup"]["marks"][-1]["ms"] for a in apps]
     external = [round(delay + frame, 4) for delay, frame in zip(runs, frames)]
     streamed = [a["usable"]["ms"] for a in apps if a["usable"]["kind"] == "streamed"]

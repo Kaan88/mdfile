@@ -157,7 +157,7 @@ helpers. Example **invented schema data**, with the request ID echoed:
   "id": "00000000-0000-4000-8000-000000000001",
   "client": {"logical_size":[1280,800], "scale":1.25, "dark":false,
              "background":true, "a11y_compiled":true},
-  "accessibility_tree_calls": 0,
+  "accessibility_tree_calls": 1,
   "startup": {"origin":"process_start","marks":[
     {"stage":"main","ms":5},{"stage":"window","ms":20},
     {"stage":"first_draw","ms":30},{"stage":"first_frame","ms":40}]},
@@ -222,7 +222,12 @@ helpers. Example **invented schema data**, with the request ID echoed:
   clients for each series. Each result records logical size, scale, theme,
   background mode, accessibility build flag and actual tree callback count.
   The nested scroll count covers the scripted interval only. Compare runs
-  under the same conditions; a callback count does not identify the client.
+  under the same conditions. On Windows the host normally builds an initial
+  accessibility tree even without an active client. A callback does not prove
+  that a client is attached. Reports require background mode and accessibility
+  compiled in, and reject mixed geometry, scale or theme. Under `accessibility`
+  they list per-run counts in sample order, sum, median and maximum separately
+  for the whole process and the scroll interval. The latter may be smaller.
 
 ## Reading the report
 
@@ -236,7 +241,9 @@ median and worst. This includes parent launch overhead. The two cold counts
 (`external_first_under_150ms`, `external_first_within_300ms`) use that sum.
 `rejected_count` and `rejected_boots` report excluded attempts separately,
 including boot ID, requested index and reason; five accepted boots are still
-required.
+required. If the child exits before the memory probe, the reason includes
+the exit code, the app's measurement diagnostic when available and the probe
+failure. The full child log remains in the run directory.
 
 The parent aligns its 3 s probe to process creation and reads
 `K32GetProcessMemoryInfo` → `PROCESS_MEMORY_COUNTERS_EX.PrivateUsage` on the

@@ -98,6 +98,18 @@ def request_for(args, boot, index):
                 boot=boot, index=index)
 
 
+def child_diagnostic(directory, code):
+    reason = f"child exit {code}"
+    try:
+        with (directory / "log.txt").open("rb") as log:
+            for line in log.read(65536).splitlines():
+                if line.startswith(b"mdfile measurement:"):
+                    return f"{reason}: {line[:2048].decode('utf-8', errors='replace').strip()}"
+    except OSError:
+        pass  # Never mask a known exit code with a secondary log failure.
+    return reason
+
+
 def launch(directory, args, boot, index):
     checked_directory(directory)
     profile = directory / "profile"
@@ -124,26 +136,31 @@ def launch(directory, args, boot, index):
                     raw.update(windows_sample.sample(child))
                 raw["exit"] = child.wait(timeout=deadline - time.monotonic())
             finally:
-                if child.poll() is None:
+                status = child.poll()
+                if status is None:
                     child.kill()
                     child.wait(timeout=5)
+                elif "exit" not in raw:
+                    raw["early_exit"] = status
             # Same pinned handle, first content read only after the child exits.
             raw.update(image_info(image))
         check_image(raw, args.manifest)
         windows_sample.check_local(directory)
         if raw["exit"]:
-            reason = f"child exit {raw['exit']}"
-            with (directory / "log.txt").open("rb") as log:
-                for line in log.read(4096).decode("utf-8", errors="replace").splitlines():
-                    if line.startswith("mdfile measurement:"):
-                        reason += f": {line}"
-            raise RuntimeError(reason)
+            raise RuntimeError("measurement child failed")
         raw["app"] = load(directory / "result.json")
         validate(raw, args.mode, args.expected)
         write(directory / "accepted.json", raw)
     except Exception as error:
         windows_sample.check_local(directory)
-        write(directory / "rejected.json", dict(request, reason=ascii(error)))
+        reason = ascii(error)
+        failed_child = "early_exit" in raw or raw.get("exit")
+        if failed_child:
+            code = raw.get("early_exit", raw.get("exit"))
+            reason = f"{child_diagnostic(directory, code)}; {reason}"
+        write(directory / "rejected.json", dict(request, reason=reason))
+        if failed_child:
+            raise RuntimeError(reason) from error
         raise
     return raw
 

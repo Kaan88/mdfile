@@ -22,6 +22,9 @@ def synthetic(mode="warm", expected=100000):
     marks = [dict(stage=s, ms=t) for s, t in zip(
         ("main", "window", "first_draw", "first_frame"), (4, 30, 35, 50))]
     app = dict(schema="mdfile-m1-v1", id=token, status="ok", mode=mode,
+               client=dict(logical_size=[1280, 800], scale=1.25, dark=False,
+                           background=True, a11y_compiled=True),
+               accessibility_tree_calls=0,
                startup=dict(origin="process_start", marks=marks), first_frame=1,
                usable=dict(kind="streamed", frame=2, rows=8, ms=70),
                complete=dict(frame=4, rows=expected, ms=220))
@@ -60,6 +63,16 @@ class Series(unittest.TestCase):
     def test_reject(self):
         for keys, bad in [
             (("app", "status"), "timeout"), (("exit",), 1),
+            (("app", "client"), None),
+            (("app", "client", "scale"), 0),
+            (("app", "client", "logical_size"), [1280, False]),
+            (("app", "client", "logical_size"), [1280]),
+            (("app", "client", "background"), False),
+            (("app", "client", "dark"), 1),
+            (("app", "client", "a11y_compiled"), "true"),
+            (("app", "client", "a11y_compiled"), False),
+            (("app", "accessibility_tree_calls"), True),
+            (("app", "accessibility_tree_calls"), -1),
             (("app", "startup", "origin"), "main"),
             (("app", "complete", "rows"), 99999),
             (("app", "usable", "ms"), float("nan")),
@@ -76,18 +89,48 @@ class Series(unittest.TestCase):
             with self.subTest(keys=keys), self.assertRaises(ValueError):
                 validate(row, "warm", 100000)
 
+    def test_series_conditions(self):
+        rows = [synthetic("after-reboot") for _ in range(5)]
+        app = rows[0]["app"]
+        for key, value in (("scale", 1.5), ("logical_size", [800, 600]),
+                           ("dark", True)):
+            original = app["client"][key]
+            app["client"][key] = value
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "mixed client"):
+                summarize(rows, "after-reboot", 100000)
+            app["client"][key] = original
+        app["accessibility_tree_calls"] = 2
+        result = summarize(rows, "after-reboot", 100000)
+        self.assertEqual(result["client"], app["client"])
+        self.assertEqual(result["accessibility"]["tree_calls"],
+                         dict(per_run=[2, 0, 0, 0, 0], total=2, median=0, maximum=2))
+        del app["accessibility_tree_calls"]
+        with self.assertRaisesRegex(ValueError, "tree count"):
+            validate(rows[0], "after-reboot", 100000)
+
     def test_scroll(self):
         rows = [synthetic("scroll") for _ in range(5)]
         for row in rows:
             row["boot"] = rows[0]["boot"]
             row["app"]["scroll"] = dict(start_ms=1000, end_ms=4000, moved_frames=99,
+                                        accessibility_tree_calls=0,
                                         drawn_rows=1980, file_rows=1980, min_file_rows=20,
                                         attempts_ms=[8]*95 + [9]*4 + [None])
         rows[0]["app"]["scroll"]["attempts_ms"][0] = 8.001
+        rows[0]["app"]["accessibility_tree_calls"] = 4
+        rows[0]["app"]["scroll"]["accessibility_tree_calls"] = 3
         result = summarize(rows, "scroll", 100000)
+        self.assertEqual(result["accessibility"]["scroll_tree_calls"],
+                         dict(per_run=[3, 0, 0, 0, 0], total=3, median=0, maximum=3))
+        self.assertEqual(result["accessibility"]["tree_calls"]["total"], 4)
         self.assertEqual(result["lowest_percent"], 94)
         self.assertEqual(result["passing_runs"], 4)
         scroll = rows[0]["app"]["scroll"]
+        for bad in (None, -1, 5, True):
+            scroll["accessibility_tree_calls"] = bad
+            with self.assertRaisesRegex(ValueError, "scroll accessibility"):
+                validate(rows[0], "scroll", 100000)
+        scroll["accessibility_tree_calls"] = 3
         scroll["min_file_rows"] = 0
         with self.assertRaisesRegex(ValueError, "empty file frame"):
             summarize(rows, "scroll", 100000)
@@ -408,6 +451,27 @@ class Campaign(unittest.TestCase):
         child.kill.assert_called_once()
         child.wait.assert_called_once_with(timeout=5)
         self.assertIn("probe failed", load(self.args.out / "failed/rejected.json")["reason"])
+
+    @patch("measure.windows_sample.sample", side_effect=RuntimeError("exited before memory sample"))
+    @patch("measure.subprocess.Popen")
+    def test_early_child_diagnostics(self, popen, sample):
+        child = Mock(pid=123)
+
+        def fail(*argv, stdout, **kwargs):
+            stdout.write(b"mdfile measurement: item error during measured read\n")
+            return child
+
+        popen.side_effect = fail
+        for code in (1, 0):
+            child.poll.return_value = code
+            directory = self.args.out / f"early-{code}"
+            with self.assertRaisesRegex(RuntimeError, f"child exit {code}: mdfile measurement:"):
+                measure.launch(directory, self.args, str(uuid4()), 1)
+            reason = load(directory / "rejected.json")["reason"]
+            self.assertIn(f"child exit {code}", reason)
+            self.assertIn("item error during measured read", reason)
+            self.assertIn("exited before memory sample", reason)
+            child.kill.assert_not_called()
 
     @patch("measure.subprocess.Popen")
     def test_timeout(self, popen):
