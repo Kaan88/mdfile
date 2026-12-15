@@ -45,8 +45,18 @@ fn sole_retired_visit_disables_back_and_keeps_forward_stack() {
 
 #[test]
 fn row_down_before_tab_replays_in_rows_then_restores_header() {
-    let (fixture, mut app, rx, base, _) = isolated("row-tab");
+    replay_down_across_traversal("row-tab", false);
+}
+
+#[test]
+fn repeated_traversal_replays_header_down_only_in_header() {
+    replay_down_across_traversal("row-tab-return", true);
+}
+
+fn replay_down_across_traversal(label: &str, return_to_rows: bool) {
+    let (fixture, mut app, rx, base, _) = isolated(label);
     fs::write(fixture.0.join("item"), []).unwrap();
+    fs::write(fixture.0.join("another"), []).unwrap();
     app.begin_navigation(folder(base), None, Instant::now());
     finish(&mut app, &rx);
     app.details.reveal(0);
@@ -61,6 +71,17 @@ fn row_down_before_tab_replays_in_rows_then_restores_header() {
         Instant::now(),
     );
     assert!(app.traverse(&traversal(KeyName::Tab, false), true));
+    if return_to_rows {
+        assert_eq!(app.region(), Region::Header);
+        app.details.route_input(
+            app.pane.as_mut().unwrap(),
+            &down,
+            Mods::default(),
+            Instant::now(),
+        );
+        assert!(app.traverse(&traversal(KeyName::Tab, true), true));
+        assert_eq!(app.region(), Region::Rows);
+    }
     resume.send(()).unwrap();
     let until = Instant::now() + Duration::from_secs(5);
     while app.advance_details(Instant::now()) {
@@ -68,7 +89,14 @@ fn row_down_before_tab_replays_in_rows_then_restores_header() {
         std::thread::yield_now();
     }
     assert_eq!(app.details.selection().single(), Some(1));
-    assert_eq!(app.region(), Region::Header);
+    assert_eq!(
+        app.region(),
+        if return_to_rows {
+            Region::Rows
+        } else {
+            Region::Header
+        }
+    );
 }
 
 #[test]

@@ -66,6 +66,15 @@ struct FirstPress {
     released: bool,
 }
 
+struct DeferredInput {
+    event: Event,
+    mods: Mods,
+    at: Instant,
+    double: Option<Activation>,
+    focus_epoch: u64,
+    header: Option<usize>,
+}
+
 pub struct Details {
     reveal_pending: bool,
     input_revision: u64,
@@ -82,10 +91,8 @@ pub struct Details {
     selected: remap::Selected,
     provisional: bool,
     typeahead: jump::Jump,
-    replay: Vec<(Event, Mods, Instant, Option<Activation>)>,
-    blurred_events: usize,
-    // Initial keyboard region of commands queued before traversal.
-    replay_header: Option<usize>,
+    replay: Vec<DeferredInput>,
+    focus_epoch: u64,
     preview_count: Option<usize>,
     pointer: (f32, f32),
     keyboard: bool,
@@ -120,8 +127,7 @@ impl Details {
             provisional: false,
             typeahead: Default::default(),
             replay: vec![],
-            blurred_events: 0,
-            replay_header: None,
+            focus_epoch: 0,
             preview_count: None,
             pointer: (-1., -1.),
             keyboard: false,
@@ -156,10 +162,9 @@ impl Details {
     // Reflow is not a focus change. Keep keyboard edits in order, including
     // the boundary between previously blurred input and newly queued keys.
     fn invalidate_coordinates(&mut self) {
-        let mut index = 0;
         let mut discarded = false;
-        let blurred = self.blurred_events;
-        self.replay.retain(|(event, ..)| {
+        self.replay.retain(|input| {
+            let event = &input.event;
             let pointer = matches!(
                 event,
                 Event::Press { .. }
@@ -169,13 +174,8 @@ impl Details {
             );
             discarded |= pointer;
             // Enter following a discarded click could now open another item.
-            let remove = pointer
-                || (discarded && matches!(event,Event::Key(k) if k.name==Some(KeyName::Enter)));
-            if remove && index < blurred {
-                self.blurred_events -= 1;
-            }
-            index += 1;
-            !remove
+            !pointer
+                && !(discarded && matches!(event,Event::Key(k) if k.name==Some(KeyName::Enter)))
         });
         self.cancel();
         self.hits.clear();
@@ -386,7 +386,6 @@ impl Details {
         self.reveal_pending = false;
         self.blur();
         self.replay.clear();
-        self.blurred_events = 0;
         self.selected.edit().reset();
         self.provisional = false;
         self.rows.scroll = 0.;
@@ -504,7 +503,7 @@ impl Details {
                 .replay
                 .iter()
                 .rev()
-                .find_map(|(e, ..)| match e {
+                .find_map(|input| match &input.event {
                     Event::Press {
                         button: Button::Left,
                         ..
@@ -521,7 +520,6 @@ impl Details {
     pub fn tick(&mut self, pane: &mut RealPaneListing, now: Instant) -> bool {
         if !self.selected.poll() {
             self.replay.clear();
-            self.blurred_events = 0;
             self.reveal_pending = false;
         }
         if self.reveal_pending && !self.pending() {
@@ -534,30 +532,32 @@ impl Details {
         }
         if !self.pending() && !self.typeahead.pending() && !self.replay.is_empty() {
             let focus = (self.header_focus, self.keyboard, self.pointer);
-            let blurred = std::mem::take(&mut self.blurred_events);
-            if blurred != 0 {
-                self.header_focus = self.replay_header;
-            }
-            let mut events = std::mem::take(&mut self.replay).into_iter().enumerate();
-            while let Some((i, (event, mods, at, double))) = events.next() {
-                self.apply_input(pane, &event, mods, at, double);
-                if i < blurred {
+            let mut epoch = self.focus_epoch;
+            let mut events = std::mem::take(&mut self.replay).into_iter();
+            while let Some(input) = events.next() {
+                // Restore only at boundaries. Within a run, a header key or
+                // click may intentionally change the target of the next key.
+                if epoch != input.focus_epoch {
+                    epoch = input.focus_epoch;
+                    (self.header_focus, self.keyboard, self.pointer) = focus;
+                    if epoch != self.focus_epoch {
+                        self.header_focus = input.header;
+                    }
+                }
+                self.apply_input(pane, &input.event, input.mods, input.at, input.double);
+                if epoch != self.focus_epoch {
                     self.open = None;
                     self.typeahead.reset();
                 }
-                if i + 1 == blurred {
-                    (self.header_focus, self.keyboard, self.pointer) = focus;
-                }
                 // Navigation must see the search result, even when finding
                 // it takes multiple frames. Leave the tail in arrival order.
-                if self.open.is_some() {
-                    self.replay.extend(events.map(|(_, input)| input));
+                if self.open.is_some() || self.typeahead.pending() {
+                    self.replay.extend(events);
                     break;
                 }
-                if self.typeahead.pending() {
-                    self.replay.extend(events.map(|(_, input)| input));
-                    break;
-                }
+            }
+            if epoch != self.focus_epoch {
+                (self.header_focus, self.keyboard, self.pointer) = focus;
             }
         }
         if !self.pending()
@@ -585,19 +585,19 @@ impl Details {
         self.open = None;
         self.first = None;
         self.cancel_queued_press();
-        self.replay.retain_mut(|(event, _, _, double)| {
-            *double = None;
-            !matches!(event,Event::Key(k) if k.name==Some(KeyName::Enter))
+        self.replay.retain_mut(|input| {
+            input.double = None;
+            !matches!(&input.event,Event::Key(k) if k.name==Some(KeyName::Enter))
         });
         self.cancel();
-        self.blurred_events = self.replay.len();
+        self.focus_epoch = self.focus_epoch.wrapping_add(1);
         self.typeahead.reset();
     }
 
     fn cancel_queued_press(&mut self) {
-        if let Some(index) = self.replay.iter().rposition(|(e, ..)| {
+        if let Some(index) = self.replay.iter().rposition(|input| {
             matches!(
-                e,
+                input.event,
                 Event::Press {
                     button: Button::Left,
                     ..
@@ -606,7 +606,7 @@ impl Details {
                     ..
                 }
             )
-        }) && matches!(self.replay[index].0, Event::Press { .. })
+        }) && matches!(self.replay[index].event, Event::Press { .. })
         {
             self.replay.truncate(index);
         }
@@ -891,15 +891,22 @@ impl Details {
             };
             if queue {
                 if matches!(event, Event::PointerMove { .. })
-                    && matches!(self.replay.last(), Some((Event::PointerMove { .. }, ..)))
+                    && self
+                        .replay
+                        .last()
+                        .is_some_and(|input| matches!(input.event, Event::PointerMove { .. }))
                 {
                     self.replay.pop();
                 }
                 if self.replay.len() < 128 {
-                    if self.replay.is_empty() {
-                        self.replay_header = self.header_focus;
-                    }
-                    self.replay.push((event.clone(), mods, now, double));
+                    self.replay.push(DeferredInput {
+                        event: event.clone(),
+                        mods,
+                        at: now,
+                        double,
+                        focus_epoch: self.focus_epoch,
+                        header: self.header_focus,
+                    });
                 } else {
                     self.cancel_queued_press();
                     self.selected.error = Some("Selection input queue full · Try again");
