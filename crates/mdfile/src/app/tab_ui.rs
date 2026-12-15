@@ -16,6 +16,7 @@ enum Choice {
 #[derive(Default)]
 pub(super) struct Title {
     input: strip::Input,
+    painted: Option<Painted>,
     // A cancelled gesture or dismissed popup still owns its matching up.
     held: Vec<Button>,
     pointer: Option<(f32, f32)>,
@@ -25,6 +26,14 @@ pub(super) struct Title {
     serial: u64,
     #[cfg(feature = "a11y")]
     targets: Vec<Accessible>,
+}
+
+// Layout and AccessKit may already describe the next frame. Pointer intent
+// belongs to the last frame that actually covered the whole strip.
+struct Painted {
+    width: f32,
+    active: TabId,
+    order: Vec<TabId>,
 }
 
 impl Title {
@@ -286,6 +295,43 @@ impl MdfileApp {
         }
         let pointer = self.title.pointer.unwrap_or((-1., -1.));
         self.with_strip(w, |s, input| s.draw(p, &pal, pointer, input));
+        if self.title_current(w) {
+            return;
+        }
+        let clip = p.clip(title);
+        p.restore(clip);
+        let (x0, y0, x1, y1) = p.dev_rect(title);
+        if clip.0 <= x0 && clip.1 <= y0 && clip.2 >= x1 && clip.3 >= y1 {
+            self.title.painted = Some(Painted {
+                width: w,
+                active: self.window().active_tab().id(),
+                order: self.window().tabs().iter().map(|t| t.id()).collect(),
+            });
+        } else {
+            self.title.painted = None;
+        }
+    }
+
+    fn title_current(&self, w: f32) -> bool {
+        self.title.painted.as_ref().is_some_and(|paint| {
+            paint.width == w
+                && paint.active == self.window().active_tab().id()
+                && self
+                    .window()
+                    .tabs()
+                    .iter()
+                    .map(|t| t.id())
+                    .eq(paint.order.iter().copied())
+        })
+    }
+
+    // Latch even if another shortcut returns to the same active ID before
+    // paint: the overflow viewport can have shifted in between.
+    pub(super) fn reconcile_title(&mut self, w: f32) {
+        if !self.title_current(w) {
+            self.title.input.cancel();
+            self.title.painted = None;
+        }
     }
 
     fn run_title(&mut self, cx: &mut impl InputHost, command: Command, x: f32) {
@@ -309,6 +355,7 @@ impl MdfileApp {
             }
         };
         self.tab_command(cx, cmd);
+        self.reconcile_title(cx.size().0);
     }
 
     fn open_title_menu(&mut self, cx: &mut impl InputHost, command: Command, x: f32) {
@@ -396,7 +443,9 @@ impl MdfileApp {
                 close = true;
             }
             Event::Wheel { dy, .. } => {
-                menu.scroll_by(-dy);
+                if menu.scroll_by(-dy) {
+                    menu.pointer(-1., -1.);
+                }
             }
             Event::Key(k) => match k.name {
                 Some(KeyName::Up) => menu.step(false),
@@ -450,7 +499,26 @@ impl MdfileApp {
     // Runs before keyboard shortcuts and any other pointer owner.
     pub(super) fn title_barrier(&mut self, cx: &mut impl InputHost, event: &Event) -> bool {
         match *event {
-            Event::Press { button, .. } => self.title.held.retain(|b| *b != button),
+            Event::Press { button, x, y, .. } => {
+                self.title.held.retain(|b| *b != button);
+                let w = cx.size().0;
+                if self.post_first_frame_started
+                    && !self.title.modal()
+                    && self.history_menu.is_none()
+                    && !self.address.modal_popup()
+                    && self.skin.title_rect(w).contains(x, y)
+                    && x >= self.skin.tabs_left
+                    && x < self.skin.tabs_left + self.skin.title_max_w(w, chrome::NATIVE_FRAME)
+                        - chrome::DRAG_MIN
+                    && y >= self.skin.title_h - self.skin.tab_h
+                    && !self.title_current(w)
+                {
+                    self.title.input.cancel();
+                    self.title.held.push(button);
+                    cx.request_redraw(self.skin.title_rect(w));
+                    return true;
+                }
+            }
             Event::Release { button, .. } => {
                 if let Some(i) = self.title.held.iter().position(|b| *b == button) {
                     self.title.held.swap_remove(i);
@@ -460,6 +528,10 @@ impl MdfileApp {
                 }
             }
             _ => {}
+        }
+        if matches!(event, Event::Resize { .. } | Event::Scale(_)) {
+            self.title.painted = None;
+            cx.request_redraw(self.skin.title_rect(cx.size().0));
         }
         if press::is_lost(event) || matches!(event, Event::Resize { .. } | Event::CloseRequested) {
             self.title.input.cancel();
@@ -487,7 +559,8 @@ impl MdfileApp {
             if cancel {
                 self.title.input.cancel();
                 cx.request_redraw(self.skin.title_rect(cx.size().0));
-                if matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape)) {
+                if matches!(event, Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::Enter)))
+                {
                     return true;
                 }
             }

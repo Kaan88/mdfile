@@ -14,9 +14,16 @@ gesture or dismissed popup still consumes its release. Reorder resolves the
 destination ID to its pre-removal index. All mutations use `tab_command`,
 including existing Ctrl+T/W/Shift+T and Ctrl+(Shift+)Tab shortcuts.
 
+Enter during a title gesture cancels it without reaching the selected file.
+The title gate tracks painted ID order, active ID and width independently
+of the pane. A switch, reorder, membership change, resize or scale change
+blocks both edges of new strip clicks until the painter covers the full
+title. A content-only clip or an accessibility layout cannot release it.
+
 Right-click opens the six-row context menu. Move to new window is disabled.
 Overflow lists **all** tabs in one scrollable menu, highlighting the active
-one initially. Use the mouse, wheel, Up/Down, Enter or Escape. Both menus
+one initially. Wheel scrolling clears the highlight until a fresh pointer
+or keyboard selection. Use the mouse, wheel, Up/Down, Enter or Escape. Both menus
 retain stable IDs and recheck choices against live state. They dismiss
 composition, block pane commands and take the accessible tree until closed.
 
@@ -39,7 +46,7 @@ cargo check --locked --offline -p mdfile --no-default-features
 cargo clippy --locked --offline -p mdfile --bin mdfile --tests --no-deps -- -D warnings
 ```
 
-222 default and 233 measurement-enabled tests passed. `routing::title`
+227 default and 238 measurement-enabled tests passed. `routing::title`
 uses the production title and content painters, event router, AccessKit tree
 and a headless host. Cases include a drag over a selected local file with
 fake dispatch, disabled and enabled menu clicks, stale popup actions, late

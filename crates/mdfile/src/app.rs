@@ -1668,6 +1668,7 @@ impl MdfileApp {
                 && !self.address.modal_popup()
                 && self.tab_input(cx, event)
             {
+                self.reconcile_title(cx.size().0);
                 return true;
             }
             if matches!(event, Event::Resize { .. }) {

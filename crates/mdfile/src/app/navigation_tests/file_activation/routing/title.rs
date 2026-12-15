@@ -93,6 +93,7 @@ fn title_ink_hover_and_client_gestures() {
     click(&mut app, &mut host, 210., Button::Left);
     assert_eq!(app.window().tabs().len(), 1);
     assert_eq!(app.window().active_tab().id(), first);
+    paint(&mut app, &mut host);
     click(&mut app, &mut host, 249., Button::Left);
     paint(&mut app, &mut host);
     click(&mut app, &mut host, 310., Button::Middle);
@@ -119,6 +120,7 @@ fn capture_cannot_survive_switch_or_geometry_loss() {
         key(KeyName::Escape, Mods::default()),
         Event::Focus(false),
     ] {
+        paint(&mut app, &mut host);
         host.event(&mut app, down(100., Button::Middle));
         assert!(app.title.busy());
         host.event(&mut app, loss);
@@ -156,6 +158,7 @@ fn tab_drag_across_selected_file_and_menu_enter_do_not_dispatch() {
 #[test]
 fn popup_pointer_owns_both_edges_and_cancels_composition() {
     let (mut app, mut host) = home();
+    paint(&mut app, &mut host);
     host.edit_address(&mut app);
     host.event(&mut app, preedit());
     assert!(app.address.composing());
@@ -214,6 +217,7 @@ fn modal_context_and_scrolling_overflow_activate_snapshot_ids() {
     let (mut app, mut host) = home();
     host.size = (640., 380.);
     let first = app.window().active_tab().id();
+    paint(&mut app, &mut host);
     click(&mut app, &mut host, 100., Button::Right);
     paint(&mut app, &mut host);
     ctrl(&mut app, &mut host, KeyName::Char('t'));
@@ -244,6 +248,104 @@ fn modal_context_and_scrolling_overflow_activate_snapshot_ids() {
     host.event(&mut app, enter());
     assert_eq!(app.window().tabs().len(), 1);
     assert_eq!(app.window().active_tab().id(), first);
+}
+
+#[test]
+fn drag_enter_cannot_open_the_selected_file() {
+    let (fixture, mut app, rx, base, _) = isolated("title-enter");
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    paint(&mut app, &mut host);
+    host.click(&mut app, 1, 1);
+    assert_eq!(app.details.selection().single(), Some(1));
+    host.event(&mut app, down(100., Button::Left));
+    host.event(&mut app, Event::PointerMove { x: 110., y: 23. });
+    host.event(&mut app, enter());
+    assert!(!app.tabs.file_pending);
+    assert!(app.route_event(&mut host, &up(100., Button::Left)));
+    no_launch(app, calls);
+}
+
+fn three() -> (MdfileApp, Host) {
+    let (mut app, mut host) = home();
+    for _ in 0..2 {
+        ctrl(&mut app, &mut host, KeyName::Char('t'));
+    }
+    ctrl(&mut app, &mut host, KeyName::Tab);
+    paint(&mut app, &mut host);
+    assert_eq!(app.window().active_index(), 0);
+    (app, host)
+}
+
+#[test]
+fn stale_middle_close_waits_for_full_title_paint() {
+    let (mut app, mut host) = three();
+    let c = app.window().tabs()[2].id();
+    click(&mut app, &mut host, 300., Button::Middle);
+    assert_eq!(app.window().tabs()[1].id(), c);
+    let mut image = mdshared_text::Bitmap::new(1280, 800);
+    let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+    p.clip(Rect::new(0., 40., 1280., 760.));
+    app.draw_title(&mut p, host.size.0, "Files", true);
+    app.draw_content(&mut p, host.size, true, Instant::now());
+    assert!(app.route_event(&mut host, &down(300., Button::Middle)));
+    paint(&mut app, &mut host);
+    assert!(app.route_event(&mut host, &up(300., Button::Middle)));
+    assert_eq!(app.window().tabs().len(), 2);
+    click(&mut app, &mut host, 300., Button::Middle);
+    assert_eq!(app.window().tabs().len(), 1);
+}
+
+#[test]
+fn stale_reorder_cannot_close_the_new_occupant() {
+    let (mut app, mut host) = three();
+    let c = app.window().tabs()[2].id();
+    host.event(&mut app, down(300., Button::Left));
+    host.event(&mut app, up(480., Button::Left));
+    assert_eq!(app.window().tabs()[1].id(), c);
+    click(&mut app, &mut host, 300., Button::Middle);
+    assert_eq!(app.window().tabs().len(), 3);
+}
+
+#[test]
+fn stale_geometry_cannot_close_a_tab() {
+    let (mut app, mut host) = three();
+    host.size = (640., 380.);
+    host.event(&mut app, Event::Resize { w: 640., h: 380. });
+    click(&mut app, &mut host, 300., Button::Middle);
+    assert_eq!(app.window().tabs().len(), 3);
+}
+
+#[test]
+fn overflow_wheel_clears_offscreen_enter_target() {
+    let (mut app, mut host) = home();
+    host.size = (640., 380.);
+    for _ in 1..40 {
+        ctrl(&mut app, &mut host, KeyName::Char('t'));
+    }
+    paint(&mut app, &mut host);
+    click(&mut app, &mut host, 395., Button::Left);
+    paint(&mut app, &mut host);
+    host.event(&mut app, key(KeyName::Up, Mods::default()));
+    paint(&mut app, &mut host);
+    host.event(
+        &mut app,
+        Event::Wheel {
+            dx: 0.,
+            dy: 2000.,
+            precise: false,
+        },
+    );
+    paint(&mut app, &mut host);
+    host.event(&mut app, enter());
+    assert_eq!(app.window().active_index(), 39);
+    assert!(app.title.modal());
+    host.event(&mut app, key(KeyName::Down, Mods::default()));
+    host.event(&mut app, enter());
+    assert!(!app.title.modal());
 }
 
 #[cfg(feature = "a11y")]
