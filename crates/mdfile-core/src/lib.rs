@@ -9,5 +9,6 @@ pub mod completion;
 pub mod listing;
 pub mod location;
 pub mod net;
+pub mod session;
 pub mod state;
 pub mod trace;
