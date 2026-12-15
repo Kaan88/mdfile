@@ -13,7 +13,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 struct Fixture(PathBuf);
 
 impl Fixture {
-    fn new() -> Option<Self> {
+    fn new(_needs_state: bool) -> Option<Self> {
         let temp = std::env::temp_dir();
         #[cfg(windows)]
         {
@@ -26,7 +26,11 @@ impl Fixture {
                 _ => None,
             };
             let system = std::env::var_os("SystemRoot").map(PathBuf::from);
-            if drive(&temp).is_none() || drive(&temp) != system.as_deref().and_then(drive) {
+            let Some(letter) = drive(&temp) else {
+                eprintln!("Skipping startup window fixture: TEMP must use an ordinary drive path");
+                return None;
+            };
+            if _needs_state && Some(letter) != system.as_deref().and_then(drive) {
                 eprintln!(
                     "Skipping startup window fixture: TEMP must be on the Windows system drive"
                 );
@@ -97,7 +101,7 @@ fn run_mdfile_with_timeout(root: &Path, state: bool, args: &[&std::ffi::OsStr]) 
 
 #[test]
 fn real_binary_emits_valid_startup_trace_before_first_frame() {
-    let Some(fixture) = Fixture::new() else {
+    let Some(fixture) = Fixture::new(true) else {
         return;
     };
     let trace_path = fixture.0.join("trace.json");
@@ -153,7 +157,7 @@ fn real_binary_emits_valid_startup_trace_before_first_frame() {
 
 #[test]
 fn unwritable_trace_file_exits_nonzero() {
-    let Some(fixture) = Fixture::new() else {
+    let Some(fixture) = Fixture::new(false) else {
         return;
     };
     let dir = &fixture.0;
@@ -218,7 +222,7 @@ fn narrow_work_area_can_shrink_on_one_axis_only() {
 #[cfg(windows)]
 #[test]
 fn window_restores_installed_sort_and_honors_explicit_folder_and_no_state() {
-    let Some(fixture) = Fixture::new() else {
+    let Some(fixture) = Fixture::new(true) else {
         return;
     };
     let root = &fixture.0;

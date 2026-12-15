@@ -116,6 +116,8 @@ pub struct RunOptions {
 pub struct MdfileApp {
     session: Session,
     history: History,
+    queued_visit: Option<(Destination, Option<mdfile_core::listing::Generation>)>,
+    hidden_reveal: Option<mdfile_core::listing::Generation>,
     history_menu: Option<mdshared_ui::menu::Menu<usize>>,
     address: AddressBar,
     pane: Option<RealPaneListing>,
@@ -151,6 +153,8 @@ impl MdfileApp {
         Self {
             session: Session::default(),
             history: Default::default(),
+            queued_visit: None,
+            hidden_reveal: None,
             history_menu: None,
             address: AddressBar::new(skin, state.process.caches.net.clone()),
             pane: None,
@@ -322,11 +326,24 @@ impl MdfileApp {
         cx.cancel_ime_composition();
         self.let_go(cx);
         self.begin_navigation(dest, index, cx.now());
+        if self.queued_visit.is_some() {
+            cx.timer_at("details", cx.now() + mdshared_ui::dnd::FRAME);
+        }
         self.schedule_listing(cx);
         cx.request_redraw_all();
     }
 
     fn begin_navigation(&mut self, dest: Destination, index: Option<usize>, now: Instant) {
+        self.address.blur();
+        self.details.blur();
+        if self.details.defer_departure() {
+            // Replay completed gestures against their original snapshot before
+            // saving its identities. A newer destination replaces the old one.
+            self.queued_visit = Some((dest, index.map(|i| self.history.visit_id(i))));
+            return;
+        }
+        self.queued_visit = None;
+        self.hidden_reveal = None;
         let reveal = dest.select.as_ref().is_some_and(|f| f.hidden) || self.history.hidden(index);
         let Some(pane) = self.pane.as_mut() else {
             return;
@@ -380,24 +397,23 @@ impl MdfileApp {
         let Some(pane) = &mut self.pane else { return };
         let update = pane.cancel(now);
         self.history.clear_request();
+        self.hidden_reveal = None;
         self.select_name = None;
         self.details.navigation();
         self.details.update(pane, update);
         self.details.layout(size, pane.row_count());
         if let Some(i) = self.history.origin() {
             let dest = self.history.destination(i);
-            if pane.content_location().and_then(|l| l.as_folder()) == Some(&dest.folder)
-                && !pane.phase().is_loading()
+            self.address.show(dest.folder.clone());
+            if pane.listing().is_some()
+                && pane.content_location().and_then(|l| l.as_folder()) == Some(&dest.folder)
             {
-                self.address.show(dest.folder.clone());
                 self.history.request(pane, Some(i), dest.folder);
                 self.resolve_selection();
-            } else {
-                // Superseding a stream may have displaced the last committed
-                // snapshot. Recover that visit instead of adopting partial rows.
-                self.begin_navigation(dest, Some(i), now);
+                return;
             }
-        } else if pane.phase().is_loading() {
+        }
+        if pane.phase().is_loading() {
             // The previous content was also provisional, with no committed
             // visit to return to. Stop the implicit reload started by cancel.
             pane.cancel(now);
@@ -433,23 +449,41 @@ impl MdfileApp {
 
     // Resolve against committed rows only: provisional row numbers change on the final sort.
     fn resolve_selection(&mut self) {
-        let Some(pane) = &self.pane else { return };
-        if !self.history.ready(pane) {
+        let Some(pane) = &mut self.pane else { return };
+        let retry = self.hidden_reveal == Some(pane.generation());
+        if retry && pane.view_pending() {
+            return;
+        }
+        if !retry && !self.history.ready(pane) {
             self.session.installed(pane, false);
             return;
         }
-        let PanePhase::Ready { location } = pane.phase() else {
+        let Some(listing) = pane.listing().cloned() else {
             return;
         };
-        let Some(listing) = pane.listing() else {
+        let Some(folder) = pane.content_location().and_then(|l| l.as_folder()).cloned() else {
             return;
         };
-        let Some(folder) = location.as_folder() else {
-            return;
-        };
+        // Commit the interactive parent before trying to reveal its child.
+        // A later cancellation must restore this pane and this address together.
         let saved = self.history.commit(pane);
-        self.session.installed(pane, true);
+        self.session.installed(pane, !retry);
         self.history_menu = None;
+        self.hidden_reveal = None;
+        if !retry
+            && self.select_parent_entry
+            && listing.total() > listing.len()
+            && let Some(name) = &self.select_name
+            && listing.row_of(&folder.to_path_buf().join(name)).is_none()
+        {
+            if !pane.show_hidden() {
+                pane.set_show_hidden(true, Instant::now());
+            }
+            if pane.view_pending() {
+                self.hidden_reveal = Some(pane.generation());
+                return;
+            }
+        }
         let Some(name) = self.select_name.take() else {
             if let Some(saved) = saved {
                 self.details.restore(pane, saved);
@@ -466,30 +500,59 @@ impl MdfileApp {
         }) {
             self.details.reveal(row);
         } else if self.select_parent_entry && folder.is_windows() {
-            self.details.find_departed(listing, name);
+            self.details.find_departed(&listing, name);
         } else {
             self.toast = Some(format!("File no longer visible: {name}"));
         }
     }
 
-    fn schedule_details(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self
+    fn advance_details(&mut self, now: Instant) -> bool {
+        let active = self
             .pane
             .as_mut()
-            .is_some_and(|pane| self.details.tick(pane, cx.now()))
+            .is_some_and(|pane| self.details.tick(pane, now));
+        if self.address.active() {
+            self.queued_visit = None;
+        }
+        if self.queued_visit.is_some()
+            && !self.details.defer_departure()
+            && let Some((dest, id)) = self.queued_visit.take()
         {
+            let index = id.and_then(|id| self.history.index_of(id));
+            if id.is_some() && index.is_none() {
+                return active;
+            }
+            self.begin_navigation(dest, index, now);
+            return false;
+        }
+        active || self.queued_visit.is_some()
+    }
+
+    fn cancel_queued_visit(&mut self) -> bool {
+        if self.queued_visit.take().is_none() {
+            return false;
+        }
+        self.details.blur();
+        true
+    }
+
+    fn schedule_details(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.advance_details(cx.now()) {
             cx.timer_at("details", cx.now() + mdshared_ui::dnd::FRAME);
         } else {
             cx.cancel_timer("details");
         }
-        if let Some(row) = self.details.take_open()
+        if let Some(intent) = self.details.take_open()
+            && cx.focused()
+            && !self.address.active()
+            && self.history_menu.is_none()
+            && self.queued_visit.is_none()
             && let Some(pane) = &self.pane
-            && !pane.is_showing_previous()
-            && let Some(entry) = pane.row(row)
-            && entry.kind == mdshared_app::dirlist::Kind::Folder
+            && intent.matches(pane, self.details.activation_row())
+            && intent.kind == mdshared_app::dirlist::Kind::Folder
             && let Some(base) = pane.content_location().and_then(|l| l.as_folder())
         {
-            if let Some(name) = entry.name.to_str() {
+            if let Some(name) = intent.name.to_str() {
                 self.navigate(
                     cx,
                     Destination {
@@ -531,9 +594,38 @@ impl MdfileApp {
     }
 
     fn history_input(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let Some(menu) = &mut self.history_menu else {
+        let Some((choice, close)) = self.route_history(event) else {
             return false;
         };
+        if let Some(i) = choice {
+            self.visit(cx, self.history.destination(i), Some(i));
+        } else if close {
+            self.history_menu = None;
+        }
+        cx.request_redraw_all();
+        true
+    }
+
+    fn show_history(&mut self) {
+        self.queued_visit = None;
+        self.details.blur();
+        self.address.blur();
+        self.history_menu = self.history.menu(self.skin);
+        if let Some(menu) = &mut self.history_menu {
+            menu.highlight(0);
+        }
+    }
+
+    fn open_history(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.let_go(cx);
+        cx.cancel_ime_composition();
+        self.show_history();
+        self.schedule_listing(cx);
+        cx.request_redraw_all();
+    }
+
+    fn route_history(&mut self, event: &Event) -> Option<(Option<usize>, bool)> {
+        let menu = self.history_menu.as_mut()?;
         let mut choice = None;
         let mut close = false;
         match event {
@@ -558,15 +650,67 @@ impl MdfileApp {
                 _ => {}
             },
             Event::Release { .. } | Event::Text(_) | Event::Preedit(_) => {}
-            _ => return false,
+            #[cfg(feature = "a11y")]
+            Event::Action(req) => {
+                use accesskit::Action;
+                if req.action == Action::Collapse
+                    && [a11y::id("Back"), a11y::id("history")].contains(&req.target_node)
+                {
+                    close = true;
+                } else if let Some(i) = a11y::key_of("history", menu.items.len(), req.target_node)
+                    && matches!(
+                        req.action,
+                        Action::Focus | Action::Click | Action::ScrollIntoView
+                    )
+                {
+                    menu.highlight(i);
+                    if req.action == Action::Click {
+                        choice = menu.chosen();
+                    }
+                }
+            }
+            _ => return None,
         }
-        if let Some(i) = choice {
-            self.visit(cx, self.history.destination(i), Some(i));
-        } else if close {
-            self.history_menu = None;
+        Some((choice, close))
+    }
+
+    #[cfg(feature = "a11y")]
+    fn build_nodes(&self, tree: &mut a11y::Tree, title: &str, scale: f32) -> accesskit::NodeId {
+        let root = tree.root();
+        if let Some(menu) = &self.history_menu {
+            let nodes = a11y::menu(tree, menu, "Back history", "history");
+            if let Some(popup) = tree.get_mut(nodes.popup) {
+                popup.set_expanded(true);
+                popup.add_action(accesskit::Action::Collapse);
+            }
+            tree.add(root, a11y::window(title, scale, vec![nodes.popup]));
+            tree.hide_behind(nodes.popup);
+            return nodes.active.unwrap_or(nodes.popup);
         }
-        cx.request_redraw_all();
-        true
+        let nodes = self.address.nodes(tree);
+        let (details, focus) = self.details.nodes(tree, self.pane.as_ref());
+        let mut children = vec![];
+        for control in CONTROLS {
+            let label = control.label();
+            let id = a11y::id(label);
+            let rect = self.skin.nav_rect(control as usize);
+            let disabled = !self.enabled(control);
+            let mut node = if control == Control::Back {
+                a11y::menu_button(label, label, rect, false, disabled)
+            } else {
+                a11y::button(label, label, rect, disabled)
+            };
+            node.remove_action(accesskit::Action::Focus);
+            tree.add(id, node);
+            children.push(id);
+        }
+        children.extend([nodes.bar, details]);
+        tree.add(root, a11y::window(title, scale, children));
+        if nodes.focus == nodes.bar && !self.address.active() {
+            focus
+        } else {
+            nodes.focus
+        }
     }
 }
 
@@ -601,18 +745,30 @@ impl App for MdfileApp {
             let address_before = self.address.active();
             #[cfg(feature = "a11y")]
             if let Event::Action(req) = &event
-                && req.action == accesskit::Action::Click
+                && matches!(
+                    req.action,
+                    accesskit::Action::Click | accesskit::Action::Expand
+                )
                 && let Some(control) = CONTROLS
                     .into_iter()
                     .find(|c| a11y::id(c.label()) == req.target_node)
             {
-                if self.enabled(control) {
+                if req.action == accesskit::Action::Expand {
+                    if control == Control::Back && self.enabled(control) {
+                        self.open_history(cx);
+                    }
+                } else if self.enabled(control) {
+                    cx.cancel_ime_composition();
                     self.address.blur();
+                    self.details.blur();
                     self.control(cx, control);
                 }
                 return;
             }
             let (taken, action) = self.address.input(cx, &event);
+            if !address_before && self.address.active() {
+                self.queued_visit = None;
+            }
             if let Some(action) = action {
                 self.address_action(cx, action);
             }
@@ -629,18 +785,31 @@ impl App for MdfileApp {
                 self.address.active() && matches!(event, Event::Key(_) | Event::Text(_));
             let captured = self.details.captured()
                 && matches!(event, Event::PointerMove { .. } | Event::Release { .. });
-            if !taken && !self.address.active() && !self.details.captured() {
+            if !taken
+                && self.address.permits_shortcut(&event)
+                && !self.details.captured()
+                && self.pressed.held().is_none()
+            {
                 if let Some(control) = navigation::shortcut(&event) {
-                    self.control(cx, control);
+                    if self.enabled(control) {
+                        self.address.blur();
+                        self.control(cx, control);
+                    }
                     return;
                 }
                 if matches!(&event,Event::Key(k) if k.mods.none() && !k.repeat && k.name==Some(KeyName::Escape))
-                    && self.pane.as_ref().is_some_and(|p| p.phase().is_loading())
                 {
-                    self.cancel_navigation(cx.now(), cx.size());
-                    self.schedule_details(cx);
-                    cx.request_redraw_all();
-                    return;
+                    if self.cancel_queued_visit() {
+                        self.schedule_listing(cx);
+                        cx.request_redraw_all();
+                        return;
+                    }
+                    if self.pane.as_ref().is_some_and(|p| p.phase().is_loading()) {
+                        self.cancel_navigation(cx.now(), cx.size());
+                        self.schedule_details(cx);
+                        cx.request_redraw_all();
+                        return;
+                    }
                 }
             }
             if taken
@@ -702,8 +871,7 @@ impl App for MdfileApp {
                 button: Button::Right,
                 ..
             } if self.target(w, x, y) == Some(Target::Nav(Control::Back)) => {
-                self.history_menu = self.history.menu(self.skin);
-                cx.request_redraw_all();
+                self.open_history(cx);
             }
             Event::Press {
                 x,
@@ -796,9 +964,7 @@ impl App for MdfileApp {
                 if self.pressed.is(&Target::Nav(Control::Back))
                     && self.hover == Some(Target::Nav(Control::Back)) =>
             {
-                self.let_go(cx);
-                self.history_menu = self.history.menu(self.skin);
-                cx.request_redraw_all();
+                self.open_history(cx);
             }
             "address" => {
                 self.address.tick(cx);
@@ -929,30 +1095,7 @@ impl App for MdfileApp {
 
     #[cfg(feature = "a11y")]
     fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut a11y::Tree) -> accesskit::NodeId {
-        let root = tree.root();
-        let nodes = self.address.nodes(tree);
-        let (details, focus) = self.details.nodes(tree, self.pane.as_ref());
-        let mut children = vec![];
-        for control in CONTROLS {
-            let label = control.label();
-            let id = a11y::id(label);
-            let mut node = a11y::button(
-                label,
-                label,
-                self.skin.nav_rect(control as usize),
-                !self.enabled(control),
-            );
-            node.remove_action(accesskit::Action::Focus);
-            tree.add(id, node);
-            children.push(id);
-        }
-        children.extend([nodes.bar, details]);
-        tree.add(root, a11y::window(cx.title(), cx.scale(), children));
-        if nodes.focus == nodes.bar && !self.address.active() {
-            focus
-        } else {
-            nodes.focus
-        }
+        self.build_nodes(tree, cx.title(), cx.scale())
     }
 }
 

@@ -66,19 +66,28 @@ fn parse_options(
                 )?);
             }
             "--" => {
+                if opts.start_folder.is_some() {
+                    return Err("expected only one start folder".into());
+                }
                 opts.start_folder = Some(
                     it.next()
                         .filter(|s| !s.is_empty())
                         .ok_or("expected a folder after --")?
                         .into(),
                 );
+                if it.next().is_some() {
+                    return Err("expected only one start folder".into());
+                }
                 break;
             }
-            _ if arg.is_empty() => return Err("expected a non-empty folder".into()),
-            _ if !arg.as_encoded_bytes().starts_with(b"--") && opts.start_folder.is_none() => {
+            _ if arg.is_empty() => return Err("expected a nonempty start folder".into()),
+            _ if !arg.as_encoded_bytes().starts_with(b"--") => {
+                if opts.start_folder.is_some() {
+                    return Err("expected only one start folder".into());
+                }
                 opts.start_folder = Some(arg.into())
             }
-            _ => {}
+            _ => return Err(format!("unknown option: {}", arg.to_string_lossy())),
         }
     }
     Ok(opts)
@@ -131,11 +140,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_explicit_folder_cannot_fall_back_to_restore() {
+    fn recheck_rejects_unknown_flags_and_empty_paths() {
         let now = Instant::now();
-        assert!(parse_options(["".into()], None, now).is_err());
+        for arg in ["--statup-trace", ""] {
+            assert!(parse_options([arg.into()], None, now).is_err());
+        }
         assert!(parse_options(["--".into(), "".into()], None, now).is_err());
         assert!(parse_options([], None, now).unwrap().start_folder.is_none());
+    }
+
+    #[test]
+    fn review_rejects_ambiguous_start_folders() {
+        for args in [vec!["a", "b"], vec!["a", "--", "b"], vec!["--", "a", "b"]] {
+            assert!(parse_options(args.into_iter().map(Into::into), None, Instant::now()).is_err());
+        }
+        assert_eq!(
+            parse_options(["--".into(), "--literal".into()], None, Instant::now())
+                .unwrap()
+                .start_folder,
+            Some("--literal".into())
+        );
     }
 
     #[test]

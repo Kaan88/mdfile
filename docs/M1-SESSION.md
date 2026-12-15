@@ -100,8 +100,9 @@ monitor-relative logical bounds when available, then the first committed
 folder, installed sort, row count and first visible entry name to stderr.
 This is separate from startup JSON. The integration test enables persistence
 only for isolated child processes and checks the no-state child separately.
-On Windows the fixture explicitly skips before creating directories if TEMP
-is not on the system drive. The placement check uses a monitor-sized restore
+On Windows state-enabled fixtures skip before creating directories if TEMP
+is not on the system drive. The no-state trace-error fixture accepts another
+ordinary drive path. The placement check uses a monitor-sized restore
 to measure the available work area, then insets the test window in physical
 pixels while respecting the 640×420 logical minimum. If neither axis can
 shrink, only the distinct-bounds assertion is skipped. One physical pixel
