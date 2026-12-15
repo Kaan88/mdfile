@@ -38,6 +38,7 @@ use crate::skin::Skin;
 
 mod input_host;
 mod pages;
+mod tab_ui;
 mod tabs;
 use input_host::InputHost;
 
@@ -180,6 +181,7 @@ impl RunOptions {
 }
 
 pub struct MdfileApp {
+    title: tab_ui::Title,
     tabs: tabs::Runtime,
     session: Session,
     history: History,
@@ -398,6 +400,7 @@ impl MdfileApp {
         let mut state = AppState::with_net(net);
         let window_key = state.open_window();
         Self {
+            title: Default::default(),
             tabs: Default::default(),
             session: Session::default(),
             history: Default::default(),
@@ -581,6 +584,7 @@ impl MdfileApp {
                 size,
                 focused
                     && matches!(self.region(), Region::Header | Region::Rows)
+                    && !self.title.modal()
                     && self.history_menu.is_none(),
                 now,
             )
@@ -597,7 +601,8 @@ impl MdfileApp {
         if let Some(menu) = &mut self.history_menu {
             menu.draw(p, &self.pal, size.0, size.1);
         }
-        let ime = if self.history_menu.is_some() || self.sidebar.has_focus() {
+        self.title.draw_popup(p, &self.pal, size);
+        let ime = if self.title.modal() || self.history_menu.is_some() || self.sidebar.has_focus() {
             None
         } else if focused && !self.home() && !self.address.active() && !self.page_blocks_details() {
             self.details.ime()
@@ -616,7 +621,7 @@ impl MdfileApp {
         self.skin.caption_rect(w, n)
     }
 
-    fn target(&self, w: f32, x: f32, y: f32) -> Option<Target> {
+    fn target(&mut self, w: f32, x: f32, y: f32) -> Option<Target> {
         for (i, control) in CONTROLS.into_iter().enumerate() {
             if self.skin.nav_rect(i).contains(x, y) && self.enabled(control) {
                 return Some(Target::Nav(control));
@@ -629,7 +634,7 @@ impl MdfileApp {
                 }
             }
         }
-        if self.skin.title_rect(w).contains(x, y) {
+        if self.skin.title_rect(w).contains(x, y) && !self.strip_hit(w, x, y) {
             Some(Target::Title)
         } else {
             None
@@ -1194,6 +1199,7 @@ impl MdfileApp {
             || self.address.active()
             || self.sidebar.has_focus()
             || self.sidebar.captures_pointer()
+            || self.title.busy()
             || self.history_menu.is_some()
             || self.queued_visit.is_some()
             || self.pressed.held().is_some()
@@ -1216,6 +1222,7 @@ impl MdfileApp {
             && !self.address.active()
             && !self.sidebar.has_focus()
             && !self.sidebar.captures_pointer()
+            && !self.title.busy()
             && self.history_menu.is_none()
             && self.queued_visit.is_none()
             && self.hidden_reveal.is_none()
@@ -1277,6 +1284,7 @@ impl MdfileApp {
             && cx.focused()
             && !self.address.active()
             && !self.sidebar.has_focus()
+            && !self.title.busy()
             && self.history_menu.is_none()
             && self.queued_visit.is_none()
             && let Some(pane) = &self.pane
@@ -1481,6 +1489,9 @@ impl MdfileApp {
     #[cfg(feature = "a11y")]
     fn build_nodes(&self, tree: &mut a11y::Tree, title: &str, scale: f32) -> accesskit::NodeId {
         let root = tree.root();
+        if let Some(focus) = self.title.popup_nodes(tree, title, scale) {
+            return focus;
+        }
         if let Some(menu) = &self.history_menu {
             let nodes = a11y::menu(tree, menu, "Back history", "history");
             if let Some(popup) = tree.get_mut(nodes.popup) {
@@ -1494,6 +1505,7 @@ impl MdfileApp {
         let nodes = self.address.nodes(tree);
         let (details, focus) = self.pane_nodes(tree);
         let mut children = vec![];
+        self.title.nodes(tree, &mut children);
         for control in CONTROLS {
             let label = control.label();
             let id = a11y::id(label);
@@ -1626,6 +1638,9 @@ impl MdfileApp {
         if !self.accepts_input(event, |node| cx.accessibility_accepts(node)) {
             return true;
         }
+        if self.title_barrier(cx, event) {
+            return true;
+        }
         if press::is_lost(event) {
             if matches!(event, Event::Focus(false)) {
                 self.pages.blur();
@@ -1649,13 +1664,19 @@ impl MdfileApp {
         if self.post_first_frame_started {
             self.drain_drives(cx);
             let area = self.layout_content(cx.size());
-            if self.tab_input(cx, event) {
+            if self.history_menu.is_none()
+                && !self.address.modal_popup()
+                && self.tab_input(cx, event)
+            {
                 return true;
             }
             if matches!(event, Event::Resize { .. }) {
                 self.pages.geometry_changed();
             }
             if self.history_input(cx, event) {
+                return true;
+            }
+            if self.title_input(cx, event) {
                 return true;
             }
             if matches!(
@@ -1878,7 +1899,8 @@ impl MdfileApp {
                 cx.cancel_timer("history");
                 let held = self.pressed.held().copied();
                 self.redraw_target(cx, held);
-                let Some(t) = self.pressed.release(self.target(w, x, y).as_ref()) else {
+                let target = self.target(w, x, y);
+                let Some(t) = self.pressed.release(target.as_ref()) else {
                     return;
                 };
                 match t {
@@ -2050,33 +2072,7 @@ impl App for MdfileApp {
         // Empty page surface.
         p.fill(damage, pal.page);
 
-        // Family title row.
-        let title = skin.title_rect(w);
-        p.fill(title, pal.title);
-
-        if !chrome::NATIVE_FRAME {
-            let logo = skin.logo_rect();
-            p.rbox(logo, skin.logo_radius, skin.logo_bg);
-            p.icon(
-                glyph::FOLDER,
-                skin.logo_icon_size,
-                logo.cx(),
-                logo.cy(),
-                [255, 255, 255],
-            );
-        }
-
-        let ink = if cx.focused() { pal.text } else { pal.muted };
-        let title_max_w = skin.title_max_w(w, chrome::NATIVE_FRAME);
-        p.text(
-            Face::Semibold,
-            skin.title_font_size,
-            skin.tabs_left,
-            title.cy(),
-            cx.title(),
-            ink,
-            title_max_w,
-        );
+        self.draw_title(p, w, cx.title(), cx.focused());
 
         if !chrome::NATIVE_FRAME {
             for b in [WinButton::Min, WinButton::Max, WinButton::Close] {
@@ -2154,6 +2150,7 @@ impl App for MdfileApp {
     #[cfg(feature = "a11y")]
     fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut a11y::Tree) -> accesskit::NodeId {
         self.layout_content(cx.size());
+        self.layout_title_nodes(cx.size().0);
         #[cfg(feature = "measure-m1")]
         if let Some(session) = &mut self.opts.measurement {
             session.accessibility_tree();
@@ -2462,7 +2459,7 @@ mod tests {
     #[test]
     fn hit_testing_uses_skin_geometry() {
         let trace = StartupTrace::new(Instant::now(), false);
-        let app = MdfileApp::new(
+        let mut app = MdfileApp::new(
             Skin::look_a(),
             false,
             trace,
@@ -2473,6 +2470,11 @@ mod tests {
 
         // Title drag area.
         assert_eq!(app.target(w, 120.0, 20.0), Some(Target::Title));
+        app.post_first_frame_started = true;
+        assert_eq!(app.target(w, 120., 20.), None);
+        assert_eq!(app.target(w, 249., 23.), None);
+        assert_eq!(app.target(w, 120., 4.), Some(Target::Title));
+        assert_eq!(app.target(w, 700., 20.), Some(Target::Title));
         // Below title row (in bar or content): no interactive target yet.
         assert_eq!(app.target(w, 120.0, app.skin.title_h + 10.0), None);
 

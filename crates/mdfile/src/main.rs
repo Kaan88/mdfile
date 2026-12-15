@@ -15,7 +15,6 @@ mod pathbar;
 mod session;
 mod sidebar;
 mod skin;
-#[cfg(test)]
 mod tabstrip;
 
 use std::path::PathBuf;

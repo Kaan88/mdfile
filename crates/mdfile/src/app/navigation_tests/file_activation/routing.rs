@@ -2,6 +2,7 @@ use super::*;
 mod ownership;
 mod reconcile;
 mod tabs_live;
+mod title;
 use mdfile_core::session::{Store, Tab, View};
 use mdshared_ui::{cursor::Cursor, gfx::Gfx, textfield::Preedit};
 
