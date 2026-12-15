@@ -405,6 +405,26 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn rejects_reparse_leaf_after_ordinary_parents_without_link_privileges() {
+        use windows_sys::Win32::{Storage::FileSystem::*, System::WindowsProgramming::DRIVE_FIXED};
+        let mut attributes = [
+            FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT,
+        ]
+        .into_iter();
+        let result = checked_dispatch(
+            Path::new(r"C:\parent\item.txt"),
+            |_| DRIVE_FIXED,
+            |_| Ok(attributes.next().unwrap()),
+            |_| panic!("dispatched a reparse leaf"),
+        );
+        assert_eq!(attributes.len(), 0);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn preflight_rechecks_local_file_and_ancestors_at_dispatch() {
         use std::{
             fs,

@@ -160,42 +160,62 @@ fn click(app: &mut MdfileApp, row: usize, clicks: u32) -> Option<Activation> {
 }
 
 #[test]
+fn file_labels_bound_and_isolate_untrusted_names() {
+    let raw = format!("a\n\u{202e}\u{2069}{}😀.txt", "界".repeat(100));
+    let label = open_label(raw.as_ref());
+    assert_eq!(label.chars().count(), 64);
+    assert!(label.starts_with("a���"));
+    assert!(label.contains('…'));
+    assert!(label.ends_with("😀.txt"));
+    let text = open_error(&label, io::ErrorKind::NotFound.into()).to_string();
+    assert!(text.contains(&format!("\u{2068}{label}\u{2069}")));
+}
+
+#[test]
 fn explicit_enter_and_matched_double_click_wake_once_even_during_travel() {
     let (fixture, mut app, rx, base, _) = isolated("file-open");
     let calls = fake(&mut app);
     let file = fixture.0.join("İ & %TEMP%.txt");
     fs::write(&file, []).unwrap();
+    fs::write(fixture.0.join("other.txt"), []).unwrap();
     app.begin_navigation(folder(base.clone()), None, Instant::now());
     finish(&mut app, &rx);
-    app.details.reveal(1);
+    let rows = app.pane.as_ref().unwrap().listing().unwrap();
+    let original = rows.row_of(&file).unwrap();
+    let other = rows.row_of(&fixture.0.join("other.txt")).unwrap();
+    app.details.reveal(original);
     let (wake, wakes) = mpsc::channel();
     for double in [false, true] {
         let intent = if double {
-            assert!(click(&mut app, 1, 1).is_none());
-            click(&mut app, 1, 2).unwrap()
+            assert!(click(&mut app, original, 1).is_none());
+            click(&mut app, original, 2).unwrap()
         } else {
             input(&mut app, enter()).unwrap()
         };
         let tx = wake.clone();
         app.activate_file(intent, true, move |m| tx.send(m).unwrap())
             .unwrap();
+        app.details.reveal(other);
         let again = input(&mut app, enter()).unwrap();
-        assert_eq!(
-            app.activate_file(again, true, |_| {}).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        let busy = app.activate_file(again, true, |_| {}).unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        assert!(busy.to_string().contains("other.txt"));
+        assert!(!busy.to_string().contains("%TEMP%"));
         if double {
             app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
         }
-        assert!(matches!(
-            wakes.recv_timeout(Duration::from_secs(5)),
-            Ok(Msg::FileOpen)
-        ));
+        let Ok(Msg::FileOpen(name)) = wakes.recv_timeout(Duration::from_secs(5)) else {
+            panic!("missing file wake")
+        };
         assert_eq!(calls.try_recv().unwrap(), file);
-        assert_eq!(
-            app.files.poll().unwrap().unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
+        let failure = app.poll_file_error(&name).unwrap();
+        assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            failure
+                .to_string()
+                .contains(file.file_name().unwrap().to_str().unwrap())
         );
+        assert!(!failure.to_string().contains("other.txt"));
         assert!(app.files.poll().is_none());
     }
     no_launch(app, calls);

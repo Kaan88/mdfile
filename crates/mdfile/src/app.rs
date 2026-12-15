@@ -40,8 +40,40 @@ pub enum Msg {
     Theme,
     Address,
     Listing,
-    FileOpen,
+    FileOpen(String),
     Widths,
+}
+
+// Display only. Preserve the extension for long names; isolate directionality
+// and replace embedded controls so a filename can't reorder the error text.
+fn open_label(name: &std::ffi::OsStr) -> String {
+    let text = name.to_string_lossy();
+    let safe = text.chars().map(|c| match c {
+        '\u{061c}'
+        | '\u{200e}'
+        | '\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}' => '�',
+        _ if c.is_control() => '�',
+        _ => c,
+    });
+    let count = safe.clone().count();
+    if count <= 64 {
+        safe.collect()
+    } else {
+        safe.clone()
+            .take(47)
+            .chain(['…'])
+            .chain(safe.skip(count - 16))
+            .collect()
+    }
+}
+
+fn open_error(name: &str, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(
+        error.kind(),
+        format!("Could not open “\u{2068}{name}\u{2069}”: {error}"),
+    )
 }
 
 #[derive(Default)]
@@ -579,14 +611,26 @@ impl MdfileApp {
             && let Some(row) = self.details.activation_row()
             && intent.matches(pane, Some(row))
         {
+            // Each admitted wake owns its label. A rejected second request
+            // cannot overwrite the first, even if the pane has since changed.
+            let name = open_label(&intent.name);
+            let original = name.clone();
             self.files
-                .activate(pane, row, move || send(Msg::FileOpen))?;
+                .activate(pane, row, move || send(Msg::FileOpen(original)))
+                .map_err(|error| open_error(&name, error))?;
         }
         Ok(())
     }
 
+    fn poll_file_error(&mut self, name: &str) -> Option<std::io::Error> {
+        self.files
+            .poll()?
+            .err()
+            .map(|error| open_error(name, error))
+    }
+
     fn file_error(&mut self, cx: &mut Cx<'_, Msg>, error: std::io::Error) {
-        self.toast = Some(format!("Could not open file: {error}"));
+        self.toast = Some(error.to_string());
         cx.timer_at("toast", cx.now() + Duration::from_secs(3));
         cx.request_redraw_all();
     }
@@ -1019,10 +1063,10 @@ impl App for MdfileApp {
                 cx.request_redraw_all();
             }
             Msg::Listing => self.poll_listing(cx),
-            Msg::FileOpen => {
+            Msg::FileOpen(name) => {
                 // A slow handler may finish after travel or during a selection
                 // remap. Neither listing generation nor listing backpressure applies.
-                if let Some(Err(error)) = self.files.poll() {
+                if let Some(error) = self.poll_file_error(&name) {
                     self.file_error(cx, error);
                 }
             }

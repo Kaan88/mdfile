@@ -5,7 +5,7 @@ A file manager to replace Windows Explorer, built on markdown-shared-rs. **Statu
 Details draws file families and supports explicit local file activation.
 `m1/07-navigation` builds on `m1/06-details` (`0fd0f4e`), unified toolkit main
 `cd17c64e`. Windows `test.ps1` passed formatting, Clippy, no-default-features and
-190 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
+192 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
 profile/settings, `MDFILE_NO_STATE=1`, Cargo offline). See README for the preview.**
 
 ## Read first
