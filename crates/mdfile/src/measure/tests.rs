@@ -55,6 +55,14 @@ fn session() -> Session {
         PathBuf::new(),
     );
     s.first = 1;
+    s.observe_client(Client {
+        logical_size: (1280., 800.),
+        scale: 1.,
+        dark: false,
+        background: true,
+        a11y_compiled: cfg!(feature = "a11y"),
+    })
+    .unwrap();
     s
 }
 
@@ -108,6 +116,16 @@ fn coalesced_view_and_create_new_result() {
     let path = s.dir.join("result.json");
     let result: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(result["usable"]["kind"], "complete");
+    assert_eq!(result["client"]["background"], true);
+    assert_eq!(result["client"]["logical_size"][0], 1280.);
+    let client = s.client.unwrap();
+    assert!(
+        s.observe_client(Client {
+            scale: 1.5,
+            ..client
+        })
+        .is_err()
+    );
     assert_eq!(result["usable"]["ms"], result["complete"]["ms"]);
     assert!(result.get("scroll").is_none());
     std::fs::remove_file(path).unwrap();

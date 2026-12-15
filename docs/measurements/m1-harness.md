@@ -155,6 +155,9 @@ helpers. Example **invented schema data**, with the request ID echoed:
 {
   "schema": "mdfile-m1-v1", "status": "ok", "mode": "warm",
   "id": "00000000-0000-4000-8000-000000000001",
+  "client": {"logical_size":[1280,800], "scale":1.25, "dark":false,
+             "background":true, "a11y_compiled":true},
+  "accessibility_tree_calls": 0,
   "startup": {"origin":"process_start","marks":[
     {"stage":"main","ms":5},{"stage":"window","ms":20},
     {"stage":"first_draw","ms":30},{"stage":"first_frame","ms":40}]},
@@ -188,8 +191,13 @@ helpers. Example **invented schema data**, with the request ID echoed:
   infer completion from count alone. If presentation coalesces the updates,
   copy the complete mark to `usable` with `kind: "complete"`. Do not invent a
   streamed frame. `streamed_ms` stays null unless all samples streamed.
+- Reject even recoverable per-entry read errors and any invalidation or
+  replacement through the final idle or scroll check. Those observations
+  persist in the listing generation, including refreshes that start and
+  finish between two presents with the same count. Ready must have no active
+  read. Ordinary browsing still publishes the readable entries.
 - Only `scroll` adds `scroll: {start_ms, end_ms, moved_frames, attempts_ms,
-  drawn_rows, file_rows, min_file_rows}`.
+  drawn_rows, file_rows, min_file_rows, accessibility_tree_calls}`.
   After complete, position on file rows. Drive wheel events internally over
   the Details body through normal `Event::Wheel` handling (pointer in body,
   three row heights per step, reverse at file bounds). Schedule the next step
@@ -206,13 +214,31 @@ helpers. Example **invented schema data**, with the request ID echoed:
   the requested scroll range. Keep all costs, including stalls. Require at
   least 100 attempts and reject more than 1% failed presents (S8 quality
   check), even when ≥95% of attempts met the time budget. A valid run
-  below 95% remains in the report. This measures draw-through-present cost, not
-  wheel latency or refresh rate.
+  below 95% remains in the report. This measures draw entry through the host's
+  report timestamp, including post-submit window synchronization and possible
+  accessibility tree construction (`host/run.rs` calls `sync_window` and may
+  refresh the tree before `report`). It excludes earlier input handling and
+  does not measure display refresh or scanout. Record the active assistive
+  clients for each series. Each result records logical size, scale, theme,
+  background mode, accessibility build flag and actual tree callback count.
+  The nested scroll count covers the scripted interval only. Compare runs
+  under the same conditions; a callback count does not identify the client.
 
 ## Reading the report
 
-The parent timestamps launch externally, aligns its 3 s probe to Windows
-`GetProcessTimes` creation via precise FILETIME, and reads
+For startup runs the parent brackets `Popen` with
+`GetSystemTimePreciseAsFileTime` (`launch_ft`, `returned_ft`). The external
+`GetProcessTimes` creation timestamp (`created_ft`) must lie in that interval;
+all three are integer 100 ns FILETIMEs. `first_frame_ms` remains relative to
+process creation. `launch_to_first_host_visible_ms` adds the measured
+`launch_to_creation_ms` delay to that host mark per run, then calculates
+median and worst. This includes parent launch overhead. The two cold counts
+(`external_first_under_150ms`, `external_first_within_300ms`) use that sum.
+`rejected_count` and `rejected_boots` report excluded attempts separately,
+including boot ID, requested index and reason; five accepted boots are still
+required.
+
+The parent aligns its 3 s probe to process creation and reads
 `K32GetProcessMemoryInfo` → `PROCESS_MEMORY_COUNTERS_EX.PrivateUsage` on the
 live process. Reject probes outside 3000–3100 ms. Report slow lists even if
 still loading; only call memory at rest when `complete_by_3s == samples`.

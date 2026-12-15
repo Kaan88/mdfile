@@ -576,6 +576,17 @@ impl MdfileApp {
 impl MdfileApp {
     fn measure_present(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) -> std::io::Result<()> {
         use crate::measure::Next;
+        self.opts
+            .measurement
+            .as_mut()
+            .unwrap()
+            .observe_client(crate::measure::Client {
+                logical_size: cx.size(),
+                scale: cx.scale(),
+                dark: self.pal.dark,
+                background: cx.background(),
+                a11y_compiled: cfg!(feature = "a11y"),
+            })?;
         if !self.post_first_frame_started {
             if report.ok && report.on_screen {
                 let session = self.opts.measurement.as_mut().unwrap();
@@ -1019,6 +1030,10 @@ impl App for MdfileApp {
 
     #[cfg(feature = "a11y")]
     fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut a11y::Tree) -> accesskit::NodeId {
+        #[cfg(feature = "measure-m1")]
+        if let Some(session) = &mut self.opts.measurement {
+            session.accessibility_tree();
+        }
         let root = tree.root();
         let nodes = self.address.nodes(tree);
         let (details, focus) = self.details.nodes(tree, self.pane.as_ref());

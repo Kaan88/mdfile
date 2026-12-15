@@ -45,6 +45,7 @@ struct Mark {
 
 #[derive(Clone, Debug, Default, Serialize)]
 struct Scroll {
+    accessibility_tree_calls: usize,
     start_ms: f64,
     end_ms: f64,
     moved_frames: usize,
@@ -86,6 +87,8 @@ impl Scroll {
 
 #[derive(Clone, Debug)]
 pub struct Session {
+    client: Option<Client>,
+    tree_calls: usize,
     request: Request,
     origin: Instant,
     pub dir: PathBuf,
@@ -95,6 +98,15 @@ pub struct Session {
     usable: Option<Mark>,
     complete: Option<Mark>,
     scroll: Option<Scroll>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Client {
+    pub logical_size: (f32, f32),
+    pub scale: f32,
+    pub dark: bool,
+    pub background: bool,
+    pub a11y_compiled: bool,
 }
 
 pub enum Next {
@@ -120,6 +132,8 @@ impl Session {
 
     fn new(request: Request, origin: Instant, dir: PathBuf) -> Self {
         Self {
+            client: None,
+            tree_calls: 0,
             request,
             origin,
             dir,
@@ -134,6 +148,21 @@ impl Session {
 
     pub fn fixture(&self) -> PathBuf {
         self.request.fixture.clone().into()
+    }
+
+    pub fn observe_client(&mut self, client: Client) -> io::Result<()> {
+        if *self.client.get_or_insert(client) != client {
+            return Err(io::Error::other("measurement client conditions changed"));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "a11y")]
+    pub fn accessibility_tree(&mut self) {
+        self.tree_calls += 1;
+        if let Some(scroll) = &mut self.scroll {
+            scroll.accessibility_tree_calls += 1;
+        }
     }
 
     pub fn first_visible(&mut self, frame: u64) -> io::Result<()> {
@@ -153,6 +182,15 @@ impl Session {
     }
 
     pub fn check(&self, pane: &RealPaneListing) -> io::Result<()> {
+        if pane.had_item_error() {
+            return Err(io::Error::other("item error during measured read"));
+        }
+        if pane.invalidated_or_replaced()
+            || (self.complete.is_some() || matches!(pane.phase(), PanePhase::Ready { .. }))
+                && pane.active_read_id().is_some()
+        {
+            return Err(io::Error::other("listing refreshed during measurement"));
+        }
         if Some(pane.generation()) != self.generation
             || pane.is_showing_previous()
             || pane.view_error().is_some()
@@ -279,6 +317,8 @@ impl Session {
             .ok_or_else(|| io::Error::other("no usable frame"))?;
         let startup: serde_json::Value = serde_json::from_str(&trace.format_json())?;
         let mut result = json!({
+            "client": self.client.ok_or_else(|| io::Error::other("missing client conditions"))?,
+            "accessibility_tree_calls":self.tree_calls,
             "schema":"mdfile-m1-v1", "status":"ok", "id":self.request.id, "mode":self.request.mode,
             "startup":startup, "first_frame":self.first, "usable":usable, "complete":complete
         });
