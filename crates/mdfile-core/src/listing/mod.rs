@@ -830,6 +830,7 @@ struct AbandonedWatch<P> {
 
 struct ActiveWatch<W> {
     generation: Generation,
+    local: bool,
     handle: W,
     /// First successful background scan on this registration. No timer or
     /// share probe is needed to establish its age at the next disconnect.
@@ -978,6 +979,16 @@ where
     /// Returns `true` when a live folder watcher is registered and active.
     pub fn is_watching(&self) -> bool {
         self.active_watch.is_some()
+    }
+
+    /// Check admission, not the current mapping. During renewal an old
+    /// handle can still be draining while the new registration is pending.
+    pub fn has_active_local_watch(&self) -> bool {
+        self.watch_status == WatchStatus::Active
+            && self
+                .active_watch
+                .as_ref()
+                .is_some_and(|watch| watch.generation == self.generation && watch.local)
     }
 
     /// Returns the number of still-in-flight watcher registrations tracked for `server_key`
@@ -1778,6 +1789,7 @@ where
                 let replacing = self.active_watch.is_some();
                 self.active_watch = Some(ActiveWatch {
                     generation: pending.generation,
+                    local: pending.server_key.is_none(),
                     handle,
                     caught_up_at: None,
                 });

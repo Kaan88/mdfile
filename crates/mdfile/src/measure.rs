@@ -124,6 +124,8 @@ pub struct Session {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Client {
     pub logical_size: (f32, f32),
+    pub sidebar_width: f32,
+    pub painted_pins: usize,
     pub scale: f32,
     pub dark: bool,
     pub background: bool,
@@ -219,6 +221,12 @@ impl Session {
     }
 
     pub fn observe_client(&mut self, client: Client) -> io::Result<()> {
+        if client.sidebar_width != 240. || client.painted_pins != 7 {
+            return Err(io::Error::other(format!(
+                "incomplete sidebar: width {}, fully painted pins {}",
+                client.sidebar_width, client.painted_pins
+            )));
+        }
         if *self.client.get_or_insert(client) != client {
             return Err(io::Error::other("measurement client conditions changed"));
         }
@@ -381,7 +389,18 @@ impl Session {
         Ok(Next::Redraw)
     }
 
-    pub fn finish(&self, trace: &StartupTrace) -> io::Result<()> {
+    pub fn finish(&self, trace: &StartupTrace, pane: &RealPaneListing) -> io::Result<()> {
+        self.check(pane)?;
+        if !pane.has_active_local_watch() {
+            return Err(io::Error::other(format!(
+                "expected active local watch at finish, got {:?}",
+                pane.watch_status()
+            )));
+        }
+        self.write_result(trace)
+    }
+
+    fn write_result(&self, trace: &StartupTrace) -> io::Result<()> {
         let complete = self
             .complete
             .ok_or_else(|| io::Error::other("no complete frame"))?;
@@ -391,6 +410,7 @@ impl Session {
         let startup: serde_json::Value = serde_json::from_str(&trace.format_json())?;
         let mut result = json!({
             "preflight": self.preflight,
+            "final_watch": "active_local",
             "post_present_checks": self.post_present_checks.ok_or_else(|| io::Error::other("missing post-present checks"))?,
             "state":self.request.state, "session_open":self.workers.0, "widths_started":self.workers.1,
             "client": self.client.ok_or_else(|| io::Error::other("missing client conditions"))?,

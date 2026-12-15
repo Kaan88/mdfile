@@ -1312,6 +1312,8 @@ impl MdfileApp {
             .unwrap()
             .observe_client(crate::measure::Client {
                 logical_size: cx.size(),
+                sidebar_width: self.details.sidebar_reservation(),
+                painted_pins: self.sidebar.painted_pins(),
                 scale: cx.scale(),
                 dark: self.pal.dark,
                 background: cx.background(),
@@ -1360,10 +1362,11 @@ impl MdfileApp {
             .pane
             .as_ref()
             .ok_or_else(|| std::io::Error::other("missing pane"))
-            .and_then(|pane| session.check(pane))
-            .and(stored)
-            .and(widths)
-            .and_then(|()| session.finish(&self.trace));
+            .and_then(|pane| {
+                stored?;
+                widths?;
+                session.finish(&self.trace, pane)
+            });
         match result {
             Ok(()) => self.exit_code.store(0, Ordering::SeqCst),
             Err(error) => eprintln!("mdfile measurement: {error}"),
@@ -1818,6 +1821,10 @@ impl App for MdfileApp {
             nav(self.hover),
             nav(self.pressed.held().copied()),
         );
+        #[cfg(feature = "measure-m1")]
+        if self.opts.measuring() {
+            self.sidebar.begin_measurement(damage);
+        }
         cx.set_ime_focus(self.draw_content(p, cx.size(), cx.focused()));
         #[cfg(feature = "measure-m1")]
         if let Some(session) = &mut self.opts.measurement {

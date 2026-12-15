@@ -72,6 +72,12 @@ def check_client(app, mode):
     require(isinstance(size, list) and len(size) == 2, "invalid logical size")
     for dimension in size:
         positive(dimension, "invalid client dimension")
+    # Look A hides below 700. Height includes chrome, pin heading, seven rows
+    # (last gap excluded), and status. Geometry alone is not paint evidence.
+    require(size[0] >= 700 and size[1] >= 343 and client.get("sidebar_width") == 240
+            and type(client.get("painted_pins")) is int and client["painted_pins"] == 7,
+            "missing or clipped sidebar")
+    require(app.get("final_watch") == "active_local", "missing active local watch")
     positive(client.get("scale"), "invalid client scale")
     require(client.get("dark") is False and client.get("background") is True
             and client.get("a11y_compiled") is True, "invalid client flags")
@@ -172,7 +178,7 @@ def summarize(records, mode, expected):
     accessibility = dict(tree_calls=callback_stats(apps))
     result = dict(mode=mode, expected=expected, samples=len(records),
                   state=records[0]["state"], campaign=records[0]["campaign"],
-                  client=client, accessibility=accessibility,
+                  client=client, accessibility=accessibility, final_watch=apps[0]["final_watch"],
                   exe_bytes=records[0]["exe_bytes"], sha256=records[0]["sha256"])
     for key in ("preflight", "post_present_checks"):
         per_run = [app[key] for app in apps]

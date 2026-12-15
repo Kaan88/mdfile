@@ -791,6 +791,7 @@ fn finding1_async_watch_registration_never_blocks_and_drops_stale_watch() {
     assert!(u.changed);
     assert_eq!(pane.watch_status(), &WatchStatus::Active);
     assert!(pane.is_watching());
+    assert!(!pane.has_active_local_watch());
 }
 
 #[test]
@@ -805,12 +806,14 @@ fn finding1_and_8_local_watch_registration_timeout_and_bounded_retries_surface_f
     pane.poll(at_ms(10));
     assert_eq!(pane.watcher().start_count(), 1);
     let w1 = pane.watcher().latest();
+    assert!(!pane.has_active_local_watch());
 
     // Attempt 1 hangs until WATCH_START_TIMEOUT -> cancelled, Failed with retry scheduled.
     let t_timeout = at_ms(10) + WATCH_START_TIMEOUT;
     let u = pane.tick(t_timeout);
     assert!(u.changed);
     assert!(w1.is_pending_cancelled());
+    assert!(!pane.has_active_local_watch());
     assert_eq!(
         pane.watch_status(),
         &WatchStatus::Failed {
@@ -1705,6 +1708,7 @@ fn cancel_during_connecting_restores_ready_folder_or_returns_idle() {
     assert_eq!(visible_names(&pane), vec!["notes.md"]);
     pane.poll(at_ms(7_001));
     assert!(pane.is_watching());
+    assert!(pane.has_active_local_watch());
 }
 
 #[test]

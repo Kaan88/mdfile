@@ -29,7 +29,9 @@ def synthetic(mode="warm", expected=100000, state="disabled"):
                preflight=dict(start_ms=5, end_ms=7, duration_ms=2),
                post_present_checks=dict(start_ms=51, end_ms=52, duration_ms=1),
                client=dict(logical_size=[1280, 800], scale=1.25, dark=False,
+                           sidebar_width=240., painted_pins=7,
                            background=True, a11y_compiled=True),
+               final_watch="active_local",
                accessibility_tree_calls=0,
                startup=dict(origin="process_start", marks=marks), first_frame=1,
                usable=dict(kind="streamed", frame=2, rows=8, ms=70),
@@ -135,6 +137,20 @@ class Series(unittest.TestCase):
             with self.subTest(keys=keys), self.assertRaises(ValueError):
                 validate(row, "warm", 100000)
 
+    def test_sidebar_and_final_watch_are_required(self):
+        for key, values in [("sidebar_width", (0, 239, "240")), ("painted_pins", (0, 6, 8, 7.0)),
+                            ("logical_size", ([699, 800], [1280, 342])),
+                            ("final_watch", ("pending", "failed", "active_remote", True))]:
+            for value in (*values, None):
+                row = synthetic()
+                obj = row["app"] if key == "final_watch" else row["app"]["client"]
+                if value is None:
+                    del obj[key]
+                else:
+                    obj[key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    validate(row, "warm", 100000)
+
     def test_uniform_dark_series_is_not_a_light_measurement(self):
         rows = [synthetic("after-reboot") for _ in range(5)]
         for row in rows:
@@ -154,6 +170,7 @@ class Series(unittest.TestCase):
         app["accessibility_tree_calls"] = 2
         result = summarize(rows, "after-reboot", 100000)
         self.assertEqual(result["client"], app["client"])
+        self.assertEqual(result["final_watch"], "active_local")
         self.assertEqual(result["accessibility"]["tree_calls"],
                          dict(per_run=[2, 0, 0, 0, 0], total=2, median=0, maximum=2))
         del app["accessibility_tree_calls"]

@@ -382,6 +382,32 @@ fn long_live_label_cannot_hide_the_drive_letter() {
 }
 
 #[test]
+#[cfg(feature = "measure-m1")]
+fn measurement_counts_only_fully_painted_pins_on_each_draw() {
+    let mut sidebar = Sidebar::new(Skin::look_a(), Preferences::default(), &[]);
+    let mut image = Bitmap::new(1280, 800);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut image, &mut gfx, 1.);
+    let clipped = Rect::new(0., 0., 1280., 305.);
+    for (size, damage, hidden, pins) in [
+        (window(), window(), false, 7),
+        (window(), clipped, false, 6),
+        (clipped, window(), false, 5),
+        (Rect::new(0., 0., 699., 800.), window(), false, 0),
+        (window(), window(), true, 0),
+    ] {
+        sidebar.restore_preferences(Preferences {
+            hidden,
+            ..Default::default()
+        });
+        sidebar.layout(size);
+        sidebar.begin_measurement(damage);
+        sidebar.draw(&mut p, &LIGHT, (-1., -1.), None);
+        assert_eq!(sidebar.painted_pins(), pins);
+    }
+}
+
+#[test]
 fn look_a_sidebar_at_one_to_one() {
     let mut sidebar = Sidebar::new(Skin::look_a(), Preferences::default(), &fixtures());
     let r = sidebar.layout(window());

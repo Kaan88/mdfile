@@ -3,6 +3,10 @@ use crate::measure::Paint;
 use mdshared_app::dirlist::Kind;
 
 impl Details {
+    pub fn sidebar_reservation(&self) -> f32 {
+        self.skin.sidebar_w
+    }
+
     pub fn measurement(&self, pane: &RealPaneListing, damage: Rect) -> Option<Paint> {
         let body = self.body;
         let mut last = self.rows;

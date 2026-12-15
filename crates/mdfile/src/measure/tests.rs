@@ -108,6 +108,8 @@ fn session() -> Session {
     s.first = 1;
     s.observe_client(Client {
         logical_size: (1280., 800.),
+        sidebar_width: 240.,
+        painted_pins: 7,
         scale: 1.,
         dark: false,
         background: true,
@@ -159,15 +161,18 @@ fn coalesced_view_and_create_new_result() {
     s.drawn(2, s.origin, Some(paint(false)));
     s.drawn(3, s.origin, Some(paint(true)));
     s.rows_presented(3, s.origin + Duration::from_millis(20), true);
-    s.finish(&trace).unwrap();
+    s.write_result(&trace).unwrap();
     assert_eq!(
-        s.finish(&trace).unwrap_err().kind(),
+        s.write_result(&trace).unwrap_err().kind(),
         io::ErrorKind::AlreadyExists
     );
     let path = s.dir.join("result.json");
     let result: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(result["usable"]["kind"], "complete");
     assert_eq!(result["client"]["background"], true);
+    assert_eq!(result["client"]["sidebar_width"], 240.);
+    assert_eq!(result["client"]["painted_pins"], 7);
+    assert_eq!(result["final_watch"], "active_local");
     assert_eq!(result["preflight"]["duration_ms"], 2.);
     assert_eq!(result["post_present_checks"]["duration_ms"], 1.);
     assert_eq!(result["client"]["logical_size"][0], 1280.);

@@ -98,9 +98,20 @@ known-folder resolution, volume enumeration, space or identity probes,
 the drive watcher or live mapping updates. This is enforced by the app;
 the runner also sets `MDFILE_SKIP_DISCOVERY=1`. The address bar and listing
 share an in-memory classifier: only the runner-verified fixed fixture
-letter is local. No simulated arrival or reconnect runs. The local folder
-watch stays enabled. Report these exclusions with either series; the timings
-do not include populating a user's sidebar.
+letter is local. Ordinary startup initially treats an unknown drive as
+potentially remote. Preclassification bypasses that remote admission and
+cancellation path and excludes concurrent discovery work. No simulated
+arrival or reconnect runs. Report these exclusions with either series:
+this measures a verified local fixture, not complete default startup.
+
+Require the actual Details reservation of 240 logical pixels and seven
+fully painted pin rows inside both viewport and damage bounds. Hidden,
+narrow, collapsed and clipped sidebars invalidate the sample. Host repeats
+reuse the last draw's evidence. At final validation only, require an active
+folder watch admitted as local on the current generation. Reject pending,
+failed, inactive or remote registrations without waiting or moving the
+first-frame, usable-row or complete-list timestamps. `final_watch` records
+the final state, not the time of registration or continuous coverage.
 
 **Before comparing campaigns**, verify matching SHA-256 and executable size,
 fixture paths and contents, series type and entry count, client dimensions,
@@ -230,7 +241,9 @@ helpers. Example **invented schema data**, with the request ID echoed:
   "state":"disabled", "session_open":false, "widths_started":false,
   "id": "00000000-0000-4000-8000-000000000001",
   "client": {"logical_size":[1280,800], "scale":1.25, "dark":false,
+             "sidebar_width":240.0, "painted_pins":7,
              "background":true, "a11y_compiled":true},
+  "final_watch":"active_local",
   "accessibility_tree_calls": 1,
   "preflight": {"start_ms":5.1,"end_ms":5.3,"duration_ms":0.2},
   "post_present_checks": {"start_ms":40.1,"end_ms":41.6,"duration_ms":1.5},
