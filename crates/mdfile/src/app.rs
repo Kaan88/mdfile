@@ -696,16 +696,28 @@ impl MdfileApp {
         self.session.moved(cx);
     }
 
-    fn start_visit(&mut self, cx: &mut impl InputHost, mut pane: RealPaneListing) {
+    fn start_visit(&mut self, cx: &mut impl InputHost, pane: RealPaneListing) {
+        // The first presentation can still carry the host's pre-start tick.
+        // Anchor navigation to fresh time, independently of the frame report.
+        self.start_visit_with_clock(cx, pane, Instant::now);
+    }
+
+    fn start_visit_with_clock(
+        &mut self,
+        cx: &mut impl InputHost,
+        mut pane: RealPaneListing,
+        now: impl Fn() -> Instant,
+    ) {
         let folder = self.session.start_folder(
             self.opts.start_folder.as_deref(),
             self.address.base(),
             &mut pane,
-            cx.now(),
+            now(),
         );
         self.pane = Some(pane);
         if let Some(folder) = folder {
-            let deadline = cx.now() + Duration::from_millis(6);
+            let started = now();
+            let deadline = started + Duration::from_millis(6);
             self.prepare_visit(
                 cx,
                 Destination {
@@ -713,12 +725,13 @@ impl MdfileApp {
                     select: None,
                 },
                 None,
+                started,
             );
             // Only coalesce paint. Drain every batch normally, even when the
             // bounded reader needs us to make space before it can finish.
             if let Some(pane) = &self.pane
                 && pane.phase().is_loading()
-                && cx.now() < deadline
+                && now() < deadline
             {
                 self.initial_paint = Some((pane.generation(), deadline));
                 cx.timer_at("initial-paint", deadline);
@@ -764,17 +777,24 @@ impl MdfileApp {
 
     fn visit(&mut self, cx: &mut impl InputHost, dest: Destination, index: Option<usize>) {
         self.finish_initial_paint(cx);
-        self.prepare_visit(cx, dest, index);
+        let now = cx.now();
+        self.prepare_visit(cx, dest, index, now);
         cx.request_redraw_all();
     }
 
-    fn prepare_visit(&mut self, cx: &mut impl InputHost, dest: Destination, index: Option<usize>) {
+    fn prepare_visit(
+        &mut self,
+        cx: &mut impl InputHost,
+        dest: Destination,
+        index: Option<usize>,
+        now: Instant,
+    ) {
         cx.cancel_ime_composition();
         self.release_press(cx);
         self.history_menu = None;
-        self.begin_navigation(dest, index, cx.now());
+        self.begin_navigation(dest, index, now);
         if self.queued_visit.is_some() {
-            cx.timer_at("details", cx.now() + mdshared_ui::dnd::FRAME);
+            cx.timer_at("details", now + mdshared_ui::dnd::FRAME);
         }
         self.schedule_listing(cx);
     }

@@ -63,6 +63,10 @@ impl InputHost for Host {
 }
 
 fn start(label: &str, missing: bool) -> (Host, MdfileApp) {
+    start_with_filter(label, missing, "")
+}
+
+fn start_with_filter(label: &str, missing: bool, filter: &str) -> (Host, MdfileApp) {
     let root = std::env::temp_dir().join(format!("mdfile-paint-{label}-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let (tx, wakes) = mpsc::channel();
@@ -100,10 +104,18 @@ fn start(label: &str, missing: bool) -> (Host, MdfileApp) {
             .with_max_pending_batches(1),
     );
     app.post_first_frame_started = true;
-    app.start_visit(&mut host, pane);
+    // Simulate a long first presentation with the host still on its startup tick.
+    let started = host.now + Duration::from_millis(250);
+    pane.set_filter(filter, started);
+    app.start_visit_with_clock(&mut host, pane, || started);
+    assert!(matches!(
+        app.pane.as_ref().unwrap().phase(),
+        PanePhase::Loading { started_at, .. } if *started_at == started
+    ));
+    assert_eq!(host.timer, Some(started + Duration::from_millis(6)));
+    host.now = started;
     app.route_message(&mut host, Msg::Widths);
     assert_eq!(host.redraws, 0);
-    assert_eq!(host.timer, Some(host.now + Duration::from_millis(6)));
     (host, app)
 }
 
@@ -131,6 +143,23 @@ fn drains_without_postponing_and_paints_ready_or_failed_immediately() {
         app.initial_paint_due(&mut host);
         assert_eq!(host.redraws, 1);
     }
+}
+
+#[test]
+fn stale_startup_tick_does_not_expire_deadline_and_zero_rows_still_paint() {
+    // Filter every batch out. The one-slot queue keeps the scan in flight
+    // through the timer's poll even if the worker runs ahead of the test.
+    let (mut host, mut app) = start_with_filter("no-rows", false, "no-match");
+    wake(&mut host, &mut app);
+    assert_eq!(host.redraws, 0);
+    host.now = host.timer.take().unwrap();
+    app.initial_paint_due(&mut host);
+    let pane = app.pane.as_ref().unwrap();
+    assert!(matches!(pane.phase(), PanePhase::Loading { .. }));
+    assert!(!pane.phase().shows_progress_line());
+    assert_eq!(pane.row_count(), 0);
+    assert_eq!(host.redraws, 1);
+    assert!(app.initial_paint.is_none());
 }
 
 #[test]
