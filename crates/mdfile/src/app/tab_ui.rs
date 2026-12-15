@@ -22,6 +22,7 @@ pub(super) struct Title {
     held: Vec<Button>,
     pointer: Option<(f32, f32)>,
     popup: Option<Menu<Choice>>,
+    popup_painted: bool,
     discard_ime: bool,
     #[cfg(feature = "a11y")]
     serial: u64,
@@ -57,6 +58,12 @@ impl Title {
             let area = Rect::new(0., top, size.0, (size.1 - top).max(0.));
             let clip = p.clip(area);
             menu.draw_in(p, pal, area);
+            // Placement applies deferred keyboard reveals even if this draw
+            // only covered a sliver of the popup. Wait for all rows to paint.
+            let (x0, y0, x1, y1) = p.dev_rect(menu.rect());
+            if clip.0 <= x0 && clip.1 <= y0 && clip.2 >= x1 && clip.3 >= y1 {
+                self.popup_painted = true;
+            }
             p.restore(clip);
         }
     }
@@ -463,6 +470,7 @@ impl MdfileApp {
         self.details.blur();
         self.queued_visit = None;
         self.title.pointer = None;
+        self.title.popup_painted = false;
         self.title.popup = Some(menu);
         #[cfg(feature = "a11y")]
         {
@@ -480,11 +488,17 @@ impl MdfileApp {
         let mut choice = None;
         match event {
             Event::PointerMove { x, y } => {
-                menu.pointer(*x, *y);
+                if self.title.popup_painted {
+                    menu.pointer(*x, *y);
+                }
             }
             Event::Press { x, y, button, .. } => {
                 self.title.held.push(*button);
                 if *button == Button::Left && menu.contains(*x, *y) {
+                    if !self.title.popup_painted {
+                        cx.request_redraw_all();
+                        return true;
+                    }
                     menu.pointer(*x, *y);
                     choice = menu.chosen();
                 }
@@ -492,12 +506,17 @@ impl MdfileApp {
             }
             Event::Wheel { dy, .. } => {
                 if menu.scroll_by(-dy) {
+                    self.title.popup_painted = false;
                     menu.pointer(-1., -1.);
                 }
             }
             Event::Key(k) => match k.name {
-                Some(KeyName::Up) => menu.step(false),
-                Some(KeyName::Down) => menu.step(true),
+                Some(KeyName::Up | KeyName::Down) => {
+                    menu.step(k.name == Some(KeyName::Down));
+                    if menu.scrolls() {
+                        self.title.popup_painted = false;
+                    }
+                }
                 Some(KeyName::Enter) if !k.repeat => choice = menu.chosen(),
                 Some(KeyName::Escape) => close = true,
                 _ => {}
@@ -514,9 +533,12 @@ impl MdfileApp {
                 ) && let Some(i) =
                     a11y::key_of(&author, menu.items.len(), req.target_node)
                     && menu.highlight(i)
-                    && req.action == Action::Click
                 {
-                    choice = menu.chosen();
+                    if req.action == Action::Click {
+                        choice = menu.chosen();
+                    } else if menu.scrolls() {
+                        self.title.popup_painted = false;
+                    }
                 }
             }
             Event::PointerLeave

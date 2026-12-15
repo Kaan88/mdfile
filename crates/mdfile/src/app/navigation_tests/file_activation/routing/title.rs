@@ -412,6 +412,68 @@ fn windows_expand_opens_the_active_tab_menu() {
 }
 
 #[test]
+fn wheel_scroll_blocks_stale_popup_clicks_until_painted() {
+    stale_popup_click(Event::Wheel {
+        dx: 0.,
+        dy: 2000.,
+        precise: false,
+    });
+}
+
+#[test]
+fn keyboard_wrap_blocks_stale_popup_clicks_until_painted() {
+    stale_popup_click(key(KeyName::Down, Mods::default()));
+}
+
+fn stale_popup_click(scroll: Event) {
+    let (mut app, mut host) = home();
+    host.size = (640., 380.);
+    for _ in 1..40 {
+        ctrl(&mut app, &mut host, KeyName::Char('t'));
+    }
+    paint(&mut app, &mut host);
+    click(&mut app, &mut host, 395., Button::Left);
+    paint(&mut app, &mut host);
+    // Wheel-to-top shows the count heading; keyboard wrap reveals the
+    // first enabled row at the top instead. Aim at the second tab in each.
+    let y = if matches!(scroll, Event::Wheel { .. }) {
+        116.
+    } else {
+        90.
+    };
+    host.event(&mut app, scroll);
+    let (x, button) = (450., Button::Left);
+    let press = Event::Press {
+        x,
+        y,
+        button,
+        clicks: 1,
+    };
+    let release = Event::Release { x, y, button };
+    for clipped in [false, true] {
+        if clipped {
+            let mut image = mdshared_text::Bitmap::new(640, 380);
+            let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+            p.clip(Rect::new(0., 0., 640., 80.));
+            app.draw_content(&mut p, host.size, true, Instant::now());
+        }
+        host.event(&mut app, Event::PointerMove { x, y });
+        assert!(app.route_event(&mut host, &press));
+        assert_eq!(app.window().active_index(), 39);
+        assert!(app.title.modal());
+        if clipped {
+            paint(&mut app, &mut host);
+        }
+        assert!(app.route_event(&mut host, &release));
+        assert_eq!(app.window().active_index(), 39);
+    }
+    assert!(app.route_event(&mut host, &press));
+    assert!(app.route_event(&mut host, &release));
+    assert_eq!(app.window().active_index(), 1);
+    assert!(!app.title.modal());
+}
+
+#[test]
 fn overflow_wheel_clears_offscreen_enter_target() {
     let (mut app, mut host) = home();
     host.size = (640., 380.);
