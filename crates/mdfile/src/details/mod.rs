@@ -528,16 +528,21 @@ impl Details {
 
     pub fn blur(&mut self) {
         self.composing = false;
-        self.open = None;
-        self.first = None;
-        self.cancel_queued_press();
-        self.replay.retain_mut(|(event, _, _, double)| {
-            *double = None;
-            !matches!(event,Event::Key(k) if k.name==Some(KeyName::Enter))
-        });
-        self.cancel();
+        self.release_press();
+        self.replay
+            .retain(|(event, ..)| !matches!(event,Event::Key(k) if k.name==Some(KeyName::Enter)));
         self.blurred_events = self.replay.len();
         self.typeahead.reset();
+    }
+
+    fn release_press(&mut self) {
+        // Keep completed selections and keyboard work in order, but discard
+        // unfinished drags and any double-click measured before the change.
+        self.cancel_queued_press();
+        for (_, _, _, double) in &mut self.replay {
+            *double = None;
+        }
+        self.cancel();
     }
 
     fn cancel_queued_press(&mut self) {
@@ -810,13 +815,25 @@ impl Details {
         mods: Mods,
         now: Instant,
     ) -> bool {
-        if matches!(event, Event::Focus(false) | Event::PressLost { .. }) {
+        if matches!(event, Event::Focus(false)) {
             self.blur();
+            return true;
+        }
+        if matches!(event, Event::PressLost { .. } | Event::Scale(_)) {
+            self.release_press();
             return true;
         }
         // Observe composition before queueing input. Enter can precede the
         // committed text, and must never be replayed against the old cursor.
         match event {
+            // winit maps WM_IME_STARTCOMPOSITION to Enabled. Other platforms
+            // can enable the input method without starting a composition.
+            Event::ImeEnabled if cfg!(windows) => {
+                self.composing = true;
+                self.first = None;
+                self.open = None;
+                return false;
+            }
             Event::Preedit(preedit) => {
                 self.composing = preedit.is_some();
                 self.first = None;

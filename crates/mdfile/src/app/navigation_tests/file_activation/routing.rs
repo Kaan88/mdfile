@@ -147,6 +147,108 @@ fn preedit() -> Event {
 }
 
 #[test]
+fn scale_keeps_history_in_charge_of_enter() {
+    let (fixture, mut app, rx, base, _) = isolated("scale-history");
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    let child = base.join_segment("child");
+    app.begin_navigation(folder(child.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.click(&mut app, 1, 1);
+    app.open_history(&mut host);
+    assert!(app.history_menu.is_some());
+    host.event(&mut app, Event::Scale(1.5));
+    host.event(&mut app, enter());
+    let destination = app.address.base().as_folder().cloned();
+    no_launch(app, calls);
+    assert_eq!(destination, Some(child));
+}
+
+#[test]
+fn scale_cancels_unfinished_press_but_keeps_queued_keyboard_input_and_ime() {
+    let (fixture, mut app, rx, base, _) = isolated("scale-queued");
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    let release = app.details.pause_worker();
+    app.details.find_departed(
+        app.pane.as_ref().unwrap().listing().unwrap(),
+        "child".into(),
+    );
+    host.event(&mut app, key(KeyName::Down, Mods::default()));
+    host.event(
+        &mut app,
+        Event::Press {
+            x: 530.,
+            y: 130.,
+            button: Button::Left,
+            clicks: 1,
+        },
+    );
+    assert!(app.details.captured());
+    host.event(&mut app, preedit());
+    host.event(&mut app, Event::Scale(1.5));
+    assert!(!app.details.captured());
+    assert!(app.details.queued_edits());
+    host.event(&mut app, enter());
+    release.send(()).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while app.details.pending() || app.details.queued_edits() {
+        assert!(Instant::now() < end);
+        app.schedule_details(&mut host);
+        std::thread::yield_now();
+    }
+    host.event(&mut app, enter());
+    host.event(&mut app, Event::Preedit(None));
+    assert_eq!(app.details.activation_row(), Some(1));
+    no_launch(app, calls);
+}
+
+#[test]
+fn scale_keeps_composition_in_charge_of_enter() {
+    let (fixture, mut app, rx, base, _) = isolated("scale-preedit");
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.click(&mut app, 1, 1);
+    host.event(&mut app, preedit());
+    host.event(&mut app, Event::Scale(1.5));
+    host.event(&mut app, enter());
+    host.event(
+        &mut app,
+        Event::PressLost {
+            button: Button::Left,
+        },
+    );
+    host.event(&mut app, enter());
+    no_launch(app, calls);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_ime_enabled_owns_enter_before_first_preedit() {
+    let (fixture, mut app, rx, base, _) = isolated("ime-start");
+    let calls = fake(&mut app);
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.click(&mut app, 1, 1);
+    host.event(&mut app, Event::ImeEnabled);
+    host.event(&mut app, enter());
+    host.event(&mut app, Event::ImeDisabled);
+    assert_eq!(app.details.activation_row(), Some(1));
+    no_launch(app, calls);
+}
+
+#[test]
 fn composition_enter_does_not_activate_old_cursor() {
     let (fixture, mut app, rx, base, _) = isolated("ime-commit");
     let calls = fake(&mut app);

@@ -254,9 +254,8 @@ impl MdfileApp {
         }
     }
 
-    fn let_go(&mut self, cx: &mut impl InputHost) {
+    fn release_press(&mut self, cx: &mut impl InputHost) {
         cx.cancel_timer("history");
-        self.history_menu = None;
         let held = self.pressed.held().copied();
         if press::let_go_all(&mut [&mut self.pressed]) {
             self.redraw_target(cx, held);
@@ -355,7 +354,8 @@ impl MdfileApp {
 
     fn visit(&mut self, cx: &mut impl InputHost, dest: Destination, index: Option<usize>) {
         cx.cancel_ime_composition();
-        self.let_go(cx);
+        self.release_press(cx);
+        self.history_menu = None;
         self.begin_navigation(dest, index, cx.now());
         if self.queued_visit.is_some() {
             cx.timer_at("details", cx.now() + mdshared_ui::dnd::FRAME);
@@ -730,7 +730,7 @@ impl MdfileApp {
     }
 
     fn open_history(&mut self, cx: &mut impl InputHost) {
-        self.let_go(cx);
+        self.release_press(cx);
         cx.cancel_ime_composition();
         self.show_history();
         self.schedule_listing(cx);
@@ -833,9 +833,12 @@ impl MdfileApp {
 impl MdfileApp {
     fn route_event(&mut self, cx: &mut impl InputHost, event: &Event) -> bool {
         if press::is_lost(event) {
-            self.let_go(cx);
-            self.details.blur();
-            self.schedule_listing(cx);
+            // Scale and capture loss invalidate hit geometry, not keyboard
+            // ownership. Details and PathBar release their own gestures below.
+            self.release_press(cx);
+            if matches!(event, Event::Focus(false)) {
+                self.history_menu = None;
+            }
             cx.request_redraw_all();
         }
         if self.post_first_frame_started {
@@ -881,8 +884,15 @@ impl MdfileApp {
                 self.details.blur();
                 self.schedule_listing(cx);
             }
-            let address_key =
-                self.address.active() && matches!(event, Event::Key(_) | Event::Text(_));
+            let address_key = self.address.active()
+                && matches!(
+                    event,
+                    Event::Key(_)
+                        | Event::Text(_)
+                        | Event::ImeEnabled
+                        | Event::ImeDisabled
+                        | Event::Preedit(_)
+                );
             let captured = self.details.captured()
                 && matches!(event, Event::PointerMove { .. } | Event::Release { .. });
             if !taken

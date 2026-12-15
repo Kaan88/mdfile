@@ -5,7 +5,7 @@ A file manager to replace Windows Explorer, built on markdown-shared-rs. **Statu
 Details draws file families and supports explicit local file activation.
 `m1/07-navigation` builds on `m1/06-details` (`0fd0f4e`), unified toolkit main
 `cd17c64e`. Windows `test.ps1` passed formatting, Clippy, no-default-features and
-197 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
+201 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
 profile/settings, `MDFILE_NO_STATE=1`, Cargo offline). See README for the preview.**
 
 ## Read first
@@ -36,7 +36,10 @@ intents. `activate_file` rechecks focus, overlays and committed identity; `Msg::
 polls independently of listing progress. Immediate and worker errors appear in the
 status line. No retries. `route_event` and `route_message` run against a headless
 `InputHost` in the routing regressions. Details consumes composition Enter before
-replay and clears preedit on commit, cancellation, blur or travel. No real file
+replay and clears preedit on commit, cancellation, blur or travel. On Windows,
+`ImeEnabled` means `WM_IME_STARTCOMPOSITION` (winit 0.30.13); elsewhere wait for
+preedit, since enabling IME alone can mean permission. Scale and pointer capture
+loss cancel gestures while retaining history, keyboard work and composition. No real file
 associations exercised in verification.
 The worker rechecks the drive and every component immediately before `ShellExecuteExW`,
 rejecting reparse points, offline and recall hints. Path checks cannot prevent concurrent
