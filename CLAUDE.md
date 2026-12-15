@@ -3,7 +3,7 @@
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
 `m1/07-navigation` builds on `m1/06-details` (`0fd0f4e`), unified toolkit main
 `cd17c64e`. Windows `test.ps1` passed formatting, Clippy, no-default-features and
-170 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
+172 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
 profile/settings, `MDFILE_NO_STATE=1`, Cargo offline). See README for the preview.**
 
 ## Read first
@@ -82,7 +82,8 @@ Unicode, so unrepresentable input is reported rather than silently redirected.
 at execution, discarding evicted or truncated targets. `begin_navigation` captures before resetting Details.
 `poll_listing` resolves matching Ready and Disconnected snapshots after update and
 layout. Explicit targets take precedence. Up commits the parent before trying one
-hidden view of the same scan. A failed visit keeps the prior stack for Back. Escape
+hidden view of the same scan. Newer Details input supersedes that reveal. An open
+history menu keeps its visit IDs across commits. A failed visit keeps the prior stack for Back. Escape
 restores the previous snapshot, or leaves the pane idle for explicit F5 recovery.
 The 16 MiB per-pane bookmark budget covers selected names, offsets and runs, including
 queued and in-flight payloads. Charge actual compact runs after remapping, independent

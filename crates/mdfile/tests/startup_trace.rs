@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mdfile_core::trace::{ALLOWED_BEFORE_FIRST_FRAME, FIRST_FRAME, parse_json};
@@ -37,11 +38,14 @@ impl Fixture {
                 return None;
             }
         }
+        // Parallel test threads can observe the same Windows clock tick.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = temp.join(format!("mdfile-start-{}-{unique}", std::process::id()));
+        let dir = temp.join(format!("mdfile-start-{}-{unique}-{id}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         for name in ["profile", "local", "roaming"] {
             fs::create_dir(dir.join(name)).unwrap();
