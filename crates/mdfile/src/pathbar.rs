@@ -220,6 +220,14 @@ impl AddressBar {
         ))
     }
 
+    pub fn blur(&mut self) {
+        self.bar.preedit(None);
+        self.bar.cancel();
+        self.bar.end_edit();
+        self.bar.set_focused_item(None);
+        self.cancel_work();
+    }
+
     fn cancel_work(&mut self) {
         self.pending = None;
         self.prompt = None;

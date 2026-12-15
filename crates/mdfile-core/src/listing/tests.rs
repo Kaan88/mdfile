@@ -1799,6 +1799,30 @@ fn review_network_error_during_scan_rejects_later_success() {
 }
 
 #[test]
+fn review_read_and_watch_failures_use_mapping_at_admission() {
+    use crate::net::{MappedDriveTable, ReachabilityCache, ServerKey};
+    let drives = std::sync::Arc::new(MappedDriveTable::default());
+    let cache = ReachabilityCache::new(drives.clone());
+    let z = drive_folder('Z', &[]);
+    for watch in [false, true] {
+        drives.set_mapped_unc('Z', "old");
+        let mut pane =
+            PaneListing::with_reachability(FakeReader::new(), FakeWatcher::manual(), cache.clone());
+        let start = if watch { at_secs(60) } else { at_secs(0) };
+        pane.navigate(z.clone(), start);
+        if watch {
+            pane.reader().latest().complete_ok(vec![]);
+            pane.poll(start);
+        }
+        drives.set_mapped_unc('Z', "new");
+        let end = start + TIMEOUT_AFTER + WATCH_START_TIMEOUT;
+        pane.tick(end);
+        assert!(cache.check_location(&z, end).is_none());
+        assert!(cache.check_server(&ServerKey::unc("old"), end).is_some());
+    }
+}
+
+#[test]
 fn review_dirty_quarantined_refresh_resumes_deferred_view() {
     let cache = crate::net::ReachabilityCache::unc_only();
     let dir = unc_folder("nas", "media", &[]);

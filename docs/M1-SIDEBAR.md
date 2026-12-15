@@ -19,8 +19,12 @@ file-manager glyphs and marquee/header APIs. The host starts with winit's drop t
   resolution uses PathBar's asynchronous alias route. No history writes here.
 - Under `%LOCALAPPDATA%\mdfile`, `volumes.ini` is the toolkit's bounded display-only
   cache. `sidebar.state` is six bytes: `1:` then `0` or `1` for hidden, Pinned closed,
-  Drives closed, then LF. Task 13 can import `Preferences` from `SidebarStore::load`.
-  Saves coalesce on a worker and finish after the window loop. `MDFILE_NO_STATE=1`
+  Drives closed, then LF. Task 13 can import `Preferences` from `SidebarStore::take`.
+  A drive-letter prefix can be mapped. No storage I/O runs before presentation.
+  A separate worker reads both files and coalesces saves. The window can display
+  defaults until restoration, and only untouched preferences are restored. A late
+  cache cannot overwrite a live probe or seed a replaced drive. Exit waits at most
+  150 ms for storage; blocked writes may be lost. `MDFILE_NO_STATE=1`
   disables these files. Empty enumeration retains previous rows; re-enumeration backs
   off to 30 s. Local batch launch gets three retries (250/500/1000 ms).
 - F4 fast enumeration gives kind and letter, **not** the UNC target. Only local
@@ -34,6 +38,30 @@ file-manager glyphs and marquee/header APIs. The host starts with winit's drop t
   requests `recover_remote`. The pane applies quarantine and its existing deadlines.
   Generic changes, UNC-only shell notifications and free-space updates do not prove a
   reconnect. Real hotplug, remapping, UIA clients and redirected shares need owner checks.
+- Topology changes publish before re-enumeration. The host installs unresolved
+  classifications and cancels drive presses even when enumeration fails. Only display
+  rows survive. Quarantine uses a generation per unresolved letter; address, read
+  and watch outcomes use admission identities. A replacement shares the letter's
+  permit lane with outstanding workers, and the process-wide cap still applies.
+
+## Details join contract
+
+Route keyboard events to one active region. F6/Shift+F6 cycles regions in either
+direction, including out of an editor. Tab/Shift+Tab must first honor editor
+completion and Details header traversal; enter the sidebar only at the boundary
+(reverse entry reveals the last shown item). Use `Sidebar::has_focus()` to choose
+the tree focus, never the breadcrumb's fallback node. Sidebar focus/click from
+AccessKit and traversal cancel editor work, preedit and host IME composition.
+ScrollIntoView alone does not take focus. A press outside clears and redraws the
+previous region. Scale and capture loss cancel gestures, not keyboard focus.
+
+Use `Sidebar::captures_pointer()` before routing pointer motion and left release;
+only the capture owner handles the drag, even across region boundaries. Clear
+capture on topology change, hiding, lost press or scale change. Otherwise hit-test
+overlays before the underlying pane. Recompute `Sidebar::layout` before input and
+paint: width jumps from zero at 699 to 240 at 700 when enabled. Re-layout Details
+headers, rows, clipping, accessible bounds and scrollbars together after that
+transition, Ctrl+B or deferred restoration. No Details branch changes are included.
 
 ## Look A comparison
 
@@ -63,9 +91,14 @@ Remaining differences include glyph antialiasing, free-space rounding and fracti
 pixel snapping, especially a one-device-pixel baseline difference on some 125% rows.
 This checks the renderer, not live monitor DPI transitions or a native window capture.
 
-To export the six fixture PNGs, set `MDFILE_SIDEBAR_RENDERS` to an existing absolute
-directory and run `cargo test --locked -p mdfile --bin mdfile look_a_scales_and_themes`.
-The final `test.ps1` run passed with `MDFILE_NO_STATE=1` and `MDFILE_SKIP_NET_TESTS=1`
-(136 tests plus the self-skipping network case). An earlier run inadvertently left
-the latter unset and the existing TEST-NET-1 black-hole test ran for 15 s. Sidebar
-tests use injected rows, events, temporary files and fake operations.
+Run `node docs/sidebar-compare.mjs` at the checkout root (Node 20+, Chrome, Python
+with Pillow and NumPy; override the Chrome executable with `CHROME`). The script
+renders the fixture, captures the local mockup in a disposable profile with HTTP(S)
+blocked, prints both metrics and writes reference, app and paired crops under
+`target/sidebar-comparison/`. The rerun reproduced the table above.
+
+Run `test.ps1` with `MDFILE_NO_STATE=1` and `MDFILE_SKIP_NET_TESTS=1`. The default
+gate uses fake operations for timeouts/remaps. The earlier 2399fef run inadvertently
+ran the existing SMB test for 15 s; it is now `#[ignore]`. Manual Windows opt-in only,
+with permission for a real network attempt and `MDFILE_SKIP_NET_TESTS` unset:
+`cargo test --locked -p mdfile-win --test net_blackhole -- --ignored --exact blackhole::blackhole_share_never_blocks_ui_thread_over_16ms`.

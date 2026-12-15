@@ -314,6 +314,22 @@ pub trait Reachability {
     fn record_timeout(&mut self, location: &Location, now: Instant) {
         let _ = (location, now);
     }
+
+    /// A late completion belongs to the mapping at admission, even after a remap.
+    fn timeout_for(&mut self, location: &Location, _server: Option<&str>, now: Instant) {
+        self.record_timeout(location, now);
+    }
+
+    fn reachable_for(
+        &mut self,
+        location: &Location,
+        _server: Option<&str>,
+        at: Instant,
+        token: u64,
+        now: Instant,
+    ) {
+        self.record_reachable_since(location, at, token, now);
+    }
 }
 
 /// Default reachability implementation that classifies only UNC paths as remote
@@ -787,6 +803,7 @@ struct ActiveRead<H> {
     target: Location,
     admitted_at: Instant,
     admission_token: u64,
+    server_key: Option<String>,
     handle: H,
     stream: StreamBuffer,
     batches_received: usize,
@@ -1508,7 +1525,8 @@ where
             };
         };
 
-        let is_remote = self.reachability.is_remote(&location);
+        let server_key = self.reachability.remote_key(&location);
+        let is_remote = server_key.is_some();
         let admission_token = self.reachability.admission_token(&location);
         match self
             .reader
@@ -1522,6 +1540,7 @@ where
                     target: location.clone(),
                     admitted_at: now,
                     admission_token,
+                    server_key,
                     handle,
                     stream: StreamBuffer::default(),
                     view: self.target_view.clone(),
@@ -1542,7 +1561,8 @@ where
             }
             Err(err) => {
                 if is_timeout_or_unreachable_io(&err) {
-                    self.reachability.record_timeout(&location, now);
+                    self.reachability
+                        .timeout_for(&location, server_key.as_deref(), now);
                 }
                 self.previous = None;
                 self.listing = None;
@@ -1618,7 +1638,13 @@ where
                 self.defer_watch_for_busy_slot(attempt, now);
             }
             Err(err) => {
-                self.handle_watch_registration_error(location, &err, attempt, now);
+                self.handle_watch_registration_error(
+                    location,
+                    server_key.as_deref(),
+                    &err,
+                    attempt,
+                    now,
+                );
             }
         }
     }
@@ -1702,7 +1728,13 @@ where
                     self.dropped_stale_events += 1;
                     return false;
                 }
-                self.handle_watch_registration_error(&pending.location, &err, pending.attempt, now);
+                self.handle_watch_registration_error(
+                    &pending.location,
+                    pending.server_key.as_deref(),
+                    &err,
+                    pending.attempt,
+                    now,
+                );
                 true
             }
         }
@@ -1711,13 +1743,13 @@ where
     fn handle_watch_registration_error(
         &mut self,
         location: &Location,
+        server_key: Option<&str>,
         err: &io::Error,
         attempt: u32,
         now: Instant,
     ) {
-        let is_remote = self.reachability.is_remote(location);
-        if is_remote && is_timeout_or_unreachable_io(err) {
-            self.reachability.record_timeout(location, now);
+        if server_key.is_some() && is_timeout_or_unreachable_io(err) {
+            self.reachability.timeout_for(location, server_key, now);
             self.disconnect_remote(location.clone(), now);
             return;
         }
@@ -1774,6 +1806,18 @@ where
         };
     }
 
+    fn read_timed_out(&mut self, target: Location, now: Instant) {
+        let key = self
+            .active_read
+            .as_ref()
+            .and_then(|r| r.server_key.as_deref());
+        self.reachability.timeout_for(&target, key, now);
+        self.cancel_active_read();
+        self.previous = None;
+        self.listing = None;
+        self.phase = PanePhase::Failed(ListingError::timed_out(target));
+    }
+
     fn advance_timers(&mut self, now: Instant) -> bool {
         let mut changed = false;
         changed |= self.advance_jobs(now);
@@ -1788,11 +1832,7 @@ where
                 let elapsed = now.saturating_duration_since(*started_at);
                 if elapsed >= TIMEOUT_AFTER {
                     let target = target.clone();
-                    self.cancel_active_read();
-                    self.previous = None;
-                    self.listing = None;
-                    self.reachability.record_timeout(&target, now);
-                    self.phase = PanePhase::Failed(ListingError::timed_out(target));
+                    self.read_timed_out(target, now);
                     changed = true;
                 } else {
                     let next_stage = if elapsed >= CONNECTING_AFTER {
@@ -1814,11 +1854,7 @@ where
                 let elapsed = now.saturating_duration_since(*started_at);
                 if elapsed >= TIMEOUT_AFTER {
                     let target = target.clone();
-                    self.cancel_active_read();
-                    self.previous = None;
-                    self.listing = None;
-                    self.reachability.record_timeout(&target, now);
-                    self.phase = PanePhase::Failed(ListingError::timed_out(target));
+                    self.read_timed_out(target, now);
                     changed = true;
                 }
             }
@@ -1836,10 +1872,12 @@ where
             let generation = timed_out.generation;
             let location = timed_out.location.clone();
             let attempt = timed_out.attempt;
+            let server_key = timed_out.server_key.clone();
             self.abandon_pending_watch(timed_out);
             if generation == self.generation && matches!(self.phase, PanePhase::Ready { .. }) {
-                if self.reachability.is_remote(&location) {
-                    self.reachability.record_timeout(&location, now);
+                if server_key.is_some() {
+                    self.reachability
+                        .timeout_for(&location, server_key.as_deref(), now);
                     self.disconnect_remote(location, now);
                 } else {
                     self.record_watch_failure(

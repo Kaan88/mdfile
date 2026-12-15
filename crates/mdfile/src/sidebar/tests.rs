@@ -69,6 +69,50 @@ fn look_a_scales_and_themes() {
 }
 
 #[test]
+fn held_drive_is_cancelled_on_topology_change_and_narrow_layout() {
+    use mdshared_ui::host::{Button, Event};
+    let mut s = Sidebar::new(Skin::look_a(), Preferences::default(), &fixtures());
+    let down = Event::Press {
+        x: 40.,
+        y: 360.,
+        button: Button::Left,
+        clicks: 1,
+    };
+    let release = Event::Release {
+        x: 40.,
+        y: 360.,
+        button: Button::Left,
+    };
+    for resize in [true, false] {
+        assert_eq!(
+            s.layout(Rect {
+                w: 700.,
+                ..window()
+            })
+            .w,
+            240.
+        );
+        s.input(&down);
+        assert!(s.captures_pointer() && s.owns_event(&release));
+        if resize {
+            assert_eq!(
+                s.layout(Rect {
+                    w: 699.,
+                    ..window()
+                })
+                .w,
+                0.
+            );
+            s.layout(window());
+        } else {
+            s.input.clear_drives();
+        }
+        assert!(!s.captures_pointer());
+        assert_eq!(s.input(&release).1, None);
+    }
+}
+
+#[test]
 fn mouse_requires_matching_release_and_keyboard_reveals_last_drive() {
     use mdshared_ui::host::{Button, Event};
     let mut s = Sidebar::new(Skin::look_a(), Preferences::default(), &fixtures());

@@ -27,6 +27,20 @@ fn dispatch(a: &mut AddressBar, gfx: &mut Gfx, e: host::Event) -> Option<Action>
 }
 
 #[test]
+fn sidebar_focus_discards_composition_and_editor_draft() {
+    let mut address = address();
+    address.bar.begin_edit_with("draft");
+    address
+        .bar
+        .preedit(mdshared_ui::textfield::Preedit::new("abc".into(), None));
+    assert!(address.bar.field().preedit().is_some());
+    address.blur();
+    assert!(address.bar.field().preedit().is_none());
+    assert!(!address.bar.is_editing() && address.bar.focused_item().is_none());
+    assert_eq!(address.bar.text(), r"D:\Projects\mdfile");
+}
+
+#[test]
 fn host_routes_reject_over_budget_before_changing_or_querying_the_draft() {
     use host::Event as E;
     let mut a = address();

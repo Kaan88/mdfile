@@ -27,6 +27,36 @@ impl Input {
 }
 
 impl Sidebar {
+    pub fn has_focus(&self) -> bool {
+        self.input.focus.is_some()
+    }
+
+    pub fn captures_pointer(&self) -> bool {
+        self.input.drag.is_some() || self.input.held.is_some()
+    }
+
+    /// F6 traverses regions even while the address field is editing. Tab belongs
+    /// to the active editor first (completion), then the window's traversal order.
+    pub fn owns_event(&self, event: &Event) -> bool {
+        if self.area.w == 0. {
+            return false;
+        }
+        match event {
+            Event::Key(k) if !k.mods.alt && !k.mods.control && !k.mods.ctrl => {
+                self.has_focus() || matches!(k.name, Some(KeyName::F(6)))
+            }
+            Event::PointerMove { .. }
+            | Event::PointerLeave
+            | Event::Release {
+                button: Button::Left,
+                ..
+            } => self.captures_pointer(),
+            #[cfg(feature = "a11y")]
+            Event::Action(_) => true, // target lookup rejects requests for other regions
+            _ => false,
+        }
+    }
+
     pub fn pointer(&self) -> (f32, f32) {
         self.input.pointer
     }
@@ -45,7 +75,12 @@ impl Sidebar {
     pub fn input(&mut self, event: &Event) -> (bool, Option<Action>) {
         let old = self.input.pointer;
         if press::is_lost(event) {
-            self.input = Input::default();
+            self.input.held = None;
+            self.input.drag = None;
+            self.input.pointer = (-1., -1.);
+            if matches!(event, Event::Focus(false)) {
+                self.blur()
+            }
             return (false, None);
         }
         if self.area.w == 0.0 {
@@ -120,13 +155,16 @@ impl Sidebar {
                     if k.repeat {
                         return (true, None);
                     }
-                    self.input.focus = if self.input.focus.is_none() {
-                        Some(Entry::Heading(0))
+                    if self.input.focus.is_none() {
+                        let i = if k.mods.shift {
+                            self.sections.nav(None, Nav::End).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        self.input.focus = self.sections.entry(i);
+                        self.reveal(i);
                     } else {
-                        None
-                    };
-                    if self.input.focus.is_some() {
-                        self.reveal(0);
+                        self.blur();
                     }
                     return (true, None);
                 }

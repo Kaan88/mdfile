@@ -152,6 +152,38 @@ impl MdfileApp {
         cx.request_redraw_all();
     }
 
+    fn route_sidebar(&mut self, event: &Event) -> (bool, Option<sidebar::Action>, bool) {
+        let (handled, action) = self.sidebar.input(event);
+        let transfer = handled
+            && self.sidebar.has_focus()
+            && match event {
+                Event::Key(k) => matches!(k.name, Some(KeyName::F(6) | KeyName::Tab)) && !k.repeat,
+                #[cfg(feature = "a11y")]
+                Event::Action(req) => req.action != accesskit::Action::ScrollIntoView,
+                _ => false,
+            };
+        if transfer {
+            self.address.blur()
+        }
+        (handled, action, transfer)
+    }
+
+    fn dispatch_sidebar(&mut self, cx: &mut Cx<'_, Msg>, event: &Event, area: Rect) -> bool {
+        let (handled, action, transfer) = self.route_sidebar(event);
+        if transfer {
+            cx.cancel_ime_composition();
+            cx.set_ime_focus(None);
+            self.address.schedule(cx);
+            cx.request_redraw_all();
+        }
+        if let Some(action) = action {
+            self.sidebar_action(cx, action);
+        } else if handled {
+            cx.request_redraw(area);
+        }
+        handled
+    }
+
     fn caption_rect(&self, w: f32, b: WinButton) -> Rect {
         let n = match b {
             WinButton::Close => 0,
@@ -395,6 +427,14 @@ impl App for MdfileApp {
                 self.sidebar_action(cx, action);
                 return;
             }
+            if matches!(event, Event::Press { .. }) && self.sidebar.has_focus() {
+                self.sidebar.blur();
+                cx.request_redraw(area);
+            }
+            let first = self.sidebar.owns_event(&event);
+            if first && self.dispatch_sidebar(cx, &event, area) {
+                return;
+            }
             let (taken, action) = self.address.input(cx, &event);
             if let Some(action) = action {
                 self.address_action(cx, action);
@@ -405,16 +445,14 @@ impl App for MdfileApp {
                     Event::PointerMove { .. } | Event::PointerLeave | Event::Release { .. }
                 )
             {
-                self.sidebar.blur();
+                if self.sidebar.has_focus() || self.sidebar.captures_pointer() {
+                    self.sidebar.blur();
+                    cx.request_redraw(area);
+                }
                 return;
             }
-            let (handled, action) = self.sidebar.input(&event);
-            if let Some(action) = action {
-                self.sidebar_action(cx, action);
-            } else if handled {
-                cx.request_redraw(area);
-            }
-            if handled
+            if !first
+                && self.dispatch_sidebar(cx, &event, area)
                 && !matches!(
                     event,
                     Event::PointerMove { .. } | Event::PointerLeave | Event::Release { .. }
@@ -642,6 +680,13 @@ impl App for MdfileApp {
 
     #[cfg(feature = "a11y")]
     fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut a11y::Tree) -> accesskit::NodeId {
+        self.build_tree(tree, cx.title(), cx.scale())
+    }
+}
+
+#[cfg(feature = "a11y")]
+impl MdfileApp {
+    fn build_tree(&self, tree: &mut a11y::Tree, title: &str, scale: f32) -> accesskit::NodeId {
         let root = tree.root();
         let nodes = self.address.nodes(tree);
         let mut children = vec![nodes.bar];
@@ -650,9 +695,11 @@ impl App for MdfileApp {
             &mut children,
             self.places.selected(self.address.base()),
         );
-        tree.add(root, a11y::window(cx.title(), cx.scale(), children));
-        if nodes.focus == nodes.bar {
+        tree.add(root, a11y::window(title, scale, children));
+        if self.sidebar.has_focus() {
             focus.unwrap_or(root)
+        } else if nodes.focus == nodes.bar {
+            root
         } else {
             nodes.focus
         }
@@ -662,6 +709,77 @@ impl App for MdfileApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "a11y")]
+    #[test]
+    fn review_application_focus_with_populated_breadcrumb() {
+        use accesskit::{Action, ActionRequest, TreeId};
+        use mdfile_core::location::{FolderPath, PathRoot};
+        use mdshared_ui::host::KeyPress;
+        let mut app = MdfileApp::new(
+            Skin::look_a(),
+            false,
+            StartupTrace::new(Instant::now(), false),
+            RunOptions::default(),
+            Arc::new(AtomicI32::new(0)),
+        );
+        app.address.show(FolderPath::new(
+            PathRoot::Drive('C'),
+            vec!["example".into()],
+        ));
+        app.sidebar.layout(Rect::new(0., 0., 1280., 800.));
+        let mut image = mdshared_text::Bitmap::new(1280, 800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut image, &mut gfx, 1.);
+        app.address
+            .draw(&mut p, &app.pal, app.skin, app.skin.bar_rect(1280.), true);
+        let mut tree = a11y::Tree::new(a11y::id("root"));
+        let mut focus = |app: &MdfileApp| {
+            tree.begin();
+            app.build_tree(&mut tree, "test", 1.)
+        };
+        let key = |name, shift| {
+            Event::Key(KeyPress {
+                name: Some(name),
+                mods: Mods {
+                    shift,
+                    ..Default::default()
+                },
+                repeat: false,
+                text: None,
+            })
+        };
+        let address = focus(&app);
+        for name in [KeyName::Tab, KeyName::F(6)] {
+            let enter = key(name.clone(), false);
+            assert_eq!(app.sidebar.owns_event(&enter), name == KeyName::F(6));
+            assert!(app.route_sidebar(&enter).2);
+            assert_eq!(focus(&app), a11y::id("Sidebar.Section.0"));
+            app.route_sidebar(&key(KeyName::Down, false));
+            assert_eq!(focus(&app), a11y::id("Sidebar.Pin.Home"));
+            app.route_sidebar(&Event::Scale(1.5));
+            assert_eq!(focus(&app), a11y::id("Sidebar.Pin.Home"));
+            app.route_sidebar(&key(name.clone(), false));
+            assert_eq!(focus(&app), address);
+            app.route_sidebar(&key(name.clone(), true));
+            assert_eq!(focus(&app), a11y::id("Sidebar.Section.1"));
+            app.route_sidebar(&key(name, true));
+        }
+        let id = a11y::id("Sidebar.Pin.Downloads");
+        for action in [Action::Focus, Action::Click] {
+            let event = Event::Action(ActionRequest {
+                target_node: id,
+                target_tree: TreeId::ROOT,
+                action,
+                data: None,
+            });
+            assert!(app.sidebar.owns_event(&event));
+            let (handled, open, transfer) = app.route_sidebar(&event);
+            assert!(handled && transfer);
+            assert_eq!(open.is_some(), action == Action::Click);
+            assert_eq!(focus(&app), id);
+        }
+    }
 
     #[test]
     fn only_plain_nonrepeating_f5_refreshes_the_listing() {

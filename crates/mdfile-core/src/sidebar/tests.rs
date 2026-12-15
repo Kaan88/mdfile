@@ -1,6 +1,115 @@
 use super::*;
 
 #[test]
+fn review_failed_discovery_invalidates_only_affected_roots_and_preserves_display() {
+    let map = DriveMap::default();
+    let inbox = Inbox::default();
+    let mut snapshot = Snapshot::default();
+    snapshot
+        .enumerate(vec![
+            Volume::fast(r"C:\".into(), Kind::Fixed),
+            Volume::fast(r"Z:\".into(), Kind::Fixed),
+        ])
+        .unwrap();
+    snapshot.publish(&inbox);
+    let initial = inbox.latest.lock().unwrap().take().unwrap();
+    map.install(&initial);
+    assert_eq!(map.classify_drive('Z'), DriveRemote::Local);
+    snapshot.invalidate(&[VolumeEvent::Removed {
+        root: Some(r"Z:\".into()),
+        media: false,
+        network: false,
+    }]);
+    assert!(snapshot.enumerate(vec![]).is_err());
+    snapshot.publish(&inbox);
+    let invalid = inbox.latest.lock().unwrap().take().unwrap();
+    map.install(&invalid);
+    assert_eq!(invalid.rows, initial.rows);
+    assert_eq!(map.classify_drive('C'), DriveRemote::Local);
+    assert_eq!(map.classify_drive('Z'), DriveRemote::RemoteUnknownServer);
+}
+
+#[test]
+fn review_remap_isolates_late_op_failures_and_keeps_worker_permits() {
+    use crate::{
+        location::{FolderPath, Location, PathRoot},
+        net::{NetServices, OpGeneration, OpKind, OpPoll},
+    };
+    let map = Arc::new(DriveMap::default());
+    let net = NetServices::with_classifier(map.clone());
+    let location: Location = FolderPath::new(PathRoot::Drive('Z'), vec![]).into();
+    let mut snapshot = Snapshot::default();
+    let inbox = Inbox::default();
+    let mut remap = || {
+        snapshot.invalidate(&[VolumeEvent::Arrived {
+            root: Some(r"Z:\".into()),
+            media: false,
+            network: true,
+        }]);
+        snapshot
+            .enumerate(vec![Volume::fast(r"Z:\".into(), Kind::Network)])
+            .unwrap();
+        snapshot.publish(&inbox);
+        map.install(&inbox.latest.lock().unwrap().take().unwrap());
+    };
+    remap();
+    let now = Instant::now();
+    let old = net.reachability().server_key(&location).unwrap();
+    let (mut pending, worker) = net
+        .prepare_op::<io::Result<()>>(
+            location.clone(),
+            OpKind::Stat,
+            OpGeneration::new(1),
+            None,
+            now,
+            None,
+        )
+        .unwrap();
+    net.reachability().record_timeout_server(&old, now);
+    remap();
+    assert!(net.reachability().check_location(&location, now).is_none());
+    let end = pending.deadline_at();
+    assert!(matches!(pending.poll_io(end), OpPoll::TimedOut { .. }));
+    assert!(net.reachability().check_location(&location, end).is_none());
+    assert_eq!(net.reachability().server_epoch(&old), 2);
+    assert_eq!(net.limiter().total_remote_ops(), 1);
+    let replacement = net.acquire(&location, OpKind::FolderRead, end).unwrap();
+    assert!(matches!(
+        net.acquire(&location, OpKind::Stat, end),
+        Err(crate::net::StartOpError::Busy(_))
+    ));
+    drop(replacement);
+    worker.finish(Ok(()));
+    assert_eq!(net.limiter().total_remote_ops(), 0);
+}
+
+#[test]
+fn delayed_cache_seeds_only_unchanged_unprobed_rows() {
+    let mut snapshot = Snapshot::default();
+    let live = || {
+        ['X', 'Y', 'Z']
+            .map(|letter| Volume::fast(format!("{letter}:\\").into(), Kind::Network))
+            .to_vec()
+    };
+    let mut cache = live();
+    for row in &mut cache {
+        row.label = Some("cache".into())
+    }
+    snapshot.enumerate(live()).unwrap();
+    snapshot.rows[1].status = ProbeStatus::Unavailable;
+    snapshot.invalidate(&[VolumeEvent::Arrived {
+        root: Some(r"Z:\".into()),
+        media: false,
+        network: true,
+    }]);
+    snapshot.enumerate(live()).unwrap();
+    snapshot.seed(&display_rows(cache));
+    assert_eq!(snapshot.rows[0].label.as_deref(), Some("cache"));
+    assert_eq!(snapshot.rows[1].status, ProbeStatus::Unavailable);
+    assert_eq!(snapshot.rows[2].label, None);
+}
+
+#[test]
 fn live_classifier_shares_admission_and_quarantine_and_forgets_old_mappings() {
     use crate::{
         location::{FolderPath, Location, PathRoot},
@@ -16,6 +125,7 @@ fn live_classifier_shares_admission_and_quarantine_and_forgets_old_mappings() {
         rows: vec![v],
         arrivals: 0,
         changed_roots: 0,
+        unresolved: 0,
     };
     drives.install(&update(mapping()));
     let one = net.acquire(&unc, OpKind::FolderRead, now).unwrap();

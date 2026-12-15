@@ -2,8 +2,9 @@
 use super::{Volume, cached_drives};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preferences {
@@ -13,6 +14,23 @@ pub struct Preferences {
 }
 
 impl Preferences {
+    // Replay only controls the user actually changed while the read was pending.
+    fn merge(self, before: Self, after: Self) -> Self {
+        let apply = |stored, old, new| if old == new { stored } else { new };
+        Self {
+            hidden: apply(self.hidden, before.hidden, after.hidden),
+            pinned_closed: apply(
+                self.pinned_closed,
+                before.pinned_closed,
+                after.pinned_closed,
+            ),
+            drives_closed: apply(
+                self.drives_closed,
+                before.drives_closed,
+                after.drives_closed,
+            ),
+        }
+    }
     fn read(path: &Path) -> Option<Self> {
         let mut bytes = [0; 6];
         std::fs::File::open(path)
@@ -49,8 +67,12 @@ impl Preferences {
 #[derive(Default)]
 struct Writer {
     pending: Option<Preferences>,
+    visible: Preferences,
+    touched: Preferences,
+    restored: Option<(Preferences, Vec<Volume>)>,
+    pending_cache: Option<Vec<Volume>>,
     active: bool,
-    handle: Option<JoinHandle<()>>,
+    done: Option<mpsc::Receiver<()>>,
 }
 
 /// Optional storage, injected by main. Tests and in-memory windows default to no files.
@@ -92,7 +114,7 @@ impl SidebarStore {
         self.dir.as_ref().map(|p| p.join("volumes.ini"))
     }
 
-    pub fn load(&self) -> (Preferences, Vec<Volume>) {
+    fn load(&self) -> (Preferences, Vec<Volume>) {
         let prefs = self
             .dir
             .as_ref()
@@ -104,36 +126,106 @@ impl SidebarStore {
         (prefs, rows)
     }
 
-    /// One writer at a time, one pending replacement. No filesystem work under the lock.
+    /// Start only after presentation. A drive-letter prefix does not prove locality.
+    pub fn start(&self, wake: impl FnOnce() + Send + 'static) {
+        let store = self.clone();
+        self.launch(Some(Box::new(move || store.load())), wake);
+    }
+
+    pub fn take(&self) -> Option<(Preferences, Vec<Volume>)> {
+        let mut state = self.writer.lock().unwrap();
+        let loaded = state.restored.take()?;
+        state.visible = loaded.0;
+        Some(loaded)
+    }
+
     pub fn save(&self, prefs: Preferences) {
-        let Some(dir) = &self.dir else { return };
-        let path = dir.join("sidebar.state");
+        if self.dir.is_none() {
+            return;
+        }
         let mut writer = self.writer.lock().unwrap();
-        writer.pending = Some(prefs);
+        let before = writer.visible;
+        writer.touched.hidden |= before.hidden != prefs.hidden;
+        writer.touched.pinned_closed |= before.pinned_closed != prefs.pinned_closed;
+        writer.touched.drives_closed |= before.drives_closed != prefs.drives_closed;
+        writer.visible = prefs;
+        let mut value = prefs;
+        if let Some((loaded, _)) = &mut writer.restored {
+            *loaded = loaded.merge(before, prefs);
+            value = *loaded;
+        }
+        writer.pending = Some(value);
+        drop(writer);
+        self.launch(None, || {});
+    }
+
+    pub(super) fn save_cache(&self, rows: &[Volume]) {
+        if self.dir.is_none() {
+            return;
+        }
+        self.writer.lock().unwrap().pending_cache = Some(rows.to_vec());
+        self.launch(None, || {});
+    }
+
+    /// At most one storage worker, one replacement of each kind. A hung read or
+    /// rename never blocks the volume watcher, host input or a later edit.
+    fn launch(&self, load: Option<Loader>, wake: impl FnOnce() + Send + 'static) {
+        let Some(dir) = self.dir.clone() else { return };
+        let mut writer = self.writer.lock().unwrap();
         if writer.active {
             return;
         }
         let shared = self.writer.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
         match thread::Builder::new()
-            .name("sidebar-save".into())
+            .name("sidebar-storage".into())
             .spawn(move || {
+                if let Some(load) = load {
+                    let (mut prefs, rows) = load();
+                    let mut state = shared.lock().unwrap();
+                    if let Some(edit) = state.pending {
+                        let mask = state.touched;
+                        if mask.hidden {
+                            prefs.hidden = edit.hidden
+                        }
+                        if mask.pinned_closed {
+                            prefs.pinned_closed = edit.pinned_closed
+                        }
+                        if mask.drives_closed {
+                            prefs.drives_closed = edit.drives_closed
+                        }
+                        state.pending = Some(prefs);
+                    }
+                    state.restored = Some((prefs, rows));
+                    drop(state);
+                    wake();
+                }
                 loop {
-                    let value = {
+                    let (prefs, cache) = {
                         let mut state = shared.lock().unwrap();
-                        let Some(value) = state.pending.take() else {
+                        if state.pending.is_none() && state.pending_cache.is_none() {
                             state.active = false;
                             break;
-                        };
-                        value
+                        }
+                        (state.pending.take(), state.pending_cache.take())
                     };
-                    if let Err(e) = value.save(&path) {
+                    if let Some(prefs) = prefs
+                        && let Err(e) = prefs.save(&dir.join("sidebar.state"))
+                    {
                         eprintln!("mdfile: cannot save sidebar state: {e}");
                     }
+                    if let Some(rows) = cache
+                        && let Err(e) =
+                            mdshared_app::volumes::write_cache(&dir.join("volumes.ini"), &rows)
+                    {
+                        eprintln!("mdfile: cannot save volume cache: {e}");
+                    }
                 }
+                let _ = tx.send(());
             }) {
-            Ok(handle) => {
+            Ok(_) => {
                 writer.active = true;
-                writer.handle = Some(handle);
+                writer.done = Some(rx);
             }
             Err(e) => eprintln!("mdfile: cannot start sidebar writer: {e}"),
         }
@@ -141,11 +233,63 @@ impl SidebarStore {
 
     /// Only after the window loop has returned.
     pub fn finish(&self) {
-        let handle = self.writer.lock().unwrap().handle.take();
-        if let Some(handle) = handle {
-            let _ = handle.join();
-        }
+        self.wait(Duration::from_millis(150));
     }
+
+    fn wait(&self, limit: Duration) -> bool {
+        let rx = self.writer.lock().unwrap().done.take();
+        if let Some(done) = rx
+            && done.recv_timeout(limit).is_err()
+        {
+            self.writer.lock().unwrap().done.get_or_insert(done);
+            return false;
+        }
+        true
+    }
+}
+
+type Loader = Box<dyn FnOnce() -> (Preferences, Vec<Volume>) + Send>;
+
+#[test]
+fn blocked_load_neither_blocks_shutdown_nor_overwrites_intervening_edits() {
+    let dir = std::env::temp_dir().join(format!("sidebar-delayed-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let store = SidebarStore::new(dir.clone());
+    let (release, blocked) = mpsc::channel();
+    let (signal, ready) = mpsc::channel();
+    store.launch(
+        Some(Box::new(move || {
+            blocked.recv().unwrap();
+            (
+                Preferences {
+                    hidden: true,
+                    pinned_closed: true,
+                    drives_closed: true,
+                },
+                vec![Volume::fast(r"D:\".into(), super::Kind::Fixed)],
+            )
+        })),
+        move || signal.send(()).unwrap(),
+    );
+    store.save(Preferences {
+        hidden: true,
+        ..Preferences::default()
+    });
+    store.save(Preferences::default());
+    assert!(store.take().is_none());
+    assert!(!store.wait(Duration::ZERO));
+    release.send(()).unwrap();
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    store.save(Preferences {
+        drives_closed: true,
+        ..Preferences::default()
+    });
+    let (prefs, cache) = store.take().unwrap();
+    assert!(!prefs.hidden && prefs.pinned_closed && prefs.drives_closed);
+    assert_eq!(cache[0].letter, Some('D'));
+    assert!(store.wait(Duration::from_secs(3)));
+    assert_eq!(store.load().0, prefs);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -72,6 +72,24 @@ impl ServerKey {
         Self(format!("drive:{}", letter.to_ascii_uppercase()))
     }
 
+    pub(crate) fn mapping(letter: char, generation: u64) -> Self {
+        Self(format!(
+            "drive:{}@{generation}",
+            letter.to_ascii_uppercase()
+        ))
+    }
+
+    // Replacement mappings have independent quarantine, but an abandoned worker
+    // still occupies its letter's lane, including the watch registration lane.
+    fn lane(&self) -> Self {
+        if self.0.starts_with("drive:")
+            && let Some((drive, _)) = self.0.split_once('@')
+        {
+            return Self::from_raw(drive);
+        }
+        self.clone()
+    }
+
     /// Wraps a canonical key string (such as one returned by [`Reachability::remote_key`]).
     pub(crate) fn from_raw(raw: &str) -> Self {
         Self(raw.to_owned())
@@ -92,7 +110,7 @@ impl ServerKey {
         if let Some(host) = self.0.strip_prefix("unc:") {
             host
         } else if let Some(letter) = self.0.strip_prefix("drive:") {
-            letter
+            letter.split_once('@').map_or(letter, |(name, _)| name)
         } else {
             &self.0
         }
@@ -617,6 +635,29 @@ impl Reachability for ReachabilityCache {
     fn record_timeout(&mut self, location: &Location, now: Instant) {
         self.record_timeout_location(location, now);
     }
+
+    fn timeout_for(&mut self, _location: &Location, server: Option<&str>, now: Instant) {
+        if let Some(key) = server {
+            self.record_timeout_server(&ServerKey::from_raw(key), now);
+        }
+    }
+
+    fn reachable_for(
+        &mut self,
+        _location: &Location,
+        server: Option<&str>,
+        admitted_at: Instant,
+        epoch: u64,
+        now: Instant,
+    ) {
+        if let Some(key) = server {
+            self.record_reachable_server(
+                &ServerKey::from_raw(key),
+                AdmissionStamp { admitted_at, epoch },
+                now,
+            );
+        }
+    }
 }
 
 // --- Platform Synchronous I/O Cancellation Seam -----------------------------
@@ -1066,6 +1107,7 @@ impl ServerLimiter {
         server: Option<ServerKey>,
         kind: OpKind,
     ) -> Result<(ServerPermit, PermitHandle), ServerBusyError> {
+        let server = server.map(|s| s.lane());
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
         match &server {
@@ -1154,7 +1196,7 @@ impl ServerLimiter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .by_server
-            .get(server)
+            .get(&server.lane())
             .copied()
             .unwrap_or_default()
     }
@@ -1468,6 +1510,7 @@ impl<T> Drop for OpWorker<T> {
 /// Caller-side handle to one bounded blocking operation with a deadline and generation.
 pub struct PendingOp<T> {
     location: Location,
+    server: Option<ServerKey>,
     kind: OpKind,
     generation: OpGeneration,
     started_at: Instant,
@@ -1543,8 +1586,9 @@ impl<T> PendingOp<T> {
 
         // Deadline reached: abandon even if a late result arrived right at the deadline.
         let cancel_outcome = self.abandon_inner();
-        self.reachability
-            .record_timeout_location(&self.location, now);
+        if let Some(key) = &self.server {
+            self.reachability.record_timeout_server(key, now);
+        }
         OpPoll::TimedOut { cancel_outcome }
     }
 
@@ -1578,18 +1622,17 @@ impl<T> PendingOp<io::Result<T>> {
     /// - `Err(err)` with a timeout or network-unreachable code marks the host unreachable for 30 s.
     pub fn poll_io(&mut self, now: Instant) -> OpPoll<io::Result<T>> {
         let outcome = self.poll(now);
-        if let OpPoll::Completed(ref result) = outcome {
+        if let OpPoll::Completed(ref result) = outcome
+            && let Some(key) = &self.server
+        {
             match result {
                 Ok(_) => {
-                    let _ = self.reachability.record_reachable_location(
-                        &self.location,
-                        self.admission,
-                        now,
-                    );
+                    let _ = self
+                        .reachability
+                        .record_reachable_server(key, self.admission, now);
                 }
                 Err(err) if listing::is_timeout_or_unreachable_io(err) => {
-                    self.reachability
-                        .record_timeout_location(&self.location, now);
+                    self.reachability.record_timeout_server(key, now);
                 }
                 Err(_) => {}
             }
@@ -1893,6 +1936,16 @@ impl NetServices {
         kind: OpKind,
         now: Instant,
     ) -> Result<(ServerPermit, PermitHandle), StartOpError> {
+        self.acquire_for(location, self.reachability.server_key(location), kind, now)
+    }
+
+    fn acquire_for(
+        &self,
+        location: &Location,
+        server: Option<ServerKey>,
+        kind: OpKind,
+        now: Instant,
+    ) -> Result<(ServerPermit, PermitHandle), StartOpError> {
         if self.isolate_drive_probes
             && matches!(kind, OpKind::Stat | OpKind::Completion)
             && let Some(PathRoot::Drive(letter)) = location.as_folder().map(FolderPath::root)
@@ -1903,7 +1956,6 @@ impl NetServices {
                 .try_acquire(Some(ServerKey::drive(*letter)), kind)
                 .map_err(StartOpError::Busy);
         }
-        let server = self.reachability.server_key(location);
         if let Some(ref key) = server
             && let Some(entry) = self.reachability.check_server(key, now)
         {
@@ -1925,9 +1977,15 @@ impl NetServices {
         now: Instant,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(PendingOp<T>, OpWorker<T>), StartOpError> {
-        let had_remote_slot = self.reachability.server_key(&location).is_some();
-        let admission = self.reachability.stamp_location(&location, now);
-        let (permit, permit_handle) = self.acquire(&location, kind, now)?;
+        let server = self.reachability.server_key(&location);
+        let had_remote_slot = server.is_some();
+        let admission = AdmissionStamp {
+            admitted_at: now,
+            epoch: server
+                .as_ref()
+                .map_or(0, |key| self.reachability.server_epoch(key)),
+        };
+        let (permit, permit_handle) = self.acquire_for(&location, server.clone(), kind, now)?;
         let config = self.config();
         let timeout = deadline.unwrap_or_else(|| kind.default_deadline(&config));
         let deadline_at = now.checked_add(timeout).unwrap_or(now);
@@ -1940,6 +1998,7 @@ impl NetServices {
 
         let pending = PendingOp {
             location,
+            server,
             kind,
             generation,
             started_at: now,

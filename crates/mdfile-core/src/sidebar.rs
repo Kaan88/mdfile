@@ -1,11 +1,12 @@
 //! Process-wide M1 drive feed. Only the worker enumerates, probes and writes the cache.
 //! The UI takes the newest complete set of rows, never a queue of deltas.
 
-use crate::net::{DriveClassifier, DriveRemote, MappedDriveTable};
+use crate::location::{FolderPath, PathRoot};
+use crate::net::{DriveClassifier, DriveRemote, MappedDriveTable, ServerKey};
 use mdshared_app::volumes::{self, VolumeEvent, VolumeProbe, VolumeWatcher};
 pub use mdshared_app::volumes::{Kind, ProbeStatus, Space, Volume};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -63,7 +64,7 @@ fn display_rows(rows: Vec<Volume>) -> Vec<Volume> {
     out
 }
 
-/// Optional first-frame input from the application's local cache directory. F4 caps the
+/// Worker-only input from the application's cache directory. F4 caps the
 /// actual read at 256 KiB + 1 and rejects unknown versions. Never use a settings path here.
 pub fn cached_drives(path: &Path) -> Vec<Volume> {
     display_rows(volumes::read_cache(path).unwrap_or_default())
@@ -90,6 +91,7 @@ fn needs_save(saved: &[Volume], current: &[Volume]) -> bool {
 #[derive(Default)]
 struct Inbox {
     latest: Mutex<Option<DriveUpdate>>,
+    cache: Mutex<Option<Vec<Volume>>>,
     stop: AtomicBool,
 }
 
@@ -97,6 +99,7 @@ pub struct DriveUpdate {
     pub rows: Vec<Volume>,
     arrivals: u32,
     changed_roots: u32,
+    unresolved: u32,
 }
 
 impl DriveUpdate {
@@ -120,12 +123,18 @@ impl DriveUpdate {
 /// Never trust a disk cache as evidence of locality or a UNC target.
 #[derive(Default)]
 pub struct DriveMap {
-    table: Mutex<Option<MappedDriveTable>>,
+    state: Mutex<MappingState>,
+}
+
+#[derive(Default)]
+struct MappingState {
+    table: Option<MappedDriveTable>,
+    generation: [u64; 26],
 }
 
 impl DriveClassifier for DriveMap {
     fn classify_drive(&self, letter: char) -> DriveRemote {
-        self.table.lock().unwrap().as_ref().map_or(
+        self.state.lock().unwrap().table.as_ref().map_or(
             if cfg!(windows) {
                 DriveRemote::RemoteUnknownServer
             } else {
@@ -134,13 +143,43 @@ impl DriveClassifier for DriveMap {
             |t| t.classify_drive(letter),
         )
     }
+
+    fn server_key_for_folder(&self, path: &FolderPath) -> Option<ServerKey> {
+        let PathRoot::Drive(letter) = path.root() else {
+            return crate::net::UncOnlyClassifier.server_key_for_folder(path);
+        };
+        let letter = letter.to_ascii_uppercase();
+        if !letter.is_ascii_uppercase() {
+            return None;
+        }
+        let state = self.state.lock().unwrap();
+        if let Some(table) = &state.table {
+            match table.classify_drive(letter) {
+                DriveRemote::Local => return None,
+                DriveRemote::MappedUnc { server } => return Some(ServerKey::unc(&server)),
+                DriveRemote::RemoteUnknownServer => {}
+            }
+        } else if !cfg!(windows) {
+            return None;
+        }
+        Some(ServerKey::mapping(
+            letter,
+            state.generation[(letter as u8 - b'A') as usize],
+        ))
+    }
 }
 
 impl DriveMap {
+    /// Host thread only, serialized with pane admission. Install an invalidation even
+    /// when the replacement enumeration has not completed or has failed.
     pub fn install(&self, update: &DriveUpdate) {
         let table = MappedDriveTable::new();
         for letter in 'A'..='Z' {
-            let Some(drive) = update.rows.iter().find(|v| v.letter == Some(letter)) else {
+            let Some(drive) = update
+                .rows
+                .iter()
+                .find(|v| v.letter == Some(letter) && update.unresolved & bit(letter) == 0)
+            else {
                 table.set_remote_unknown(letter);
                 continue;
             };
@@ -157,7 +196,18 @@ impl DriveMap {
                 table.set_remote_unknown(letter);
             }
         }
-        *self.table.lock().unwrap() = Some(table);
+        let mut state = self.state.lock().unwrap();
+        for (i, c) in ('A'..='Z').enumerate() {
+            if update.changed_roots & bit(c) != 0
+                || state
+                    .table
+                    .as_ref()
+                    .is_some_and(|old| old.classify_drive(c) != table.classify_drive(c))
+            {
+                state.generation[i] = state.generation[i].wrapping_add(1);
+            }
+        }
+        state.table = Some(table);
     }
 }
 
@@ -167,12 +217,8 @@ pub struct DriveFeed {
 }
 
 impl DriveFeed {
-    /// Start once, after the first frame. `None` disables disk writes, including in tests.
-    pub fn start(
-        cached: Vec<Volume>,
-        cache_path: Option<PathBuf>,
-        wake: impl Fn() + Send + 'static,
-    ) -> io::Result<Self> {
+    /// Start once after first present. The default store disables disk writes.
+    pub fn start(store: SidebarStore, wake: impl Fn() + Send + 'static) -> io::Result<Self> {
         let inbox = Arc::new(Inbox::default());
         let shared = inbox.clone();
         let (signal, rx) = mpsc::sync_channel(1);
@@ -180,20 +226,18 @@ impl DriveFeed {
         thread::Builder::new()
             .name("mdfile-drives".into())
             .spawn(move || {
-                run(
-                    &shared,
-                    display_rows(cached),
-                    cache_path.as_deref(),
-                    wake,
-                    tx,
-                    rx,
-                );
+                run(&shared, store, wake, tx, rx);
             })?;
         Ok(Self { inbox, signal })
     }
 
     pub fn take(&self) -> Option<DriveUpdate> {
         self.inbox.latest.lock().unwrap().take()
+    }
+
+    pub fn seed(&self, cache: Vec<Volume>) {
+        *self.inbox.cache.lock().unwrap() = Some(cache);
+        let _ = self.signal.try_send(());
     }
 }
 
@@ -216,6 +260,8 @@ fn targets(rows: &[Volume]) -> Vec<Volume> {
 #[derive(Default)]
 struct Snapshot {
     rows: Vec<Volume>,
+    live: bool,
+    replaced: u32,
     // Survives enumeration failure without mutating the last good display.
     invalid: u32,
     changed_roots: u32,
@@ -229,6 +275,26 @@ fn bit(letter: char) -> u32 {
 }
 
 impl Snapshot {
+    fn seed(&mut self, cache: &[Volume]) {
+        if !self.live {
+            self.rows = cache.to_vec();
+            return;
+        }
+        for row in &mut self.rows {
+            if row.status == ProbeStatus::Pending
+                && !row.identity_confirmed
+                && row.letter.is_some_and(|c| self.replaced & bit(c) == 0)
+                && let Some(saved) = cache
+                    .iter()
+                    .find(|c| c.root == row.root && c.kind == row.kind)
+            {
+                row.label = saved.label.clone();
+                row.space = saved.space;
+                row.status = ProbeStatus::Cached;
+            }
+        }
+    }
+
     fn invalidate(&mut self, events: &[VolumeEvent]) -> bool {
         let mut topology = false;
         for event in events {
@@ -236,6 +302,7 @@ impl Snapshot {
                 topology = true;
                 if let Some(letter) = root.as_deref().and_then(volumes::drive_letter_of) {
                     self.invalid |= bit(letter);
+                    self.changed_roots |= bit(letter);
                     self.arrivals &= !bit(letter);
                     if matches!(event, VolumeEvent::Arrived { network: true, .. }) {
                         self.arrivals |= bit(letter);
@@ -260,12 +327,14 @@ impl Snapshot {
                         };
                         if affected && let Some(c) = v.letter {
                             self.invalid |= bit(c);
+                            self.changed_roots |= bit(c);
                             self.arrivals &= !bit(c);
                         }
                     }
                 }
             }
         }
+        self.replaced |= self.invalid;
         topology
     }
 
@@ -292,7 +361,8 @@ impl Snapshot {
                 *fresh = old.clone();
             }
         }
-        self.changed_roots |= std::mem::take(&mut self.invalid);
+        self.invalid = 0;
+        self.live = true;
         self.failures = 0;
         self.rows = live;
         Ok(targets(&self.rows))
@@ -375,18 +445,25 @@ impl Snapshot {
             .filter(|v| v.is_remote())
             .filter_map(|v| v.letter)
             .fold(0, |mask, c| mask | bit(c));
+        // An early invalidation must not classify cached rows as live or consume
+        // evidence of a reconnect until the letter is actually re-enumerated.
+        let arrivals = if self.invalid == 0 {
+            std::mem::take(&mut self.arrivals)
+        } else {
+            0
+        };
         *slot = Some(DriveUpdate {
             rows,
             changed_roots,
-            arrivals: remote & (previous | std::mem::take(&mut self.arrivals)),
+            unresolved: if self.live { self.invalid } else { u32::MAX },
+            arrivals: remote & (previous | arrivals),
         });
     }
 }
 
 fn run(
     inbox: &Inbox,
-    rows: Vec<Volume>,
-    path: Option<&Path>,
+    store: SidebarStore,
     wake: impl Fn(),
     tx: SyncSender<()>,
     rx: mpsc::Receiver<()>,
@@ -399,11 +476,8 @@ fn run(
     };
     let mut watcher = VolumeWatcher::start(notify_worker()).ok();
     let mut probe: Option<VolumeProbe> = None;
-    let mut saved = rows.clone();
-    let mut snapshot = Snapshot {
-        rows,
-        ..Snapshot::default()
-    };
+    let mut saved = None;
+    let mut snapshot = Snapshot::default();
     let mut refresh = true;
     let mut next_refresh = Instant::now();
     while !inbox.stop.load(Ordering::Acquire) {
@@ -416,8 +490,18 @@ fn run(
         }
         refresh |= !events.is_empty();
         let mut changed = false;
+        if let Some(cache) = inbox.cache.lock().unwrap().take() {
+            let cache = display_rows(cache);
+            snapshot.seed(&cache);
+            saved = Some(cache);
+            changed = true;
+        }
         let now = Instant::now();
         let topology = snapshot.invalidate(&events);
+        if topology {
+            snapshot.publish(inbox);
+            wake();
+        }
         if (topology && snapshot.failures == 0)
             || (refresh && now >= next_refresh && probe.is_none())
         {
@@ -451,9 +535,13 @@ fn run(
             wake();
         }
         if probe.is_none()
-            && let Some(path) = path
+            && snapshot.live
+            && let Some(saved) = &mut saved
         {
-            snapshot.save(&mut saved, |rows| volumes::write_cache(path, rows));
+            snapshot.save(saved, |rows| {
+                store.save_cache(rows);
+                Ok(())
+            });
         }
         if refresh && probe.is_none() {
             let _ = rx.recv_timeout(next_refresh.saturating_duration_since(Instant::now()));

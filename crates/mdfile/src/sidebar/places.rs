@@ -1,5 +1,5 @@
 //! Process data shared with the address bar and listing. No filesystem probes from input.
-use super::{Alias, PINS, Sidebar, Skin, Target, Volume};
+use super::{Alias, PINS, Sidebar, Skin, Target};
 use mdfile_core::address::{NoEnv, parse_address};
 use mdfile_core::completion::Destination;
 use mdfile_core::location::{FolderPath, Location, PathRoot};
@@ -10,8 +10,8 @@ use std::sync::{Arc, mpsc};
 pub struct Places {
     pub store: SidebarStore,
     pub classifier: Arc<DriveMap>,
-    rows: Vec<Volume>,
     feed: Option<DriveFeed>,
+    received_rows: bool,
     pins: Vec<(Alias, FolderPath)>,
     resolving: Option<mpsc::Receiver<Vec<(Alias, FolderPath)>>>,
 }
@@ -19,20 +19,16 @@ pub struct Places {
 impl Places {
     pub fn load(&mut self, skin: Skin, store: SidebarStore) -> Sidebar {
         self.store = store;
-        let (prefs, rows) = self.store.load();
-        self.rows = rows;
-        Sidebar::new(skin, prefs, &self.rows)
+        Sidebar::new(skin, Default::default(), &[])
     }
 
     pub fn start(&mut self, wake: impl Fn() + Send + Sync + 'static) {
         let wake = Arc::new(wake);
+        let signal = wake.clone();
+        self.store.start(move || signal());
         if cfg!(windows) {
             let signal = wake.clone();
-            match DriveFeed::start(
-                std::mem::take(&mut self.rows),
-                self.store.cache_path(),
-                move || signal(),
-            ) {
+            match DriveFeed::start(self.store.clone(), move || signal()) {
                 Ok(feed) => self.feed = Some(feed),
                 Err(e) => eprintln!("mdfile: cannot start drive updates: {e}"),
             }
@@ -59,6 +55,19 @@ impl Places {
 
     /// Only an explicit F4 network arrival for the pane's own drive warrants recovery.
     pub fn poll(&mut self, sidebar: &mut Sidebar, current: Option<&Location>) -> bool {
+        if let Some((prefs, cache)) = self.store.take() {
+            if prefs != sidebar.prefs {
+                sidebar.blur();
+                sidebar.prefs = prefs;
+                sidebar.sync_sections();
+            }
+            if !self.received_rows {
+                sidebar.set_drives(&cache);
+            }
+            if let Some(feed) = &self.feed {
+                feed.seed(cache);
+            }
+        }
         if let Some(rx) = &self.resolving
             && let Ok(pins) = rx.try_recv()
         {
@@ -69,6 +78,7 @@ impl Places {
             return false;
         };
         self.classifier.install(&update);
+        self.received_rows = true;
         if update.topology_changed() {
             sidebar.input.clear_drives();
         }
