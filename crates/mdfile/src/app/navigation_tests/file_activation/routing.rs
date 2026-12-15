@@ -1,6 +1,9 @@
 use super::*;
 mod ownership;
 mod reconcile;
+#[cfg(feature = "a11y")]
+mod tabs_a11y;
+mod tabs_live;
 use mdfile_core::session::{Store, Tab, View};
 use mdshared_ui::{cursor::Cursor, gfx::Gfx, textfield::Preedit};
 
@@ -263,7 +266,7 @@ fn joined_pages_paused_explorer_checks_published_drive_before_host_wake() {
         }
         resume.send(()).unwrap();
         let message = host.rx.recv_timeout(STORE_WAIT).unwrap();
-        assert!(matches!(message, Msg::Recovery));
+        assert!(matches!(message, Msg::Recovery(_)));
         app.route_message(&mut host, message);
         let toast = app.toast.as_deref().unwrap();
         assert_eq!(toast.contains("Drive changed"), replaced, "{toast}");
@@ -918,7 +921,7 @@ fn joined_pages_live_layout_popup_and_retired_recovery() {
     host.event(&mut app, release());
     assert!(app.pages.recovery_pending());
     let result = host.rx.recv_timeout(STORE_WAIT).unwrap();
-    assert!(matches!(result, Msg::Recovery));
+    assert!(matches!(result, Msg::Recovery(_)));
     app.places.fixture_update = DriveUpdate::disconnected(letter);
     app.route_message(&mut host, result);
     assert!(!app.pages.recovery_pending());

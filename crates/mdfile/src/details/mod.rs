@@ -1,6 +1,8 @@
 //! Window-local Details state. All row indices refer to the currently displayed order.
 #[cfg(feature = "a11y")]
 mod accessible;
+#[cfg(feature = "a11y")]
+pub(crate) use accessible::PaneIds;
 mod jump;
 #[cfg(feature = "measure-m1")]
 mod measurement;
@@ -52,6 +54,7 @@ pub struct Bookmark {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Activation {
+    owner: u64,
     pointer_epoch: Option<u64>,
     generation: mdfile_core::listing::Generation,
     pub name: std::ffi::OsString,
@@ -69,6 +72,7 @@ impl Activation {
             return None;
         }
         Some(Self {
+            owner: 0,
             pointer_epoch: None,
             generation: pane.generation(),
             name: entry.name.into(),
@@ -100,6 +104,7 @@ struct DeferredInput {
 }
 
 pub struct Details {
+    owner: u64,
     reveal_pending: bool,
     input_revision: u64,
     replay_claimed_rows: bool,
@@ -145,9 +150,126 @@ pub struct Details {
 }
 
 impl Details {
+    pub fn composing(&self) -> bool {
+        self.composing
+    }
+
+    pub fn background_folder(
+        &self,
+        pane: &RealPaneListing,
+    ) -> Option<mdfile_core::location::FolderPath> {
+        if self.captured()
+            || self.blocks_listing()
+            || pane.view_pending()
+            || !matches!(pane.phase(), PanePhase::Ready { .. })
+        {
+            return None;
+        }
+        let item = Activation::at(pane, self.activation_row())?;
+        if item.kind != mdshared_app::dirlist::Kind::Folder {
+            return None;
+        }
+        Some(
+            pane.content_location()?
+                .as_folder()?
+                .join_segment(item.name.to_str()?),
+        )
+    }
+
+    // Column geometry and its single persistence worker belong to the window.
+    pub fn exchange_tab(&mut self, mut next: Self) -> Self {
+        next.owner = self.owner.checked_add(1).expect("tab epochs exhausted");
+        std::mem::swap(&mut self.widths, &mut next.widths);
+        std::mem::swap(&mut self.table, &mut next.table);
+        std::mem::replace(self, next)
+    }
+
+    pub fn suspend(&mut self) {
+        self.blur();
+        self.clear_hover();
+        self.replay.clear();
+        self.hits.clear();
+        self.header_focus = None;
+        self.replay_claimed_rows = false;
+        self.selected.prepare_save();
+    }
+
+    pub fn ready_to_evict(&mut self) -> bool {
+        // A pending remap may have completed while this tab was parked.
+        self.selected.poll() && self.selected.prepare_save()
+    }
+
+    // Bound synchronous copies for duplicate/reopen. Live tabs use the full
+    // selection; eviction uses History's packed, worker-backed bookmark.
+    pub fn tab_state(
+        &self,
+        pane: &RealPaneListing,
+        tab: mdfile_core::session::Tab,
+    ) -> mdfile_core::state::PaneState {
+        use mdfile_core::state::{PaneState, ScrollState, SelectionState, TabDescriptor};
+        let name = |i| pane.row(i).map(|r| r.name.to_owned());
+        let top = self.rows.visible().start;
+        let selection = &self.selected.value;
+        let selected = if selection.iter().nth(256).is_none() {
+            selection.iter().filter_map(name).collect()
+        } else {
+            Default::default()
+        };
+        PaneState {
+            descriptor: TabDescriptor::Folder(tab),
+            selection: SelectionState {
+                selected,
+                cursor: selection.cursor().and_then(name),
+                anchor: selection.anchor().and_then(name),
+            },
+            scroll: ScrollState {
+                top: name(top),
+                offset: self.rows.scroll - top as f32 * self.rows.row_h,
+                vertical: self.rows.scroll,
+                horizontal: self.across,
+            },
+        }
+    }
+
+    pub fn restore_tab(&mut self, pane: &RealPaneListing, saved: &mdfile_core::state::PaneState) {
+        let Some(rows) = pane.listing() else { return };
+        let Some(folder) = pane.content_location().and_then(|l| l.as_folder()) else {
+            return;
+        };
+        let path = folder.to_path_buf();
+        let row = |name: &std::ffi::OsString| rows.row_of(&path.join(name));
+        let scroll = &saved.scroll;
+        let y = scroll
+            .top
+            .as_ref()
+            .and_then(row)
+            .map_or(scroll.vertical, |i| {
+                i as f32 * self.rows.row_h + scroll.offset
+            });
+        self.rows.scroll = self.rows.clamp_scroll(y);
+        self.scroll_x(scroll.horizontal);
+        let s = &saved.selection;
+        let selection = self.selected.edit();
+        selection.reset();
+        if let Some(anchor) = s.anchor.as_ref().and_then(row) {
+            selection.select_only(anchor);
+            selection.clear();
+        }
+        for i in s.selected.iter().filter_map(row) {
+            selection.toggle(i);
+        }
+        // A deleted cursor must not authorize Enter on another selected row.
+        let cursor = s.cursor.as_ref().and_then(row);
+        selection.set_cursor(cursor.unwrap_or(rows.len()));
+        if cursor.is_none() {
+            selection.remap(|i| (i < rows.len()).then_some(i));
+        }
+    }
+
     pub fn new(skin: Skin) -> Self {
         let empty = Rect::new(0., 0., 0., 0.);
         let mut result = Self {
+            owner: 0,
             reveal_pending: false,
             input_revision: 0,
             replay_claimed_rows: false,
@@ -449,9 +571,10 @@ impl Details {
         self.open.take()
     }
     pub fn current_hit(&self, intent: &Activation) -> bool {
-        intent
-            .pointer_epoch
-            .is_none_or(|epoch| epoch == self.pointer_epoch)
+        intent.owner == self.owner
+            && intent
+                .pointer_epoch
+                .is_none_or(|epoch| epoch == self.pointer_epoch)
     }
 
     pub fn activation_row(&self) -> Option<usize> {
@@ -1092,7 +1215,7 @@ impl Details {
             } => self.deferred.is_some(),
             #[cfg(feature = "a11y")]
             // Neither header actions nor snapshot paging rearm row activation.
-            Event::Action(req) => !Self::is_header(req.target_node) && self.action_takes_focus(req),
+            Event::Action(req) => !self.is_header(req.target_node) && self.action_takes_focus(req),
             _ => false,
         }
     }
@@ -1338,6 +1461,7 @@ impl Details {
                     && let Some(mut item) = Activation::at(pane, Some(i))
                 {
                     item.pointer_epoch = Some(self.pointer_epoch);
+                    item.owner = self.owner;
                     if clicks == 2 && prior.is_some_and(|p| p.released && p.item == item) {
                         return Some(item);
                     }
@@ -1525,6 +1649,9 @@ impl Details {
         match name {
             Some(Enter) if m.none() && !key.repeat => {
                 self.open = Activation::at(pane, self.activation_row());
+                if let Some(item) = &mut self.open {
+                    item.owner = self.owner;
+                }
             }
             Some(Char('a')) if m.ctrl && !m.shift => {
                 self.selected.edit().select_all(self.rows.count)

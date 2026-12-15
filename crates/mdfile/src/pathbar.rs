@@ -245,6 +245,18 @@ impl AddressBar {
         &self.base
     }
 
+    pub fn show_home(&mut self) {
+        self.blur();
+        // Resolve relative input against the profile, never the previous tab.
+        self.base = initial_folder().into();
+        self.bar
+            .set_path([Segment::new("Home", usize::MAX)], String::new());
+    }
+
+    pub fn composing(&self) -> bool {
+        self.ime_enabled || self.bar.field().preedit().is_some()
+    }
+
     pub fn show(&mut self, folder: FolderPath) {
         self.ime_enabled = false;
         self.cancel_work();

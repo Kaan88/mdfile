@@ -162,7 +162,7 @@ fn joined_pages_keyboard_cancels_explorer_press_but_ime_does_not() {
     assert!(app.pages.recovery_pending());
     assert!(matches!(
         host.rx.recv_timeout(STORE_WAIT).unwrap(),
-        Msg::Recovery
+        Msg::Recovery(_)
     ));
     no_launch(app, calls);
 }
@@ -225,7 +225,7 @@ fn joined_pages_lost_sidebar_focus_cannot_confirm_explorer_after_reflow() {
     assert!(app.pages.recovery_pending());
     assert!(matches!(
         host.rx.recv_timeout(STORE_WAIT).unwrap(),
-        Msg::Recovery
+        Msg::Recovery(_)
     ));
     no_launch(app, calls);
 }

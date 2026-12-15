@@ -38,6 +38,7 @@ use crate::skin::Skin;
 
 mod input_host;
 mod pages;
+mod tabs;
 use input_host::InputHost;
 
 /// Messages sent from worker threads to the window loop.
@@ -46,8 +47,9 @@ pub enum Msg {
     Theme,
     Address,
     Listing,
+    Resident(mdfile_core::state::ResidencyId),
     FileOpen(String),
-    Recovery,
+    Recovery(Option<mdfile_core::state::ResidencyId>),
     Places,
     Widths,
 }
@@ -178,11 +180,12 @@ impl RunOptions {
 }
 
 pub struct MdfileApp {
+    tabs: tabs::Runtime,
     session: Session,
     history: History,
-    queued_visit: Option<(Destination, Option<mdfile_core::listing::Generation>)>,
+    queued_visit: Option<(Destination, Option<u64>)>,
     hidden_reveal: Option<(mdfile_core::listing::Generation, u64)>,
-    history_menu: Option<mdshared_ui::menu::Menu<mdfile_core::listing::Generation>>,
+    history_menu: Option<mdshared_ui::menu::Menu<u64>>,
     // Losing an input owner asynchronously is not consent to activate the
     // selection underneath. Only fresh Details intent can rearm it.
     details_disarmed: bool,
@@ -348,7 +351,7 @@ impl MdfileApp {
                 }
             }
             (Address, false) | (Sidebar, false) | (Header, true) => Rows,
-            (Rows, false) | (Address, true) if tab && !page => Header,
+            (Rows, false) | (Address, true) if tab && !page && !self.home() => Header,
             (Address, true) => Rows,
             _ => Address,
         };
@@ -395,6 +398,7 @@ impl MdfileApp {
         let mut state = AppState::with_net(net);
         let window_key = state.open_window();
         Self {
+            tabs: Default::default(),
             session: Session::default(),
             history: Default::default(),
             queued_visit: None,
@@ -547,20 +551,42 @@ impl MdfileApp {
         now: Instant,
     ) -> (Option<Rect>, Option<Instant>) {
         self.layout_content(size);
-        let expires = self.draw_pane(
-            p,
-            size,
-            focused
-                && matches!(self.region(), Region::Header | Region::Rows)
-                && self.history_menu.is_none(),
-            now,
-        );
-        self.sidebar.draw(
-            p,
-            &self.pal,
-            self.sidebar.pointer(),
-            self.places.selected(self.address.base()),
-        );
+        self.tabs.awaiting_paint = false;
+        let expires = if self.home() {
+            let r = self.details.pane_rect(size);
+            let x = r.x + self.skin.row_inset * 2.;
+            let room = (r.right() - x).max(0.);
+            p.text(
+                Face::Semibold,
+                self.skin.title_font_size,
+                x,
+                r.y + self.skin.row_h,
+                "Home",
+                self.pal.text,
+                room,
+            );
+            p.text(
+                Face::Ui,
+                self.skin.font_size,
+                x,
+                r.y + 2. * self.skin.row_h,
+                "Choose a place or press Ctrl+L to enter a path.",
+                self.pal.muted,
+                room,
+            );
+            None
+        } else {
+            self.draw_pane(
+                p,
+                size,
+                focused
+                    && matches!(self.region(), Region::Header | Region::Rows)
+                    && self.history_menu.is_none(),
+                now,
+            )
+        };
+        self.sidebar
+            .draw(p, &self.pal, self.sidebar.pointer(), self.selected_place());
         let ime = self.address.draw(
             p,
             &self.pal,
@@ -573,7 +599,7 @@ impl MdfileApp {
         }
         let ime = if self.history_menu.is_some() || self.sidebar.has_focus() {
             None
-        } else if focused && !self.address.active() && !self.page_blocks_details() {
+        } else if focused && !self.home() && !self.address.active() && !self.page_blocks_details() {
             self.details.ime()
         } else {
             ime
@@ -684,8 +710,11 @@ impl MdfileApp {
             proxy.send(Msg::Address);
         });
         let proxy = cx.proxy();
+        let startup = self.tabs.startup.clone();
         let mut pane = real_pane_listing(&self.state.process.caches.net, move || {
-            proxy.send(Msg::Listing);
+            if let Some(id) = startup.get() {
+                proxy.send(Msg::Resident(*id));
+            }
         });
         // Amortize worker wakeups and provisional paints on fast scans.
         // Keep the 16 ms partial flush and four-batch backpressure limit.
@@ -760,7 +789,7 @@ impl MdfileApp {
 
     fn close(&mut self, cx: &mut Cx<'_, Msg>) {
         self.cancel_launches();
-        if let Err(error) = self.session.close(cx, self.pane.is_some()) {
+        if let Err(error) = self.session.close(cx, self.post_first_frame_started) {
             eprintln!("mdfile: session save not confirmed: {error}");
         }
         if let Err(error) = self.details.close() {
@@ -800,6 +829,9 @@ impl MdfileApp {
         cx.cancel_ime_composition();
         self.release_press(cx);
         self.history_menu = None;
+        if self.pane.is_none() {
+            self.load_from_home(cx, &dest, now);
+        }
         self.begin_navigation(dest, index, now);
         if self.queued_visit.is_some() {
             cx.timer_at("details", now + mdshared_ui::dnd::FRAME);
@@ -812,7 +844,14 @@ impl MdfileApp {
         self.sidebar.blur();
         self.address.blur();
         self.details.blur();
-        if self.details.defer_departure() {
+        // A newly allocated listing has no outgoing snapshot. If its previous
+        // residency is still packing, restore queues on the same Details FIFO.
+        if !self
+            .pane
+            .as_ref()
+            .is_some_and(|p| matches!(p.phase(), PanePhase::Idle))
+            && self.details.defer_departure()
+        {
             // Replay completed gestures against their original snapshot before
             // saving its identities. A newer destination replaces the old one.
             self.queued_visit = Some((dest, index.map(|i| self.history.visit_id(i))));
@@ -820,6 +859,8 @@ impl MdfileApp {
         }
         self.queued_visit = None;
         self.hidden_reveal = None;
+        self.bind_initial_pane(&dest, now);
+        self.commit_tab(true);
         let reveal = dest.select.as_ref().is_some_and(|f| f.hidden) || self.history.hidden(index);
         let Some(pane) = self.pane.as_mut() else {
             return;
@@ -928,6 +969,7 @@ impl MdfileApp {
 
     fn retire_drives(&mut self, update: &mdfile_core::sidebar::DriveUpdate, now: Instant) {
         self.files.retire(update);
+        self.tabs.retire(update, now);
         self.address.drives_changed(|c| update.changed(c));
         let affected = |folder: &mdfile_core::location::FolderPath| matches!(folder.root(),mdfile_core::location::PathRoot::Drive(c) if update.changed(*c));
         if self
@@ -1014,6 +1056,11 @@ impl MdfileApp {
 
     // Resolve against committed rows only: provisional row numbers change on the final sort.
     fn resolve_selection(&mut self) {
+        self.resolve_visit();
+        self.commit_tab(false);
+    }
+
+    fn resolve_visit(&mut self) {
         let Some(pane) = &mut self.pane else { return };
         // The parent is already interactive. Once the user takes ownership,
         // leave remapping to Details and discard only the automatic target.
@@ -1068,6 +1115,8 @@ impl MdfileApp {
         let Some(name) = self.select_name.take() else {
             if let Some(saved) = saved {
                 self.details.restore(pane, saved);
+            } else {
+                self.restore_tab_bookmark();
             }
             return;
         };
@@ -1190,15 +1239,23 @@ impl MdfileApp {
                     move || send(Msg::FileOpen(original)),
                 )
                 .map_err(|error| open_error(&name, error))?;
+            self.tabs.file_pending = true;
         }
         Ok(())
     }
 
     fn poll_file_error(&mut self, name: &str) -> Option<std::io::Error> {
-        self.files
-            .poll()?
-            .err()
-            .map(|error| open_error(name, error))
+        let result = self.files.poll()?;
+        self.tabs.file_pending = false;
+        if std::mem::take(&mut self.tabs.file_cancelled) {
+            self.files = if cfg!(test) || self.opts.measuring() {
+                OpenController::default()
+            } else {
+                OpenController::system()
+            };
+            return None;
+        }
+        result.err().map(|error| open_error(name, error))
     }
 
     fn file_error(&mut self, cx: &mut impl InputHost, error: std::io::Error) {
@@ -1468,11 +1525,9 @@ impl MdfileApp {
                 children.push(popup.popup);
             }
         }
-        let side = self.sidebar.nodes(
-            tree,
-            &mut children,
-            self.places.selected(self.address.base()),
-        );
+        let side = self
+            .sidebar
+            .nodes(tree, &mut children, self.selected_place());
         children.push(details);
         tree.add(root, a11y::window(title, scale, children));
         match self.region() {
@@ -1594,6 +1649,9 @@ impl MdfileApp {
         if self.post_first_frame_started {
             self.drain_drives(cx);
             let area = self.layout_content(cx.size());
+            if self.tab_input(cx, event) {
+                return true;
+            }
             if matches!(event, Event::Resize { .. }) {
                 self.pages.geometry_changed();
             }
@@ -1845,7 +1903,11 @@ impl MdfileApp {
     fn route_message(&mut self, cx: &mut impl InputHost, message: Msg) {
         self.drain_drives(cx);
         match message {
-            Msg::Recovery => self.poll_recovery(cx),
+            Msg::Recovery(id) => {
+                if id == self.tabs.active {
+                    self.poll_recovery(cx);
+                }
+            }
             Msg::Places => {
                 self.places.poll(&mut self.sidebar);
                 self.layout_content(cx.size());
@@ -1865,6 +1927,11 @@ impl MdfileApp {
                 }
             }
             Msg::Listing => self.poll_listing(cx),
+            Msg::Resident(id) => {
+                if self.tabs.active == Some(id) {
+                    self.poll_listing(cx);
+                }
+            }
             Msg::FileOpen(name) => {
                 // A slow handler may finish after travel or during a selection
                 // remap. Neither listing generation nor listing backpressure applies.
@@ -1914,7 +1981,9 @@ impl App for MdfileApp {
             }
             return;
         }
-        if self.pane.is_some() && matches!(event, Event::Moved { .. } | Event::Resize { .. }) {
+        if self.post_first_frame_started
+            && matches!(event, Event::Moved { .. } | Event::Resize { .. })
+        {
             self.session.moved(cx);
         }
         if !self.route_event(cx, &event) {
@@ -1931,6 +2000,7 @@ impl App for MdfileApp {
         self.layout_content(cx.size());
         match name {
             "place" => self.session.settle(cx),
+            "tab-eviction" => self.sync_tabs(cx, cx.now(), false),
             "close" => self.close(cx),
             #[cfg(feature = "measure-m1")]
             "measure"

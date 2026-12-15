@@ -174,6 +174,8 @@ impl Page {
 
 #[derive(Default)]
 pub(super) struct Pages {
+    #[cfg(feature = "a11y")]
+    ids: crate::details::PaneIds,
     // Actions only target a painted page in the current generation.
     painted: Option<(Generation, Page)>,
     // An installed replacement must not take the prior frame's input.
@@ -190,6 +192,12 @@ pub(super) struct Pages {
 }
 
 impl Pages {
+    pub(super) fn switch_tab(&mut self) {
+        self.cancel();
+        self.rows_visible = None;
+        self.barrier = true;
+    }
+
     fn quiet_header(&self, pane: Option<&RealPaneListing>) -> bool {
         self.previous.is_none() && pane.and_then(kind) == Some(Kind::Quiet)
     }
@@ -476,10 +484,9 @@ impl Pages {
             }
             #[cfg(feature = "a11y")]
             Event::Action(req) => {
-                let &(command, _) = page
-                    .buttons
-                    .iter()
-                    .find(|b| button_id(*_generation, page.kind, b.0) == req.target_node)?;
+                let &(command, _) = page.buttons.iter().find(|b| {
+                    self.ids.scope(button_id(*_generation, page.kind, b.0)) == req.target_node
+                })?;
                 match req.action {
                     accesskit::Action::Click => {
                         self.pressed = None;
@@ -515,7 +522,7 @@ impl Pages {
         let mut focus = root;
         let mut children = vec![];
         for &(cmd, rect) in &page.buttons {
-            let id = button_id(*generation, page.kind, cmd);
+            let id = self.ids.scope(button_id(*generation, page.kind, cmd));
             let mut button = a11y::button(cmd.label(), cmd.label(), rect, false);
             if cmd == Explorer {
                 button.set_description(EXPLORER_LIMITS);
@@ -547,6 +554,10 @@ impl MdfileApp {
     ) -> Option<Instant> {
         let blocked = self.page_blocks_details();
         let visible = self.pages.rows_visible;
+        #[cfg(feature = "a11y")]
+        {
+            self.pages.ids = self.details.pane_ids();
+        }
         let expires = self.draw_page(p, size, focus, now);
         // The host clips even a full draw pass to its damage. Building row hit
         // boxes during a title-only redraw doesn't make the rows visible.
@@ -585,11 +596,9 @@ impl MdfileApp {
         // still routes through Details, which decides whether focus transferred.
         match event {
             #[cfg(feature = "a11y")]
-            Event::Action(req) => self
-                .pages
-                .painted
-                .as_ref()
-                .is_some_and(|(g, p)| button_id(*g, p.kind, Retry) != req.target_node),
+            Event::Action(req) => self.pages.painted.as_ref().is_some_and(|(g, p)| {
+                self.pages.ids.scope(button_id(*g, p.kind, Retry)) != req.target_node
+            }),
             _ if self.pages.captured() => false,
             Event::Key(k) => matches!(
                 k.name,
@@ -672,6 +681,13 @@ impl MdfileApp {
         &self,
         tree: &mut a11y::Tree,
     ) -> (accesskit::NodeId, accesskit::NodeId) {
+        if self.home() {
+            let id = a11y::id("Home");
+            let mut node = accesskit::Node::new(accesskit::Role::Group);
+            node.set_label("Home. Choose a place or press Ctrl+L to enter a path.");
+            tree.add(id, node);
+            return (id, id);
+        }
         if self.pages.quiet_header(self.pane.as_ref())
             && let Some(header) = self.details.pending_header(tree)
         {
@@ -781,13 +797,14 @@ impl MdfileApp {
                     return;
                 }
                 let send = cx.sender();
+                let residency = self.tabs.active;
                 match self.pages.start_recovery(
                     &self.state.process.caches.net,
                     &self.places,
                     request,
                     cx.now(),
                     move || {
-                        send(Msg::Recovery);
+                        send(Msg::Recovery(residency));
                     },
                 ) {
                     Ok(deadline) => {
