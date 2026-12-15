@@ -1302,6 +1302,7 @@ dependencies = [
  "mdshared-app",
  "mdshared-text",
  "mdshared-ui",
+ "serde",
  "serde_json",
  "zeno",
 ]

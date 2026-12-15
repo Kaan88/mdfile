@@ -57,6 +57,24 @@ fn tab() -> Tab {
 }
 
 #[test]
+fn rejected_deep_visit_never_reaches_the_writer_even_on_clean_shutdown() {
+    let mut store = Store::spawn(
+        PathBuf::new(),
+        validate,
+        BUDGET,
+        |_| Ok(None),
+        |_, _| panic!("rejected visit must not be saved"),
+    )
+    .unwrap();
+    let mut visit = tab();
+    visit.folder = FolderPath::new(PathRoot::unc("offline", "share"), vec!["x".into(); 257]);
+    let error = store.set_committed(Some(visit)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(store.snapshot().window.tab.is_none());
+    store.shutdown(BUDGET).unwrap();
+}
+
+#[test]
 fn edits_preserve_other_owners_and_last_committed_folder() {
     let dir = Temp::new();
     let mut first = Store::open(dir.file(), validate, BUDGET).unwrap();

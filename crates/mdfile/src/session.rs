@@ -19,7 +19,7 @@ const CLOSE_WAIT: Duration = Duration::from_millis(200);
 /// Lexical only. Other letters could be mapped; determining that at startup
 /// would itself require a drive probe. Reject device and verbatim paths too.
 #[cfg(windows)]
-fn on_system_drive(path: &Path, system_root: Option<&Path>) -> bool {
+pub(crate) fn on_system_drive(path: &Path, system_root: Option<&Path>) -> bool {
     use std::path::{Component, Prefix};
     fn drive(path: &Path) -> Option<u8> {
         let Component::Prefix(prefix) = path.components().next()? else {
@@ -36,6 +36,10 @@ fn on_system_drive(path: &Path, system_root: Option<&Path>) -> bool {
 #[derive(Default)]
 pub struct Session {
     store: Option<Store>,
+    #[cfg(feature = "measure-m1")]
+    open_error: Option<std::io::Error>,
+    #[cfg(feature = "measure-m1")]
+    setter_error: Option<std::io::Error>,
     awaiting_ready: Option<Generation>,
     state_enabled: bool,
     place: Saver,
@@ -82,7 +86,13 @@ impl Session {
                 }
                 session.store = Some(store);
             }
-            Err(e) => eprintln!("mdfile: session disabled: {e}"),
+            Err(e) => {
+                eprintln!("mdfile: session disabled: {e}");
+                #[cfg(feature = "measure-m1")]
+                {
+                    session.open_error = Some(e);
+                }
+            }
         }
         session
     }
@@ -93,6 +103,17 @@ impl Session {
 
     pub fn retire_visit(&mut self) {
         self.awaiting_ready = None;
+    }
+
+    #[cfg(feature = "measure-m1")]
+    pub fn measured_open(&self) -> std::io::Result<bool> {
+        if let Some(e) = &self.open_error {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("session open ({STARTUP_WAIT:?} budget): {e}"),
+            ));
+        }
+        Ok(self.store.is_some())
     }
 
     pub fn trace_bounds(&self, cx: &Cx<'_, Msg>) {
@@ -165,7 +186,7 @@ impl Session {
             }
         }
         if let Err(e) = store.set_committed(Tab::committed(pane)) {
-            eprintln!("mdfile: cannot queue session: {e}");
+            self.queue_failed("session", e);
         }
     }
 
@@ -185,22 +206,45 @@ impl Session {
         if let Some(store) = &mut self.store
             && let Err(e) = store.set_placement(value)
         {
-            eprintln!("mdfile: cannot queue placement: {e}");
+            self.queue_failed("placement", e);
         }
     }
 
-    pub fn close(&mut self, cx: &Cx<'_, Msg>, presented: bool) {
+    fn queue_failed(&mut self, field: &str, error: std::io::Error) {
+        eprintln!("mdfile: cannot queue {field}: {error}");
+        #[cfg(feature = "measure-m1")]
+        self.setter_error.get_or_insert_with(|| {
+            std::io::Error::new(error.kind(), format!("cannot queue {field}: {error}"))
+        });
+    }
+
+    // A rejected setter never reaches the worker. Drain it regardless, then
+    // check the latch, including placement captured during close itself.
+    #[cfg(feature = "measure-m1")]
+    pub fn measured_close(&mut self, shutdown: std::io::Result<()>) -> std::io::Result<()> {
+        if let Some(error) = self.setter_error.take() {
+            if let Err(other) = shutdown {
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!("{error}; shutdown: {other}"),
+                ));
+            }
+            return Err(error);
+        }
+        shutdown
+    }
+
+    pub fn close(&mut self, cx: &Cx<'_, Msg>, presented: bool) -> std::io::Result<()> {
         if presented
             && self.store.is_some()
             && let Some(value) = self.place.capture_now(cx.window())
         {
             self.placement(value);
         }
-        if let Some(store) = self.store.take()
-            && let Err(e) = store.shutdown(CLOSE_WAIT)
-        {
-            eprintln!("mdfile: session save not confirmed: {e}");
+        if let Some(store) = self.store.take() {
+            store.shutdown(CLOSE_WAIT)?;
         }
+        Ok(())
     }
 }
 
@@ -212,6 +256,32 @@ mod tests {
         net::NetServices,
     };
     use std::{fs, sync::mpsc, time::Instant};
+
+    #[cfg(feature = "measure-m1")]
+    #[test]
+    fn measured_close_rejects_setter_failures_even_if_writer_succeeded() {
+        for field in ["session", "placement"] {
+            let mut s = Session::default();
+            s.queue_failed(field, std::io::ErrorKind::InvalidInput.into());
+            s.queue_failed("placement", std::io::ErrorKind::BrokenPipe.into());
+            let error = s.measured_close(Ok(())).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains(field));
+        }
+    }
+
+    #[cfg(feature = "measure-m1")]
+    #[test]
+    fn measurement_preserves_open_timeout_instead_of_reporting_disabled_defaults() {
+        let s = Session {
+            state_enabled: true,
+            open_error: Some(std::io::ErrorKind::TimedOut.into()),
+            ..Default::default()
+        };
+        let err = s.measured_open().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("session open"));
+    }
 
     #[cfg(windows)]
     #[test]

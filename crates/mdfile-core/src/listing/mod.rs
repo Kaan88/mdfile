@@ -864,6 +864,9 @@ where
     reconnect_used: bool,
     refresh_failures: u8,
     refresh_error: Option<ListingError>,
+    // Observation only: neither latch changes recovery or publication policy.
+    had_item_error: bool,
+    invalidated_or_replaced: bool,
     dirty: bool,
     previous: Option<PreviousContent>,
     active_read: Option<ActiveRead<R::Read>>,
@@ -915,6 +918,8 @@ where
             reconnect_used: false,
             refresh_failures: 0,
             refresh_error: None,
+            had_item_error: false,
+            invalidated_or_replaced: false,
             dirty: false,
             previous: None,
             active_read: None,
@@ -939,6 +944,17 @@ where
     /// Returns the current generation number (`0` before the first navigation).
     pub fn generation(&self) -> Generation {
         self.generation
+    }
+
+    /// An in-generation reader reported an item error, even if it later succeeded.
+    pub fn had_item_error(&self) -> bool {
+        self.had_item_error
+    }
+
+    /// An invalidation or replacement of committed rows occurred in this generation.
+    /// Remains true even if the refresh has already completed with the same row count.
+    pub fn invalidated_or_replaced(&self) -> bool {
+        self.invalidated_or_replaced
     }
 
     /// Returns the [`Generation`] mapped to `read_id` if it is the active read.
@@ -1499,6 +1515,8 @@ where
     }
 
     fn bump_generation(&mut self) -> Generation {
+        self.had_item_error = false;
+        self.invalidated_or_replaced = false;
         self.generation = Generation(self.generation.0 + 1);
         self.generation
     }

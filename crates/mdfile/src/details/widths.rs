@@ -4,7 +4,8 @@ use super::Skin;
 use mdshared_app::settings;
 use mdshared_ui::table::{Align, Column, Table};
 use std::{
-    path::PathBuf,
+    io,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, SyncSender},
@@ -29,6 +30,28 @@ pub(super) fn columns(s: Skin) -> Vec<Column> {
 }
 
 type Saved = [Option<f32>; 4];
+const CLOSE_WAIT: Duration = Duration::from_millis(300);
+
+#[derive(Debug)]
+pub(super) enum CloseError {
+    Read(io::Error),
+    Write(io::Error),
+    Timeout,
+    Disconnected,
+}
+
+impl std::error::Error for CloseError {}
+
+impl std::fmt::Display for CloseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(e) => write!(f, "read failed, saving disabled: {e}"),
+            Self::Write(e) => write!(f, "final write failed: {e}"),
+            Self::Timeout => write!(f, "worker did not confirm within {CLOSE_WAIT:?}"),
+            Self::Disconnected => f.write_str("worker disconnected without confirmation"),
+        }
+    }
+}
 
 // A save can arrive before the UI has even received the initial read. Keep
 // cumulative edits so coalescing never drops an earlier column or reset.
@@ -61,11 +84,25 @@ pub(super) struct Widths {
     edits: Edits,
     save: Option<SyncSender<()>>,
     latest: Arc<Mutex<Option<Edits>>>,
-    closed: Option<Receiver<bool>>,
+    closed: Option<Receiver<Result<(), CloseError>>>,
 }
 
 impl Widths {
+    #[cfg(feature = "measure-m1")]
+    pub(super) fn started(&self) -> bool {
+        self.closed.is_some()
+    }
+
     pub fn start(&mut self, path: PathBuf, wake: impl FnOnce() + Send + 'static) {
+        self.start_with_writer(path, wake, settings::write_atomic);
+    }
+
+    fn start_with_writer(
+        &mut self,
+        path: PathBuf,
+        wake: impl FnOnce() + Send + 'static,
+        write: impl Fn(&Path, &str) -> io::Result<()> + Send + 'static,
+    ) {
         let (ready, load) = mpsc::sync_channel(1);
         let (save, changes) = mpsc::sync_channel(1);
         let (ack, closed) = mpsc::sync_channel(1);
@@ -93,25 +130,22 @@ impl Widths {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     eprintln!("mdfile: cannot read column widths; saving disabled: {e}");
-                    let _ = ack.send(false);
+                    let _ = ack.send(Err(CloseError::Read(e)));
                     return;
                 }
             }
-            let mut ok = true;
+            let mut result = Ok(());
             for () in changes {
                 let Some(edits) = latest.lock().unwrap().take() else {
                     continue;
                 };
                 let text = edits.merge(original);
-                ok = match settings::write_atomic(&path, &text) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        eprintln!("mdfile: column widths: {e}");
-                        false
-                    }
-                }
+                result = write(&path, &text).map_err(|e| {
+                    eprintln!("mdfile: column widths: {e}");
+                    CloseError::Write(e)
+                });
             }
-            let _ = ack.send(ok);
+            let _ = ack.send(result);
         });
     }
 
@@ -145,10 +179,76 @@ impl Widths {
         }
     }
 
-    pub fn close(&mut self) -> bool {
+    fn stop(&mut self) -> Option<Receiver<Result<(), CloseError>>> {
         self.save = None;
-        self.closed
-            .take()
-            .is_none_or(|ack| matches!(ack.recv_timeout(Duration::from_millis(300)), Ok(true)))
+        self.closed.take()
+    }
+
+    pub fn close(&mut self) -> Result<(), CloseError> {
+        let Some(ack) = self.stop() else {
+            return Ok(());
+        };
+        ack.recv_timeout(CLOSE_WAIT).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => CloseError::Timeout,
+            mpsc::RecvTimeoutError::Disconnected => CloseError::Disconnected,
+        })?
+    }
+
+    /// Persistence tests need the worker's actual result, not the UI exit policy.
+    #[cfg(test)]
+    pub(super) fn drain(&mut self) -> Result<(), CloseError> {
+        self.stop()
+            .expect("widths worker not started")
+            .recv_timeout(Duration::from_secs(30))
+            .expect("widths worker disconnected or exceeded the 30 s test watchdog")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::details::{Details, tests::Fixture};
+
+    #[test]
+    fn bounded_close_distinguishes_blocked_writer_from_write_error() {
+        let root = Fixture::new("blocked-widths");
+        let path = root.0.join("widths.ini");
+        let mut d = Details::new(Skin::look_a());
+        let (entered, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let watchdog = Duration::from_secs(5);
+        d.widths.start_with_writer(
+            path.clone(),
+            || {},
+            move |_, _| {
+                entered.send(()).unwrap();
+                blocked.recv_timeout(watchdog).unwrap();
+                finished.send(()).unwrap();
+                Ok(())
+            },
+        );
+        d.widths.save(&d.table, 0);
+        started.recv_timeout(watchdog).unwrap();
+        let start = std::time::Instant::now();
+        let timeout = d.widths.close();
+        let elapsed = start.elapsed();
+        release.send(()).unwrap();
+        done.recv_timeout(watchdog).unwrap();
+        assert!(matches!(timeout, Err(CloseError::Timeout)), "{timeout:?}");
+        assert_eq!(CLOSE_WAIT, Duration::from_millis(300));
+        assert!(elapsed >= CLOSE_WAIT && elapsed < watchdog, "{elapsed:?}");
+
+        let mut failing = Widths::default();
+        failing.start_with_writer(
+            path,
+            || {},
+            |_, _| Err(std::io::ErrorKind::PermissionDenied.into()),
+        );
+        failing.save(&d.table, 0);
+        let error = failing.drain().unwrap_err();
+        assert!(
+            matches!(error, CloseError::Write(e) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
     }
 }

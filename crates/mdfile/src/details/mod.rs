@@ -2,6 +2,8 @@
 #[cfg(feature = "a11y")]
 mod accessible;
 mod jump;
+#[cfg(feature = "measure-m1")]
+mod measurement;
 mod paint;
 mod remap;
 #[cfg(test)]
@@ -120,6 +122,8 @@ pub struct Details {
     deferred: Option<(Option<usize>, Mods)>,
     // Measured icon/name rectangles for just the last painted viewport.
     hits: Vec<(usize, Rect, Rect)>,
+    #[cfg(feature = "measure-m1")]
+    painted_files: usize,
 }
 
 impl Details {
@@ -156,6 +160,8 @@ impl Details {
             marquee: Default::default(),
             deferred: None,
             hits: vec![],
+            #[cfg(feature = "measure-m1")]
+            painted_files: 0,
         };
         result.layout((skin.window_default_w, skin.window_default_h), 0);
         result
@@ -200,11 +206,14 @@ impl Details {
         self.clear_hover();
     }
 
-    pub fn close(&mut self) {
+    #[cfg(feature = "measure-m1")]
+    pub fn widths_started(&self) -> bool {
+        self.widths.started()
+    }
+
+    pub fn close(&mut self) -> std::io::Result<()> {
         self.blur();
-        if !self.widths.close() {
-            eprintln!("mdfile: final column widths not confirmed");
-        }
+        self.widths.close().map_err(std::io::Error::other)
     }
 
     pub fn reserve(&mut self, size: (f32, f32), sidebar: f32, count: usize) {
