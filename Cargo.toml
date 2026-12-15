@@ -30,7 +30,12 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 strip = true
+
+# Keep the compact directory reader, natural sort and name indexes optimized
+# for throughput even in the size-oriented Windows preview.
+[profile.release.package.mdshared-app]
+opt-level = 3

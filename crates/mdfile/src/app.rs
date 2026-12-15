@@ -676,9 +676,12 @@ impl MdfileApp {
             proxy.send(Msg::Address);
         });
         let proxy = cx.proxy();
-        let pane = real_pane_listing(&self.state.process.caches.net, move || {
+        let mut pane = real_pane_listing(&self.state.process.caches.net, move || {
             proxy.send(Msg::Listing);
         });
+        // Amortize worker wakeups and provisional paints on fast scans.
+        // Keep the 16 ms partial flush and four-batch backpressure limit.
+        pane.set_batch_options(pane.batch_options().with_max_entries(4096));
         if !self.opts.measuring() {
             let proxy = cx.proxy();
             self.places.start(move || {
