@@ -89,6 +89,27 @@ fn failed_probe_keeps_only_comparison_identity_until_retirement() {
 }
 
 #[test]
+fn published_retirement_revokes_only_its_drive_before_host_wake() {
+    let feed = DriveFeed {
+        inbox: Arc::default(),
+        signal: mpsc::sync_channel(1).0,
+    };
+    let old = feed.retirement('E');
+    let other = feed.retirement('C');
+    Snapshot {
+        changed_roots: bit('E'),
+        ..Default::default()
+    }
+    .publish(&feed.inbox);
+    assert!(old.load(Ordering::Acquire));
+    assert!(!other.load(Ordering::Acquire));
+    assert!(feed.retirement('E').load(Ordering::Acquire));
+    assert!(feed.take().unwrap().changed('E'));
+    assert!(!feed.retirement('E').load(Ordering::Acquire));
+    assert!(old.load(Ordering::Acquire));
+}
+
+#[test]
 fn probe_identity_changes_publish_only_after_enrichment() {
     let inbox = Inbox::default();
     let mut feed = Snapshot::default();

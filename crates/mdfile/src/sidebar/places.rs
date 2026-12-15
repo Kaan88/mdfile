@@ -13,12 +13,23 @@ pub struct Places {
     feed: Option<DriveFeed>,
     #[cfg(test)]
     pub fixture_update: Option<DriveUpdate>,
+    #[cfg(test)]
+    pub fixture_on_ready: Option<DriveUpdate>,
+    #[cfg(test)]
+    pub fixture_drive: Option<(char, FolderPath)>,
     received_rows: bool,
     pins: Vec<(Alias, FolderPath)>,
     resolving: Option<mpsc::Receiver<Vec<(Alias, FolderPath)>>>,
 }
 
 impl Places {
+    pub fn retirement(&self, letter: char) -> Arc<std::sync::atomic::AtomicBool> {
+        self.feed
+            .as_ref()
+            .map(|feed| feed.retirement(letter))
+            .unwrap_or_default()
+    }
+
     #[cfg(test)]
     pub fn fixture_pin(&mut self, folder: FolderPath) {
         self.pins.push((Alias::Videos, folder));
@@ -96,7 +107,7 @@ impl Places {
         if update.topology_changed() {
             sidebar.input.clear_drives();
         }
-        sidebar.set_drives(&update.rows);
+        sidebar.replace_drives(&update.rows, |letter| update.changed(letter));
         for drive in &mut sidebar.drives {
             drive.unresolved = update.unresolved(drive.letter);
         }
@@ -106,7 +117,17 @@ impl Places {
     pub fn destination(&self, target: Target) -> Option<Destination> {
         let folder = match target {
             Target::Known(alias) => self.pins.iter().find(|(a, _)| *a == alias)?.1.clone(),
-            Target::Drive(c) => FolderPath::new(PathRoot::drive(c)?, Vec::new()),
+            Target::Drive(c) => {
+                #[cfg(test)]
+                if let Some((letter, path)) = &self.fixture_drive {
+                    assert_eq!(c, *letter, "unexpected drive destination");
+                    return Some(Destination {
+                        folder: path.clone(),
+                        select: None,
+                    });
+                }
+                FolderPath::new(PathRoot::drive(c)?, Vec::new())
+            }
         };
         Some(Destination {
             folder,

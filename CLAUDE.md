@@ -1,9 +1,11 @@
 # mdfile: working notes for agents
 
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
-`m1/browse-sidebar` integrates browsing and session restore (`c673c4b`) with the sidebar (`07e8191`),
+`m1/browse-sidebar` integrates browsing and session restore (`c673c4b`) with the sidebar
+through `cb38aaf` (join `690c210`, startup fixture serialization `95c4c5e`),
 unified toolkit main `cd17c64e`. For `test.ps1` use a temporary profile/settings,
-`MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, Cargo offline. See README for the preview.**
+`MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, `MDFILE_SKIP_DISCOVERY=1`, Cargo offline.
+See README for the preview.**
 
 ## Read first
 
@@ -34,16 +36,22 @@ cursor or a matching double-click can supply `InputEffect::file`. Replay drops f
 intents. `activate_file` rechecks focus, overlays and committed identity; `Msg::FileOpen`
 polls independently of listing progress. Immediate and worker errors appear in the
 status line. No retries. `route_event` and `route_message` run against a headless
-`InputHost` in the routing regressions. Details consumes composition Enter before
+`InputHost` in the routing regressions. The shared dispatcher rejects hidden and stale
+accessibility actions before routing. Details consumes composition Enter before
 replay and clears preedit on commit, cancellation, blur or travel. On Windows,
 `ImeEnabled` means `WM_IME_STARTCOMPOSITION` (winit 0.30.13); elsewhere wait for
 preedit, since enabling IME alone can mean permission. Scale and pointer capture
 loss cancel gestures while retaining history, keyboard work and composition. No real file
 associations exercised in verification.
-The worker rechecks the drive and every component immediately before `ShellExecuteExW`,
+Drive publication invalidates admitted opens by letter, even before the host wake.
+The worker checks the token just before `ShellExecuteExW` and preflights each component,
 rejecting reparse points, offline and recall hints. Path checks cannot prevent concurrent
 replacement between queries or during shell resolution, or control shortcut targets.
 Tests use fake final dispatch and local fixtures. The toolkit already supplies `glyph::TREE_VIEW`.
+
+The earlier `m1/11-join` comparison used generic icons. `docs/M1-SIDEBAR.md`
+records the six refreshed joined renders with task 12 drawn icons and the
+same cached mockup references.
 
 M5: keep the drawn lookup allocation-free on cache hits. Supply lazy exact file identity
 only for visible embedded-icon candidates (OS path plus modified time); key association

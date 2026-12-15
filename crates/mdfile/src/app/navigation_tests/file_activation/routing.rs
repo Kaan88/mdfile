@@ -1,4 +1,5 @@
 use super::*;
+mod ownership;
 use mdfile_core::session::{Store, Tab, View};
 use mdshared_ui::{cursor::Cursor, gfx::Gfx, textfield::Preedit};
 
@@ -247,8 +248,19 @@ fn sidebar_and_address_own_enter_even_with_a_selected_file() {
 #[cfg(windows)]
 #[test]
 fn published_replacement_beats_enter_and_invalidates_pending_remap_and_recovery() {
+    retire_during_recovery("retire-activation", false);
+}
+
+#[cfg(windows)]
+#[test]
+fn replacement_published_during_ready_poll_precedes_session_commit() {
+    retire_during_recovery("retire-during-poll", true);
+}
+
+#[cfg(windows)]
+fn retire_during_recovery(label: &str, during_poll: bool) {
     use mdfile_core::{location::PathRoot, net::DriveRemote, sidebar::DriveUpdate};
-    let (fixture, mut app, rx, base, drives) = isolated("retire-activation");
+    let (fixture, mut app, rx, base, drives) = isolated(label);
     let PathRoot::Drive(letter) = *base.root() else {
         panic!()
     };
@@ -297,14 +309,23 @@ fn published_replacement_beats_enter_and_invalidates_pending_remap_and_recovery(
     assert!(matches!(pane.phase(), PanePhase::Disconnected { .. }));
     app.layout_content(host.size());
     app.resolve_selection();
-    let release = app.details.pause_worker();
-    app.details.queue_current_selection();
-    assert!(app.details.pending());
     drives.set_drive(letter, DriveRemote::Local);
     app.pane.as_mut().unwrap().refresh_visible(Instant::now());
-    app.places.fixture_update = DriveUpdate::disconnected(letter);
-    host.event(&mut app, enter());
-    release.send(()).unwrap();
+    if during_poll {
+        app.places.fixture_on_ready = DriveUpdate::disconnected(letter);
+        host.drain_until(&mut app, |a| a.places.fixture_on_ready.is_none());
+        assert!(matches!(
+            app.pane.as_ref().unwrap().phase(),
+            PanePhase::Failed(_)
+        ));
+    } else {
+        let release = app.details.pause_worker();
+        app.details.queue_current_selection();
+        assert!(app.details.pending());
+        app.places.fixture_update = DriveUpdate::disconnected(letter);
+        host.event(&mut app, enter());
+        release.send(()).unwrap();
+    }
     app.route_message(&mut host, Msg::Listing);
     app.schedule_details(&mut host);
     assert!(!app.details.pending());
