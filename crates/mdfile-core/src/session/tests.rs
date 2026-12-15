@@ -57,6 +57,180 @@ fn tab() -> Tab {
 }
 
 #[test]
+fn twenty_tabs_restore_in_order_without_loading_either_dead_share() {
+    use crate::state::{WindowKey, WindowState};
+    let tabs: Vec<_> = (0..20)
+        .map(|i| match i {
+            0 | 12 => TabDescriptor::Home,
+            2 | 19 => TabDescriptor::Folder(tab()),
+            _ => TabDescriptor::Folder(Tab {
+                folder: FolderPath::new(
+                    PathRoot::Drive('C'),
+                    vec![format!("東京={i}%TEMP%🧭e\u{301}")],
+                ),
+                view: [View::Details, View::Tree, View::Grid][i % 3],
+                sort: Sort {
+                    column: [Column::Size, Column::Modified, Column::Name][i % 3],
+                    descending: i % 2 != 0,
+                },
+            }),
+        })
+        .collect();
+    let mut saved = TabSession::default();
+    saved.set_tabs(&tabs, 7).unwrap();
+    let restored = TabSession::decode(&saved.encode(), validate).unwrap();
+    assert_eq!(restored.tabs(), tabs);
+    assert_eq!(restored.active_index(), 7);
+    let mut window = WindowState::new(WindowKey(42));
+    window.restore_tabs(
+        restored.tabs().iter().cloned(),
+        restored.active_index(),
+        None,
+    );
+    assert_eq!(window.tabs().len(), 20);
+    assert!(window.tabs().iter().all(|t| !t.is_resident()));
+    let (_, load) = window
+        .take_listing_changes(std::time::Instant::now())
+        .load
+        .unwrap();
+    assert_eq!(restored.snapshot().window.tab.as_ref(), Some(&load));
+    assert_eq!(TabDescriptor::Folder(load), tabs[7]);
+    assert_eq!(window.tabs().iter().filter(|t| t.is_resident()).count(), 1);
+}
+
+#[test]
+fn trailing_nbsp_survives_strip_and_legacy_encoding() {
+    let mut visit = tab();
+    visit.folder = visit.folder.join_segment("100%\u{a0}");
+    let folder = TabDescriptor::Folder(visit);
+    let mut session = TabSession::default();
+    for tabs in [vec![folder.clone()], vec![folder, TabDescriptor::Home]] {
+        session.set_tabs(&tabs, 0).unwrap();
+        let text = session.encode();
+        assert!(text.contains("\\100%\u{a0}\n"));
+        assert_eq!(TabSession::decode(&text, validate).unwrap().tabs(), tabs);
+    }
+}
+
+#[test]
+fn active_index_only_save_reopens_on_home_without_a_load() {
+    use crate::state::{WindowKey, WindowState};
+    let dir = Temp::new();
+    let open = || Store::open(dir.file(), validate, BUDGET).unwrap();
+    let tabs = [TabDescriptor::Folder(tab()), TabDescriptor::Home];
+    let mut first = open();
+    first.set_tabs(&tabs, 0).unwrap();
+    first.shutdown(BUDGET).unwrap();
+    let mut next = open();
+    next.set_tabs(&tabs, 1).unwrap();
+    next.shutdown(BUDGET).unwrap();
+    let reopened = open();
+    let saved = reopened.session();
+    assert_eq!(saved.tabs(), tabs);
+    assert_eq!(saved.active_index(), 1);
+    let mut window = WindowState::new(WindowKey(7));
+    window.restore_tabs(saved.tabs().iter().cloned(), saved.active_index(), None);
+    assert!(
+        window
+            .take_listing_changes(std::time::Instant::now())
+            .load
+            .is_none()
+    );
+    assert!(window.tabs().iter().all(|tab| !tab.is_resident()));
+    reopened.shutdown(BUDGET).unwrap();
+}
+
+#[test]
+fn legacy_commit_replaces_even_a_matching_active_visit_and_preserves_settings() {
+    let dir = Temp::new();
+    let original = "[mdfile-v1]\nopen=window\n[window]\nplacement=\nview=details\nsort=modified:desc\nfolder=\\\\offline\\share\\%TEMP%=東京\n[end]\n";
+    fs::write(dir.file(), original).unwrap();
+    let mut first = Store::open(dir.file(), validate, BUDGET).unwrap();
+    let folder = TabDescriptor::Folder(tab());
+    assert_eq!(first.session().tabs(), std::slice::from_ref(&folder));
+    assert_eq!(first.session().encode(), original);
+    let tabs = [TabDescriptor::Home, folder.clone()];
+    first.set_tabs(&tabs, 0).unwrap();
+    assert_eq!(first.snapshot().window.start(None), Start::Default);
+    first.set_placement(PLACE.into()).unwrap();
+    first.shutdown(BUDGET).unwrap();
+
+    let mut next = Store::open(dir.file(), validate, BUDGET).unwrap();
+    assert_eq!(next.session().tabs(), tabs);
+    assert_eq!(next.session().active_index(), 0);
+    next.set_tabs(&tabs, 1).unwrap();
+    next.set_committed(None).unwrap();
+    assert_eq!(next.session().tabs(), tabs);
+    assert_eq!(next.snapshot().window.start(None), Start::Restore(&tab()));
+    next.set_committed(Some(tab())).unwrap();
+    next.shutdown(BUDGET).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.file()).unwrap(),
+        original.replace("placement=", &format!("placement={PLACE}"))
+    );
+}
+
+#[test]
+fn invalid_strips_leave_the_last_queued_snapshot_intact() {
+    let dir = Temp::new();
+    let mut store = Store::open(dir.file(), validate, BUDGET).unwrap();
+    store.set_tabs(&[TabDescriptor::Home], 0).unwrap();
+    let good = store.session().clone();
+    let big = TabDescriptor::folder(FolderPath::new(
+        PathRoot::Drive('C'),
+        vec!["x".repeat(30_000)],
+    ));
+    let bad = TabDescriptor::folder(tab().folder.join_segment("..\nview=home"));
+    for (tabs, active) in [
+        (vec![], 0),
+        (vec![TabDescriptor::Home], 1),
+        (vec![TabDescriptor::Home; 257], 0),
+        (vec![big; 2], 0),
+        (vec![TabDescriptor::Folder(tab()), bad], 0),
+    ] {
+        assert_eq!(
+            store.set_tabs(&tabs, active).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(store.session(), &good);
+    }
+    store.shutdown(BUDGET).unwrap();
+    assert_eq!(fs::read_to_string(dir.file()).unwrap(), good.encode());
+}
+
+#[test]
+fn reject_malformed_strips_as_a_unit() {
+    let mut session = TabSession::default();
+    session
+        .set_tabs(&[TabDescriptor::Home, TabDescriptor::Folder(tab())], 1)
+        .unwrap();
+    let text = session.encode();
+    for (n, _) in text.char_indices() {
+        assert!(TabSession::decode(&text[..n], validate).is_none());
+    }
+    for (old, new) in [
+        ("tabs=2", "tabs=0"),
+        ("tabs=2", "tabs=1"),
+        ("tabs=2", "tabs=3"),
+        ("tabs=2", "tabs=18446744073709551616"),
+        ("active=1", "active=2"),
+        ("active=1", "active=01"),
+        ("active=1", "active=+1"),
+        ("active=1", "active=0\nactive=1"),
+        ("view=home", "view=none"),
+        ("view=home", "view=home\nid=1"),
+        ("view=details", "view=unknown"),
+        ("modified:desc", "kind:desc"),
+        ("folder=", "folder=relative"),
+    ] {
+        assert!(
+            TabSession::decode(&text.replace(old, new), validate).is_none(),
+            "{new}"
+        );
+    }
+}
+
+#[test]
 fn rejected_deep_visit_never_reaches_the_writer_even_on_clean_shutdown() {
     let mut store = Store::spawn(
         PathBuf::new(),
@@ -105,13 +279,12 @@ fn edits_preserve_other_owners_and_last_committed_folder() {
 
 #[test]
 fn reject_every_truncation_and_non_folder_or_unknown_records() {
-    let text = codec::encode(&Snapshot {
-        window: WindowSession {
-            placement: Some(PLACE.into()),
-            tab: Some(tab()),
-        },
-        ..Snapshot::default()
-    });
+    let mut session = TabSession::default();
+    session.snapshot.window.placement = Some(PLACE.into());
+    session
+        .set_tabs(&[TabDescriptor::Folder(tab())], 0)
+        .unwrap();
+    let text = session.encode();
     for (n, _) in text.char_indices() {
         assert!(codec::decode(&text[..n], validate).is_none());
     }
@@ -141,7 +314,8 @@ fn unreadable_or_invalid_state_never_yields_a_writer() {
         vec![],
         vec![0xff],
         vec![b'x'; codec::MAX_BYTES + 1],
-        codec::encode(&Snapshot::default())
+        TabSession::default()
+            .encode()
             .replace("v1", "v9")
             .into_bytes(),
     ] {
@@ -175,7 +349,7 @@ fn external_change_after_load_stops_writer() {
 #[test]
 fn cooperating_writers_exclude_each_other_from_reread_through_replace() {
     let dir = Temp::new();
-    let original = codec::encode(&Snapshot::default());
+    let original = TabSession::default().encode();
     fs::write(dir.file(), &original).unwrap();
     let (paused, checked) = mpsc::channel();
     let (resume, gate) = mpsc::channel();
@@ -205,7 +379,7 @@ fn cooperating_writers_exclude_each_other_from_reread_through_replace() {
     let result = contender.shutdown(BUDGET);
     let during = fs::read_to_string(dir.file()).unwrap();
     resume.send(()).unwrap();
-    let expected = codec::encode(first.snapshot());
+    let expected = first.session().encode();
     first.shutdown(BUDGET).unwrap();
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
     assert_eq!(during, original);
@@ -221,9 +395,9 @@ fn windows_refuses_posix_folder_on_read_and_save() {
     let mut store = Store::open(dir.file(), validate, BUDGET).unwrap();
     let mut visit = tab();
     visit.folder = FolderPath::new(PathRoot::Posix, vec!["Users".into(), "example".into()]);
-    let mut state = Snapshot::default();
-    state.window.tab = Some(visit.clone());
-    let decoded = codec::decode(&codec::encode(&state), validate);
+    let mut state = TabSession::default();
+    state.install(vec![TabDescriptor::Folder(visit.clone())], 0);
+    let decoded = TabSession::decode(&state.encode(), validate);
     let save = store.set_committed(Some(visit));
     store.shutdown(BUDGET).unwrap();
     assert_eq!((decoded.is_none(), save.is_err()), (true, true));
@@ -255,7 +429,7 @@ fn refuse_dangling_and_readable_settings_links_even_after_startup() {
     store.set_committed(Some(tab())).unwrap();
     assert!(store.shutdown(BUDGET).is_err());
     assert_eq!(fs::read_link(dir.file()).unwrap(), target);
-    fs::write(&target, codec::encode(&Snapshot::default())).unwrap();
+    fs::write(&target, TabSession::default().encode()).unwrap();
     assert!(Store::open(dir.file(), validate, BUDGET).is_err());
     fs::remove_file(dir.file()).unwrap();
     fs::remove_file(dir.0.join("settings.ini.lock")).unwrap();
@@ -299,7 +473,7 @@ fn slow_save_keeps_only_last_pending_snapshot() {
     let last = writes.recv_timeout(BUDGET).unwrap();
     assert_eq!(
         codec::decode(&last, validate).as_ref(),
-        Some(store.snapshot())
+        Some(store.session())
     );
     release.send(()).unwrap();
     store.shutdown(BUDGET).unwrap();
