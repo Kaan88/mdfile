@@ -990,6 +990,83 @@ fn startup_files_fail_as_folders_without_dispatch_or_replacing_the_saved_visit()
     }
 }
 
+#[cfg(all(windows, feature = "measure-m1"))]
+#[test]
+fn measurement_capture_tracks_painted_pages_and_row_barrier() {
+    use mdfile_core::location::PathRoot;
+    use mdshared_app::{dirlist::BatchOptions, dirwatch::Signal};
+    use mdshared_text::Bitmap;
+
+    let (fixture, mut app, _rx, base, drives) = isolated("capture-pages");
+    let PathRoot::Drive(letter) = *base.root() else {
+        panic!("local fixture required");
+    };
+    for name in ["c", "b", "a"] {
+        fs::write(fixture.0.join(name), []).unwrap();
+    }
+    let mut host = Host::new(&mut app);
+    app.pane.as_mut().unwrap().set_batch_options(
+        BatchOptions::new()
+            .with_max_entries(1)
+            .with_max_pending_batches(1),
+    );
+    app.begin_navigation(folder(base), None, Instant::now());
+    let damage = Rect::new(0., 0., 1280., 800.);
+    let mut image = Bitmap::new(1280, 800);
+    let mut gfx = Gfx::new();
+    let mut draw = |app: &mut MdfileApp| {
+        let mut p = Painter::new(&mut image, &mut gfx, 1.);
+        app.sidebar.begin_measurement(damage);
+        app.draw_content(&mut p, (1280., 800.), false, Instant::now());
+        assert_eq!(app.sidebar.painted_pins(), 7);
+        app.measurement_paint(damage)
+    };
+    assert!(matches!(
+        app.pane.as_ref().unwrap().phase(),
+        PanePhase::Loading { .. }
+    ));
+    assert!(draw(&mut app).is_none());
+    host.drain_until(&mut app, |a| a.pane.as_ref().unwrap().is_provisional());
+    let streamed = draw(&mut app).unwrap();
+    assert!(!streamed.complete);
+    assert!((1..4).contains(&streamed.rows));
+
+    host.drain_until(&mut app, |a| {
+        matches!(a.pane.as_ref().unwrap().phase(), PanePhase::Ready { .. })
+    });
+    let ready = draw(&mut app).unwrap();
+    assert!(ready.complete);
+    assert_eq!((ready.rows, ready.files), (4, 3));
+
+    // Geometry invalidation alone must block the still-valid row hits.
+    app.pages.geometry_changed();
+    assert!(
+        app.details
+            .measurement(app.pane.as_ref().unwrap(), damage)
+            .is_some()
+    );
+    assert!(app.measurement_paint(damage).is_none());
+    assert!(draw(&mut app).unwrap().complete);
+
+    // Reclassify only in memory, after the local read. Never attempt recovery.
+    drives.set_remote_unknown(letter);
+    let pane = app.pane.as_mut().unwrap();
+    let update = pane.handle_watch_report(pane.generation(), vec![Signal::Lost], Instant::now());
+    assert!(matches!(pane.phase(), PanePhase::Disconnected { .. }));
+    app.pages.observe(pane);
+    app.details.update(pane, update);
+    let obscured = draw(&mut app);
+    // The banner leaves real rows underneath. Only the page guard rejects them.
+    assert_eq!(
+        app.details
+            .measurement(app.pane.as_ref().unwrap(), damage)
+            .unwrap()
+            .rows,
+        4
+    );
+    assert!(obscured.is_none());
+}
+
 fn streamed_selection(back: bool) {
     let (fixture, mut app, rx, base, _) =
         isolated(if back { "stream-back" } else { "stream-target" });

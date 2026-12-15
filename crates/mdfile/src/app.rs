@@ -1371,6 +1371,13 @@ impl MdfileApp {
 
 #[cfg(feature = "measure-m1")]
 impl MdfileApp {
+    fn measurement_paint(&self, damage: Rect) -> Option<crate::measure::Paint> {
+        self.pane
+            .as_ref()
+            .filter(|_| !self.page_blocks_details())
+            .and_then(|p| self.details.measurement(p, damage))
+    }
+
     fn measure_present(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) -> std::io::Result<()> {
         use crate::measure::Next;
         self.opts
@@ -1915,11 +1922,7 @@ impl App for MdfileApp {
         }
         #[cfg(feature = "measure-m1")]
         if self.opts.measuring() {
-            let paint = self
-                .pane
-                .as_ref()
-                .filter(|_| !self.page_blocks_details())
-                .and_then(|p| self.details.measurement(p, damage));
+            let paint = self.measurement_paint(damage);
             // Host::frame has already called Presents::begin before draw.
             self.opts
                 .measurement
