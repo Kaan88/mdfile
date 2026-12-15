@@ -411,7 +411,23 @@ fn review_escape_during_return_from_failure_stops_reading() {
 #[cfg(windows)]
 #[test]
 fn review_immediate_disconnect_and_cancel_restore_committed_rows() {
-    let (_fixture, mut app, rx, base, drives) = isolated("disconnect");
+    disconnected_parent(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn later_visit_supersedes_disconnected_parent_save() {
+    disconnected_parent(true);
+}
+
+#[cfg(windows)]
+fn disconnected_parent(supersede: bool) {
+    let label = if supersede { "supersede" } else { "disconnect" };
+    let (fixture, mut app, rx, base, drives) = isolated(label);
+    let budget = Duration::from_secs(5);
+    let path = fixture.0.join("settings.ini");
+    let open = || mdfile_core::session::Store::open(path.clone(), |_| false, budget).unwrap();
+    *app.session.test_store() = Some(open());
     let child = base.join_segment("child");
     app.begin_navigation(folder(child.clone()), None, Instant::now());
     finish(&mut app, &rx);
@@ -448,6 +464,58 @@ fn review_immediate_disconnect_and_cancel_restore_committed_rows() {
     ));
     assert_eq!(app.details.selection().single(), Some(0));
     assert_eq!(app.history.origin(), Some(1));
+    let saved = |session: &mut Session| {
+        let store = session.test_store().take().unwrap();
+        store.shutdown(budget).unwrap();
+        let disk = open();
+        let tab = disk.snapshot().window.tab.clone().unwrap();
+        disk.shutdown(budget).unwrap();
+        tab.folder
+    };
+    let store = app.session.test_store().as_ref().unwrap();
+    assert_eq!(store.snapshot().window.tab.as_ref().unwrap().folder, child);
+    let pane = app.pane.as_mut().unwrap();
+    let disconnected = pane.generation();
+    pane.refresh_visible(Instant::now());
+    assert!(pane.active_read_id().is_some());
+    if supersede {
+        // Leave before polling the recovery. A late report must not revive
+        // the parent's deferred save after the next history commit.
+        go(&mut app, Control::Back);
+        finish(&mut app, &rx);
+        let pane = app.pane.as_mut().unwrap();
+        assert_ne!(pane.generation(), disconnected);
+        assert_eq!(pane.content_location().unwrap().as_folder(), Some(&child));
+        pane.handle_watch_report(
+            disconnected,
+            vec![mdshared_app::dirwatch::Signal::Lost],
+            Instant::now(),
+        );
+        app.resolve_selection();
+        // Even a fresh Ready listing for the same path isn't the old visit.
+        // Hold it before history reconciliation to exercise the session guard.
+        go(&mut app, Control::Up);
+        let pane = app.pane.as_mut().unwrap();
+        let end = Instant::now() + budget;
+        while pane.phase().is_loading() {
+            assert!(Instant::now() < end);
+            pane.poll(Instant::now());
+            std::thread::yield_now();
+        }
+        assert!(matches!(pane.phase(), PanePhase::Ready { .. }));
+        assert_eq!(pane.content_location().unwrap().as_folder(), Some(&base));
+        app.session.installed(pane, false);
+        assert_eq!(saved(&mut app.session), child);
+    } else {
+        let end = Instant::now() + budget;
+        while !matches!(app.pane.as_ref().unwrap().phase(), PanePhase::Ready { .. }) {
+            assert!(Instant::now() < end);
+            finish(&mut app, &rx);
+            std::thread::yield_now();
+        }
+        assert_eq!(app.pane.as_ref().unwrap().generation(), disconnected);
+        assert_eq!(saved(&mut app.session), base);
+    }
 }
 
 #[cfg(windows)]

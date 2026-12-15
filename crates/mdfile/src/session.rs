@@ -2,7 +2,7 @@
 //! and committed visit. See docs/M1-SESSION.md for startup and error policy.
 use crate::{app::Msg, navigation};
 use mdfile_core::{
-    listing::{PanePhase, real::RealPaneListing},
+    listing::{Generation, PanePhase, real::RealPaneListing},
     location::{FolderPath, Location},
     session::{Start, Store, Tab, WindowSession},
     trace::StartupTrace,
@@ -36,12 +36,18 @@ fn on_system_drive(path: &Path, system_root: Option<&Path>) -> bool {
 #[derive(Default)]
 pub struct Session {
     store: Option<Store>,
+    awaiting_ready: Option<Generation>,
     state_enabled: bool,
     place: Saver,
     trace_first_visit: bool,
 }
 
 impl Session {
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_store(&mut self) -> &mut Option<Store> {
+        &mut self.store
+    }
+
     pub fn open(cx: &mut Cx<'_, Msg>, trace: &mut StartupTrace) -> Self {
         let mut session = Self {
             trace_first_visit: std::env::var_os("MDFILE_SESSION_TRACE").as_deref()
@@ -112,13 +118,21 @@ impl Session {
         }
     }
 
-    /// A new folder must pass History's generation check. Subsequent view
-    /// changes can only update the sort for that same committed folder.
+    /// History can commit interactive rows just as their watch disconnects.
+    /// Background recovery retains the generation; navigation replaces it.
     pub fn installed(&mut self, pane: &RealPaneListing, new_visit: bool) {
-        let PanePhase::Ready { location } = pane.phase() else {
-            return;
+        let location = match pane.phase() {
+            PanePhase::Disconnected { .. } => {
+                if new_visit {
+                    self.awaiting_ready = Some(pane.generation());
+                }
+                return;
+            }
+            PanePhase::Ready { location } => location,
+            _ => return,
         };
-        if new_visit && self.trace_first_visit {
+        let recovered = self.awaiting_ready.take() == Some(pane.generation());
+        if (new_visit || recovered) && self.trace_first_visit {
             self.trace_first_visit = false;
             if let Some(view) = pane.displayed_view() {
                 eprintln!(
@@ -131,7 +145,7 @@ impl Session {
             }
         }
         let Some(store) = &mut self.store else { return };
-        if !new_visit {
+        if !new_visit && !recovered {
             let Some(tab) = &store.snapshot().window.tab else {
                 return;
             };

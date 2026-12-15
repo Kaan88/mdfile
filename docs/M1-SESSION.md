@@ -44,7 +44,10 @@ windows. Neither routing nor shell registration happens here.
 4. After reconciling the current visit and on installed sort changes, call
    `set_committed(Tab::committed(pane))`. Only Ready contributes a folder and
    `displayed_view().sort`; pending requests, failures and disconnects leave
-   the last good snapshot intact. No filter, temporary hidden reveal,
+   the last good snapshot intact. If History commits a disconnected folder,
+   remember its pane generation until that same visit becomes Ready. A later
+   navigation supersedes it; cancellation that restores disconnected rows
+   records the restored generation. No filter, temporary hidden reveal,
    selection, history or scroll is saved. With one M1 tab a successful CLI
    visit replaces the saved visit; M2 should keep the restored tabs and add
    a separate CLI tab (PLAN §3).
