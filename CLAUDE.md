@@ -1,8 +1,7 @@
 # mdfile: working notes for agents
 
-A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-14):
-M0's Windows runs are done on the local branch `m0-windows` (see below): S1–S8 run and reviewed,
-with a few optional owner checks left and S8's laptop cold series in progress.**
+A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
+`m1/08-pathbar` builds on `m1/09-net`. The real window now has an editable address bar.**
 
 ## Read first
 
@@ -15,6 +14,11 @@ with a few optional owner checks left and S8's laptop cold series in progress.**
    are on `m0-windows` (which merges every spike branch) until it is merged into `main`.
 
 ## Where things stand
+
+| M1 task | On this branch | Next |
+|---|---|---|
+| 1–4, 9 | Workspace and window, parser, pane listing, streaming and network protections | Carry the common toolkit pin forward as the remaining toolkit changes merge |
+| 8 | PathBar (#395), asynchronous folder menus/completion and typed destinations. Only a listing summary until Details lands. | Task 6: render the listing and its selected file; task 7: feed history through `navigate`. Task 10 supplies mapped-drive classification. |
 
 Every spike is throwaway code in `spikes/<sN-name>/` with a one-page result in `docs/spikes/`.
 Each pins the toolkit by git to `745a07306ab5717c1e06f831bb4e309eddabc6df` (`745a073`) and builds
@@ -48,7 +52,7 @@ PRs #1–#9 are all merged into `m0-windows` (`#8→#6`, `#5/#6→#3`, `#7→#2`
 merged, #1–#9 are redundant and the owner closes them.
 
 **PLAN.md is updated from M0 (2026-12-14):** the owner approved folding all 12 proposals from
-`docs/spikes/README.md` into PLAN.md (in PR #10). M1 starts only on the owner's go.
+`docs/spikes/README.md` into PLAN.md (in PR #10). M1 is underway on the stacked branches above.
 
 Any spike that fails changes PLAN.md before code depends on it.
 
@@ -67,7 +71,7 @@ was run and what was not, with the Windows version and the display scale. Result
   `markdown-shared-rs`, `sprawl` and `markdown-viewer-rs` (all public). For the toolkit, fetch
   and check out the pin: `git -C ref/markdown-shared-rs fetch --depth 400 origin main` then
   `git -C ref/markdown-shared-rs checkout 745a073`. Never edit, build or run cargo inside `ref/`.
-- M1 product code pins toolkit main `0588e518` (owner, 2026-12-14); the spikes stay on `745a073`.
+- M1 product code pins toolkit `616ce566` (#392 branch including #395); the spikes stay on `745a073`.
   Read the toolkit's `docs/CHANGES.md` when moving the pin.
 - Cargo: use the defaults. Never set a custom target or build directory (the user's global
   CLAUDE.md explains why).

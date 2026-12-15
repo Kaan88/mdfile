@@ -51,6 +51,7 @@ no web view, no UI framework). It is the same family as mdview (markdown-viewer-
 | Question (PLAN.md §10) | Answer |
 |---|---|
 | 1 Look and icons | Look A with drawn icons. Fluent and system icons as theme options only if cheap |
+| Follow-up: visual fidelity (2026-12-15) | Follow the mockups almost down to the pixel. Compare actual renders against Look A with drawn icons at 1280×800, 1:1. |
 | 2 Context menu | The merged menu, drawn by mdfile |
 | 3 Search service | **Optional** and **least resources**: not installed by default, started on demand, exits when idle, nothing running between searches. The owner asked whether an elevated service makes Explorer ask for UAC: it doesn't (one prompt at install only) |
 | 4 Win+E with a window open | A setting: new tab (default) or new window |

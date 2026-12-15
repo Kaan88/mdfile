@@ -1,6 +1,6 @@
 //! Main window application (`host::App`), starting from `app_skeleton`.
 //!
-//! M1 task 1 shows an empty window with the family title row and command bar, reading every size
+//! M1 tasks 1 and 8 show the family title row, command bar and address field, reading every size
 //! and radius from [`Skin`], recording a [`StartupTrace`], and keeping process-owned and
 //! window-owned state separated via [`AppState`] and [`WindowKey`].
 
@@ -10,6 +10,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
+use mdfile_core::completion::Destination;
+use mdfile_core::listing::{
+    PanePhase,
+    real::{RealPaneListing, real_pane_listing},
+};
 use mdfile_core::net::NetServices;
 use mdfile_core::state::{AppState, WindowKey};
 use mdfile_core::trace::{FIRST_FRAME, StartupTrace};
@@ -22,12 +27,15 @@ use mdshared_ui::host::{App, Button, Cx, Event, Presented};
 use mdshared_ui::press::{self, Armed};
 use mdshared_ui::theme::{DARK, LIGHT, Palette};
 
+use crate::pathbar::{Action, AddressBar};
 use crate::skin::Skin;
 
 /// Messages sent from worker threads to the window loop.
 pub enum Msg {
     /// The system's light or dark setting may have changed (Linux's settings portal).
     Theme,
+    Address,
+    Listing,
 }
 
 /// Interactive targets in the empty M1 task 1 window.
@@ -58,6 +66,11 @@ pub struct RunOptions {
 }
 
 pub struct MdfileApp {
+    address: AddressBar,
+    pane: Option<RealPaneListing>,
+    select_name: Option<String>,
+    selected_row: Option<usize>,
+    toast: Option<String>,
     state: AppState,
     window_key: WindowKey,
     skin: Skin,
@@ -83,6 +96,11 @@ impl MdfileApp {
         let mut state = AppState::with_net(net);
         let window_key = state.open_window();
         Self {
+            address: AddressBar::new(skin, state.process.caches.net.clone()),
+            pane: None,
+            select_name: None,
+            selected_row: None,
+            toast: None,
             state,
             window_key,
             skin,
@@ -178,6 +196,132 @@ impl MdfileApp {
         mdshared_ui::platform::watch_system_dark(move || {
             proxy.send(Msg::Theme);
         });
+        let proxy = cx.proxy();
+        self.address.start(move || {
+            proxy.send(Msg::Address);
+        });
+        let proxy = cx.proxy();
+        self.pane = Some(real_pane_listing(
+            &self.state.process.caches.net,
+            move || {
+                proxy.send(Msg::Listing);
+            },
+        ));
+    }
+
+    // Task 7: route all sources through this one active-pane transition for history.
+    fn navigate(&mut self, cx: &mut Cx<'_, Msg>, dest: Destination) {
+        let Some(pane) = self.pane.as_mut() else {
+            return;
+        };
+        self.address.show(dest.folder);
+        self.select_name = dest.select;
+        self.selected_row = None;
+        if !pane.filter().is_empty() {
+            pane.set_filter("", cx.now());
+        }
+        pane.navigate(self.address.base().clone(), cx.now());
+        self.schedule_listing(cx);
+    }
+
+    fn schedule_listing(&self, cx: &mut Cx<'_, Msg>) {
+        if let Some(at) = self.pane.as_ref().and_then(RealPaneListing::next_deadline) {
+            cx.timer_at("listing", at);
+        } else {
+            cx.cancel_timer("listing");
+        }
+    }
+
+    fn address_action(&mut self, cx: &mut Cx<'_, Msg>, action: Action) {
+        match action {
+            Action::Navigate(dest) => self.navigate(cx, dest),
+            Action::Explorer => {
+                self.toast = Some("Opened in Explorer".into());
+                cx.timer_at("toast", cx.now() + Duration::from_secs(3));
+            }
+            Action::Search(text) => {
+                // M1 fallback for the explicit search row until the search pane lands.
+                if let Some(pane) = self.pane.as_mut() {
+                    if pane.target_location().is_none() {
+                        pane.navigate(self.address.base().clone(), cx.now());
+                    }
+                    self.select_name = None;
+                    self.selected_row = None;
+                    pane.set_filter(&text, cx.now());
+                    self.schedule_listing(cx);
+                }
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    // Resolve against committed rows only: provisional row numbers change on the final sort.
+    fn resolve_selection(&mut self) {
+        self.selected_row = None;
+        let Some(name) = &self.select_name else {
+            return;
+        };
+        let Some(pane) = &self.pane else { return };
+        let PanePhase::Ready { location } = pane.phase() else {
+            return;
+        };
+        let Some(listing) = pane.listing() else {
+            return;
+        };
+        let Some(folder) = location.as_folder() else {
+            return;
+        };
+        let path = folder.to_path_buf().join(name);
+        self.selected_row = listing.row_of(&path).or_else(|| {
+            if !cfg!(windows) {
+                return None;
+            }
+            listing
+                .visible()
+                .position(|entry| entry.name.eq_ignore_ascii_case(name))
+        });
+        if let Some(entry) = self.selected_row.and_then(|row| pane.row(row)) {
+            self.select_name = Some(entry.name.clone());
+        } else {
+            self.select_name = None;
+        }
+    }
+
+    // Task 6 replaces this compact feedback with Details.
+    fn draw_destination(&self, p: &mut Painter, w: f32) {
+        let Some(pane) = &self.pane else { return };
+        let label = if let Some(toast) = &self.toast {
+            toast.clone()
+        } else {
+            match pane.phase() {
+                PanePhase::Idle => return,
+                PanePhase::Failed(err) => err.summary.clone(),
+                PanePhase::Disconnected { .. } => "Connection lost".into(),
+                PanePhase::Loading { .. } => pane
+                    .phase()
+                    .connecting_label()
+                    .unwrap_or_else(|| "Loading…".into()),
+                _ if !pane.filter().is_empty() => format!(
+                    "Search for ‘{}’ · {} matches",
+                    pane.filter(),
+                    pane.row_count()
+                ),
+                _ if let Some(entry) = self.selected_row.and_then(|row| pane.row(row)) => {
+                    format!("Selected: {}", entry.name)
+                }
+                _ => format!("{} items", pane.row_count()),
+            }
+        };
+        let x = self.skin.address_x;
+        p.text(
+            Face::Ui,
+            self.skin.font_size,
+            x,
+            self.skin.bar_rect(w).bottom() + self.skin.row_h,
+            &label,
+            self.pal.muted,
+            (w - x).max(0.0),
+        );
     }
 }
 
@@ -197,6 +341,20 @@ impl App for MdfileApp {
         let w = cx.size().0;
         if press::is_lost(&event) {
             self.let_go(cx);
+        }
+        if self.post_first_frame_started {
+            let (taken, action) = self.address.input(cx, &event);
+            if let Some(action) = action {
+                self.address_action(cx, action);
+            }
+            if taken
+                && !matches!(
+                    event,
+                    Event::PointerMove { .. } | Event::PointerLeave | Event::Release { .. }
+                )
+            {
+                return;
+            }
         }
         match event {
             Event::PointerMove { x, y } => {
@@ -261,6 +419,22 @@ impl App for MdfileApp {
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
         match message {
+            Msg::Address => {
+                if let Some(action) = self.address.poll(cx.now()) {
+                    self.address_action(cx, action);
+                }
+                self.address.schedule(cx);
+                cx.request_redraw_all();
+            }
+            Msg::Listing => {
+                if let Some(pane) = self.pane.as_mut()
+                    && pane.poll(cx.now()).changed
+                {
+                    self.resolve_selection();
+                    cx.request_redraw_all();
+                }
+                self.schedule_listing(cx);
+            }
             Msg::Theme => {
                 let dark = mdshared_ui::platform::system_is_dark();
                 if dark != self.pal.dark {
@@ -273,6 +447,18 @@ impl App for MdfileApp {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        match name {
+            "address" => {
+                self.address.tick(cx);
+                self.message(cx, Msg::Address);
+            }
+            "listing" => self.message(cx, Msg::Listing),
+            "toast" => {
+                self.toast = None;
+                cx.request_redraw_all();
+            }
+            _ => {}
+        }
         if name == "close" {
             self.state.close_window(self.window_key);
             cx.exit();
@@ -338,6 +524,15 @@ impl App for MdfileApp {
         p.fill(bar, pal.bar);
         let px = p.px();
         p.fill(Rect::new(bar.x, bar.y + bar.h - px, bar.w, px), pal.line);
+        self.draw_destination(p, w);
+        let ime = self.address.draw(
+            p,
+            &pal,
+            skin,
+            Rect::new(0.0, 0.0, w, cx.size().1),
+            cx.focused(),
+        );
+        cx.set_ime_focus(ime);
     }
 
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
@@ -349,8 +544,13 @@ impl App for MdfileApp {
     #[cfg(feature = "a11y")]
     fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut a11y::Tree) -> accesskit::NodeId {
         let root = tree.root();
-        tree.add(root, a11y::window(cx.title(), cx.scale(), vec![]));
-        root
+        let nodes = self.address.nodes(tree);
+        tree.add(root, a11y::window(cx.title(), cx.scale(), vec![nodes.bar]));
+        if nodes.focus == nodes.bar {
+            root
+        } else {
+            nodes.focus
+        }
     }
 }
 

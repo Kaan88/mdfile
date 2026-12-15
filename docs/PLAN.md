@@ -793,7 +793,7 @@ roadmap's rule asks.
 
 | # | Item | Row | Where | Needed by |
 |---|---|---|---|---|
-| 1 | Breadcrumb bar with path completion | L6 (open) | T | M1 |
+| 1 | Breadcrumb bar with path completion | L6 (#395 merged; completion in mdfile) | T | M1 |
 | 2 | Listing with streamed rows, compact entries and indexes, attribute bits and off-thread preparation. [S8 F1b follow-ups](spikes/s8-lean.md#proposed-plan-follow-ups) | F1b (new) | T | M1 |
 | 3 | Volumes: drives, labels, free space, arrival/removal, never blocking; identified by volume GUID | F4 (open) | T | M1 |
 | 4 | Remote folders: watcher re-read off or slowed | F2 addition (new) | T | M1 |
@@ -1059,7 +1059,7 @@ work that mdfile pins.
 | 5 | T: F1b part 2, compact entries with OS-string names and attribute bits, compact normalized-name keys and path indexes, and move listing preparation and large-list disposal off the UI thread. [S8 headless measurements](spikes/s8-lean.md#headless-dirlist) | 4 |
 | 6 | Details view: `rows` + `table` + `select` over the listing; hover, selection, focus ring, type-to-jump, rubber band (§6 item 19, T); column widths saved | 3 |
 | 7 | Navigation: back, forward, up with scroll and selection restore; mouse buttons 4/5; the keys of section 3.5 that apply | 6 |
-| 8 | T: L6 breadcrumb bar (segments, sibling menus, middle collapse, turns into a field); then completion requests through a worker | 2 |
+| 8 | L6 (#395) integrated on `m1/08-pathbar`: segments, sibling menus, middle collapse, editable address, bounded completion and file-target probes via task 9. `Destination` feeds the active listing; task 6 supplies Details and task 7 adds history. Explicit search uses the current-folder name filter until search ships. | 2, 9 |
 | 9 | `mdfile-core::net`: reachability cache, deadlines, per-server cap, abandoned reads; test with a black-holed address that the UI thread never blocks over 16 ms | 3 |
 | 10 | T: F4 volumes (letters and types at once, labels and free space on workers, change notifications), with a cache file | — |
 | 11 | Sidebar: `sections` + `pane` with Pinned (known folders for now) and Drives from the cache; collapse state saved; Ctrl+B | 10 |

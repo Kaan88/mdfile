@@ -11,6 +11,7 @@
 //!   winit's plain `CoInitializeEx` for the taskbar button stays and is accepted (PLAN §1).
 
 mod app;
+mod pathbar;
 mod skin;
 
 use std::path::PathBuf;

@@ -22,6 +22,9 @@ try {
     Invoke-Step 'cargo clippy --locked --workspace --all-targets -- -D warnings' {
         cargo clippy --locked --workspace --all-targets -- -D warnings
     }
+    Invoke-Step 'cargo check --locked -p mdfile --no-default-features' {
+        cargo check --locked -p mdfile --no-default-features
+    }
     Invoke-Step 'cargo test --locked --workspace' {
         cargo test --locked --workspace
     }
