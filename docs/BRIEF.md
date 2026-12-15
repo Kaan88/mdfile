@@ -64,6 +64,7 @@ no web view, no UI framework). It is the same family as mdview (markdown-viewer-
 | Follow-up: resident search service (2026-12-14) | Keep PLAN's Advanced switch "Keep the search service running", off by default; on-demand start and idle exit stay the default |
 | Follow-up: Tree view | Owner unsure; the plan's recommendation stands provisionally (open folders remembered per folder), revisit in a build |
 | Follow-up: new window before M6 | A second process with its own queue and undo is fine for pre-1.0 builds |
+| Follow-up: COM before the first frame (2026-12-14) | No OLE or drop-target registration before the first frame. winit's own taskbar `CoInitializeEx`, which nothing outside winit can turn off, is accepted rather than patching winit |
 | Remaining defaults | Accepted as recommended: index for enrolled accounts only; Home for the first window and Ctrl+T; no admin-only operations in v1; Windows 11 22H2+; no background instance |
 | Spikes | S1 and S2 (registry) in a VM; S5 (index service) on the real PC; each removed afterwards |
 | Repository | Kaan88/mdfile, **private** |

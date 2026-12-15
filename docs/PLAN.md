@@ -115,9 +115,12 @@ S5's installed C: service returned all ten warm name replies within 50 ms, with 
 the full query set. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14)
 
 One rule makes the start targets checkable: **before the first frame the process reads its
-settings file, its cached sidebar and its icon cache, and nothing else.** No COM, no shell, no
-network, no file-system call on a path the user chose. A test fails when a new stage appears in
-the trace before "first frame".
+settings file, its cached sidebar and its icon cache, and nothing else.** No OLE and no drop
+target registration, no shell, no network, no file-system call on a path the user chose. A test
+fails when a new stage appears in the trace before "first frame". One exception, accepted by the
+owner on 2026-12-14: winit 0.30.13 calls `CoInitializeEx` (STA) for the taskbar button on every
+window it creates, and nothing outside winit can turn that off. That plain COM start is allowed;
+it is inside the measured first-frame time. mdfile itself starts no COM before the first frame.
 
 What the brief's "one small exe" means: mdfile is one exe and needs nothing else. The search
 service is a second, optional binary that the owner chose to keep optional and on demand.
@@ -808,6 +811,16 @@ roadmap's rule asks.
 | 16 | Several windows in one host loop, sized L (4–5 weeks). Start alongside M4 or M5. [S6 sizing](spikes/s6-windows.md#size-and-implementation-order) | W1b (open) | T | M6 integration requires the Windows host checks |
 | 17 | Hidden and reordered columns | L4 (open) | T | after 1.0 |
 | 18 | Modal repaint recovery for lost paints, `ModalDropped` and completed work whose wake cannot be reposted. Add the full Win32 queue regression. [S3 modal recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) | L8 host follow-up | T | M5 |
+| 19 | Rubber-band selection over `rows` (`select::Marquee`), started from empty space; in details view a drag on the icon or name starts a drag instead (§3.4) | new | T | M1 (task 6) |
+
+**Shared with Inbound (2026-12-14).** Inbound's Alternative B port study (`Kaan88/inbound`, `docs/plans/mdshared-port-antigravity/plan-alt-b.md`, same toolkit pin) needs several of these items. Build each once to both apps' needs and say so in its toolkit pull request:
+
+- Item 1 (L6) is Inbound's C3 `PathBar`. Also give it an Up button, a star toggle with a flyout, `Ctrl+L` to edit, and room for an inline filter box beside it. Completion stays mdfile's.
+- Item 15 and 18 (L8) underlie Inbound's C5 drag-out (`start_file_drag`, `CF_HDROP`, release pressed widgets on return). Start from S3's findings: the modal-loop redraw freeze and its fix.
+- Item 9 (F5) is Inbound's C4 by-extension icons, called in-process off the UI thread; mdfile calls it from its helper process. The API must work for both.
+- Item 19 is part of Inbound's C7 table polish, which also asks for double-click column-edge reset and `Shift+Left/Right` resizing.
+- Item 16 (W1b) is Inbound's optional C9 pop-out windows.
+- Items 2 and 3 serve Inbound's This PC pane (`dirlist`) and its free-space bar.
 
 Already there and used as is (checked in the catalogue and code): `host`, `chrome`, `rows`,
 `table`, `grid`, `select`, `rename`, `sections`, `pane`, `outline`, `splitter`, `palette`,
@@ -1039,12 +1052,12 @@ work that mdfile pins.
 |---|---|---|
 | 1 | Create the workspace: three crates, the toolkit pin, CI-less test script, `app.rs` from `app_skeleton` showing an empty window with the family title row and bar, every size and radius read from `skin.rs` (one skin, look A); startup trace with a "first frame" mark and the test that fails on new stages before it. Split process-owned queue, journal, history, settings and caches from tabs, panes, selection, focus and popups owned by a window key. [S6 state split](spikes/s6-windows.md#size-and-implementation-order) | — |
 | 1a | **T: CS5 metric-driven chrome and panes.** Add backward-compatible chrome and pane layout, drawing and hit-testing variants that take caller-supplied metrics and radii, keeping look A defaults for existing applications. Pin the toolkit change and route mdfile's skin through these APIs; test default equivalence and non-default metrics. Needed before tasks 6 and 11. | 1 |
-| 1b | **T: host switch to turn off winit's drop target** (§6 item 15, from S3), so no COM starts before first frame; mdfile sets it once pinned. Needed before task 14's measurement. | — |
+| 1b | **T: host switch to turn off winit's drop target** (§6 item 15, from S3), so no OLE starts before first frame (winit's own taskbar `CoInitializeEx` stays, see §1); mdfile sets it once pinned. Needed before task 14's measurement. Toolkit PR Kaan88/markdown-shared-rs#391 | — |
 | 2 | `mdfile-core::location` and `address`: parse quoted paths, slashes, `file://`, UNC, `%env%`, relative paths; table-driven tests (no disk) | 1 |
 | 3 | `mdfile-core::listing`: a pane's listing over `dirlist` + `dirwatch` with the load stages (150 ms / 2 s / 15 s) as a state machine driven by a fake clock. Use generation numbers and apply streamed batches as they arrive. [S8 streaming follow-up](spikes/s8-lean.md#proposed-plan-follow-ups) | 1, 4 |
 | 4 | T: F1b part 1, stream usable batches from `FolderRead` before the full listing is prepared. [S8 streaming follow-up](spikes/s8-lean.md#proposed-plan-follow-ups) | — |
 | 5 | T: F1b part 2, compact entries with OS-string names and attribute bits, compact normalized-name keys and path indexes, and move listing preparation and large-list disposal off the UI thread. [S8 headless measurements](spikes/s8-lean.md#headless-dirlist) | 4 |
-| 6 | Details view: `rows` + `table` + `select` over the listing; hover, selection, focus ring, type-to-jump; column widths saved | 3 |
+| 6 | Details view: `rows` + `table` + `select` over the listing; hover, selection, focus ring, type-to-jump, rubber band (§6 item 19, T); column widths saved | 3 |
 | 7 | Navigation: back, forward, up with scroll and selection restore; mouse buttons 4/5; the keys of section 3.5 that apply | 6 |
 | 8 | T: L6 breadcrumb bar (segments, sibling menus, middle collapse, turns into a field); then completion requests through a worker | 2 |
 | 9 | `mdfile-core::net`: reachability cache, deadlines, per-server cap, abandoned reads; test with a black-holed address that the UI thread never blocks over 16 ms | 3 |
