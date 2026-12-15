@@ -180,8 +180,7 @@ impl Pages {
     // Refresh and focus recovery can fail synchronously without a poll update.
     pub(super) fn observe_transition(&mut self, pane: &RealPaneListing, details: &mut Details) {
         if kind(pane).is_some() && !self.matches(pane) {
-            details.blur();
-            details.clear_hover();
+            details.reset_page_input();
         }
         self.observe(pane);
     }
@@ -432,21 +431,32 @@ impl MdfileApp {
         }
     }
 
-    pub(super) fn route_to_details(&mut self, event: &Event) -> bool {
-        if !self.page_blocks_details() {
-            return true;
-        }
-        if !self.inspect_lost(event) {
+    pub(super) fn route_to_details(&self, event: &Event) -> bool {
+        !self.page_blocks_details() || self.inspect_lost(event)
+    }
+
+    pub(super) fn inspect_input(&mut self, event: &Event, changed: bool) -> bool {
+        if self
+            .pages
+            .painted
+            .as_ref()
+            .is_none_or(|(_, page)| page.kind != Kind::Lost)
+        {
             return false;
         }
+        let before = (self.pages.hover, self.pages.focused);
         match event {
             Event::PointerMove { .. } | Event::PointerLeave => {
                 self.pages.input(event);
             }
-            Event::Wheel { .. } => {}
-            _ => self.pages.blur(),
+            Event::Press { .. } | Event::Key(_) if changed => self.pages.blur(),
+            #[cfg(feature = "a11y")]
+            Event::Action(req) if changed && self.details.action_takes_focus(req) => {
+                self.pages.blur()
+            }
+            _ => {}
         }
-        true
+        before != (self.pages.hover, self.pages.focused)
     }
 
     #[cfg(feature = "a11y")]
@@ -512,6 +522,7 @@ impl MdfileApp {
                             "This server is temporarily unavailable. Try again in {seconds} s."
                         ),
                     );
+                    cx.timer_at("toast", entry.until.min(cx.now() + Duration::from_secs(3)));
                 } else if pane.active_read_id().is_none() {
                     self.toast = None;
                     self.control(cx, Control::Refresh);

@@ -358,6 +358,12 @@ impl Details {
         }
     }
 
+    pub fn reset_page_input(&mut self) {
+        self.blur();
+        self.clear_hover();
+        self.header_focus = None;
+    }
+
     pub fn update(&mut self, pane: &RealPaneListing, update: ListingUpdate) {
         // A small folder can go straight from Quiet to Ready, with no
         // intermediate empty layout to clamp the previous scroll offsets.
@@ -366,16 +372,14 @@ impl Details {
             self.rows.scroll = 0.;
             self.across = 0.;
         }
-        // The page owns subsequent releases. End any header or scrollbar
-        // capture here, while preserving drags across ordinary row refreshes.
-        if (matches!(pane.phase(), PanePhase::Disconnected { .. }) && !self.dimmed)
+        // The painted page owns releases until redraw. End captures both
+        // entering and leaving the snapshot, but not on ordinary refreshes.
+        if matches!(pane.phase(), PanePhase::Disconnected { .. }) != self.dimmed
             || (matches!(pane.phase(), PanePhase::Ready { .. })
                 && pane.row_count() == 0
                 && !pane.view_pending())
         {
-            self.blur();
-            self.clear_hover();
-            self.header_focus = None;
+            self.reset_page_input();
         }
         let maps = if self.provisional {
             update.provisional_remap.into_iter().collect()

@@ -847,6 +847,9 @@ impl App for MdfileApp {
                 && let Some(pane) = self.pane.as_mut()
             {
                 let effect = self.details.route_input(pane, &event, cx.mods(), cx.now());
+                if self.inspect_input(&event, effect.changed) {
+                    cx.request_redraw_all();
+                }
                 if matches!(event, Event::PointerMove { .. })
                     && let Some(cursor) = self.details.cursor()
                 {
@@ -854,7 +857,7 @@ impl App for MdfileApp {
                 }
                 if effect.changed {
                     #[cfg(feature = "a11y")]
-                    if matches!(&event, Event::Action(request) if matches!(request.action,accesskit::Action::Focus|accesskit::Action::Click))
+                    if matches!(&event, Event::Action(request) if self.details.action_takes_focus(request))
                     {
                         if self.address.active() {
                             cx.cancel_ime_composition();
@@ -1004,6 +1007,7 @@ impl App for MdfileApp {
             }
             "listing" => self.message(cx, Msg::Listing),
             "recovery" => self.poll_recovery(cx),
+            "page-status" => cx.request_redraw_all(),
             "details" => {
                 self.schedule_details(cx);
                 cx.request_redraw_all();
@@ -1095,11 +1099,16 @@ impl App for MdfileApp {
             nav(self.hover),
             nav(self.pressed.held().copied()),
         );
-        self.draw_page(
+        if let Some(at) = self.draw_page(
             p,
             cx.size(),
             cx.focused() && !self.address.active() && self.history_menu.is_none(),
-        );
+            cx.now(),
+        ) {
+            cx.timer_at("page-status", at);
+        } else {
+            cx.cancel_timer("page-status");
+        }
         let ime = self.address.draw(
             p,
             &pal,

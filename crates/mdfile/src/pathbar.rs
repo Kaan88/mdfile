@@ -421,9 +421,12 @@ impl AddressBar {
         {
             if path.edit_text().len() > MAX_ADDRESS {
                 self.bar.set_error("Address too long");
-            } else if path.is_root() || text.trim().trim_matches('"').ends_with(['/', '\\']) {
-                // Directory syntax is unambiguous. The listing owns the one
-                // deadline, quarantine check, error page and cancellable visit.
+            } else if (path.is_root() || text.trim().trim_matches('"').ends_with(['/', '\\']))
+                && (!matches!(path.root(), PathRoot::Drive(_))
+                    || self.net.reachability().classifier().drive_letters_known())
+            {
+                // The listing owns definitive folders, except that unknown
+                // letters still require the isolated, cancellable stat lane.
                 return Some(Action::Navigate(Destination {
                     folder: path.clone(),
                     select: None,

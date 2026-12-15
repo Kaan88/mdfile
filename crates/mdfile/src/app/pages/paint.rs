@@ -2,7 +2,14 @@ use super::*;
 use mdshared_ui::gfx::mix;
 
 impl MdfileApp {
-    pub(in crate::app) fn draw_page(&mut self, p: &mut Painter, size: (f32, f32), focus: bool) {
+    pub(in crate::app) fn draw_page(
+        &mut self,
+        p: &mut Painter,
+        size: (f32, f32),
+        focus: bool,
+        now: Instant,
+    ) -> Option<Instant> {
+        let mut expires = None;
         let page = self.pane.as_ref().and_then(|pane| {
             let kind = kind(pane)?;
             let stamp = if kind == Kind::Lost {
@@ -42,13 +49,12 @@ impl MdfileApp {
             } else if kind == Kind::Lost && pane.active_read_id().is_some() {
                 page.status.push_str(" · Reconnecting…");
             } else if matches!(kind, Kind::Failed | Kind::Lost)
-                && pane.target_location().is_some_and(|l| {
-                    pane.reachability()
-                        .check_location(l, Instant::now())
-                        .is_some()
-                })
+                && let Some(entry) = pane
+                    .target_location()
+                    .and_then(|l| pane.reachability().check_location(l, now))
             {
                 page.status.push_str(" · Retry temporarily unavailable");
+                expires = Some(entry.until);
             }
             Some((pane.generation(), page))
         });
@@ -59,8 +65,7 @@ impl MdfileApp {
         {
             self.pages.blur();
             if page.is_some() {
-                self.details.blur();
-                self.details.clear_hover();
+                self.details.reset_page_input();
             }
         }
         self.pages.barrier = false;
@@ -94,6 +99,7 @@ impl MdfileApp {
         );
         self.pages
             .paint(p, &self.pal, self.skin, self.details.pane_rect(size), focus);
+        expires
     }
 }
 
@@ -199,26 +205,6 @@ impl Pages {
             if focus && self.focused == Some(cmd) {
                 p.outline(rect.inset(-s.page_progress), s.radius, pal.accent);
             }
-            if cmd == Explorer {
-                let mut line = Rect::new(
-                    r.x + s.page_gap,
-                    rect.bottom() + s.page_gap,
-                    (r.w - 2. * s.page_gap).max(0.),
-                    s.secondary_size * 1.25,
-                );
-                let mut text = String::new();
-                for word in EXPLORER_LIMITS.split_whitespace() {
-                    let next = format!("{text} {word}");
-                    if !text.is_empty() && p.measure(Face::Ui, s.secondary_size, &next) > line.w {
-                        p.text_center(Face::Ui, s.secondary_size, line, &text, pal.muted);
-                        line.y += line.h;
-                        text = word.to_owned();
-                    } else {
-                        text = next.trim_start().into();
-                    }
-                }
-                p.text_center(Face::Ui, s.secondary_size, line, &text, pal.muted);
-            }
         }
         p.restore(clip);
     }
@@ -303,17 +289,41 @@ impl Page {
             s.secondary_size * 1.25 + gap
         };
         let margin = if connecting { s.radius } else { s.name_pad };
-        let h = s.page_icon + gap + heading + message + system + gap + margin + buttons_h;
+        let mut note = Vec::new();
+        if self.buttons.iter().any(|b| b.0 == Explorer) {
+            let mut text = String::new();
+            for word in EXPLORER_LIMITS.split_whitespace() {
+                let next = format!("{text} {word}");
+                if !text.is_empty() && p.measure(Face::Ui, s.secondary_size, &next) > content.w {
+                    note.push(text);
+                    text = word.to_owned();
+                } else {
+                    text = next.trim_start().into();
+                }
+            }
+            note.push(text);
+        }
+        let line_h = s.secondary_size * 1.25;
+        let note_h = if note.is_empty() {
+            0.
+        } else {
+            gap + note.len() as f32 * line_h
+        };
+        let body = heading + message + system + gap + margin + buttons_h + note_h;
+        let icon = s.page_icon.min(content.h - body - gap);
+        let h = body + if icon >= s.icon_size { icon + gap } else { 0. };
         let mut y = r.cy() - h / 2. + if connecting { s.page_progress / 2. } else { 0. };
         let network = connecting || self.buttons.iter().any(|b| b.0 == Settings);
-        p.icon(
-            if network { glyph::GLOBE } else { glyph::FOLDER },
-            s.page_icon,
-            r.cx(),
-            y + s.page_icon / 2.,
-            if network { pal.muted } else { pal.folder },
-        );
-        y += s.page_icon + gap;
+        if icon >= s.icon_size {
+            p.icon(
+                if network { glyph::GLOBE } else { glyph::FOLDER },
+                icon,
+                r.cx(),
+                y + icon / 2.,
+                if network { pal.muted } else { pal.folder },
+            );
+            y += icon + gap;
+        }
         let baseline = 0.5 * p.px();
         let line = |y: f32, h| Rect::new(content.x, y - baseline, content.w, h);
         p.text_center(
@@ -345,6 +355,15 @@ impl Page {
             y += system;
         }
         y += margin;
+        for (i, text) in note.iter().enumerate() {
+            p.text_center(
+                Face::Ui,
+                s.secondary_size,
+                line(y + buttons_h + gap + i as f32 * line_h, line_h),
+                text,
+                pal.muted,
+            );
+        }
         let mut x = r.cx() - width / 2.;
         for (_, rect) in &mut self.buttons {
             rect.w = rect.w.min(content.w.max(0.));

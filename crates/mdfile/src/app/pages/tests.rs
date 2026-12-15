@@ -147,7 +147,7 @@ fn dropped_share_keeps_scan_stamp_and_blocks_row_activation() {
     let mut image = Bitmap::new(640, 420);
     let mut gfx = Gfx::new();
     let mut p = Painter::new(&mut image, &mut gfx, 1.);
-    app.draw_page(&mut p, (640., 420.), true);
+    app.draw_page(&mut p, (640., 420.), true, Instant::now());
     let page = &app.pages.painted.as_ref().unwrap().1;
     assert!(page.status.starts_with("64 items · as of "));
     let (command, rect) = page.buttons[0];
@@ -161,13 +161,21 @@ fn dropped_share_keeps_scan_stamp_and_blocks_row_activation() {
     assert_eq!(app.pages.input(&key(KeyName::Enter)), Some(Retry));
     let inspect = |app: &mut MdfileApp, event: Event| {
         assert!(app.route_to_details(&event));
-        app.details.route_input(
+        let effect = app.details.route_input(
             app.pane.as_mut().unwrap(),
             &event,
             Mods::default(),
             Instant::now(),
         );
+        app.inspect_input(&event, effect.changed);
     };
+    let over = Event::PointerMove {
+        x: rect.cx(),
+        y: rect.cy(),
+    };
+    assert!(app.inspect_input(&over, false));
+    assert!(!app.inspect_input(&over, false));
+    assert!(app.inspect_input(&Event::PointerLeave, false));
     inspect(&mut app, Event::PointerMove { x: 450., y: 180. });
     inspect(
         &mut app,
@@ -227,6 +235,16 @@ fn dropped_share_keeps_scan_stamp_and_blocks_row_activation() {
             tree.begin();
             let focus = app.build_nodes(&mut tree, "fixture", 1.);
             let update = tree.end(focus);
+            for author in ["Details.NextPage", "Details.PreviousPage"] {
+                let button = &update
+                    .nodes
+                    .iter()
+                    .find(|n| n.0 == a11y::id(author))
+                    .unwrap()
+                    .1;
+                assert_eq!(button.role(), accesskit::Role::Button);
+                assert!(button.is_disabled() || button.supports_action(accesskit::Action::Click));
+            }
             let items = &update.nodes.iter().find(|n| n.0 == list).unwrap().1;
             assert_eq!(items.size_of_set(), Some(64));
             assert!(items.children().len() < 16);
@@ -251,30 +269,111 @@ fn dropped_share_keeps_scan_stamp_and_blocks_row_activation() {
                 data: None,
             })
         };
+        app.pages.input(&key(KeyName::Tab));
+        inspect(
+            &mut app,
+            action(a11y::id("unknown"), accesskit::Action::Click),
+        );
         inspect(&mut app, action(list, accesskit::Action::ScrollUp));
+        assert_eq!(app.pages.focused, Some(Retry));
         let after = nodes(&app).0;
         assert_ne!(before, after);
+        inspect(
+            &mut app,
+            action(a11y::id("Details.NextPage"), accesskit::Action::Click),
+        );
+        assert_ne!(nodes(&app).0, after);
+        inspect(
+            &mut app,
+            action(a11y::id("Details.PreviousPage"), accesskit::Action::Click),
+        );
+        assert_eq!(nodes(&app).0, after);
+        assert_eq!(app.pages.focused, Some(Retry));
         inspect(&mut app, action(after[0], accesskit::Action::Focus));
+        assert_eq!(app.pages.focused, None);
         assert!(app.details.take_open().is_none());
         app.toast = Some("Could not open: test".into());
         assert_eq!(nodes(&app).1, "Could not open: test");
         app.toast = None;
     }
-    let pane = app.pane.as_mut().unwrap();
-    pane.refresh_visible(Instant::now());
-    app.draw_page(&mut p, (640., 420.), true);
-    assert!(
-        app.pages
-            .painted
-            .as_ref()
-            .unwrap()
-            .1
-            .status
-            .ends_with("Reconnecting…")
-    );
-    finish(&mut app.details, app.pane.as_mut().unwrap(), &rx);
-    app.draw_page(&mut p, (640., 420.), true);
-    assert!(!app.page_blocks_details());
+    for (i, (x, y)) in [(630., 163.), (397., 385.), (630., 163.), (397., 385.)]
+        .into_iter()
+        .enumerate()
+    {
+        let pane = app.pane.as_mut().unwrap();
+        let mut now = Instant::now();
+        if i > 0 {
+            app.details
+                .route_input(pane, &key(KeyName::Tab), Mods::default(), now);
+            #[cfg(feature = "a11y")]
+            {
+                let mut tree = a11y::Tree::new(a11y::id("window"));
+                tree.begin();
+                assert_eq!(
+                    app.details.nodes(&mut tree, Some(pane)).1,
+                    a11y::id("Details.Name")
+                );
+            }
+            net.reachability()
+                .record_timeout_location(pane.target_location().unwrap(), now);
+            pane.refresh_visible(now);
+            app.pages.observe_transition(pane, &mut app.details);
+            let expiry = now + Duration::from_secs(30);
+            assert_eq!(app.draw_page(&mut p, (640., 420.), true, now), Some(expiry));
+            #[cfg(feature = "a11y")]
+            {
+                let mut tree = a11y::Tree::new(a11y::id("window"));
+                tree.begin();
+                let (_, focus) = app.pane_nodes(&mut tree);
+                assert_ne!(focus, a11y::id("Details.Name"));
+            }
+            inspect(&mut app, key(KeyName::End));
+            assert_eq!(app.details.selection().cursor(), Some(63));
+            now = expiry;
+        }
+        app.pane.as_mut().unwrap().refresh_visible(now);
+        app.draw_page(&mut p, (640., 420.), true, now);
+        assert!(
+            app.pages
+                .painted
+                .as_ref()
+                .unwrap()
+                .1
+                .status
+                .ends_with("Reconnecting…")
+        );
+        inspect(&mut app, key(KeyName::Home));
+        inspect(
+            &mut app,
+            Event::Press {
+                x,
+                y,
+                button: Button::Left,
+                clicks: 1,
+            },
+        );
+        assert!(app.details.captured());
+        finish(&mut app.details, app.pane.as_mut().unwrap(), &rx);
+        assert_eq!(app.pane.as_ref().unwrap().row_count(), 64);
+        let release = Event::Release {
+            x,
+            y,
+            button: Button::Left,
+        };
+        if i < 2 {
+            assert!(!app.route_to_details(&release));
+        }
+        assert!(
+            !app.details.captured(),
+            "release belongs to the stale banner"
+        );
+        app.draw_page(&mut p, (640., 420.), true, now);
+        if i >= 2 {
+            inspect(&mut app, release);
+        }
+        assert!(!app.details.captured());
+        assert!(!app.page_blocks_details());
+    }
 }
 
 #[test]
@@ -284,7 +383,10 @@ fn deadlines_and_denial_use_the_live_listing_model() {
         RealFolderWatcher::new(|| panic!("unexpected watcher")),
     );
     let start = Instant::now();
-    let mut address = AddressBar::new(Skin::look_a(), NetServices::default());
+    let mut address = AddressBar::new(
+        Skin::look_a(),
+        NetServices::with_classifier(Arc::new(mdfile_core::net::MappedDriveTable::new())),
+    );
     let Some(Action::Navigate(dest)) = address.submit_for_test(r"\\nas\media") else {
         panic!("share root must bypass stat")
     };
@@ -497,6 +599,54 @@ fn mockup_17_painter_and_actions() {
                 assert_eq!(pages.input(&click), Some(cmd));
             }
             pages.blur();
+        }
+        if name == "denied" {
+            let mut narrow = s;
+            narrow.sidebar_w = 375.;
+            let pane = Details::new(narrow).pane_rect((640., 420.));
+            for scale in [1., 1.25, 1.5] {
+                let mut image = Bitmap::new((640. * scale) as _, (420. * scale) as _);
+                let mut p = Painter::new(&mut image, &mut gfx, scale);
+                pages.paint(&mut p, &LIGHT, narrow, pane, false);
+                let buttons = &pages.painted.as_ref().unwrap().1.buttons;
+                assert_eq!(
+                    buttons.iter().map(|b| b.0).collect::<Vec<_>>(),
+                    [Retry, Back, Explorer]
+                );
+                assert!(
+                    buttons
+                        .windows(2)
+                        .all(|pair| pair[0].1.bottom() < pair[1].1.y)
+                );
+                let note_top = buttons.last().unwrap().1.bottom() + s.page_gap;
+                // Count actual ink, since the wrap can change with font metrics.
+                let width = (640. * scale) as usize;
+                let last = (0..(pane.bottom() * scale).floor() as usize)
+                    .rev()
+                    .find(|y| {
+                        let start = (width * y + (pane.cx() * scale) as usize) * 4;
+                        let end = (width * (y + 1) - 2) * 4;
+                        image.pixels[start..end]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|pixel| pixel[..3] != image.pixels[end..end + 3])
+                    })
+                    .unwrap() as f32
+                    / scale;
+                assert!(
+                    last > note_top + s.secondary_size * 1.25 && last <= pane.bottom() - s.page_gap,
+                    "last ink at {last}, note starts at {note_top}"
+                );
+                if let Some(dir) = &output {
+                    image
+                        .write_png(
+                            &PathBuf::from(dir)
+                                .join(format!("denied-narrow-{}.png", (scale * 100.) as u32)),
+                        )
+                        .unwrap();
+                }
+            }
         }
     }
 }

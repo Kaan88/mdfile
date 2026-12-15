@@ -352,6 +352,35 @@ fn page_review_ambiguous_addresses_still_probe_and_select_files() {
 }
 
 #[test]
+fn page_review_unclassified_directory_submits_use_letter_permits() {
+    let mut a = address();
+    a.start(|| panic!("saturated probes should not start"));
+    let location = parse_address(r"Z:\", None, &env).unwrap();
+    let probes = a.net.address_probes();
+    let held: Vec<_> = (0..a.net.config().max_ops_per_server)
+        .map(|_| {
+            probes
+                .acquire(&location, OpKind::Stat, Instant::now())
+                .unwrap()
+        })
+        .collect();
+    for text in [r"Z:\", r"Z:\media\"] {
+        assert!(a.submit_for_test(text).is_none());
+        assert_eq!(a.bar.extra_row().unwrap().label, "Retry");
+        assert!(a.lookup.deadline().is_none());
+        a.blur();
+    }
+    drop(held);
+    let drives = Arc::new(mdfile_core::net::MappedDriveTable::new());
+    drives.set_mapped_unc('Z', "nas");
+    let mut classified = AddressBar::new(Skin::look_a(), NetServices::with_classifier(drives));
+    assert!(matches!(
+        classified.submit_for_test(r"Z:\media\"),
+        Some(Action::Navigate(_))
+    ));
+}
+
+#[test]
 fn debounce_to_worker_then_enter_and_cancel_before_delivery() {
     let mut a = address();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -375,7 +404,16 @@ fn debounce_to_worker_then_enter_and_cancel_before_delivery() {
     assert_eq!(a.bar.completions()[0].label, "src");
     render(&mut a);
     key(&mut a, KeyName::Down);
-    let Some(Action::Navigate(dest)) = key(&mut a, KeyName::Enter) else {
+    let action = key(&mut a, KeyName::Enter);
+    let action = if matches!(root.as_folder().unwrap().root(), PathRoot::Drive(_)) {
+        assert!(action.is_none());
+        assert!(a.lookup.deadline().is_some());
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        a.poll(Instant::now())
+    } else {
+        action
+    };
+    let Some(Action::Navigate(dest)) = action else {
         panic!()
     };
     assert!(a.lookup.deadline().is_none());
