@@ -45,7 +45,7 @@ struct Travel {
     parent: bool,
     restore: bool,
     streamed: Option<crate::details::Bookmark>,
-    scroll: Option<mdfile_core::state::ScrollState>,
+    scroll: Option<crate::details::SavedScroll>,
     retired: bool,
 }
 
@@ -260,7 +260,7 @@ impl MdfileApp {
             && self.hidden_reveal.is_none()
             && let Some(scroll) = self.details.stream_scroll.take()
         {
-            self.details.restore_scroll(pane, &scroll);
+            self.details.restore_scroll(pane, scroll);
         }
         let active = window.active_tab().active_pane().unwrap();
         let TabDescriptor::Folder(previous) = &active.descriptor else {

@@ -100,6 +100,36 @@ fn rejected_grid_navigation_cannot_open_pre_reflow_file() {
 }
 
 #[test]
+fn back_from_details_uses_departed_grid_name_without_grid_offsets() {
+    let (fixture, mut app, mut host, calls) = start("grid-back-details", 160);
+    fs::write(fixture.0.join("child").join("item"), []).unwrap();
+    wheel(&mut host, &mut app, -1593., false);
+    host.paint_rows(&mut app);
+    let grid = position(&app);
+    assert_ne!(grid.offset, 0.);
+    let base = app.address.base().as_folder().unwrap().clone();
+    app.navigate(&mut host, folder(base.join_segment("child")));
+    host.drain_until(&mut app, ready);
+    host.paint_rows(&mut app);
+    ctrl(&mut host, &mut app, KeyName::Char('1'), true);
+    assert_eq!(app.details.view(), View::Details);
+    app.control(&mut host, Control::Back);
+    host.drain_until(&mut app, ready);
+    host.paint_rows(&mut app);
+    let pane = app.pane.as_ref().unwrap();
+    let tab = Tab {
+        folder: base,
+        view: View::Details,
+        sort: pane.sort(),
+    };
+    let details = app.details.tab_state(pane, tab).scroll;
+    assert_eq!(details.top, grid.top);
+    assert_eq!(details.offset, 0.);
+    assert_eq!(details.vertical, 80. * 28.);
+    no_launch(app, calls);
+}
+
+#[test]
 fn injected_reader_restores_grid_before_the_first_batch() {
     let (fixture, mut app, _, base, _) = isolated("injected-grid-view");
     let calls = fake(&mut app);
