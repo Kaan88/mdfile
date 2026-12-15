@@ -123,6 +123,52 @@ fn closed_and_duplicated_streams_cannot_dispatch_an_old_committed_identity() {
 }
 
 #[test]
+fn dropped_stream_navigation_stays_disarmed_through_final_sort() {
+    for sidebar in [false, true] {
+        let (fixture, mut app, _, base, _) = isolated(&format!("stream-drop-{sidebar}"));
+        let calls = fake(&mut app);
+        fill(&fixture.0.join("child"), 80);
+        let mut host = Host::new(&mut app);
+        bounded(&mut app);
+        app.navigate(&mut host, folder(base.join_segment("child")));
+        stream(&mut host, &mut app);
+        host.click(&mut app, 0, 1);
+        let selected = app.pane.as_ref().unwrap().path_at(0).unwrap();
+        assert_eq!(app.details.activation_row(), Some(0));
+        assert!(!app.details_disarmed);
+        if sidebar {
+            ctrl(&mut host, &mut app, KeyName::Char('b'), false);
+        } else {
+            host.size.0 = 1140.;
+            host.event(&mut app, Event::Resize { w: 1140., h: 800. });
+        }
+        title_only(&mut app, &mut host);
+        assert!(matches!(
+            app.pane.as_ref().unwrap().phase(),
+            PanePhase::Streaming { .. }
+        ));
+        host.event(&mut app, key(KeyName::Down, Mods::default()));
+        host.drain_until(&mut app, ready);
+        host.paint_rows(&mut app);
+        let pane = app.pane.as_ref().unwrap();
+        assert_eq!(
+            pane.path_at(app.details.activation_row().unwrap()),
+            Some(selected)
+        );
+        host.event(&mut app, enter());
+        assert!(!app.tabs.file_pending, "sidebar={sidebar}");
+        assert!(app.details_disarmed);
+        host.event(&mut app, key(KeyName::End, Mods::default()));
+        host.event(&mut app, enter());
+        assert_eq!(
+            calls.recv_timeout(STORE_WAIT).unwrap(),
+            fixture.0.join("child/row79")
+        );
+        no_launch(app, calls);
+    }
+}
+
+#[test]
 fn streamed_table_selection_seeds_first_grid_frame_after_sort() {
     let (fixture, mut app, _, base, _) = isolated("grid-stream-anchor");
     let calls = fake(&mut app);
