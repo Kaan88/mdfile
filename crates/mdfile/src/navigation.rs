@@ -86,7 +86,7 @@ pub fn shortcut(event: &Event) -> Option<Control> {
 
 struct Visit {
     retired: bool,
-    id: Generation,
+    id: u64,
     folder: FolderPath,
     bookmark: Option<Bookmark>,
     hidden: bool,
@@ -101,19 +101,20 @@ struct Pending {
 }
 #[derive(Default)]
 pub struct History {
+    last_id: u64,
     visits: Vec<Visit>,
     current: Option<usize>,
     pending: Option<Pending>,
 }
 
 impl History {
-    // A visit keeps its original generation as identity across revisits.
+    // Reader generations restart after tab eviction. Visit IDs survive it.
     // Another scan can commit, truncate forward history or evict the front
     // between a shortcut arriving and the previous bookmark finishing.
-    pub fn visit_id(&self, index: usize) -> Generation {
+    pub fn visit_id(&self, index: usize) -> u64 {
         self.visits[index].id
     }
-    pub fn index_of(&self, id: Generation) -> Option<usize> {
+    pub fn index_of(&self, id: u64) -> Option<usize> {
         self.visits.iter().position(|visit| visit.id == id)
     }
     pub fn origin(&self) -> Option<usize> {
@@ -182,7 +183,7 @@ impl History {
             Control::Refresh => true,
         }
     }
-    pub fn menu(&self, skin: Skin) -> Option<Menu<Generation>> {
+    pub fn menu(&self, skin: Skin) -> Option<Menu<u64>> {
         let last = self.adjacent(false)?;
         let items = (0..=last)
             .rev()
@@ -310,9 +311,10 @@ impl History {
             if self.visits.len() == LIMIT {
                 self.visits.remove(0);
             }
+            self.last_id = self.last_id.checked_add(1).expect("visit IDs exhausted");
             self.visits.push(Visit {
                 retired: false,
-                id: pane.generation(),
+                id: self.last_id,
                 folder: request.folder,
                 bookmark: None,
                 hidden: pane.show_hidden(),

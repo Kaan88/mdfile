@@ -1,0 +1,442 @@
+//! The foreground runtime lives in MdfileApp's input/paint slots. Hidden
+//! residents are never polled. A fresh poll on activation drains missed wakes.
+use super::*;
+use mdfile_core::{
+    location::{FolderPath, PathRoot},
+    session::{Tab, View},
+    sidebar::DriveUpdate,
+    state::{CloseOutcome, OpenMode, PaneState, ResidencyId, TabDescriptor, TabId, WindowState},
+};
+use std::{collections::BTreeMap, sync::OnceLock};
+
+#[allow(dead_code)] // Mouse/menu commands are consumed by the title strip.
+pub(super) enum TabCommand {
+    New,
+    Background(FolderPath),
+    Next,
+    Previous,
+    Activate(TabId),
+    Close(TabId),
+    Reopen,
+    Reorder(TabId, usize),
+    Duplicate(TabId),
+    CloseOthers(TabId),
+    CloseRight(TabId),
+}
+
+struct Resident {
+    pane: RealPaneListing,
+    address: FolderPath,
+    history: History,
+    details: Details,
+    pages: pages::Pages,
+    reveal: Option<(Generation, u64)>,
+    select: Option<String>,
+    parent: bool,
+    restore: Option<Generation>,
+}
+
+#[derive(Default)]
+pub(super) struct Runtime {
+    pub(super) startup: Arc<OnceLock<ResidencyId>>,
+    pub(super) active: Option<ResidencyId>,
+    pub(super) awaiting_paint: bool,
+    parked: BTreeMap<ResidencyId, Resident>,
+    // Keep the bookmark budget and FIFO with their history, never a listing.
+    cold: BTreeMap<TabId, (History, Details)>,
+    restore: Option<Generation>,
+    pub(super) file_pending: bool,
+    pub(super) file_cancelled: bool,
+    discard_ime: bool,
+}
+
+impl Runtime {
+    pub(super) fn retire(&mut self, update: &DriveUpdate, now: Instant) {
+        let changed = |f: &FolderPath| matches!(f.root(), PathRoot::Drive(c) if update.changed(*c));
+        for (history, _) in self.cold.values_mut() {
+            history.retire(&changed);
+        }
+        for r in self.parked.values_mut() {
+            r.history.retire(&changed);
+            let displayed = r
+                .pane
+                .content_location()
+                .is_some_and(|l| update.replaced(l));
+            // An arrival may restart an active share. Hidden panes must not
+            // start network reads; present a retired target until explicit F5.
+            let retired = r
+                .pane
+                .target_location()
+                .and_then(|l| l.as_folder())
+                .and_then(|folder| match folder.root() {
+                    PathRoot::Drive(c) if update.arrived(*c) => DriveUpdate::disconnected(*c),
+                    _ => None,
+                });
+            let target = r
+                .pane
+                .drives_changed(retired.as_ref().unwrap_or(update), now);
+            if target {
+                r.history
+                    .replaced_target(&r.pane, r.details.input_revision());
+            }
+            if target || displayed || changed(&r.address) {
+                r.pages.retire();
+                r.details.navigation();
+                r.select = None;
+                r.reveal = None;
+                r.restore = None;
+            }
+        }
+    }
+}
+
+impl MdfileApp {
+    pub(super) fn window(&self) -> &WindowState {
+        self.state.window(self.window_key).expect("live window")
+    }
+
+    fn window_mut(&mut self) -> &mut WindowState {
+        self.state.window_mut(self.window_key).expect("live window")
+    }
+
+    pub(super) fn selected_place(&self) -> Option<sidebar::Target> {
+        if self.home() {
+            None
+        } else {
+            self.places.selected(self.address.base())
+        }
+    }
+
+    pub(super) fn home(&self) -> bool {
+        self.post_first_frame_started && self.pane.is_none()
+    }
+
+    pub(super) fn bind_initial_pane(&mut self, dest: &Destination, now: Instant) {
+        let Some(pane) = &self.pane else { return };
+        if self.tabs.active.is_some() {
+            return;
+        }
+        let tab = Tab {
+            folder: dest.folder.clone(),
+            view: View::Details,
+            sort: pane.sort(),
+        };
+        let window = self.window_mut();
+        window.open_from_home(window.active_tab().id(), tab);
+        let (id, _) = window
+            .take_listing_changes(now)
+            .load
+            .expect("startup listing");
+        self.tabs.active = Some(id);
+        let _ = self.tabs.startup.set(id);
+    }
+
+    pub(super) fn load_from_home(&mut self, cx: &impl InputHost, dest: &Destination, now: Instant) {
+        let TabDescriptor::Folder(tab) = TabDescriptor::folder(dest.folder.clone()) else {
+            unreachable!()
+        };
+        let window = self.window_mut();
+        window.open_from_home(window.active_tab().id(), tab);
+        let changes = window.take_listing_changes(now);
+        self.release_tabs(changes.release);
+        let (id, tab) = changes.load.expect("Home to folder");
+        self.install_pane(cx, id, &tab, now);
+    }
+
+    fn install_pane(&mut self, cx: &impl InputHost, id: ResidencyId, tab: &Tab, now: Instant) {
+        let send = cx.sender();
+        let mut pane = real_pane_listing(&self.state.process.caches.net, move || {
+            send(Msg::Resident(id))
+        });
+        pane.set_batch_options(pane.batch_options().with_max_entries(4096));
+        pane.set_sort(tab.sort, now);
+        self.tabs.active = Some(id);
+        self.pane = Some(pane);
+    }
+
+    pub(super) fn commit_tab(&mut self, bookmark: bool) {
+        let (Some(id), Some(pane)) = (self.tabs.active, &self.pane) else {
+            return;
+        };
+        let (PanePhase::Ready { location } | PanePhase::Disconnected { location, .. }) =
+            pane.phase()
+        else {
+            return;
+        };
+        let (Some(folder), Some(view)) = (location.as_folder(), pane.displayed_view()) else {
+            return;
+        };
+        if (!bookmark || self.details.pending())
+            && matches!(
+                self.window().active_tab().active_pane().map(|p| &p.descriptor),
+                Some(TabDescriptor::Folder(t)) if t.folder == *folder && t.sort == view.sort
+            )
+        {
+            return;
+        }
+        let tab = Tab {
+            folder: folder.clone(),
+            sort: view.sort,
+            view: View::Details,
+        };
+        let state = if bookmark && !self.details.pending() {
+            self.details.tab_state(pane, tab)
+        } else {
+            PaneState {
+                descriptor: TabDescriptor::Folder(tab),
+                ..Default::default()
+            }
+        };
+        self.window_mut().commit_active_pane(id, state);
+    }
+
+    pub(super) fn restore_tab_bookmark(&mut self) {
+        let Some(pane) = &self.pane else { return };
+        if self.tabs.restore.take() == Some(pane.generation())
+            && let Some(saved) = self
+                .state
+                .window(self.window_key)
+                .unwrap()
+                .active_tab()
+                .active_pane()
+            && matches!(&saved.descriptor, TabDescriptor::Folder(tab) if pane.content_location().and_then(|l| l.as_folder()) == Some(&tab.folder))
+        {
+            self.details.restore_tab(pane, saved);
+        }
+    }
+
+    pub(super) fn tab_input(&mut self, cx: &mut impl InputHost, event: &Event) -> bool {
+        if self.tabs.awaiting_paint {
+            match event {
+                Event::Press { .. } | Event::Release { .. } | Event::Wheel { .. } => return true,
+                #[cfg(feature = "a11y")]
+                Event::Action(_) => return true,
+                _ => {}
+            }
+        }
+        if self.tabs.discard_ime {
+            match event {
+                Event::Preedit(_) => return true,
+                Event::Text(_) | Event::ImeDisabled => {
+                    self.tabs.discard_ime = false;
+                    return true;
+                }
+                Event::ImeEnabled => self.tabs.discard_ime = false,
+                _ => {}
+            }
+        }
+        let Event::Key(k) = event else { return false };
+        if !k.mods.ctrl || k.mods.control || k.mods.alt {
+            return false;
+        }
+        let Some(name) = &k.name else { return false };
+        let cmd = match (name, k.mods.shift) {
+            (KeyName::Char('t'), false) => TabCommand::New,
+            (KeyName::Char('t'), true) => TabCommand::Reopen,
+            (KeyName::Tab, false) => TabCommand::Next,
+            (KeyName::Tab, true) => TabCommand::Previous,
+            (KeyName::Char('w'), false) => TabCommand::Close(self.window().active_tab().id()),
+            (KeyName::Enter, false) if self.region() != Region::Address => {
+                if self.region() != Region::Rows
+                    || self.history_menu.is_some()
+                    || self.page_blocks_details()
+                    || self.details_disarmed
+                    || self.pressed.held().is_some()
+                    || self.sidebar.captures_pointer()
+                    || self.queued_visit.is_some()
+                    || self.hidden_reveal.is_some()
+                {
+                    return true;
+                }
+                let Some(folder) = self
+                    .pane
+                    .as_ref()
+                    .and_then(|p| self.details.background_folder(p))
+                else {
+                    return true;
+                };
+                TabCommand::Background(folder)
+            }
+            _ => return false,
+        };
+        if cx.focused() && !k.repeat {
+            self.tab_command(cx, cmd);
+        }
+        true
+    }
+
+    pub(super) fn tab_command(&mut self, cx: &mut impl InputHost, cmd: TabCommand) {
+        let old = self.window().active_tab().id();
+        let now = cx.now();
+        self.commit_tab(true);
+        let window = self.window_mut();
+        match cmd {
+            TabCommand::New => {
+                window.open_tab(TabDescriptor::Home, OpenMode::Foreground, now);
+            }
+            TabCommand::Background(folder) => {
+                window.open_tab(TabDescriptor::folder(folder), OpenMode::Background, now);
+            }
+            TabCommand::Next => window.next_tab(now),
+            TabCommand::Previous => window.previous_tab(now),
+            TabCommand::Activate(id) => {
+                window.activate(id, now);
+            }
+            TabCommand::Close(id) => {
+                if window.close_tab(id, now) == CloseOutcome::LastTab {
+                    self.cancel_launches();
+                    cx.timer_at("close", now);
+                    return;
+                }
+            }
+            TabCommand::Reopen => {
+                window.reopen(now);
+            }
+            TabCommand::Reorder(id, index) => {
+                window.reorder(id, index);
+            }
+            TabCommand::Duplicate(id) => {
+                window.duplicate(id, now);
+            }
+            TabCommand::CloseOthers(id) => window.close_others(id, now),
+            TabCommand::CloseRight(id) => window.close_right(id, now),
+        }
+        let changed = old != window.active_tab().id();
+        if changed {
+            self.hide_tab(cx);
+        }
+        self.sync_tabs(cx, now, changed);
+        cx.request_redraw_all();
+    }
+
+    fn hide_tab(&mut self, cx: &mut impl InputHost) {
+        self.tabs.awaiting_paint = true;
+        self.finish_initial_paint(cx);
+        self.release_press(cx);
+        for timer in ["details", "listing", "recovery", "toast", "page-status"] {
+            cx.cancel_timer(timer);
+        }
+        self.tabs.discard_ime |= self.details.composing() || self.address.composing();
+        cx.cancel_ime_composition();
+        cx.clear_ime_focus();
+        self.sidebar.blur();
+        self.address.blur();
+        cx.schedule_address(&self.address);
+        self.history_menu = None;
+        self.queued_visit = None;
+        self.toast = None;
+        self.hover = None;
+        self.details_disarmed = false;
+        self.session.retire_visit();
+        if self.tabs.file_pending {
+            self.files.close();
+            self.tabs.file_cancelled = true;
+        }
+        self.pages.switch_tab();
+        self.details.suspend();
+        if let (Some(id), Some(pane)) = (self.tabs.active.take(), self.pane.take()) {
+            self.tabs.parked.insert(
+                id,
+                Resident {
+                    pane,
+                    address: self.address.base().as_folder().unwrap().clone(),
+                    history: std::mem::take(&mut self.history),
+                    details: self.details.exchange_tab(Details::new(self.skin)),
+                    pages: std::mem::take(&mut self.pages),
+                    reveal: self.hidden_reveal.take(),
+                    select: self.select_name.take(),
+                    parent: std::mem::take(&mut self.select_parent_entry),
+                    restore: self.tabs.restore.take(),
+                },
+            );
+        }
+        self.listing_wake = Default::default();
+    }
+
+    fn release_tabs(&mut self, ids: Vec<ResidencyId>) {
+        let window = self.state.window(self.window_key).unwrap();
+        let live = |id| window.tabs().iter().any(|tab| tab.id() == id);
+        self.tabs.cold.retain(|id, _| live(*id));
+        for id in ids {
+            if let Some(mut r) = self.tabs.parked.remove(&id)
+                && live(id.tab)
+            {
+                if r.details.ready_to_evict() {
+                    r.history.depart(&r.pane, &mut r.details);
+                }
+                r.history.clear_request();
+                r.details.navigation();
+                self.tabs.cold.insert(id.tab, (r.history, r.details));
+            }
+        }
+    }
+
+    pub(super) fn sync_tabs(&mut self, cx: &mut impl InputHost, now: Instant, changed: bool) {
+        let changes = self.window_mut().take_listing_changes(now);
+        self.release_tabs(changes.release);
+        if let Some(at) = self.window().next_eviction() {
+            cx.timer_at("tab-eviction", at);
+        } else {
+            cx.cancel_timer("tab-eviction");
+        }
+        if let Some((id, tab)) = changes.load {
+            // A retired visit has lost its rollback rights. In particular,
+            // don't fall back to the core copy of its old selection.
+            let mut restore = true;
+            if let Some((history, details)) = self.tabs.cold.remove(&id.tab) {
+                restore = history.origin().is_some();
+                self.history = history;
+                self.details.exchange_tab(details);
+            }
+            self.install_pane(cx, id, &tab, now);
+            let index = self
+                .history
+                .origin()
+                .filter(|&i| self.history.destination(i).folder == tab.folder);
+            self.pages.switch_tab();
+            self.prepare_visit(
+                cx,
+                Destination {
+                    folder: tab.folder,
+                    select: None,
+                },
+                index,
+                now,
+            );
+            self.tabs.restore = if restore {
+                self.pane.as_ref().map(RealPaneListing::generation)
+            } else {
+                None
+            };
+        } else if changed {
+            let id = self
+                .tabs
+                .parked
+                .keys()
+                .find(|&&id| self.window().is_active_residency(id))
+                .copied();
+            if let Some(id) = id {
+                let mut r = self.tabs.parked.remove(&id).unwrap();
+                self.tabs.active = Some(id);
+                self.tabs.restore = r.restore;
+                self.address.show(r.address);
+                self.history = r.history;
+                self.details.exchange_tab(r.details);
+                self.pages = r.pages;
+                self.hidden_reveal = r.reveal;
+                self.select_name = r.select;
+                self.select_parent_entry = r.parent;
+                self.session.installed(&r.pane, true);
+                r.pane.recover_remote(now);
+                self.pages.observe_transition(&r.pane, &mut self.details);
+                self.history.retry(&r.pane, self.details.input_revision());
+                self.pane = Some(r.pane);
+                self.layout_content(cx.size());
+                self.schedule_details(cx);
+                self.poll_listing(cx);
+            } else {
+                self.address.show_home();
+            }
+        }
+    }
+}

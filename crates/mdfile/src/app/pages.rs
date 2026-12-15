@@ -190,6 +190,12 @@ pub(super) struct Pages {
 }
 
 impl Pages {
+    pub(super) fn switch_tab(&mut self) {
+        self.cancel();
+        self.rows_visible = None;
+        self.barrier = true;
+    }
+
     fn quiet_header(&self, pane: Option<&RealPaneListing>) -> bool {
         self.previous.is_none() && pane.and_then(kind) == Some(Kind::Quiet)
     }
@@ -672,6 +678,13 @@ impl MdfileApp {
         &self,
         tree: &mut a11y::Tree,
     ) -> (accesskit::NodeId, accesskit::NodeId) {
+        if self.home() {
+            let id = a11y::id("Home");
+            let mut node = accesskit::Node::new(accesskit::Role::Group);
+            node.set_label("Home. Choose a place or press Ctrl+L to enter a path.");
+            tree.add(id, node);
+            return (id, id);
+        }
         if self.pages.quiet_header(self.pane.as_ref())
             && let Some(header) = self.details.pending_header(tree)
         {
@@ -781,13 +794,14 @@ impl MdfileApp {
                     return;
                 }
                 let send = cx.sender();
+                let residency = self.tabs.active;
                 match self.pages.start_recovery(
                     &self.state.process.caches.net,
                     &self.places,
                     request,
                     cx.now(),
                     move || {
-                        send(Msg::Recovery);
+                        send(Msg::Recovery(residency));
                     },
                 ) {
                     Ok(deadline) => {
