@@ -93,8 +93,12 @@ struct Key {
     accent: Rgb,
 }
 
+const CACHE_LIMIT: usize = 64;
+
 thread_local! {
     static DRAWN: RefCell<HashMap<Key, Picture>> = RefCell::default();
+    #[cfg(test)]
+    static RASTERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Icon {
@@ -116,7 +120,7 @@ impl Icon {
         let side = (rect.w * p.scale).round().clamp(1., 256.) as u32;
         DRAWN.with_borrow_mut(|cache| {
             // Bound retained sizes across DPI and theme changes.
-            if cache.len() >= 64 && !cache.contains_key(&key) {
+            if cache.len() >= CACHE_LIMIT && !cache.contains_key(&key) {
                 cache.clear();
             }
             cache
@@ -131,6 +135,8 @@ impl Icon {
 // directly to retain transparent pixels across hover and selection changes.
 fn raster(key: &Key, side: u32) -> Picture {
     use Family::*;
+    #[cfg(test)]
+    RASTERS.set(RASTERS.get() + 1);
     let mut rgba = vec![0u8; (4 * side * side) as usize];
     let scale = side as f32 / glyph::GRID;
     let mut layer = |path: &str, width: f32, color: Rgb| {
@@ -237,6 +243,67 @@ fn raster(key: &Key, side: u32) -> Picture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_opacity_and_family_colors_follow_theme_over_selection() {
+        use mdshared_ui::{
+            gfx::Gfx,
+            theme::{DARK, LIGHT},
+        };
+        let mut gfx = Gfx::new();
+        for (pal, gold, red) in [
+            (LIGHT, rgb(0xc8901a), rgb(0xd0382b)),
+            (DARK, rgb(0xdcab3f), rgb(0xff7b70)),
+        ] {
+            let mut sample = |family, hidden| {
+                let mut bmp = mdshared_text::Bitmap::new(32, 32);
+                let mut p = Painter::new(&mut bmp, &mut gfx, 2.);
+                let rect = Rect::new(0., 0., 16., 16.);
+                p.fill(rect, pal.on);
+                Icon { family, hidden }.draw(&mut p, rect, &pal, &Skin::look_a());
+                let pixel = |x: usize, y: usize| {
+                    let i = 4 * (y * 32 + x);
+                    [bmp.pixels[i + 2], bmp.pixels[i + 1], bmp.pixels[i]]
+                };
+                if family == Family::Folder {
+                    assert_ne!(pixel(7, 7), pal.on); // tab
+                    assert_eq!(pixel(22, 7), pal.on);
+                }
+                pixel(16, 20)
+            };
+            assert_eq!(sample(Family::Folder, false), gold);
+            assert_eq!(sample(Family::Pdf, false), red);
+            let faded = sample(Family::Folder, true);
+            for i in 0..3 {
+                let expected = 0.45 * gold[i] as f32 + 0.55 * pal.on[i] as f32;
+                assert!((faded[i] as f32 - expected).abs() <= 1.);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_draws_share_pixels_and_dpi_changes_are_bounded() {
+        use mdshared_ui::{gfx::Gfx, theme::LIGHT};
+        DRAWN.with_borrow_mut(HashMap::clear);
+        RASTERS.set(0);
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(64, 64);
+        let mut draw = |scale, hidden| {
+            let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+            Icon {
+                family: Family::Folder,
+                hidden,
+            }
+            .draw(&mut p, Rect::new(0., 0., 16., 16.), &LIGHT, &Skin::look_a());
+        };
+        for i in 0..=CACHE_LIMIT {
+            let scale = 1. + i as f32 / 32.;
+            draw(scale, false);
+            draw(scale, true);
+            assert_eq!(RASTERS.get(), i + 1);
+            assert!(DRAWN.with_borrow(HashMap::len) <= CACHE_LIMIT);
+        }
+    }
 
     #[test]
     fn family_marks_are_distinct_and_leave_the_page_outline_intact() {

@@ -4,7 +4,7 @@
 //! independently of listing generations. No automatic retries or queued opens.
 
 use mdfile_core::listing::{PanePhase, real::RealPaneListing};
-use mdshared_app::dirlist::Kind;
+use mdshared_app::dirlist::{Kind, ReparseKind};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -78,8 +78,12 @@ fn activation_path(pane: &RealPaneListing, row: usize) -> io::Result<PathBuf> {
     let PanePhase::Ready { location } = pane.phase() else {
         return Err(invalid());
     };
+    let entry = pane.row(row).ok_or_else(invalid)?;
     if pane.reachability().is_remote_location(location)
-        || !pane.row(row).is_some_and(|e| e.kind == Kind::File)
+        || entry.kind != Kind::File
+        || entry.attributes.offline
+        || entry.attributes.placeholder
+        || entry.attributes.reparse != ReparseKind::None
     {
         return Err(invalid());
     }
@@ -101,7 +105,12 @@ fn wide_file(path: &Path) -> io::Result<Vec<u16>> {
         || !bytes[0].is_ascii_alphabetic()
         || &bytes[1..3] != b":\\"
         || bytes[3..].split(|&b| b == b'\\').any(|part| {
+            // A device stem is always valid UTF-8, even if the extension
+            // contains an unpaired surrogate. Never convert the path to text.
+            let stem = part.split(|&b| b == b'.').next().unwrap_or_default();
             part.is_empty()
+                || std::str::from_utf8(stem)
+                    .is_ok_and(mdfile_core::address::is_windows_reserved_device_name)
                 || matches!(part.last(), Some(b'.' | b' '))
                 || part.iter().any(|&b| b < 32 || b"\":/*?<>|".contains(&b))
         })
@@ -112,32 +121,88 @@ fn wide_file(path: &Path) -> io::Result<Vec<u16>> {
 }
 
 #[cfg(windows)]
+fn drive_type(root: &[u16; 4]) -> u32 {
+    assert_eq!(root[3], 0);
+    // SAFETY: checked NUL terminator.
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) }
+}
+
+#[cfg(windows)]
+fn attributes(prefix: &[u16]) -> io::Result<u32> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    assert_eq!(prefix.last(), Some(&0));
+    // SAFETY: NUL-terminated prefix. Query the link itself, without opening
+    // file contents or asking the system to resolve its target.
+    let bits = unsafe { GetFileAttributesW(prefix.as_ptr()) };
+    if bits == INVALID_FILE_ATTRIBUTES {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(bits)
+    }
+}
+
+/// Inspect each component as the final name before using it as a parent.
+/// Reject all reparse points (including junctions and cloud placeholders).
+/// This is a path-based preflight, not a handle-based guarantee: a drive or
+/// parent can change between queries or before the shell resolves the path.
+/// It cannot detect ordinary file replacement or constrain a shortcut's
+/// destination or the associated application's own I/O.
+#[cfg(windows)]
+fn checked_dispatch(
+    path: &Path,
+    drive: impl FnOnce(&[u16; 4]) -> u32,
+    mut query: impl FnMut(&[u16]) -> io::Result<u32>,
+    execute: impl FnOnce(&[u16]) -> io::Result<()>,
+) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_UNPINNED,
+    };
+    use windows_sys::Win32::System::WindowsProgramming::{
+        DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
+    };
+    let mut file = wide_file(path)?;
+    let root = [file[0], file[1], file[2], 0];
+    if !matches!(
+        drive(&root),
+        DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
+    ) {
+        return Err(invalid());
+    }
+    const UNSAFE_ATTRIBUTES: u32 = FILE_ATTRIBUTE_REPARSE_POINT
+        | FILE_ATTRIBUTE_DEVICE
+        | FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        | FILE_ATTRIBUTE_UNPINNED;
+    let leaf = file.len() - 1;
+    for end in 3..=leaf {
+        if end != 3 && end != leaf && file[end] != b'\\' as u16 {
+            continue;
+        }
+        let saved = std::mem::replace(&mut file[end], 0);
+        let bits = query(&file[..=end])?;
+        file[end] = saved;
+        if bits & UNSAFE_ATTRIBUTES != 0 || (bits & FILE_ATTRIBUTE_DIRECTORY != 0) != (end != leaf)
+        {
+            return Err(invalid());
+        }
+    }
+    execute(&file)
+}
+
+#[cfg(windows)]
 fn dispatch(path: &Path) -> io::Result<()> {
     use windows_sys::Win32::{
-        Storage::FileSystem::GetDriveTypeW,
-        System::{
-            Com::{
-                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
-            },
-            WindowsProgramming::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
+        System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
         },
         UI::{
             Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     };
-    let file = wide_file(path)?;
-    // Recheck unclassified and newly mapped drives on the worker only.
-    let root = [file[0], file[1], file[2], 0];
-    // SAFETY: root is a NUL-terminated drive root.
-    let drive = unsafe { GetDriveTypeW(root.as_ptr()) };
-    if !matches!(
-        drive,
-        DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
-    ) || !path.metadata()?.is_file()
-    {
-        return Err(invalid());
-    }
     // SAFETY: fresh worker STA, no reserved argument. Balance both S_OK and
     // S_FALSE. NOASYNC finishes dispatch before this thread exits (no loop).
     unsafe {
@@ -150,21 +215,23 @@ fn dispatch(path: &Path) -> io::Result<()> {
                 "Could not initialize COM ({hr:#x})"
             )));
         }
-        // Null verb selects the default association. No parameters, command
-        // construction, environment expansion, or process handle requested.
-        // All other fields permit zero; file stays alive through the call.
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-            lpFile: file.as_ptr(),
-            nShow: SW_SHOWNORMAL,
-            ..std::mem::zeroed()
-        };
-        let result = if ShellExecuteExW(&mut info) == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        };
+        let result = checked_dispatch(path, drive_type, attributes, |file| {
+            // Null verb selects the default association. No parameters, command
+            // construction, environment expansion, or process handle requested.
+            // All other fields permit zero; file stays alive through the call.
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+                lpFile: file.as_ptr(),
+                nShow: SW_SHOWNORMAL,
+                ..std::mem::zeroed()
+            };
+            if ShellExecuteExW(&mut info) == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
         CoUninitialize();
         result
     }
@@ -257,6 +324,107 @@ mod tests {
             .unwrap();
         wakes.recv_timeout(Duration::from_secs(5)).unwrap();
         controller.poll().unwrap().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reserved_devices_fail_before_drive_or_file_queries() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+        for device in ["NUL.txt", "CON", "com¹.log", "lPt²", "PRN .txt", "AUX"] {
+            for path in [format!(r"C:\work\{device}"), format!(r"C:\{device}\ok.txt")] {
+                assert!(
+                    checked_dispatch(
+                        Path::new(&path),
+                        |_| panic!("{path}"),
+                        |_| panic!(),
+                        |_| panic!()
+                    )
+                    .is_err()
+                );
+            }
+        }
+        let mut raw: Vec<_> = r"C:\NUL.".encode_utf16().collect();
+        raw.push(0xd800);
+        assert!(wide_file(Path::new(&OsString::from_wide(&raw))).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stops_before_descending_through_redirection_or_recall_hints() {
+        use windows_sys::Win32::{Storage::FileSystem::*, System::WindowsProgramming::DRIVE_FIXED};
+        for flag in [
+            FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_ATTRIBUTE_OFFLINE,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_UNPINNED,
+        ] {
+            let mut prefixes = [r"C:\", r"C:\parent"].into_iter();
+            let result = checked_dispatch(
+                Path::new(r"C:\parent\file"),
+                |_| DRIVE_FIXED,
+                |prefix| {
+                    let expected = prefixes.next().expect("descended past rejected parent");
+                    assert!(
+                        prefix
+                            .iter()
+                            .copied()
+                            .eq(expected.encode_utf16().chain([0]))
+                    );
+                    Ok(FILE_ATTRIBUTE_DIRECTORY | if prefixes.len() == 0 { flag } else { 0 })
+                },
+                |_| panic!("dispatched"),
+            );
+            assert!(result.is_err());
+            assert_eq!(prefixes.len(), 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preflight_rechecks_local_file_and_ancestors_at_dispatch() {
+        use std::{
+            fs,
+            os::windows::fs::{symlink_dir, symlink_file},
+        };
+        use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+        let root = std::env::temp_dir().join(format!("mdfile-links-{}", std::process::id()));
+        let dir = root.join("listed");
+        let other = root.join("other");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&other).unwrap();
+        let file = dir.join("item.txt");
+        let target = other.join("item.txt");
+        fs::write(&file, []).unwrap();
+        fs::write(&target, []).unwrap();
+        let check = || {
+            checked_dispatch(&file, drive_type, attributes, |wide| {
+                assert_eq!(wide, wide_file(&file).unwrap());
+                Ok(())
+            })
+        };
+        check().unwrap();
+        assert!(checked_dispatch(&file, |_| DRIVE_REMOTE, |_| panic!(), |_| panic!()).is_err());
+        fs::remove_file(&file).unwrap();
+        // Developer Mode or SeCreateSymbolicLinkPrivilege is needed for real
+        // symlinks. The synthetic prefix test above runs without either.
+        if let Err(e) = symlink_file(&target, &file) {
+            fs::remove_dir_all(root).unwrap();
+            assert_eq!(e.raw_os_error(), Some(1314), "{e}");
+            return;
+        }
+        let replaced = check();
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        symlink_dir(&other, &dir).unwrap();
+        let redirected = check();
+        fs::remove_dir(&dir).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            replaced.is_err() && redirected.is_err(),
+            "leaf: {replaced:?}, ancestor: {redirected:?}"
+        );
     }
 
     #[cfg(windows)]
