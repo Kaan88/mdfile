@@ -134,6 +134,7 @@ pub struct Details {
     across: f32,
     hthumb: Option<f32>,
     marquee: Marquee,
+    additive_preview: Option<Selection>,
     // Hover can clear on pointer leave while a captured band keeps scrolling.
     band_pointer: (f32, f32),
     deferred: Option<(Option<usize>, Mods)>,
@@ -179,6 +180,7 @@ impl Details {
             across: 0.,
             hthumb: None,
             marquee: Default::default(),
+            additive_preview: None,
             band_pointer: (-1., -1.),
             deferred: None,
             hits: vec![],
@@ -598,7 +600,10 @@ impl Details {
     }
 
     pub fn selection(&self) -> &Selection {
-        self.marquee.preview().unwrap_or(&self.selected.value)
+        self.additive_preview
+            .as_ref()
+            .or_else(|| self.marquee.preview())
+            .unwrap_or(&self.selected.value)
     }
 
     pub fn pending(&self) -> bool {
@@ -799,7 +804,31 @@ impl Details {
             .marquee
             .drag(&self.band_rows(), self.band_area(), self.band_pointer);
         if changed {
-            self.preview_count = self.marquee.preview().map(Selection::len);
+            if let Some(sum) = &mut self.additive_preview
+                && let Some(band) = self.marquee.preview()
+            {
+                // The non-additive preview is one clipped run. Union it with
+                // the untouched base as ranges, even for very large bands.
+                if let ([run], Some(anchor), Some(cursor)) =
+                    (band.ranges(), band.anchor(), band.cursor())
+                {
+                    // set_band with no additional rows copies the compact
+                    // base runs without moving the new anchor.
+                    sum.select_only(anchor);
+                    sum.set_band([], Some(&self.selected.value), true);
+                    let extend = Mods {
+                        ctrl: true,
+                        shift: true,
+                        ..Mods::default()
+                    };
+                    sum.click(run.start, extend);
+                    sum.click(run.end - 1, extend);
+                    sum.set_cursor(cursor);
+                } else {
+                    sum.clone_from(&self.selected.value);
+                }
+            }
+            self.preview_count = Some(self.selection().len());
         }
         changed
     }
@@ -831,6 +860,7 @@ impl Details {
 
     fn cancel_gesture(&mut self) {
         self.marquee.cancel();
+        self.additive_preview = None;
         self.preview_count = None;
         self.deferred = None;
         self.thumb = None;
@@ -937,16 +967,29 @@ impl Details {
             .hits
             .iter()
             .any(|(i, icon, name)| Some(*i) == row && (icon.contains(x, y) || name.contains(x, y)));
+        // Marquee truncates even its Ctrl base to the supplied row count.
+        // When End has already selected beyond the paint, let the toolkit
+        // clip just the new band and keep the original selection separately.
+        let rows = self.band_rows();
+        let last = self.selected.value.ranges().last();
+        let preserve_tail =
+            mods.ctrl && self.provisional && last.is_some_and(|r| r.end > rows.count);
         if button == Button::Left
             && self.marquee.press(
-                &self.band_rows(),
+                &rows,
                 self.band_area(),
                 self.pointer,
                 item,
-                mods,
+                Mods {
+                    ctrl: mods.ctrl && !preserve_tail,
+                    ..mods
+                },
                 &self.selected.value,
             )
         {
+            if preserve_tail {
+                self.additive_preview = Some(self.selected.value.clone());
+            }
             self.deferred = Some((row, mods));
         } else if let Some(i) = row {
             if button == Button::Right {
@@ -971,8 +1014,14 @@ impl Details {
         } else if let Some((row, mods)) = self.deferred.take() {
             self.drag_band();
             self.preview_count = None;
+            let additive = self.additive_preview.take();
             if self.marquee.preview().is_some() {
-                self.marquee.release(self.selected.edit());
+                if let Some(sum) = additive {
+                    self.marquee.cancel();
+                    *self.selected.edit() = sum;
+                } else {
+                    self.marquee.release(self.selected.edit());
+                }
             } else {
                 self.marquee.cancel();
                 if let Some(i) = row {

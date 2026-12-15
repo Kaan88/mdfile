@@ -486,6 +486,63 @@ fn provisional_marquee_requires_painted_rows_for_preview_and_release() {
 }
 
 #[test]
+fn additive_marquee_keeps_end_selection_beyond_the_stream_paint() {
+    let (fixture, mut app, rx, base, _) = isolated("marquee-stream-add");
+    let calls = fake(&mut app);
+    for name in ["alpha", "beta", "gamma"] {
+        fs::write(fixture.0.join(name), []).unwrap();
+    }
+    let mut host = Host::new(&mut app);
+    let pane = app.pane.as_mut().unwrap();
+    pane.set_batch_options(
+        pane.batch_options()
+            .with_max_entries(1)
+            .with_max_pending_batches(1),
+    );
+    app.begin_navigation(folder(base), None, Instant::now());
+    for count in 1..=3 {
+        rx.recv_timeout(STORE_WAIT).unwrap();
+        app.route_message(&mut host, Msg::Listing);
+        assert_eq!(app.pane.as_ref().unwrap().row_count(), count);
+        if count == 1 {
+            host.paint_rows(&mut app);
+            continue;
+        }
+        // First add the painted row to End's selection. Then leave an
+        // unpainted gap: even Ctrl+Shift must not fill it.
+        host.event(&mut app, key(KeyName::End, Mods::default()));
+        assert_eq!(app.details.selection().single(), Some(count - 1));
+        host.mods = Mods {
+            ctrl: true,
+            shift: count == 3,
+            ..Mods::default()
+        };
+        for event in [
+            Event::Press {
+                x: 530.,
+                y: 130.,
+                button: Button::Left,
+                clicks: 1,
+            },
+            Event::PointerMove { x: 650., y: 135. },
+            Event::Release {
+                x: 650.,
+                y: 190.,
+                button: Button::Left,
+            },
+        ] {
+            app.route_event(&mut host, &event);
+            if !matches!(event, Event::Press { .. }) {
+                let selected = app.details.selection();
+                assert_eq!(selected.iter().collect::<Vec<_>>(), [0, count - 1]);
+                assert_eq!(selected.cursor(), Some(0));
+            }
+        }
+    }
+    no_launch(app, calls);
+}
+
+#[test]
 fn appended_stream_rows_wait_for_body_paint_without_blocking_the_prefix() {
     let (fixture, mut app, rx, base, _) = isolated("appended-stream-input");
     let calls = fake(&mut app);
