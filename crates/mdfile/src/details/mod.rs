@@ -751,7 +751,7 @@ impl Details {
             Event::Key(_)
             | Event::Text(_)
             | Event::Press {
-                button: Button::Left,
+                button: Button::Left | Button::Right,
                 ..
             } => true,
             #[cfg(feature = "a11y")]

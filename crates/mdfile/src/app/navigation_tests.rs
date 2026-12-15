@@ -266,6 +266,7 @@ fn late_hidden_reveal_preserves_newer_selection() {
     for kind in [
         "key",
         "click",
+        "context",
         "text",
         "queued",
         #[cfg(feature = "a11y")]
@@ -284,6 +285,12 @@ fn late_hidden_reveal_preserves_newer_selection() {
             "key" => vec![key],
             "text" => vec![text],
             "queued" => vec![text, key],
+            "context" => vec![Event::Press {
+                x: 520.,
+                y: 130.,
+                button: Button::Right,
+                clicks: 1,
+            }],
             "click" => vec![
                 Event::Press {
                     x: 520.,
@@ -323,6 +330,9 @@ fn late_hidden_reveal_preserves_newer_selection() {
         }
         if kind == "queued" {
             assert!(app.details.queued_edits());
+        }
+        if kind == "context" {
+            assert_eq!(app.details.selection().single(), Some(0));
         }
         finish_reveal(&mut app);
         let pane = app.pane.as_ref().unwrap();
