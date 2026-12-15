@@ -115,8 +115,8 @@ pub struct RunOptions {
 pub struct MdfileApp {
     history: History,
     queued_visit: Option<(Destination, Option<mdfile_core::listing::Generation>)>,
-    hidden_reveal: Option<mdfile_core::listing::Generation>,
-    history_menu: Option<mdshared_ui::menu::Menu<usize>>,
+    hidden_reveal: Option<(mdfile_core::listing::Generation, u64)>,
+    history_menu: Option<mdshared_ui::menu::Menu<mdfile_core::listing::Generation>>,
     address: AddressBar,
     pane: Option<RealPaneListing>,
     listing_wake: ListingWake,
@@ -438,7 +438,15 @@ impl MdfileApp {
     // Resolve against committed rows only: provisional row numbers change on the final sort.
     fn resolve_selection(&mut self) {
         let Some(pane) = &mut self.pane else { return };
-        let retry = self.hidden_reveal == Some(pane.generation());
+        // The parent is already interactive. Once the user takes ownership,
+        // leave remapping to Details and discard only the automatic target.
+        if let Some((generation, revision)) = self.hidden_reveal
+            && (generation != pane.generation() || revision != self.details.input_revision())
+        {
+            self.hidden_reveal = None;
+            self.select_name = None;
+        }
+        let retry = self.hidden_reveal.is_some();
         if retry && pane.view_pending() {
             return;
         }
@@ -454,7 +462,6 @@ impl MdfileApp {
         // Commit the interactive parent before trying to reveal its child.
         // A later cancellation must restore this pane and this address together.
         let saved = self.history.commit(pane);
-        self.history_menu = None;
         self.hidden_reveal = None;
         if !retry
             && self.select_parent_entry
@@ -466,7 +473,7 @@ impl MdfileApp {
                 pane.set_show_hidden(true, Instant::now());
             }
             if pane.view_pending() {
-                self.hidden_reveal = Some(pane.generation());
+                self.hidden_reveal = Some((pane.generation(), self.details.input_revision()));
                 return;
             }
         }
@@ -657,7 +664,10 @@ impl MdfileApp {
             }
             _ => return None,
         }
-        Some((choice, close))
+        // The visible menu is a snapshot. A commit behind it may have
+        // shifted the indices or removed a visit. Consume Enter either way.
+        let index = choice.and_then(|id| self.history.index_of(id));
+        Some((index, close || (choice.is_some() && index.is_none())))
     }
 
     #[cfg(feature = "a11y")]
