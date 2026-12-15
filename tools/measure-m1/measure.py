@@ -7,32 +7,83 @@ import os
 from pathlib import Path
 import subprocess
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 from analysis import COUNTS, SIZES, load, require, summarize, validate
 import windows_sample
 
 
 def write(path, data):
+    text = json.dumps(data, allow_nan=False)
     with path.open("x", encoding="utf-8") as file:
-        json.dump(data, file, allow_nan=False)
-        file.write("\n")
+        file.write(text + "\n")
 
 
-def launch(directory, args, boot):
+def image_info(image):
+    return dict(exe_bytes=os.fstat(image.fileno()).st_size,
+                sha256=hashlib.file_digest(image, "sha256").hexdigest())
+
+
+def prepare(args):
+    require(os.name == "nt", "preparation requires Windows")
+    devices = {}
+    for path in (args.small, args.big, args.exe, args.out.parent):
+        device = windows_sample.check_local(path, allow_root=path == args.out.parent)
+        require(devices.setdefault(device, path.drive.lower()) == path.drive.lower(),
+                "multiple drive aliases for one volume")
+    require(args.out.name and not args.out.name.endswith((" ", ".")) and ":" not in args.out.name,
+            "invalid output directory")
+    require(args.exe.name.lower() == "mdfile.exe" and args.exe.is_file(), "expected mdfile.exe")
+    require(args.small.name and args.big.name and args.small.is_dir() and args.big.is_dir(),
+            "expected two non-root fixture directories")
+    roots = (args.small, args.big, args.out)
+    for i, root in enumerate(roots):
+        for other in roots[i + 1:]:
+            require(not root.is_relative_to(other) and not other.is_relative_to(root),
+                    "overlapping fixtures or output")
+        require(not args.exe.is_relative_to(root), "image inside fixture or output")
+    with windows_sample.held_file(args.exe) as image:
+        manifest = dict(campaign=str(uuid4()), out=str(args.out), exe=str(args.exe),
+                        image_id=os.fstat(image.fileno()).st_ino,
+                        fixtures={"1000": str(args.small), "100000": str(args.big)},
+                        **image_info(image))
+    args.out.mkdir()
+    windows_sample.check_local(args.out)
+    write(args.out / "campaign.json", manifest)
+
+
+def campaign(args):
+    manifest = load(args.out / "campaign.json")
+    require(Path(manifest["out"]) == args.out, "moved campaign")
+    args.exe = Path(manifest["exe"])
+    args.fixture = Path(manifest["fixtures"][str(args.expected)])
+    args.manifest = manifest
+
+
+def request_for(args, boot, index):
+    campaign_id = args.manifest["campaign"]
+    key = f"{args.mode}/{args.expected}/{boot}/{index}"
+    return dict(id=str(uuid5(UUID(campaign_id), key)), campaign=campaign_id,
+                mode=args.mode, expected=args.expected, fixture=str(args.fixture),
+                boot=boot, index=index)
+
+
+def launch(directory, args, boot, index):
     directory.mkdir()
     profile = directory / "profile"
     profile.mkdir()
-    request = dict(id=str(uuid4()), mode=args.mode, expected=args.expected,
-                   fixture=str(args.fixture))
+    request = request_for(args, boot, index)
     write(directory / "request.json", request)
     env = {key: value for key, value in os.environ.items() if not key.startswith("MDFILE_")}
     env.update(APPDATA=str(profile), LOCALAPPDATA=str(profile),
                MDFILE_M1_REQUEST=json.dumps(request))
-    raw = dict(request, boot=boot, launched_ns=time.time_ns())
-    deadline = time.monotonic() + 60
+    raw = dict(request)
     try:
-        with (directory / "log.txt").open("xb") as log:
+        with windows_sample.held_file(args.exe) as image, (directory / "log.txt").open("xb") as log:
+            require(os.fstat(image.fileno()).st_ino == args.manifest["image_id"],
+                    "replaced campaign executable")
+            raw["launched_ns"] = time.time_ns()
+            deadline = time.monotonic() + 60
             child = subprocess.Popen([str(args.exe), "--measure-m1", "--", str(args.fixture)],
                                      cwd=directory, env=env, stdin=subprocess.DEVNULL,
                                      stdout=log, stderr=subprocess.STDOUT)
@@ -45,77 +96,134 @@ def launch(directory, args, boot):
                 if child.poll() is None:
                     child.kill()
                     child.wait(timeout=5)
-        # Never hash the binary or enumerate the fixture before a cold launch.
-        raw["exe_bytes"] = args.exe.stat().st_size
-        with args.exe.open("rb") as file:
-            raw["sha256"] = hashlib.file_digest(file, "sha256").hexdigest()
+            # Same pinned handle, first content read only after the child exits.
+            raw.update(image_info(image))
+        check_image(raw, args.manifest)
         raw["app"] = load(directory / "result.json")
         validate(raw, args.mode, args.expected)
     except Exception as error:
-        write(directory / "rejected.json", dict(raw, reason=str(error)))
+        write(directory / "rejected.json", dict(request, reason=ascii(error)))
         raise
     write(directory / "accepted.json", raw)
     return raw
 
 
-def records(series):
-    return [load(path) for path in sorted(series.glob("run-*/accepted.json"))]
+def check_image(raw, manifest):
+    for key in ("exe_bytes", "sha256"):
+        require(raw[key] == manifest[key], f"campaign image mismatch: {key}")
+
+
+def marker(args, boot, index):
+    require(str(UUID(boot)) == boot, "noncanonical boot")
+    data = dict(campaign=args.manifest["campaign"], boot=boot)
+    if args.mode == "after-reboot":
+        data["cold"] = request_for(args, boot, index)
+    return data
+
+
+def records(args, series):
+    cold = args.mode == "after-reboot"
+    entries = {p.name for p in series.iterdir()}
+    if cold:
+        slots = []
+        other_size, = set(SIZES) - {args.expected}
+        other = args.out / f"after-reboot-{other_size}"
+        for name in entries:
+            require(name.startswith("run-"), "unexpected cold directory")
+            require(not (other / name).exists(), "boot reused across sizes")
+            boot = name.removeprefix("run-")
+            request = load(series / name / "request.json")
+            index = request["index"]
+            require(type(index) is int and 1 <= index <= COUNTS[args.mode], "invalid cold index")
+            slots.append((index, name, boot))
+    else:
+        boot = load(series / "warmup/request.json")["boot"]
+        slots = [(0, "warmup", boot)] + [
+            (i, f"run-{i:02}", boot) for i in range(1, COUNTS[args.mode] + 1)]
+        require(entries == {name for _, name, _ in slots}, "wrong run directories")
+
+    rows = []
+    for index, name, boot in sorted(slots):
+        directory = series / name
+        expected_marker = marker(args, boot, index)
+        require(load(args.out / f"boot-{boot}.json") == expected_marker, "wrong boot marker")
+        request = request_for(args, boot, index)
+        require(load(directory / "request.json") == request, "wrong request")
+        accepted = directory / "accepted.json"
+        if (directory / "rejected.json").exists():
+            rejection = load(directory / "rejected.json")
+            require(cold and not accepted.exists() and rejection.pop("reason")
+                    and rejection == request, "ambiguous or rejected run")
+            continue
+        raw = load(accepted)
+        require(all(raw[k] == v for k, v in request.items()), "wrong accepted identity")
+        require(raw["app"] == load(directory / "result.json"), "wrong app result")
+        check_image(raw, args.manifest)
+        validate(raw, args.mode, args.expected)
+        if index:
+            require(index == len(rows) + 1, "missing or duplicate index")
+            rows.append(raw)
+    return rows
 
 
 def collect(args, series):
     require(os.name == "nt", "collection requires Windows")
-    for path in (args.fixture, args.exe, args.out):
-        require(path.is_absolute() and len(path.drive) == 2 and ".." not in path.parts,
-                "supply absolute local paths")
-    require(not args.out.is_relative_to(args.fixture), "output inside fixture")
-    require(args.exe.name.lower() == "mdfile.exe", "expected release mdfile.exe")
+    windows_sample.check_local(args.out)
+    with windows_sample.held_file(args.out / "collection.lock", lock=True):
+        campaign(args)
+        windows_sample.check_local(args.exe)
+        collect_locked(args, series)
+
+
+def collect_locked(args, series):
     boot = windows_sample.boot_id()
     cold = args.mode == "after-reboot"
-    series.mkdir(parents=True, exist_ok=cold)
+    path = args.out / f"boot-{boot}.json"
     if cold:
-        previous = records(series)
+        series.mkdir(exist_ok=True)
+        previous = records(args, series)
         require(len(previous) < COUNTS[args.mode], "cold series already full")
-        for record in previous:
-            validate(record, args.mode, args.expected)
-            require(record["fixture"] == str(args.fixture), "changed fixture")
+        index = len(previous) + 1
         # Exclusive, shared across both sizes. Even a failed attempt warms the cache.
-        write(args.out / f"boot-{boot}.json", dict(mode=args.mode, expected=args.expected))
-        launch(series / f"run-{boot}", args, boot)
-        print(f"Saved {len(previous) + 1}/5. Use report after the fifth reboot.")
+        write(path, marker(args, boot, index))
+        launch(series / f"run-{boot}", args, boot, index)
+        print(f"Saved {index}/5. Use report after the fifth reboot.")
     else:
+        expected_marker = marker(args, boot, 0)
         try:
-            write(args.out / f"boot-{boot}.json", dict(mode=args.mode, expected=args.expected))
+            write(path, expected_marker)
         except FileExistsError:
-            pass
-        launch(series / "warmup", args, boot)
+            require(load(path) == expected_marker, "wrong campaign or cold boot reserved")
+        series.mkdir()
+        launch(series / "warmup", args, boot, 0)
         for index in range(1, COUNTS[args.mode] + 1):
-            launch(series / f"run-{index:02}", args, boot)
+            launch(series / f"run-{index:02}", args, boot, index)
 
 
 def report(args, series):
-    rows = records(series)
-    if args.mode == "after-reboot":
-        other_size, = set(SIZES) - {args.expected}
-        other = args.out / f"after-reboot-{other_size}"
-        used = {r["boot"] for r in records(other)}
-        require(not any(r["boot"] in used for r in rows), "boot reused across sizes")
+    campaign(args)
+    rows = records(args, series)
     print(json.dumps(summarize(rows, args.mode, args.expected), indent=2))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    setup = commands.add_parser("prepare")
+    for flag in ("--out", "--exe", "--small", "--big"):
+        setup.add_argument(flag, required=True, type=Path)
     for name in ("collect", "report"):
         command = commands.add_parser(name)
         command.add_argument("mode", choices=COUNTS)
         command.add_argument("--expected", type=int, choices=SIZES, required=True)
         command.add_argument("--out", required=True, type=Path)
-        if name == "collect":
-            command.add_argument("--exe", required=True, type=Path)
-            command.add_argument("--fixture", required=True, type=Path)
     args = parser.parse_args()
-    series = args.out / f"{args.mode}-{args.expected}"
+    series = args.out
     try:
+        if args.command == "prepare":
+            prepare(args)
+            return
+        series = args.out / f"{args.mode}-{args.expected}"
         require(args.mode != "scroll" or args.expected == 100000, "scroll needs 100k")
         if args.command == "collect":
             collect(args, series)

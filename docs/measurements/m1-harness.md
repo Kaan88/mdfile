@@ -21,7 +21,14 @@ Stay plugged in, logged in and unlocked with a quiet desktop, no builds or
 updates. Keep the window visible and don't interact. Quiet is an operator
 condition, not inferred from timings.
 
-PowerShell from the repo root (example paths; adapt to the prepared inputs):
+PowerShell from the repo root (example paths; adapt to the prepared inputs).
+Run `prepare` once **before any measured reboot**, using a new output directory
+under an existing parent. It checks the two existing fixture directories,
+image and output location on direct fixed volumes, rejects reparse points,
+aliases and overlapping roots, then records canonical paths, a campaign UUID,
+image file identity, size and SHA-256 in `campaign.json`. It does not count
+the fixtures. Keep the volume mappings, directory tree and inputs unchanged
+throughout; start a new campaign if anything moves or the build changes.
 
 ```powershell
 $tool = 'tools\measure-m1\measure.py'
@@ -29,9 +36,10 @@ $exe = 'D:\lab\release\mdfile.exe'
 $out = 'D:\lab\m1-series'
 $small = 'D:\lab\e1000'
 $big = 'D:\lab\e100000'
-python -B $tool collect warm --expected 1000 --fixture $small --exe $exe --out $out
-python -B $tool collect warm --expected 100000 --fixture $big --exe $exe --out $out
-python -B $tool collect scroll --expected 100000 --fixture $big --exe $exe --out $out
+python -B $tool prepare --small $small --big $big --exe $exe --out $out
+python -B $tool collect warm --expected 1000 --out $out
+python -B $tool collect warm --expected 100000 --out $out
+python -B $tool collect scroll --expected 100000 --out $out
 ```
 
 Warm: one excluded warm-up then exactly 30 fresh processes **per size**.
@@ -45,20 +53,36 @@ above and run **one** of these commands, once. Use five boots for the first,
 then five additional boots for the second:
 
 ```powershell
-python -B $tool collect after-reboot --expected 1000 --fixture $small --exe $exe --out $out
-python -B $tool collect after-reboot --expected 100000 --fixture $big --exe $exe --out $out
+python -B $tool collect after-reboot --expected 1000 --out $out
+python -B $tool collect after-reboot --expected 100000 --out $out
 ```
 
-No warm-up, fixture stat/count or exe hash before the cold launch. The runner
-reserves the Windows boot GUID exclusively in the shared output root before
-starting, including on failures. Warm and scroll also mark a boot used. A
-failed cold attempt needs another boot. Keep the same binary and root; this
-guard cannot detect launches outside the harness or in other output roots.
+No warm-up, fixture stat/count or exe content read by the runner before the
+cold launch. For every launch the runner opens the executable with read
+sharing only, checks its file ID, holds that handle through child exit and
+hashes that same handle afterward. All series require the prepared digest.
+
+An exclusive Windows handle on `collection.lock` prevents overlapping
+collection in this campaign through the last result write. The file stays;
+the handle releases automatically. Separate permanent `boot-<GUID>.json`
+markers reserve the boot before launching, even for failed attempts.
+Warm and scroll may share a boot with one another only. Cold requires a
+fresh boot for each attempt, including retries. Never remove markers or edit
+results. The guard cannot detect launches outside this output root.
 
 `report` reads saved samples only; choose `warm`, `after-reboot` or `scroll`
 and the explicit size. Each run keeps `request.json`, child log, scratch
 profile, app `result.json` if written, and `accepted.json` (raw app data plus
-external observations) or `rejected.json`. Keep raw paths and logs local.
+external observations) or `rejected.json`. Nonfinite JSON, including float
+overflow, fails parsing; rejection metadata is written separately from the
+original invalid result. Keep raw paths and logs local.
+
+Reports require exactly `warmup` and `run-01` through `run-30` (scroll:
+`run-05` last), or five accepted `run-<boot GUID>` directories for cold,
+with any rejected cold attempts retained separately under their own GUIDs.
+The report checks contiguous accepted indices, boot reservations, campaign,
+request and result against the accepted record, including the deterministic
+run UUID. A stale directory copied into a different slot is invalid.
 
 ```powershell
 python -B $tool report after-reboot --expected 100000 --out $out
@@ -69,8 +93,10 @@ python -B tools\measure-m1\test_measure.py -v
 
 `measure.py` directly starts `mdfile.exe --measure-m1 -- ABSOLUTE_FOLDER`
 in a fresh run directory. `MDFILE_M1_REQUEST` contains the JSON object
-`{id, mode, expected, fixture}` (UUID string, CLI mode, integer count,
-absolute path). Require matching flag, request and positional path. Parse in
+`{id, campaign, boot, index, mode, expected, fixture}` (three UUID strings,
+one-based sample index or zero for warm-up, CLI mode, integer count,
+absolute path). Echo `id` and `mode` in the result. Require matching flag,
+request and positional path. Parse in
 memory; don't open the fixture or write a trace before first presentation.
 `APPDATA` and `LOCALAPPDATA` point at `cwd/profile`. Explicitly route **all**
 settings, caches, widths, session and history there, including known-folder
@@ -122,7 +148,8 @@ helpers. Example **invented schema data**, with the request ID echoed:
   infer completion from count alone. If presentation coalesces the updates,
   copy the complete mark to `usable` with `kind: "complete"`. Do not invent a
   streamed frame. `streamed_ms` stays null unless all samples streamed.
-- Only `scroll` adds `scroll: {start_ms, end_ms, moved_frames, attempts_ms}`.
+- Only `scroll` adds `scroll: {start_ms, end_ms, moved_frames, attempts_ms,
+  drawn_rows, file_rows}`.
   After complete, position on file rows. Drive wheel events internally over
   the Details body through normal `Event::Wheel` handling (pointer in body,
   three row heights per step, reverse at file bounds). Schedule the next step
@@ -130,9 +157,15 @@ helpers. Example **invented schema data**, with the request ID echoed:
   Record one cost per scripted frame from draw entry through matching
   `report.at` in ms with microsecond precision; ignore expose repeats, count
   failed/empty/hidden attempts as JSON `null`. Require actual changed scroll
-  offsets on successful frames, count them in `moved_frames`. Keep all costs,
-  including stalls. Require at least 100 attempts for a report; preserve
-  shorter runs as failures. This measures draw-through-present cost, not
+  offsets on successful frames, count them in `moved_frames`. From the actual
+  Details paint loop count visible entry rows drawn on successful scripted
+  frames in `drawn_rows`, and those whose entry is a file in `file_rows`.
+  Count repeated draws on different steps, not unique names. Require at
+  least one row per success and 100% file rows; don't infer coverage from
+  the requested scroll range. Keep all costs, including stalls. Require at
+  least 100 attempts and reject more than 1% failed presents (S8 quality
+  check), even when ≥95% of attempts met the time budget. A valid run
+  below 95% remains in the report. This measures draw-through-present cost, not
   wheel latency or refresh rate.
 
 ## Reading the report

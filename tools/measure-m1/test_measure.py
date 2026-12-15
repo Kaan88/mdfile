@@ -2,6 +2,8 @@
 
 import ctypes
 import io
+import json
+from copy import copy
 from contextlib import redirect_stdout
 from pathlib import Path
 import subprocess
@@ -65,54 +67,207 @@ class Series(unittest.TestCase):
         for row in rows:
             row["boot"] = rows[0]["boot"]
             row["app"]["scroll"] = dict(start_ms=1000, end_ms=4000, moved_frames=99,
+                                        drawn_rows=1980, file_rows=1980,
                                         attempts_ms=[8]*95 + [9]*4 + [None])
         rows[0]["app"]["scroll"]["attempts_ms"][0] = 8.001
         result = summarize(rows, "scroll", 100000)
         self.assertEqual(result["lowest_percent"], 94)
         self.assertEqual(result["passing_runs"], 4)
+        scroll = rows[0]["app"]["scroll"]
+        scroll["file_rows"] -= 1
+        with self.assertRaisesRegex(ValueError, "file rows"):
+            summarize(rows, "scroll", 100000)
+        scroll["file_rows"] += 1
+        scroll["attempts_ms"][0] = None
+        scroll["moved_frames"] -= 1
+        with self.assertRaisesRegex(ValueError, "1%"):
+            summarize(rows, "scroll", 100000)
         rows[0]["app"]["scroll"]["end_ms"] -= 1
         with self.assertRaises(ValueError):
             summarize(rows, "scroll", 100000)
 
+
+@unittest.skipUnless(measure.os.name == "nt", "Windows file sharing")
+class Campaign(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         out = Path(temp.name)
-        self.args = SimpleNamespace(exe=out / "mdfile.exe", fixture=out.parent / "unused",
-                                    mode="after-reboot", expected=1000, out=out)
+        self.args = SimpleNamespace(exe=out / "mdfile.exe", small=out / "small", big=out / "big",
+                                    mode="after-reboot", expected=1000, out=out / "campaign")
+        self.args.small.mkdir()
+        self.args.big.mkdir()
         self.args.exe.write_bytes(b"synthetic")
+        measure.prepare(self.args)
+        measure.campaign(self.args)
+        self.series = self.args.out / "after-reboot-1000"
+
+    def fake_child(self, *argv, cwd, **kwargs):
+        request = load(cwd / "request.json")
+        app = synthetic(request["mode"], request["expected"])["app"]
+        app["id"] = request["id"]
+        measure.write(cwd / "result.json", app)
+        return Mock(pid=123, **{"wait.return_value": 0, "poll.return_value": 0})
 
     @patch("measure.subprocess.Popen")
     @patch("measure.windows_sample.sample")
     @patch("measure.windows_sample.boot_id")
     def test_manual_boot(self, boot, sample, popen):
-        if measure.os.name != "nt":
-            self.skipTest("Windows path validation")
         args = self.args
         sample.return_value = dict(sample_ms=3002, private_bytes=4321)
-
-        def fake_child(*argv, cwd, **kwargs):
-            request = load(cwd / "request.json")
-            app = synthetic(args.mode, args.expected)["app"]
-            app["id"] = request["id"]
-            measure.write(cwd / "result.json", app)
-            return Mock(pid=123, **{"wait.return_value": 0, "poll.return_value": 0})
-
-        popen.side_effect = fake_child
+        popen.side_effect = self.fake_child
         series = args.out / "after-reboot-1000"
         with redirect_stdout(io.StringIO()):
             for _ in range(5):
                 boot.return_value = str(uuid4())
                 measure.collect(args, series)
             measure.report(args, series)
+        rows = measure.records(args, series)
         args.expected = 100000
         with self.assertRaises(FileExistsError):
             measure.collect(args, args.out / "after-reboot-100000")
         self.assertEqual(popen.call_count, 5)
-        rows = measure.records(series)
         rows[0]["boot"] = rows[1]["boot"]
         with self.assertRaises(ValueError):
             summarize(rows, args.mode, 1000)
+
+    @patch("measure.windows_sample.boot_id")
+    @patch("measure.windows_sample.sample", return_value=dict(sample_ms=3001, private_bytes=88))
+    @patch("measure.subprocess.Popen")
+    def test_lock_and_pin(self, popen, sample, boot):
+        args = self.args
+        boot.return_value = str(uuid4())
+        original_write = measure.write
+
+        def contend():
+            for mode in measure.COUNTS:
+                other = copy(args)
+                other.mode = mode
+                other.expected = 100000
+                with self.assertRaises(OSError) as caught:
+                    measure.collect(other, args.out / f"{mode}-100000")
+                self.assertEqual(caught.exception.winerror, 32)
+
+        def child(*argv, **kwargs):
+            contend()
+            with self.assertRaises(PermissionError):
+                args.exe.rename(args.exe.with_suffix(".old"))
+            with self.assertRaises(PermissionError):
+                args.exe.write_bytes(b"replacement")
+            return self.fake_child(*argv, **kwargs)
+
+        def persist(path, data):
+            if path.name == "accepted.json":
+                contend()
+            original_write(path, data)
+
+        popen.side_effect = child
+        with patch("measure.write", side_effect=persist), redirect_stdout(io.StringIO()):
+            measure.collect(args, self.series)
+        self.assertEqual(popen.call_count, 1)
+        with self.assertRaises(FileExistsError):
+            measure.collect(args, self.series)
+
+    @patch("measure.windows_sample.sample", return_value=dict(sample_ms=3001, private_bytes=88))
+    @patch("measure.subprocess.Popen")
+    def test_image_digest_and_replacement(self, popen, sample):
+        args = self.args
+        popen.side_effect = self.fake_child
+        args.exe.write_bytes(b"same size")
+        with self.assertRaisesRegex(ValueError, "sha256"):
+            measure.launch(args.out / "changed", args, str(uuid4()), 1)
+        args.exe.rename(args.exe.with_suffix(".old"))
+        args.exe.write_bytes(b"synthetic")
+        with self.assertRaisesRegex(ValueError, "replaced"):
+            measure.launch(args.out / "swapped", args, str(uuid4()), 1)
+        self.assertEqual(popen.call_count, 1)
+
+    @patch("measure.windows_sample.boot_id")
+    @patch("measure.windows_sample.sample", return_value=dict(sample_ms=3001, private_bytes=88))
+    @patch("measure.subprocess.Popen")
+    def test_stale_files(self, popen, sample, boot):
+        args = self.args
+        args.mode = "warm"
+        series = args.out / "warm-1000"
+        popen.side_effect = self.fake_child
+        boot.return_value = str(uuid4())
+        with patch.dict(measure.COUNTS, warm=2):
+            measure.collect(args, series)
+            self.assertEqual(len(measure.records(args, series)), 2)
+            first = series / "run-01"
+            misplaced = series / "run-03"
+            first.rename(misplaced)
+            with self.assertRaisesRegex(ValueError, "directories"):
+                measure.records(args, series)
+            misplaced.rename(first)
+            for filename, key in [
+                (first / "request.json", "campaign"),
+                (first / "request.json", "index"),
+                (first / "result.json", "id"),
+                (first / "accepted.json", "id"),
+                (first / "accepted.json", "sha256"),
+                (args.out / f"boot-{boot.return_value}.json", "boot"),
+            ]:
+                old = load(filename)
+                filename.write_text(json.dumps(dict(old, **{key: "stale"})))
+                with self.subTest(file=filename, key=key), self.assertRaises(ValueError):
+                    measure.records(args, series)
+                filename.write_text(json.dumps(old))
+
+    def test_invalid_paths(self):
+        args = copy(self.args)
+        args.out = args.big / "nested"
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            measure.prepare(args)
+        self.assertFalse(args.out.exists())
+        for path in (Path("relative"), Path("X:/"), Path("//invalid/share/folder"),
+                     Path("X:/alias/../folder"), Path("X:/fixture.")):
+            with self.assertRaises(ValueError):
+                measure.windows_sample.check_local(path)
+        with patch("measure.windows_sample.c.WinDLL") as dll:
+            kernel = dll.return_value
+
+            def device(drive, ptr, size):
+                ptr.value = r"\Device\Mup\example"
+                return True
+
+            kernel.QueryDosDeviceW.side_effect = device
+            with self.assertRaisesRegex(ValueError, "fixed disk"):
+                measure.windows_sample.check_local(args.small)
+        with patch.object(Path, "lstat", return_value=SimpleNamespace(st_file_attributes=1024)):
+            with self.assertRaisesRegex(ValueError, "reparse"):
+                measure.windows_sample.check_local(args.small)
+
+    @patch("measure.windows_sample.sample", return_value=dict(sample_ms=3001, private_bytes=88))
+    @patch("measure.subprocess.Popen")
+    def test_nonfinite_rejected(self, popen, sample):
+        popen.return_value.pid = 123
+        popen.return_value.wait.return_value = 0
+        popen.return_value.poll.return_value = 0
+        for index, token in enumerate(("NaN", "Infinity", "-Infinity", "1e999")):
+            directory = self.args.out / str(index)
+
+            def invalid(*argv, cwd, **kwargs):
+                (cwd / "result.json").write_text('{"ignored":' + token + '}')
+                return popen.return_value
+
+            popen.side_effect = invalid
+            with self.assertRaisesRegex(ValueError, "nonfinite"):
+                measure.launch(directory, self.args, str(uuid4()), 1)
+            self.assertIn("nonfinite", load(directory / "rejected.json")["reason"])
+            self.assertFalse((directory / "accepted.json").exists())
+
+    @patch("measure.windows_sample.sample", side_effect=OSError("probe failed"))
+    @patch("measure.subprocess.Popen")
+    def test_sampling_failure(self, popen, sample):
+        child = popen.return_value
+        child.pid = 123
+        child.poll.return_value = None
+        with self.assertRaisesRegex(OSError, "probe failed"):
+            measure.launch(self.args.out / "failed", self.args, str(uuid4()), 1)
+        child.kill.assert_called_once()
+        child.wait.assert_called_once_with(timeout=5)
+        self.assertIn("probe failed", load(self.args.out / "failed/rejected.json")["reason"])
 
     @patch("measure.subprocess.Popen")
     def test_timeout(self, popen):
@@ -124,9 +279,9 @@ class Series(unittest.TestCase):
         child.poll.return_value = None
         child.wait.side_effect = [subprocess.TimeoutExpired("mock", 60), 1]
         with self.assertRaises(subprocess.TimeoutExpired):
-            measure.launch(args.out / "run-1", args, str(uuid4()))
+            measure.launch(args.out / "run-1", args, str(uuid4()), 1)
         child.kill.assert_called_once()
-        self.assertEqual(measure.records(args.out), [])
+        self.assertFalse((args.out / "run-1/accepted.json").exists())
         self.assertTrue((args.out / "run-1/rejected.json").exists())
 
     @unittest.skipUnless(measure.os.name == "nt", "Windows API mock")

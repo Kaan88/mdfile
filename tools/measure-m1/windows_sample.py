@@ -1,9 +1,62 @@
-"""Read-only Windows probes. No WMI service launch or privileged operations."""
+"""Windows probes, campaign lock and executable pin."""
 
 import ctypes as c
+from contextlib import contextmanager
+import os
+import re
+import stat
 import time
 from ctypes import wintypes as w
 from uuid import UUID
+
+
+def fixed_device(path):
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    device = c.create_unicode_buffer(1024)
+    if (not kernel.QueryDosDeviceW(path.drive, device, len(device))
+            or not re.fullmatch(r"\\Device\\HarddiskVolume\d+", device.value, re.I)
+            or kernel.GetDriveTypeW(path.anchor) != 3):
+        raise ValueError(f"expected direct fixed disk: {path.drive}")
+    return device.value.lower()
+
+
+def check_local(path, *, allow_root=False):
+    """Reject aliases before traversing components (including directory junctions)."""
+    if (not path.is_absolute() or not re.fullmatch(r"[A-Za-z]:", path.drive)
+            or (not allow_root and not path.name)
+            or any(part.endswith((" ", ".")) or ":" in part for part in path.parts[1:])):
+        raise ValueError(f"expected absolute non-root local path: {path}")
+    device = fixed_device(path)
+    for part in [*reversed(path.parents), path]:
+        if part.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"reparse point: {part}")
+    if path.resolve(strict=True) != path:
+        raise ValueError(f"noncanonical path: {path}")
+    return device
+
+
+@contextmanager
+def held_file(path, *, lock=False):
+    """OPEN_ALWAYS with no sharing for lock; OPEN_EXISTING, share-read only for image."""
+    import msvcrt
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.restype = w.HANDLE
+    create.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
+    handle = create(str(path), 0x80000000, 0 if lock else 1, None,
+                    4 if lock else 3, 0x00200000, None)  # OPEN_REPARSE_POINT
+    if handle == w.HANDLE(-1).value:
+        raise c.WinError(c.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+    except BaseException:
+        kernel.CloseHandle(w.HANDLE(handle))
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        if os.fstat(fd).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"reparse point: {path}")
+        yield stream
 
 
 class Counters(c.Structure):

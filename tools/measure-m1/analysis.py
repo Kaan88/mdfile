@@ -28,7 +28,13 @@ def load(path):
         require(len(obj) == len(pairs), f"duplicate key in {path}")
         return obj
 
-    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    def finite(text):
+        number = float(text)
+        require(math.isfinite(number), f"nonfinite number in {path}")
+        return number
+
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique,
+                      parse_float=finite, parse_constant=finite)
 
 
 def check_scroll(scroll, complete_ms):
@@ -41,10 +47,16 @@ def check_scroll(scroll, complete_ms):
     require(successes and sum(successes) <= end - start + 1, "invalid scroll costs")
     require(positive(scroll["moved_frames"], "movement", True) == len(successes),
             "stationary scroll frames")
+    require((len(costs) - len(successes)) * 100 <= len(costs), "over 1% missed presents")
+    drawn = positive(scroll["drawn_rows"], "drawn rows", True)
+    files = positive(scroll["file_rows"], "file rows", True)
+    require(len(successes) <= drawn == files, "scroll must cover file rows only")
     hits = sum(c <= 8 for c in successes)
     return {
         "attempts": len(costs),
         "missed_presents": len(costs) - len(successes),
+        "file_rows": files,
+        "file_row_share": files / drawn,
         "within_8ms": hits,
         "percent": 100 * hits / len(costs),
         "p95_ms": sorted(successes)[math.ceil(.95 * len(successes)) - 1],
