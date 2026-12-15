@@ -122,6 +122,12 @@ pub enum DriveRemote {
 ///
 /// Implementations must never perform synchronous disk or network I/O on the caller's thread.
 pub trait DriveClassifier: Send + Sync {
+    /// Before volume discovery the UNC-only classifier cannot vouch for drive letters.
+    /// Explicit drive classifiers (task 10) provide the authoritative answer.
+    fn drive_letters_known(&self) -> bool {
+        true
+    }
+
     /// Classifies an ASCII drive letter (callers pass uppercase, implementations should handle any case).
     fn classify_drive(&self, drive_letter: char) -> DriveRemote;
 
@@ -158,6 +164,10 @@ pub trait DriveClassifier: Send + Sync {
 pub struct UncOnlyClassifier;
 
 impl DriveClassifier for UncOnlyClassifier {
+    fn drive_letters_known(&self) -> bool {
+        false
+    }
+
     fn classify_drive(&self, _drive_letter: char) -> DriveRemote {
         DriveRemote::Local
     }
@@ -1808,6 +1818,24 @@ impl Default for NetServices {
 }
 
 impl NetServices {
+    /// Address probes can target arbitrary drive letters before a volume feed exists.
+    /// Keep them off the local lane: each unclassified drive gets the same bounded fallback
+    /// as a mapped drive with unknown server. Share the process limiter, TTLs and canceller.
+    /// Once task 10 supplies a classifier this view simply follows the live table.
+    pub fn address_probes(&self) -> Self {
+        let mut view = self.clone();
+        if !view.reachability.classifier.drive_letters_known() {
+            struct Unresolved;
+            impl DriveClassifier for Unresolved {
+                fn classify_drive(&self, _: char) -> DriveRemote {
+                    DriveRemote::RemoteUnknownServer
+                }
+            }
+            view.reachability.classifier = Arc::new(Unresolved);
+        }
+        view
+    }
+
     /// Builds a [`NetServices`] with custom config, drive classifier, and platform I/O canceller.
     pub fn new(
         config: NetConfig,

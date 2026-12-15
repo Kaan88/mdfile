@@ -1,7 +1,62 @@
 //! Fixed `shell:` aliases only. Called after first paint, on a cancellable worker.
 //! Never feed a draft, a filesystem path or an arbitrary command line to a shell.
 
+use mdfile_core::{completion::FileTarget, location::FolderPath};
 use std::io;
+
+/// Worker-only. Ask the containing filesystem for the stored name, including Unicode case
+/// and short-name expansion. Canonicalizing would follow links and select the wrong entry.
+#[cfg(windows)]
+pub fn resolve_file(path: &FolderPath) -> io::Result<FileTarget> {
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+    };
+    let raw = path.to_path_string();
+    if raw.contains(['*', '?', '\0']) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let prefix = if path.is_unc() { r"\\?\UNC\" } else { r"\\?\" };
+    let wide: Vec<u16> = prefix
+        .encode_utf16()
+        .chain(raw.trim_start_matches('\\').encode_utf16())
+        .chain([0])
+        .collect();
+    let mut data = std::mem::MaybeUninit::<WIN32_FIND_DATAW>::uninit();
+    // SAFETY: NUL-terminated exact path, writable result. Close every valid search handle
+    // once, and read only the initialized data returned on success.
+    let data = unsafe {
+        let handle = FindFirstFileW(wide.as_ptr(), data.as_mut_ptr());
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        FindClose(handle);
+        data.assume_init()
+    };
+    let len = data
+        .cFileName
+        .iter()
+        .position(|&u| u == 0)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let name =
+        String::from_utf16(&data.cFileName[..len]).map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok(FileTarget {
+        name,
+        hidden: data.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN != 0,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn resolve_file(path: &FolderPath) -> io::Result<FileTarget> {
+    let name = path
+        .leaf_name()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .to_owned();
+    Ok(FileTarget {
+        hidden: name.starts_with('.'),
+        name,
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alias {

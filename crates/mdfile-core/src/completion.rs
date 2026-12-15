@@ -12,8 +12,17 @@ use std::time::Instant;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Destination {
     pub folder: FolderPath,
-    pub select: Option<String>,
+    pub select: Option<FileTarget>,
 }
+
+/// Exact directory entry, including the spelling returned by the filesystem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTarget {
+    pub name: String,
+    pub hidden: bool,
+}
+
+type ResolveFile = fn(&FolderPath) -> io::Result<FileTarget>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Query {
@@ -58,7 +67,7 @@ impl Query {
         }
     }
 
-    fn run(self, cancel: &CancelSignal) -> io::Result<Reply> {
+    fn run(self, cancel: &CancelSignal, resolve_file: ResolveFile) -> io::Result<Reply> {
         match self {
             Self::Submit(path) => {
                 let meta = std::fs::metadata(path.to_path_buf())?;
@@ -68,9 +77,12 @@ impl Query {
                         select: None,
                     }
                 } else if meta.is_file() {
+                    if cancel.is_cancelled() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
                     Destination {
                         folder: path.parent().ok_or(io::ErrorKind::InvalidInput)?,
-                        select: path.leaf_name().map(str::to_owned),
+                        select: Some(resolve_file(&path)?),
                     }
                 } else {
                     return Err(io::ErrorKind::InvalidInput.into());
@@ -115,6 +127,7 @@ impl Lookup {
         net: &NetServices,
         query: Query,
         now: Instant,
+        resolve_file: ResolveFile,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), StartOpError> {
         let (path, kind) = match &query {
@@ -122,13 +135,13 @@ impl Lookup {
             Query::Submit(path) => (path, OpKind::Stat),
         };
         self.0.start(
-            net,
+            &net.address_probes(),
             path.clone().into(),
             kind,
-            None,
+            (kind == OpKind::Stat).then_some(crate::listing::TIMEOUT_AFTER),
             now,
             wake,
-            move |cancel| query.run(cancel),
+            move |cancel| query.run(cancel, resolve_file),
         )?;
         Ok(())
     }
@@ -157,6 +170,49 @@ mod tests {
 
     fn location(s: &str) -> Location {
         parse_address(s, None, &NoEnv).unwrap()
+    }
+
+    fn resolve(path: &FolderPath) -> io::Result<FileTarget> {
+        Ok(FileTarget {
+            name: path.leaf_name().unwrap().to_owned(),
+            hidden: false,
+        })
+    }
+
+    #[test]
+    fn unresolved_drive_probes_cannot_starve_local_work_and_follow_volume_feed() {
+        use crate::net::MappedDriveTable;
+        use std::sync::Arc;
+        let net = NetServices::default();
+        let probes = net.address_probes();
+        let now = Instant::now();
+        let z = location(r"Z:\offline");
+        let held: Vec<_> = (0..net.config().max_ops_per_server)
+            .map(|_| probes.acquire(&z, OpKind::Stat, now).unwrap())
+            .collect();
+        assert!(matches!(
+            probes.acquire(&z, OpKind::Completion, now),
+            Err(StartOpError::Busy(_))
+        ));
+        assert_eq!(net.limiter().local_ops(), 0);
+        assert_eq!(
+            net.limiter().in_flight_ops(&ServerKey::drive('Z')),
+            held.len()
+        );
+        let local = location(r"C:\work");
+        assert!(net.acquire(&local, OpKind::FolderRead, now).is_ok());
+        assert!(probes.acquire(&local, OpKind::Stat, now).is_ok());
+        let table = Arc::new(MappedDriveTable::default());
+        let net = NetServices::with_classifier(table.clone());
+        let probes = net.address_probes();
+        table.set_mapped_unc('Z', "nas");
+        net.reachability()
+            .record_timeout_server(&ServerKey::unc("nas"), now);
+        assert!(matches!(
+            probes.acquire(&z, OpKind::Stat, now),
+            Err(StartOpError::Unreachable(_))
+        ));
+        assert!(probes.reachability().server_key(&local).is_none());
     }
 
     #[test]
@@ -214,6 +270,7 @@ mod tests {
                 &net,
                 Query::siblings(unc.as_folder().unwrap().clone()),
                 end,
+                resolve,
                 || {}
             ),
             Err(StartOpError::Unreachable(_))
@@ -232,11 +289,18 @@ mod tests {
         let net = NetServices::default();
         let mut run = |q| {
             let (tx, rx) = std::sync::mpsc::channel();
+            let now = Instant::now();
+            let budget = if matches!(q, Query::Submit(_)) {
+                crate::listing::TIMEOUT_AFTER
+            } else {
+                DEFAULT_COMPLETION_DEADLINE
+            };
             lookup
-                .start(&net, q, Instant::now(), move || {
+                .start(&net, q, now, resolve, move || {
                     let _ = tx.send(());
                 })
                 .unwrap();
+            assert_eq!(lookup.deadline(), Some(now + budget));
             rx.recv_timeout(DEFAULT_COMPLETION_DEADLINE).unwrap();
             lookup.poll(Instant::now()).unwrap().unwrap()
         };
@@ -264,7 +328,10 @@ mod tests {
             run(Query::Submit(root.join_segment("Cargo.toml"))),
             Reply::Navigate(Destination {
                 folder: root,
-                select: Some("Cargo.toml".into())
+                select: Some(FileTarget {
+                    name: "Cargo.toml".into(),
+                    hidden: false
+                })
             })
         );
     }

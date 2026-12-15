@@ -1,6 +1,6 @@
 //! Window-local controller for the address field. One draft, menu or submitted address owns
 //! the worker at a time. The pane supplies the base, and takes back a validated destination.
-//! Drive classification is shared with the listing (mapped drives need task 10's volume feed).
+//! Until task 10 provides drive classification, probes isolate unclassified drive letters.
 
 use std::io;
 use std::sync::Arc;
@@ -8,9 +8,12 @@ use std::time::{Duration, Instant};
 
 use mdfile_core::address::parse_address;
 use mdfile_core::completion::{Destination, Lookup, Query, Reply};
+use mdfile_core::listing::{
+    CONNECTING_AFTER, LoadStage, PROGRESS_LINE_AFTER, is_timeout_or_unreachable_io,
+};
 use mdfile_core::location::{FolderPath, Location, PathRoot};
 use mdfile_core::net::{NetServices, OpKind, OpSlot, SlotPoll};
-use mdfile_win::shell_address::Alias;
+use mdfile_win::shell_address::{Alias, resolve_file};
 use mdshared_ui::breadcrumb::{
     self, Completion, Event, ExtraRow, Layout, Outcome, PathBar, RequestId, Segment,
 };
@@ -18,6 +21,7 @@ use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::glyph;
 use mdshared_ui::host::{self, Button, Cx};
 use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::textfield::{ContextAction, MAX_PASTE_BYTES};
 use mdshared_ui::{menu, theme::Palette, tokens::Sizes};
 
 use crate::app::Msg;
@@ -42,6 +46,14 @@ enum Request {
 type Bar = PathBar<usize, String>;
 type Response = Outcome<usize, String>;
 type Wake = Arc<dyn Fn() + Send + Sync>;
+const MAX_ADDRESS: usize = 131_072;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prompt {
+    Search,
+    Cancel,
+    Retry,
+}
 
 enum ShellReply {
     Submitted(io::Result<Option<String>>),
@@ -56,6 +68,8 @@ pub struct AddressBar {
     net: NetServices,
     wake: Option<Wake>,
     request: Option<Request>,
+    pending: Option<(Instant, LoadStage)>,
+    prompt: Option<Prompt>,
     debounce: Option<Instant>,
     lookup: Lookup,
     shell: OpSlot<ShellReply>,
@@ -70,7 +84,7 @@ fn env(name: &str) -> Option<String> {
 
 // Repeated variables in a pasted draft must not amplify into unbounded path allocations.
 fn bounded_env() -> impl Fn(&str) -> Option<String> {
-    let remaining = std::cell::Cell::new(131_072usize);
+    let remaining = std::cell::Cell::new(MAX_ADDRESS);
     move |name| {
         let value = env(name)?;
         remaining.set(remaining.get().checked_sub(value.len())?);
@@ -89,6 +103,38 @@ fn shortcut(key: KeyName, m: Mods) -> bool {
         )
 }
 
+/// The toolkit reads at most MAX_PASTE_BYTES for either paste route. Reserve the entire
+/// allowance before dispatch; the application never needs to inspect the system clipboard.
+fn insertion_room(bar: &Bar) -> usize {
+    MAX_ADDRESS.saturating_sub(bar.text().len() - bar.field().selected_text().len())
+}
+
+fn oversized(bar: &Bar, event: &host::Event) -> bool {
+    use host::Event as E;
+    if !bar.is_editing() {
+        return false;
+    }
+    let room = insertion_room(bar);
+    match event {
+        E::Key(k) if k.mods.ctrl && !k.mods.alt && k.name == Some(KeyName::Char('v')) => {
+            room < MAX_PASTE_BYTES
+        }
+        E::Key(k) => k.text.as_deref().is_some_and(|s| {
+            s.len() > room
+                && !(k.name.is_some() && s.len() == 1 && s.as_bytes()[0].is_ascii_control())
+        }),
+        E::Text(s) => s.len() > room,
+        E::Preedit(Some(pre)) => pre.text.len() > MAX_ADDRESS.saturating_sub(bar.text().len()),
+        #[cfg(feature = "a11y")]
+        E::Action(req) => {
+            use mdshared_ui::a11y::accesskit::{Action, ActionData};
+            req.action == Action::SetValue
+                && matches!(&req.data,Some(ActionData::Value(s)) if s.len()>MAX_ADDRESS)
+        }
+        _ => false,
+    }
+}
+
 fn initial_folder() -> FolderPath {
     // No current_dir(), canonicalization or shell before the first present.
     let root = if cfg!(windows) {
@@ -98,6 +144,7 @@ fn initial_folder() -> FolderPath {
     };
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     env(var)
+        .filter(|s| s.len() <= MAX_ADDRESS / 2)
         .and_then(|s| parse_address(&s.replace('%', "%%"), None, &env).ok())
         .and_then(|l| l.as_folder().cloned())
         .unwrap_or_else(|| FolderPath::new(root, vec![]))
@@ -122,6 +169,8 @@ impl AddressBar {
             net,
             wake: None,
             request: None,
+            pending: None,
+            prompt: None,
             debounce: None,
             lookup: Lookup::default(),
             shell: OpSlot::new(),
@@ -151,8 +200,14 @@ impl AddressBar {
             .iter()
             .enumerate()
             .map(|(i, s)| Segment::new(s, i + 1));
+        // A path from another navigation source must also fit before L6 can copy it
+        // into a draft. Never truncate a path into a different, actionable address.
+        let mut edit = folder.edit_text();
+        if edit.len() > MAX_ADDRESS {
+            edit = String::new();
+        }
         self.bar
-            .set_path(std::iter::once(root).chain(segments), folder.edit_text());
+            .set_path(std::iter::once(root).chain(segments), edit);
         self.bar.set_focused_item(None);
         self.base = folder.into();
     }
@@ -166,6 +221,8 @@ impl AddressBar {
     }
 
     fn cancel_work(&mut self) {
+        self.pending = None;
+        self.prompt = None;
         self.debounce = None;
         self.request = None;
         self.lookup.cancel();
@@ -173,6 +230,7 @@ impl AddressBar {
     }
 
     fn error(&mut self, message: &str) {
+        self.prompt = Some(Prompt::Search);
         self.bar.replace_completions(vec![]);
         self.bar.set_error(message);
         let text = self.bar.text().to_owned();
@@ -183,6 +241,49 @@ impl AddressBar {
         ));
     }
 
+    pub fn search_unavailable(&mut self) {
+        self.bar.set_extra_row(None);
+        self.bar
+            .set_message("Search is not available yet", breadcrumb::MessageTone::Info);
+    }
+
+    fn started(&mut self, request: Request, now: Instant) {
+        self.request = Some(request);
+        if matches!(request, Request::Submit) {
+            self.pending = Some((now, LoadStage::Quiet));
+        }
+    }
+
+    fn feedback_due(&self) -> Option<Instant> {
+        let (start, stage) = self.pending?;
+        Some(
+            start
+                + match stage {
+                    LoadStage::Quiet => PROGRESS_LINE_AFTER,
+                    LoadStage::ProgressLine => CONNECTING_AFTER,
+                    LoadStage::Connecting => return None,
+                },
+        )
+    }
+
+    fn feedback(&mut self, now: Instant) {
+        let Some((start, stage)) = self.pending.as_mut() else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(*start);
+        if elapsed >= CONNECTING_AFTER && *stage != LoadStage::Connecting {
+            *stage = LoadStage::Connecting;
+            self.prompt = Some(Prompt::Cancel);
+            self.bar.set_message(
+                format!("Connecting to {}… · Esc cancels", self.bar.text()),
+                breadcrumb::MessageTone::Info,
+            );
+            self.bar.set_extra_row(Some(ExtraRow::new("Cancel")));
+        } else if elapsed >= PROGRESS_LINE_AFTER && *stage == LoadStage::Quiet {
+            *stage = LoadStage::ProgressLine;
+        }
+    }
+
     fn fail(&mut self, request: Request, message: &str) {
         match request {
             Request::Complete(id) => {
@@ -191,7 +292,12 @@ impl AddressBar {
             Request::Menu(id) => {
                 self.bar.set_menu_failed(&self.layout, id, message);
             }
-            Request::Submit => self.error(message),
+            Request::Submit => {
+                self.pending = None;
+                self.prompt = Some(Prompt::Retry);
+                self.bar.set_error(message);
+                self.bar.set_extra_row(Some(ExtraRow::new("Retry")));
+            }
         }
     }
 
@@ -199,8 +305,11 @@ impl AddressBar {
         let Some(wake) = self.wake.clone() else {
             return;
         };
-        match self.lookup.start(&self.net, query, now, move || wake()) {
-            Ok(()) => self.request = Some(request),
+        match self
+            .lookup
+            .start(&self.net, query, now, resolve_file, move || wake())
+        {
+            Ok(()) => self.started(request, now),
             Err(e) => self.fail(request, &e.to_string()),
         }
     }
@@ -210,9 +319,6 @@ impl AddressBar {
             return;
         };
         let text = self.bar.text().trim();
-        if text.len() > 131_072 {
-            return;
-        }
         let lower = text.to_ascii_lowercase();
         if lower.starts_with("shell:") {
             self.start_shell(Request::Complete(id), now, move |cancel| {
@@ -291,16 +397,18 @@ impl AddressBar {
             move || wake(),
             work,
         ) {
-            Ok(_) => self.request = Some(request),
+            Ok(_) => self.started(request, now),
             Err(e) => self.fail(request, &e.to_string()),
         }
     }
 
     fn submit(&mut self, text: &str, now: Instant) {
+        self.prompt = None;
+        self.pending = None;
         self.bar.set_extra_row(None);
         self.bar.replace_completions(vec![]);
         self.bar.clear_message();
-        if text.len() > 131_072 {
+        if text.len() > MAX_ADDRESS {
             self.bar.set_error("Address too long");
         } else if let Some(alias) = Alias::parse(text) {
             self.start_shell(Request::Submit, now, move |_| {
@@ -309,7 +417,11 @@ impl AddressBar {
         } else if let Ok(location) = parse_address(text, Some(&self.base), &bounded_env())
             && let Some(path) = location.as_folder()
         {
-            self.launch(Request::Submit, Query::Submit(path.clone()), now);
+            if path.edit_text().len() > MAX_ADDRESS {
+                self.bar.set_error("Address too long");
+            } else {
+                self.launch(Request::Submit, Query::Submit(path.clone()), now);
+            }
         } else {
             self.error("No such folder");
         }
@@ -322,6 +434,14 @@ impl AddressBar {
             self.cancel_work();
         }
         let event = response.event()?;
+        if matches!(event, Event::Submitted(_)) && self.pending.is_some() {
+            // A repeated Enter must not abandon and restart the same slow file probe.
+            if self.prompt == Some(Prompt::Cancel) {
+                self.bar.set_extra_row(Some(ExtraRow::new("Cancel")));
+            }
+            return None;
+        }
+        let prompt = self.prompt;
         self.cancel_work();
         match event {
             Event::TextChanged(_) => self.debounce = Some(now + Duration::from_millis(75)),
@@ -347,16 +467,21 @@ impl AddressBar {
                     select: None,
                 }));
             }
-            Event::ExtraRowActivated(text) => {
-                self.bar.end_edit();
-                return Some(Action::Search(text));
-            }
+            Event::ExtraRowActivated(text) => match prompt {
+                Some(Prompt::Cancel) => {
+                    self.bar.end_edit();
+                }
+                Some(Prompt::Retry) => self.submit(&text, now),
+                Some(Prompt::Search) => return Some(Action::Search(text)),
+                None => {}
+            },
             _ => {}
         }
         None
     }
 
     fn receive(&mut self, request: Request, reply: io::Result<Reply>) -> Option<Action> {
+        self.pending = None;
         match (request, reply) {
             (Request::Submit, Ok(Reply::Navigate(dest))) => return Some(Action::Navigate(dest)),
             (Request::Menu(id), Ok(Reply::Children { names, .. })) => {
@@ -371,37 +496,40 @@ impl AddressBar {
                 let items = names
                     .into_iter()
                     .take(12)
-                    .map(|name| {
+                    .filter_map(|name| {
                         let path = folder.join_segment(&name);
-                        Completion::new(name)
-                            .with_icon(glyph::FOLDER)
-                            .with_detail(&parent)
-                            .with_value(format!(
-                                "{}{}",
-                                path.edit_text(),
-                                folder.root().separator()
-                            ))
+                        let value = format!("{}{}", path.edit_text(), folder.root().separator());
+                        (value.len() <= MAX_ADDRESS).then(|| {
+                            Completion::new(name)
+                                .with_icon(glyph::FOLDER)
+                                .with_detail(&parent)
+                                .with_value(value)
+                        })
                     })
                     .collect();
                 self.bar.set_completions(id, items);
             }
-            (_, Err(e)) => self.fail(
-                request,
-                match e.kind() {
+            (_, Err(e)) if is_timeout_or_unreachable_io(&e) => {
+                self.fail(request, &format!("Could not connect: {e}"))
+            }
+            (Request::Submit, Err(e))
+                if matches!(
+                    e.kind(),
                     io::ErrorKind::NotFound
-                    | io::ErrorKind::InvalidInput
-                    | io::ErrorKind::NotADirectory => "No such folder",
-                    io::ErrorKind::PermissionDenied => "Access denied",
-                    io::ErrorKind::TimedOut => "Location timed out",
-                    _ => "Location unavailable",
-                },
-            ),
+                        | io::ErrorKind::InvalidInput
+                        | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                self.error("No such folder")
+            }
+            (_, Err(e)) => self.fail(request, &format!("Location unavailable: {e}")),
             _ => {}
         }
         None
     }
 
     pub fn poll(&mut self, now: Instant) -> Option<Action> {
+        self.feedback(now);
         if self.debounce.is_some_and(|at| now >= at) {
             self.debounce = None;
             self.complete(now);
@@ -420,6 +548,8 @@ impl AddressBar {
                     self.submit(&path.replace('%', "%%"), now)
                 }
                 SlotPoll::Ready(_, ShellReply::Submitted(Ok(None))) => {
+                    self.pending = None;
+                    self.prompt = None;
                     self.bar.end_edit();
                     return Some(Action::Explorer);
                 }
@@ -434,6 +564,7 @@ impl AddressBar {
     pub fn schedule(&self, cx: &mut Cx<'_, Msg>) {
         let next = [
             self.debounce,
+            self.feedback_due(),
             self.lookup.deadline(),
             self.shell.next_deadline(),
             self.bar.deadline(),
@@ -458,13 +589,49 @@ impl AddressBar {
     }
 
     pub fn input(&mut self, cx: &mut Cx<'_, Msg>, event: &host::Event) -> (bool, Option<Action>) {
-        use host::Event as E;
         let now = cx.now();
         let scale = cx.scale();
         let mods = cx.mods();
         let Some(gfx) = cx.gfx() else {
             return (false, None);
         };
+        let (taken, redraw, action) = self.route(gfx, scale, mods, event, now);
+        if let host::Event::PointerMove { x, y } = event {
+            cx.set_cursor(self.bar.cursor_at(&self.layout, *x, *y));
+        }
+        if redraw {
+            cx.request_redraw_all();
+        }
+        self.schedule(cx);
+        (taken, action)
+    }
+
+    fn route(
+        &mut self,
+        gfx: &mut mdshared_ui::gfx::Gfx,
+        scale: f32,
+        mods: Mods,
+        event: &host::Event,
+        now: Instant,
+    ) -> (bool, bool, Option<Action>) {
+        use host::Event as E;
+        #[cfg(feature = "a11y")]
+        if let E::Action(req) = event
+            && self
+                .bar
+                .a11y_target(&self.layout, "Address", req.target_node)
+                .is_none()
+        {
+            return (false, false, None);
+        }
+        if oversized(&self.bar, event) {
+            self.cancel_work();
+            self.bar.preedit(None);
+            self.bar.set_extra_row(None);
+            self.bar.replace_completions(vec![]);
+            self.bar.set_error("Address too long");
+            return (true, true, None);
+        }
         let bar = &mut self.bar;
         let layout = &self.layout;
         let active = bar.is_editing() || bar.is_popup_open() || bar.focused_item().is_some();
@@ -476,9 +643,11 @@ impl AddressBar {
                 Some(name) => {
                     bar.edit_key(layout, gfx, scale, name, k.mods, k.text.as_deref(), true)
                 }
-                None if bar.is_editing() && !bar.field_input().menu_open() => {
-                    bar.commit_text(k.text.as_deref().unwrap_or(""))
-                }
+                None if bar.is_editing() && !bar.field_input().menu_open() => k
+                    .text
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                    .map_or(Outcome::Unused, |text| bar.commit_text(text)),
                 _ => Outcome::Unused,
             },
             E::MenuKey { mods, repeat } if active => {
@@ -489,16 +658,11 @@ impl AddressBar {
             E::ImeDisabled if bar.is_editing() => bar.preedit(None),
             E::PointerMove { x, y } => {
                 self.pointer = (*x, *y);
-                let out = bar.edit_move(layout, gfx, scale, self.pointer, now);
-                cx.set_cursor(bar.cursor_at(layout, *x, *y));
-                out
+                bar.edit_move(layout, gfx, scale, self.pointer, now)
             }
             E::PointerLeave => {
                 self.pointer = (-1.0, -1.0);
-                if bar.pointer_leave() {
-                    cx.request_redraw_all();
-                }
-                return (false, None);
+                return (false, bar.pointer_leave(), None);
             }
             E::Press {
                 x,
@@ -522,7 +686,7 @@ impl AddressBar {
             E::Action(req) => {
                 use mdshared_ui::a11y::accesskit::{Action as A, ActionData};
                 let Some(target) = bar.a11y_target(layout, "Address", req.target_node) else {
-                    return (false, None);
+                    return (false, false, None);
                 };
                 match (&req.action, &req.data) {
                     (A::Click, _) => bar.activate_a11y(layout, target),
@@ -541,22 +705,32 @@ impl AddressBar {
                     bar.set_focused_item(None);
                     self.cancel_work();
                 }
-                cx.request_redraw_all();
-                return (false, None);
+                return (false, true, None);
             }
-            _ => return (false, None),
+            _ => return (false, false, None),
         };
+        // A menu can be invoked by right click, Shift+F10 or the hardware menu key.
+        // Gate its actual Paste row before pointer, keyboard or accessibility activation.
+        if bar.field_input().menu_open() && insertion_room(bar) < MAX_PASTE_BYTES {
+            if let Some(menu) = bar.field_input_mut().menu_mut().and_then(|m| m.menu_mut(0)) {
+                for row in &mut menu.items {
+                    if row.id == ContextAction::Paste {
+                        row.enabled = false;
+                    }
+                }
+            } else {
+                // Fail closed if a different toolkit menu (e.g. undo rows) is configured.
+                bar.field_input_mut().close_menu();
+            }
+        }
         let cancelled = matches!(response.as_event(), Some(Event::Cancelled));
         if cancelled || (matches!(event, E::Press { .. }) && !response.taken()) {
             bar.set_focused_item(None);
         }
         let taken = response.taken() && !(cancelled && matches!(event, E::Press { .. }));
-        if response.redraw() {
-            cx.request_redraw_all();
-        }
+        let redraw = response.redraw();
         let action = self.handle(response, now);
-        self.schedule(cx);
-        (taken, action)
+        (taken, redraw, action)
     }
 
     pub fn draw(
@@ -577,6 +751,10 @@ impl AddressBar {
             ..Default::default()
         };
         breadcrumb::draw_pathbar(p, pal, layout, &mut self.bar, look, true);
+        if matches!(self.pending, Some((_, LoadStage::ProgressLine))) {
+            let r = layout.box_rect();
+            p.fill(Rect::new(r.x, r.bottom(), r.w, 2.0), pal.accent);
+        }
         if !self.bar.is_editing() {
             p.outline(layout.box_rect(), skin.radius, pal.line);
         } else if focused && self.bar.message().is_none() {

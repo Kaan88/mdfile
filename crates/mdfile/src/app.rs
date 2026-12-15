@@ -211,17 +211,40 @@ impl MdfileApp {
 
     // Task 7: route all sources through this one active-pane transition for history.
     fn navigate(&mut self, cx: &mut Cx<'_, Msg>, dest: Destination) {
+        let proxy = cx.proxy();
+        self.begin_navigation(dest, cx.now(), move || {
+            proxy.send(Msg::Listing);
+        });
+        self.schedule_listing(cx);
+    }
+
+    fn begin_navigation(
+        &mut self,
+        dest: Destination,
+        now: Instant,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) {
+        let reveal = dest.select.as_ref().is_some_and(|f| f.hidden);
+        // A hidden target is a one-navigation exception, not a global preference. Configure
+        // an empty model before reading; never rebuild the previous folder's visible index.
+        if self
+            .pane
+            .as_ref()
+            .is_none_or(|pane| pane.show_hidden() != reveal)
+        {
+            let mut pane = real_pane_listing(&self.state.process.caches.net, wake);
+            if reveal {
+                pane.set_show_hidden(true, now);
+            }
+            self.pane = Some(pane);
+        }
         let Some(pane) = self.pane.as_mut() else {
             return;
         };
         self.address.show(dest.folder);
-        self.select_name = dest.select;
+        self.select_name = dest.select.map(|f| f.name);
         self.selected_row = None;
-        if !pane.filter().is_empty() {
-            pane.set_filter("", cx.now());
-        }
-        pane.navigate(self.address.base().clone(), cx.now());
-        self.schedule_listing(cx);
+        pane.navigate(self.address.base().clone(), now);
     }
 
     fn schedule_listing(&self, cx: &mut Cx<'_, Msg>) {
@@ -239,17 +262,9 @@ impl MdfileApp {
                 self.toast = Some("Opened in Explorer".into());
                 cx.timer_at("toast", cx.now() + Duration::from_secs(3));
             }
-            Action::Search(text) => {
-                // M1 fallback for the explicit search row until the search pane lands.
-                if let Some(pane) = self.pane.as_mut() {
-                    if pane.target_location().is_none() {
-                        pane.navigate(self.address.base().clone(), cx.now());
-                    }
-                    self.select_name = None;
-                    self.selected_row = None;
-                    pane.set_filter(&text, cx.now());
-                    self.schedule_listing(cx);
-                }
+            Action::Search(_text) => {
+                // Keep the query editable until the search worker can take this intent.
+                self.address.search_unavailable();
             }
         }
         cx.request_redraw_all();
@@ -272,19 +287,7 @@ impl MdfileApp {
             return;
         };
         let path = folder.to_path_buf().join(name);
-        self.selected_row = listing.row_of(&path).or_else(|| {
-            if !cfg!(windows) {
-                return None;
-            }
-            listing
-                .visible()
-                .position(|entry| entry.name.eq_ignore_ascii_case(name))
-        });
-        if let Some(entry) = self.selected_row.and_then(|row| pane.row(row)) {
-            self.select_name = Some(entry.name.clone());
-        } else {
-            self.select_name = None;
-        }
+        self.selected_row = listing.row_of(&path);
     }
 
     // Task 6 replaces this compact feedback with Details.
@@ -301,13 +304,15 @@ impl MdfileApp {
                     .phase()
                     .connecting_label()
                     .unwrap_or_else(|| "Loading…".into()),
-                _ if !pane.filter().is_empty() => format!(
-                    "Search for ‘{}’ · {} matches",
-                    pane.filter(),
-                    pane.row_count()
-                ),
                 _ if let Some(entry) = self.selected_row.and_then(|row| pane.row(row)) => {
-                    format!("Selected: {}", entry.name)
+                    if entry.hidden {
+                        format!("Selected hidden file: {}", entry.name)
+                    } else {
+                        format!("Selected: {}", entry.name)
+                    }
+                }
+                _ if let Some(name) = &self.select_name => {
+                    format!("File no longer visible: {name}")
                 }
                 _ => format!("{} items", pane.row_count()),
             }
@@ -557,6 +562,90 @@ impl App for MdfileApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn unicode_hidden_target_uses_on_disk_name_and_only_reveals_for_this_navigation() {
+        use mdfile_core::address::{NoEnv, parse_address};
+        use mdfile_core::completion::{Lookup, Query, Reply};
+        use mdfile_win::shell_address::resolve_file;
+        use std::os::windows::fs::OpenOptionsExt;
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0.join("École.txt"));
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("address-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .attributes(2)
+            .open(fixture.0.join("École.txt"))
+            .unwrap();
+        let folder = parse_address(fixture.0.to_str().unwrap(), None, &NoEnv)
+            .unwrap()
+            .as_folder()
+            .unwrap()
+            .clone();
+        let mut app = MdfileApp::new(
+            Skin::look_a(),
+            false,
+            StartupTrace::new(Instant::now(), false),
+            RunOptions::default(),
+            Arc::new(AtomicI32::new(0)),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ready = tx.clone();
+        let mut lookup = Lookup::default();
+        lookup
+            .start(
+                &app.state.process.caches.net,
+                Query::Submit(folder.join_segment("école.TXT")),
+                Instant::now(),
+                resolve_file,
+                move || {
+                    let _ = ready.send(());
+                },
+            )
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+            .unwrap();
+        let Reply::Navigate(dest) = lookup.poll(Instant::now()).unwrap().unwrap() else {
+            panic!()
+        };
+        assert_eq!(dest.select.as_ref().unwrap().name, "École.txt");
+        assert!(dest.select.as_ref().unwrap().hidden);
+        app.begin_navigation(dest, Instant::now(), move || {
+            let _ = tx.send(());
+        });
+        loop {
+            let pane = app.pane.as_mut().unwrap();
+            pane.poll(Instant::now());
+            if matches!(pane.phase(), PanePhase::Ready { .. }) {
+                break;
+            }
+            rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+                .unwrap();
+        }
+        app.resolve_selection();
+        assert_eq!(app.selected_row, Some(0));
+        app.begin_navigation(
+            Destination {
+                folder,
+                select: None,
+            },
+            Instant::now(),
+            || {},
+        );
+        assert!(!app.pane.as_ref().unwrap().show_hidden());
+        assert!(app.selected_row.is_none());
+    }
 
     #[test]
     fn hit_testing_uses_skin_geometry() {

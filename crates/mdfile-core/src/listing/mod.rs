@@ -643,7 +643,7 @@ fn is_network_unreachable_io_error(err: &io::Error) -> bool {
     })
 }
 
-pub(crate) fn is_timeout_or_unreachable_io(err: &io::Error) -> bool {
+pub fn is_timeout_or_unreachable_io(err: &io::Error) -> bool {
     is_timeout_io_error(err) || is_network_unreachable_io_error(err)
 }
 
