@@ -17,6 +17,7 @@ pub(super) trait InputHost {
     fn request_redraw_all(&mut self);
     fn cancel_ime_composition(&mut self);
     fn clear_ime_focus(&mut self);
+    fn forget_click(&mut self) {}
     fn set_cursor(&mut self, cursor: Cursor);
     fn set_dark(&mut self, dark: bool);
     fn timer_at(&mut self, name: &str, at: Instant);
@@ -63,6 +64,9 @@ impl InputHost for Cx<'_, Msg> {
     }
     fn clear_ime_focus(&mut self) {
         self.set_ime_focus(None);
+    }
+    fn forget_click(&mut self) {
+        Cx::forget_click(self);
     }
     fn set_cursor(&mut self, cursor: Cursor) {
         self.set_cursor(cursor);

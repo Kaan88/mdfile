@@ -320,6 +320,98 @@ fn stale_geometry_cannot_close_a_tab() {
 }
 
 #[test]
+fn consumed_presses_break_the_window_double_click_chain() {
+    let (mut app, mut host) = home();
+    paint(&mut app, &mut host);
+    click(&mut app, &mut host, 100., Button::Left);
+    assert_eq!(host.forgotten, 1);
+    click(&mut app, &mut host, 100., Button::Right);
+    paint(&mut app, &mut host);
+    assert_eq!(host.forgotten, 2);
+    click(&mut app, &mut host, 700., Button::Left);
+    assert!(!app.title.modal());
+    assert_eq!(host.forgotten, 3);
+    assert!(!app.route_event(&mut host, &down(700., Button::Left)));
+    assert_eq!(host.forgotten, 3);
+}
+
+#[cfg(feature = "a11y")]
+#[test]
+fn overflow_stays_below_caption_and_announces_absolute_positions() {
+    let (mut app, mut host) = home();
+    host.size = (640., 380.);
+    for _ in 1..40 {
+        ctrl(&mut app, &mut host, KeyName::Char('t'));
+    }
+    paint(&mut app, &mut host);
+    let nodes = |app: &MdfileApp| {
+        let mut tree = a11y::Tree::new(a11y::id("root"));
+        app.build_nodes(&mut tree, "Files", 1.);
+        tree
+    };
+    click(&mut app, &mut host, 395., Button::Left);
+    paint(&mut app, &mut host);
+    let mut tree = nodes(&app);
+    let menu = a11y::id("TabMenu-1");
+    let bounds = tree.get_mut(menu).unwrap().bounds().unwrap();
+    assert!(
+        bounds.y0 >= app.skin.title_h as f64 && bounds.y1 <= 380.,
+        "{bounds:?}"
+    );
+    assert_eq!(
+        tree.get_mut(a11y::item_id(menu, 0)).unwrap().label(),
+        Some("40 tabs")
+    );
+    host.event(&mut app, key(KeyName::Escape, Mods::default()));
+    for position in [39, 0, 1] {
+        paint(&mut app, &mut host);
+        let mut tree = nodes(&app);
+        let list = tree.get_mut(a11y::id("TitleTabs")).unwrap();
+        assert_eq!(list.size_of_set(), Some(40));
+        let id = app.window().active_tab().id();
+        let active = tree
+            .get_mut(a11y::id(&format!("Title-Body({id:?})")))
+            .unwrap();
+        assert_eq!(active.position_in_set(), Some(position));
+        ctrl(&mut app, &mut host, KeyName::Tab);
+    }
+}
+
+#[cfg(feature = "a11y")]
+#[test]
+fn windows_expand_opens_the_active_tab_menu() {
+    let (mut app, mut host) = three();
+    let first = app.window().active_tab().id();
+    let target_node = a11y::id(&format!("Title-Menu({first:?})"));
+    assert!(host.tree.accepts(target_node));
+    let mut tree = a11y::Tree::new(a11y::id("root"));
+    app.build_nodes(&mut tree, "Files", 1.);
+    let node = tree.get_mut(target_node).unwrap();
+    assert_eq!(node.is_expanded(), Some(false));
+    assert_eq!(node.has_popup(), Some(accesskit::HasPopup::Menu));
+    let invoke = |action| {
+        Event::Action(accesskit::ActionRequest {
+            action,
+            target_node,
+            target_tree: accesskit::TreeId::ROOT,
+            data: None,
+        })
+    };
+    host.event(&mut app, invoke(accesskit::Action::Expand));
+    assert!(app.title.modal());
+    host.event(&mut app, key(KeyName::Escape, Mods::default()));
+    paint(&mut app, &mut host);
+    host.event(&mut app, invoke(accesskit::Action::Click));
+    assert!(app.title.modal());
+    host.event(&mut app, enter());
+    assert_eq!(app.window().tabs().len(), 4);
+    assert_eq!(app.window().active_index(), 1);
+    paint(&mut app, &mut host);
+    host.event(&mut app, invoke(accesskit::Action::Click));
+    assert!(!app.title.modal());
+}
+
+#[test]
 fn overflow_wheel_clears_offscreen_enter_target() {
     let (mut app, mut host) = home();
     host.size = (640., 380.);
