@@ -25,7 +25,10 @@ const LIMIT: usize = 64;
 pub fn start_folder(path: &Path) -> Option<FolderPath> {
     // Lexical only. In particular never canonicalize a network argument.
     let absolute = std::path::absolute(path).ok()?;
-    parse_address(&absolute.to_str()?.replace('%', "%%"), None, &NoEnv)
+    // An OS argument is already delimited. Protect literal '%' and trailing
+    // whitespace from the address parser, just like the session codec.
+    let quoted = format!("\"{}\"", absolute.to_str()?.replace('%', "%%"));
+    parse_address(&quoted, None, &NoEnv)
         .ok()?
         .as_folder()
         .cloned()

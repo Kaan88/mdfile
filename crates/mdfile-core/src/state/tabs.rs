@@ -5,6 +5,7 @@ use crate::{
     session::{Tab, View},
 };
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     sync::Arc,
     time::{Duration, Instant},
@@ -128,6 +129,15 @@ impl TabState {
     }
 }
 
+// Only unconfirmed visits need extra session metadata. Live IDs survive
+// reorders; closed stack offsets stay stable until popped (including bulk
+// closes). Neither identity is serialized.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum VisitSlot {
+    Live(TabId),
+    Closed(usize),
+}
+
 /// One ordered strip per window. Closed entries retain metadata only.
 #[derive(Debug, PartialEq)]
 pub struct WindowState {
@@ -138,6 +148,7 @@ pub struct WindowState {
     active: TabId,
     last_id: u64,
     closed_tabs: Vec<PaneState>,
+    deferred: BTreeMap<VisitSlot, TabDescriptor>,
     pub focus: FocusState,
     pub popups: PopupState,
     pub placement: WindowPlacement,
@@ -153,6 +164,7 @@ impl WindowState {
             active: TabId(1),
             last_id: 1,
             closed_tabs: Vec::new(),
+            deferred: BTreeMap::new(),
             focus: FocusState::default(),
             popups: PopupState::default(),
             placement: WindowPlacement::default(),
@@ -173,6 +185,7 @@ impl WindowState {
                 .filter_map(|tab| tab.listing.map(|l| l.id)),
         );
         self.closed_tabs.clear();
+        self.deferred.clear();
         for descriptor in saved {
             self.append(PaneState {
                 descriptor,
@@ -180,10 +193,13 @@ impl WindowState {
             });
         }
         self.active = if let Some(folder) = explicit {
-            self.append(PaneState {
+            let id = self.append(PaneState {
                 descriptor: TabDescriptor::folder(folder),
                 ..Default::default()
-            })
+            });
+            self.deferred
+                .insert(VisitSlot::Live(id), TabDescriptor::Home);
+            id
         } else if self.tabs.is_empty() {
             self.append(PaneState::default())
         } else {
@@ -200,6 +216,31 @@ impl WindowState {
 
     pub fn tabs(&self) -> &[TabState] {
         &self.tabs
+    }
+
+    /// Capture last good visits, never a failed or disconnected replacement.
+    pub fn session_tabs(&self) -> impl Iterator<Item = &TabDescriptor> {
+        self.tabs.iter().map(|tab| {
+            self.deferred
+                .get(&VisitSlot::Live(tab.id))
+                .unwrap_or(&tab.panes[tab.active_pane].descriptor)
+        })
+    }
+
+    /// Before committing interactive but disconnected rows, retain the
+    /// original fallback across any number of unconfirmed replacements.
+    pub fn defer_active_visit(&mut self) {
+        let tab = &self.tabs[self.active_index()];
+        self.deferred
+            .entry(VisitSlot::Live(tab.id))
+            .or_insert_with(|| tab.panes[tab.active_pane].descriptor.clone());
+    }
+
+    /// Called only after the active residency has installed Ready rows.
+    pub fn confirm_active_visit(&mut self) -> bool {
+        self.deferred
+            .remove(&VisitSlot::Live(self.active))
+            .is_some()
     }
 
     fn index(&self, id: TabId) -> Option<usize> {
@@ -272,6 +313,8 @@ impl WindowState {
         if tab.id != id || pane.descriptor != TabDescriptor::Home {
             return false;
         }
+        self.deferred
+            .insert(VisitSlot::Live(id), TabDescriptor::Home);
         *pane = PaneState {
             descriptor: TabDescriptor::Folder(folder),
             ..Default::default()
@@ -344,6 +387,9 @@ impl WindowState {
         let index = self.index(id)?;
         let pane = self.tabs[index].active_pane()?.clone();
         let copy = self.append(pane);
+        if let Some(saved) = self.deferred.get(&VisitSlot::Live(id)).cloned() {
+            self.deferred.insert(VisitSlot::Live(copy), saved);
+        }
         self.reorder(copy, index + 1);
         self.activate(copy, now);
         Some(copy)
@@ -380,6 +426,10 @@ impl WindowState {
             if let Some(listing) = tab.listing {
                 self.pending_release.push(listing.id);
             }
+            if let Some(saved) = self.deferred.remove(&VisitSlot::Live(tab.id)) {
+                self.deferred
+                    .insert(VisitSlot::Closed(self.closed_tabs.len()), saved);
+            }
             self.closed_tabs
                 .push(tab.panes.swap_remove(tab.active_pane));
         }
@@ -395,6 +445,12 @@ impl WindowState {
     pub fn reopen(&mut self, now: Instant) -> Option<TabId> {
         let pane = self.closed_tabs.pop()?;
         let id = self.append(pane);
+        if let Some(saved) = self
+            .deferred
+            .remove(&VisitSlot::Closed(self.closed_tabs.len()))
+        {
+            self.deferred.insert(VisitSlot::Live(id), saved);
+        }
         self.activate(id, now);
         Some(id)
     }

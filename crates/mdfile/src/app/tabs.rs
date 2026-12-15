@@ -155,8 +155,6 @@ impl MdfileApp {
             view: View::Details,
             sort: pane.sort(),
         };
-        self.session
-            .defer(self.state.window(self.window_key).unwrap());
         let window = self.window_mut();
         window.open_from_home(window.active_tab().id(), tab);
         let (id, _) = window
@@ -171,8 +169,6 @@ impl MdfileApp {
             unreachable!()
         };
         self.settle_hidden(now);
-        self.session
-            .defer(self.state.window(self.window_key).unwrap());
         let window = self.window_mut();
         window.open_from_home(window.active_tab().id(), tab);
         let changes = window.take_listing_changes(now);
@@ -211,7 +207,7 @@ impl MdfileApp {
         let (Some(folder), Some(view)) = (location.as_folder(), pane.displayed_view()) else {
             return;
         };
-        let window = self.state.window(self.window_key).unwrap();
+        let window = self.state.window_mut(self.window_key).unwrap();
         if !window.is_active_residency(id) {
             return;
         }
@@ -228,13 +224,14 @@ impl MdfileApp {
             }
             return;
         }
+        let preferred_view = previous.view;
         if !ready && changed {
-            self.session.defer(window);
+            window.defer_active_visit();
         }
         let tab = Tab {
             folder: folder.clone(),
             sort: view.sort,
-            view: previous.view,
+            view: preferred_view,
         };
         let mut state = if bookmark && !self.details.pending() {
             self.details.tab_state(pane, tab)
@@ -248,7 +245,7 @@ impl MdfileApp {
         self.window_mut().commit_active_pane(id, state);
         if ready {
             self.session
-                .ready(self.state.window(self.window_key).unwrap(), changed);
+                .ready(self.state.window_mut(self.window_key).unwrap(), changed);
         }
     }
 

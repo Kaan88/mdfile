@@ -4,14 +4,14 @@ use mdfile_core::{
     listing::{Generation, PanePhase, real::RealPaneListing},
     location::Location,
     session::Store,
-    state::{TabDescriptor, TabId, WindowState as Tabs},
+    state::{TabDescriptor, WindowState as Tabs},
     trace::StartupTrace,
 };
 use mdshared_ui::{
     host::Cx,
     window_state::{Saver, WindowState},
 };
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 const STARTUP_WAIT: Duration = Duration::from_millis(10);
 const CLOSE_WAIT: Duration = Duration::from_millis(200);
@@ -41,9 +41,6 @@ pub struct Session {
     #[cfg(feature = "measure-m1")]
     setter_error: Option<std::io::Error>,
     awaiting_ready: Option<Generation>,
-    // Home/CLI loads and disconnected visits can own a pane before Ready.
-    // Hold the last good descriptor even across reorders and tab switches.
-    deferred: BTreeMap<TabId, TabDescriptor>,
     state_enabled: bool,
     place: Saver,
     trace: bool,
@@ -166,12 +163,7 @@ impl Session {
         if invalid {
             return Err(());
         }
-        if saved.is_some() && explicit.is_some() {
-            // Don't persist a CLI file or failed folder as a good visit.
-            // Until Ready an intervening strip edit can save its slot as Home.
-            self.deferred
-                .insert(window.active_tab().id(), TabDescriptor::Home);
-        } else if tabs.is_empty() && saved.is_some() {
+        if explicit.is_none() && tabs.is_empty() && saved.is_some() {
             self.capture(window);
         }
         Ok(())
@@ -183,35 +175,15 @@ impl Session {
         }
     }
 
-    pub fn defer(&mut self, window: &Tabs) {
-        if self.store.is_some() {
-            let tab = window.active_tab();
-            self.deferred
-                .entry(tab.id())
-                .or_insert_with(|| tab.active_pane().unwrap().descriptor.clone());
-        }
-    }
-
-    pub fn ready(&mut self, window: &Tabs, changed: bool) {
-        if self.deferred.remove(&window.active_tab().id()).is_some() || changed {
+    pub fn ready(&mut self, window: &mut Tabs, changed: bool) {
+        if window.confirm_active_visit() || changed {
             self.capture(window);
         }
     }
 
     pub fn capture(&mut self, window: &Tabs) {
         let Some(store) = &mut self.store else { return };
-        self.deferred
-            .retain(|id, _| window.tabs().iter().any(|tab| tab.id() == *id));
-        let tabs: Vec<_> = window
-            .tabs()
-            .iter()
-            .map(|tab| {
-                self.deferred
-                    .get(&tab.id())
-                    .unwrap_or(&tab.active_pane().unwrap().descriptor)
-                    .clone()
-            })
-            .collect();
+        let tabs: Vec<_> = window.session_tabs().cloned().collect();
         if let Err(e) = store.set_tabs(&tabs, window.active_index()) {
             self.queue_failed("session", e);
         }
