@@ -67,6 +67,15 @@ fn start(label: &str, missing: bool) -> (Host, MdfileApp) {
 }
 
 fn start_with_filter(label: &str, missing: bool, filter: &str) -> (Host, MdfileApp) {
+    start_with_delay(label, missing, filter, Duration::ZERO)
+}
+
+fn start_with_delay(
+    label: &str,
+    missing: bool,
+    filter: &str,
+    preparation: Duration,
+) -> (Host, MdfileApp) {
     let root = std::env::temp_dir().join(format!("mdfile-paint-{label}-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let (tx, wakes) = mpsc::channel();
@@ -107,13 +116,26 @@ fn start_with_filter(label: &str, missing: bool, filter: &str) -> (Host, MdfileA
     // Simulate a long first presentation with the host still on its startup tick.
     let started = host.now + Duration::from_millis(250);
     pane.set_filter(filter, started);
-    app.start_visit_with_clock(&mut host, pane, || started);
+    // Session initialization and navigation sample the same instant; only
+    // the check after preparing the visit observes the simulated delay.
+    let samples = std::cell::Cell::new(0);
+    app.start_visit_with_clock(&mut host, pane, || {
+        samples.set(samples.get() + 1);
+        if samples.get() <= 2 {
+            started
+        } else {
+            started + preparation
+        }
+    });
     assert!(matches!(
         app.pane.as_ref().unwrap().phase(),
         PanePhase::Loading { started_at, .. } if *started_at == started
     ));
+    host.now = started + preparation;
+    if !preparation.is_zero() {
+        return (host, app);
+    }
     assert_eq!(host.timer, Some(started + Duration::from_millis(6)));
-    host.now = started;
     app.route_message(&mut host, Msg::Widths);
     assert_eq!(host.redraws, 0);
     (host, app)
@@ -143,6 +165,14 @@ fn drains_without_postponing_and_paints_ready_or_failed_immediately() {
         app.initial_paint_due(&mut host);
         assert_eq!(host.redraws, 1);
     }
+}
+
+#[test]
+fn slow_visit_preparation_redraws_without_arming_an_expired_timer() {
+    let (host, app) = start_with_delay("overdue", false, "", Duration::from_millis(9));
+    assert_eq!(host.redraws, 1);
+    assert!(host.timer.is_none());
+    assert!(app.initial_paint.is_none());
 }
 
 #[test]
