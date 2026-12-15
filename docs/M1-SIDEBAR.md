@@ -113,7 +113,8 @@ rollback rights or hidden state.
 Production and headless tests use the same `InputHost` event and message routes.
 The sidebar and address editor own their keyboard and IME events, including
 Windows `ImeEnabled`. History stays modal across scale and lost pointer presses.
-The host drains published drive updates again before file admission. A retired
+The host drains published drive updates again before file admission and after
+listing poll, before committing history or session recovery. A retired
 target loses its pending session recovery, activation and selection remap;
 the last persisted visit survives until a fresh commit. History and session
 commit before an incoming streamed selection can override the automatic target.
@@ -135,16 +136,27 @@ chevrons and overflow support Expand/Collapse. No toolkit change is required.
 When integrating dispatcher changes, preserve these priorities and run the
 `app::navigation_tests` popup, traversal, IME and held-press regressions.
 
-**InputHost join (`0352f9b`).** Add an `a11y`-gated
-`accessibility_accepts(NodeId) -> bool` to `InputHost`. Delegate to
-`Cx::accessibility_accepts` in production and use the finalized `Tree::accepts`
-in dispatcher tests. Move the `accepts_input` guard to the start of `route_event`;
-consume rejected actions before history, navigation controls, PathBar, sidebar or
-Details can dispatch or queue them. Keep the current modal check as well: the
-host tree may still describe the frame before the menu opened. Test both a
-hidden background request and a stale request for a dismissed menu. Preserve
-`set_ime_focus(None)` on traversal and the editor's plain-Tab guard: extra-only
-prompts and cancelled compositions must permit traversal.
+**InputHost join (`cb38aaf` merged in `690c210`).** `route_event` consumes
+rejected actions before any control or window fallback. The host checks
+`Cx::accessibility_accepts` in production and finalized `Tree::accepts` in tests.
+The live modal check also protects the interval before the new tree is published.
+Tests cover hidden controls and requests for dismissed menus. Traversal immediately
+clears IME focus. On Windows the editor owns Enter and plain Tab from `ImeEnabled`,
+including before first preedit; F6 still leaves the editor. A focus-only traversal
+during loading retains the incoming bookmark or file selection and chosen region.
+
+Pressed destinations own keyboard input before release. Changes to drive rows
+keep focus by letter or fall back to the Drives heading for a retired letter.
+When retirement dismisses history, Enter cannot activate the exposed selection
+until fresh Details input, traversal back to Details or navigation.
+
+File admission binds a cancellation flag to the original drive. Publication
+invalidates it before the host wake; the host also retires matching opens after
+travel. The worker checks again immediately before shell dispatch. This does
+not pin the underlying file: unreported swaps, same-volume path replacement,
+changes after the final check and shell resolution remain races. An already
+dispatched association cannot be recalled. Tests pause a fake handoff and
+replace a temporary file; they never invoke a real association.
 
 ## Look A comparison
 
@@ -176,16 +188,19 @@ fixture pin for the selected project. The same six browser captures were reused
 after checking the mockup sources were identical. Details is x=[240,1280),
 y=[84,774); joined is x=[0,1280), y=[84,800), **including** status and all
 sidebar differences. Neither crop includes the title or command bar. Real fixture
-timestamps, sizes, generic icons and status text differ; metrics may vary by run.
+timestamps, sizes and status text differ; metrics may vary by run. The historical
+`m1/11-join` measurements used generic icons. The table below is the refreshed
+`m1/browse-sidebar` run with task 12 drawn icons (`run-PyVFtU`), using the six
+cached `run-nrdqFb` references. Both sidebar crops reproduced the values above.
 
 | Theme | Scale | Details MAE | Details exact | Joined MAE | Joined exact |
 |---|---:|---:|---:|---:|---:|
-| Light | 100% | 2.793 | 93.71% | 2.775 | 93.32% |
-| Light | 125% | 2.943 | 93.90% | 3.035 | 93.23% |
-| Light | 150% | 2.850 | 94.39% | 2.852 | 93.80% |
-| Dark | 100% | 2.543 | 93.69% | 2.653 | 93.29% |
-| Dark | 125% | 2.628 | 93.85% | 2.821 | 93.19% |
-| Dark | 150% | 2.552 | 94.36% | 2.665 | 93.76% |
+| Light | 100% | 2.746 | 93.73% | 2.738 | 93.33% |
+| Light | 125% | 2.920 | 93.89% | 3.017 | 93.22% |
+| Light | 150% | 2.798 | 94.40% | 2.812 | 93.81% |
+| Dark | 100% | 2.489 | 93.78% | 2.610 | 93.36% |
+| Dark | 125% | 2.600 | 93.87% | 2.798 | 93.20% |
+| Dark | 150% | 2.493 | 94.40% | 2.619 | 93.80% |
 
 Remaining differences include glyph antialiasing, free-space rounding and fractional
 pixel snapping, especially a one-device-pixel baseline difference on some 125% rows.

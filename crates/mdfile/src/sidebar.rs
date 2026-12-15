@@ -138,6 +138,14 @@ impl Sidebar {
     }
 
     pub fn set_drives(&mut self, volumes: &[Volume]) {
+        self.replace_drives(volumes, |_| false);
+    }
+
+    fn replace_drives(&mut self, volumes: &[Volume], retired: impl Fn(char) -> bool) {
+        let focused = match self.input.focus {
+            Some(Entry::Row { group: 1, row }) => Some(self.drives[row].letter),
+            _ => None,
+        };
         if !self
             .drives
             .iter()
@@ -147,6 +155,14 @@ impl Sidebar {
             self.input.clear_drives();
         }
         self.drives = volumes.iter().filter_map(Drive::new).collect();
+        if let Some(letter) = focused {
+            self.input.focus = Some(
+                self.drives
+                    .iter()
+                    .position(|drive| drive.letter == letter && !retired(letter))
+                    .map_or(Entry::Heading(1), |row| Entry::Row { group: 1, row }),
+            );
+        }
         let scroll = self.sections.scroll;
         let metrics = self.skin.sidebar_metrics();
         let mut s = Sections::new(self.view.h, metrics.row_pitch());

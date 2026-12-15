@@ -166,6 +166,7 @@ pub struct MdfileApp {
     queued_visit: Option<(Destination, Option<mdfile_core::listing::Generation>)>,
     hidden_reveal: Option<(mdfile_core::listing::Generation, u64)>,
     history_menu: Option<mdshared_ui::menu::Menu<mdfile_core::listing::Generation>>,
+    history_invalidated: bool,
     places: Places,
     sidebar: Sidebar,
     address: AddressBar,
@@ -306,7 +307,10 @@ impl MdfileApp {
                 self.sidebar.input(event);
             }
             Address => self.address.focus_trail(),
-            r => self.details.focus(r == Header),
+            r => {
+                self.history_invalidated = false;
+                self.details.focus(r == Header);
+            }
         }
         true
     }
@@ -331,6 +335,7 @@ impl MdfileApp {
             queued_visit: None,
             hidden_reveal: None,
             history_menu: None,
+            history_invalidated: false,
             places,
             sidebar: Sidebar::new(skin, Default::default(), &[]),
             address: AddressBar::new(skin, state.process.caches.net.clone()),
@@ -650,6 +655,7 @@ impl MdfileApp {
     }
 
     fn begin_navigation(&mut self, dest: Destination, index: Option<usize>, now: Instant) {
+        self.history_invalidated = false;
         self.sidebar.blur();
         self.address.blur();
         self.details.blur();
@@ -753,6 +759,7 @@ impl MdfileApp {
     }
 
     fn retire_drives(&mut self, update: &mdfile_core::sidebar::DriveUpdate, now: Instant) {
+        self.files.retire(update);
         self.address.drives_changed(|c| update.changed(c));
         let affected = |folder: &mdfile_core::location::FolderPath| matches!(folder.root(),mdfile_core::location::PathRoot::Drive(c) if update.changed(*c));
         if self
@@ -775,7 +782,12 @@ impl MdfileApp {
             }
         }
         if history_changed || target || addressed {
-            self.history_menu = None;
+            // The removal may arrive on an earlier wake than the menu's
+            // confirming key. Do not hand that key to the selection below.
+            if self.history_menu.take().is_some() {
+                self.history_invalidated = true;
+                self.details.blur();
+            }
             if matches!(self.pressed.held(), Some(Target::Nav(_))) {
                 self.pressed.cancel();
             }
@@ -898,7 +910,7 @@ impl MdfileApp {
                     .entry(i)
                     .is_some_and(|e| e.kind == mdshared_app::dirlist::Kind::Folder)
         }) {
-            self.details.reveal(row);
+            self.details.reveal_target(row);
         } else if self.select_parent_entry && folder.is_windows() {
             self.details.find_departed(&listing, name);
         } else {
@@ -943,9 +955,18 @@ impl MdfileApp {
         now: Instant,
         rows_active: bool,
     ) -> Option<crate::details::InputEffect> {
+        if self.history_invalidated
+            && matches!(event, Event::Key(k) if k.name == Some(KeyName::Enter))
+        {
+            return None;
+        }
+        let previous = self.details.input_revision();
         let mut effect = self
             .details
             .route_input(self.pane.as_mut()?, event, mods, now);
+        if rows_active && self.details.input_revision() != previous {
+            self.history_invalidated = false;
+        }
         // An outside press can both dismiss PathBar and select a row. It
         // must not count as either half of a file double-click.
         if !rows_active
@@ -969,6 +990,7 @@ impl MdfileApp {
         send: impl FnOnce(Msg) + Send + 'static,
     ) -> std::io::Result<()> {
         if focused
+            && !self.history_invalidated
             && !self.address.active()
             && !self.sidebar.has_focus()
             && !self.sidebar.captures_pointer()
@@ -988,7 +1010,12 @@ impl MdfileApp {
             let name = open_label(&intent.name);
             let original = name.clone();
             self.files
-                .activate(pane, row, move || send(Msg::FileOpen(original)))
+                .activate(
+                    pane,
+                    row,
+                    |letter| self.places.retirement(letter),
+                    move || send(Msg::FileOpen(original)),
+                )
                 .map_err(|error| open_error(&name, error))?;
         }
         Ok(())
@@ -1015,6 +1042,7 @@ impl MdfileApp {
             cx.cancel_timer("details");
         }
         if let Some(intent) = self.details.take_open()
+            && !self.history_invalidated
             && cx.focused()
             && !self.address.active()
             && !self.sidebar.has_focus()
@@ -1053,6 +1081,19 @@ impl MdfileApp {
                 return;
             };
             if update.changed {
+                let generation = pane.generation();
+                #[cfg(test)]
+                if matches!(pane.phase(), mdfile_core::listing::PanePhase::Ready { .. })
+                    && let Some(replacement) = self.places.fixture_on_ready.take()
+                {
+                    self.places.fixture_update = Some(replacement);
+                }
+                // The topology worker may have published during pane.poll().
+                // Never install its retired result into Details or history.
+                self.drain_drives(cx);
+                let Some(pane) = self.pane.as_mut().filter(|p| p.generation() == generation) else {
+                    return;
+                };
                 self.details.update(pane, update);
                 self.layout_content(cx.size());
                 self.resolve_selection();

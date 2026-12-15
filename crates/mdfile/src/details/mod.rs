@@ -234,7 +234,6 @@ impl Details {
     }
 
     pub fn focus(&mut self, header: bool) {
-        self.input_revision = self.input_revision.wrapping_add(1);
         self.keyboard = true;
         if header {
             self.focus_column(0)
@@ -380,7 +379,7 @@ impl Details {
             });
         self.rows.scroll = self.rows.clamp_scroll(scroll);
         self.scroll_x(saved.across);
-        self.keyboard = saved.keyboard;
+        self.keyboard |= saved.keyboard;
         self.selected
             .restore(saved.selected, rows, folder.to_path_buf());
     }
@@ -408,8 +407,10 @@ impl Details {
         // A snapshot install is not a focus change. The IME may still own
         // the next Enter even when the cursor has just been restored.
         let composing = self.composing;
+        let header = self.header_focus;
         self.navigation();
         self.composing = composing;
+        self.header_focus = header;
         self.rows.count = count;
     }
 
@@ -466,11 +467,15 @@ impl Details {
     }
 
     pub fn reveal(&mut self, row: usize) {
+        self.reveal_target(row);
+        self.focus_rows();
+    }
+
+    pub fn reveal_target(&mut self, row: usize) {
         self.reveal_pending = false;
         self.selected.edit().select_only(row);
         self.rows.scroll = self.rows.reveal(row);
         self.keyboard = true;
-        self.focus_rows();
     }
 
     // Windows accepts a typed/CLI path whose spelling differs from the
@@ -556,7 +561,7 @@ impl Details {
         if self.reveal_pending && !self.pending() {
             self.reveal_pending = false;
             if let Some(i) = self.selected.value.single() {
-                self.reveal(i);
+                self.reveal_target(i);
             } else {
                 self.selected.error = Some("Folder no longer visible");
             }
