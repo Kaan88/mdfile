@@ -18,14 +18,34 @@ def write(path, data, *, replace=False):
     text = json.dumps(data, allow_nan=False)
     # Collection is Windows-only: rename without replace fails on an existing destination.
     tmp = path.with_name(f".{path.name}-{uuid4()}.tmp")
-    with tmp.open("x", encoding="utf-8") as file:
-        file.write(text + "\n")
-        file.flush()
-        os.fsync(file.fileno())
-    if replace:
-        tmp.replace(path)
-    else:
-        tmp.rename(path)
+    # Exclusive creation must succeed before cleanup owns this name.
+    file = tmp.open("x", encoding="utf-8")
+    published = False
+    try:
+        with file:
+            file.write(text + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+        if replace:
+            tmp.replace(path)
+        else:
+            tmp.rename(path)
+        published = True
+    finally:
+        if not published:
+            tmp.unlink(missing_ok=True)
+
+
+def checked_directory(path, *, resume=False):
+    """Validate the parent before mkdir and the leaf before any child writes."""
+    windows_sample.check_local(path.parent)
+    try:
+        path.mkdir()
+    except FileExistsError:
+        if not resume:
+            raise
+    windows_sample.check_local(path)
+    require(path.is_dir(), f"expected directory: {path}")
 
 
 def image_info(image):
@@ -64,7 +84,7 @@ def prepare(args):
 
 def campaign(args):
     manifest = load(args.out / "campaign.json")
-    require(Path(manifest["out"]) == args.out, "moved campaign")
+    require(manifest["out"] == str(args.out), "use exact prepared campaign path and case")
     args.exe = Path(manifest["exe"])
     args.fixture = Path(manifest["fixtures"][str(args.expected)])
     args.manifest = manifest
@@ -79,9 +99,9 @@ def request_for(args, boot, index):
 
 
 def launch(directory, args, boot, index):
-    directory.mkdir()
+    checked_directory(directory)
     profile = directory / "profile"
-    profile.mkdir()
+    checked_directory(profile)
     request = request_for(args, boot, index)
     write(directory / "request.json", request)
     env = {key: value for key, value in os.environ.items() if not key.startswith("MDFILE_")}
@@ -109,10 +129,12 @@ def launch(directory, args, boot, index):
             # Same pinned handle, first content read only after the child exits.
             raw.update(image_info(image))
         check_image(raw, args.manifest)
+        windows_sample.check_local(directory)
         raw["app"] = load(directory / "result.json")
         validate(raw, args.mode, args.expected)
         write(directory / "accepted.json", raw)
     except Exception as error:
+        windows_sample.check_local(directory)
         write(directory / "rejected.json", dict(request, reason=ascii(error)))
         raise
     return raw
@@ -135,7 +157,7 @@ def marker(args, boot, index):
 def settle(path, data, directory):
     """Only under collection.lock. The terminal marker never reverts to pending."""
     request = data["cold"]
-    directory.mkdir(exist_ok=True)
+    checked_directory(directory, resume=True)
     if not (directory / "request.json").exists():
         write(directory / "request.json", request)
     if (directory / "accepted.json").exists():
@@ -215,6 +237,8 @@ def collect(args, series):
     windows_sample.check_local(args.out)
     with windows_sample.held_file(args.out / "collection.lock", lock=True):
         campaign(args)
+        require(str(series) == str(args.out / f"{args.mode}-{args.expected}"),
+                "wrong campaign series spelling")
         windows_sample.check_local(args.exe)
         # Resolve only the drive mapping, never open the fixture before the child.
         windows_sample.fixed_device(args.fixture)
@@ -226,7 +250,7 @@ def collect_locked(args, series):
     cold = args.mode == "after-reboot"
     path = args.out / f"boot-{boot}.json"
     if cold:
-        series.mkdir(exist_ok=True)
+        checked_directory(series, resume=True)
         previous = records(args, series, recover=True)
         require(len(previous) < COUNTS[args.mode], "cold series already full")
         index = len(previous) + 1
@@ -241,11 +265,12 @@ def collect_locked(args, series):
         print(f"Saved {index}/5. Use report after the fifth reboot.")
     else:
         expected_marker = marker(args, boot, 0)
-        try:
-            write(path, expected_marker)
-        except FileExistsError:
+        reserved = path.exists()
+        if reserved:
             require(load(path) == expected_marker, "wrong campaign or cold boot reserved")
-        series.mkdir()
+        checked_directory(series)
+        if not reserved:
+            write(path, expected_marker)
         launch(series / "warmup", args, boot, 0)
         for index in range(1, COUNTS[args.mode] + 1):
             launch(series / f"run-{index:02}", args, boot, index)

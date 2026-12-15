@@ -40,6 +40,9 @@ image file identity, size, SHA-256 and preparation boot GUID in `campaign.json`.
 Preparation reads the executable, so that boot is ineligible for cold starts. It does not count
 the fixtures. Keep the volume mappings, directory tree and inputs unchanged
 throughout; start a new campaign if anything moves or the build changes.
+Reuse the exact `--out` spelling, including case. Collection checks it before
+reserving a boot and rejects reparse points in series, run and profile paths,
+including pending directories encountered during recovery.
 
 ```powershell
 $tool = 'tools\measure-m1\measure.py'

@@ -116,6 +116,67 @@ class Campaign(unittest.TestCase):
         measure.write(cwd / "result.json", app)
         return Mock(pid=123, **{"wait.return_value": 0, "poll.return_value": 0})
 
+    def test_marker_collision_cleanup(self):
+        path = self.args.out / "boot-example.json"
+        measure.write(path, {"first": True})
+        with self.assertRaises(FileExistsError):
+            measure.write(path, {"second": True})
+        self.assertEqual(load(path), {"first": True})
+        self.assertEqual(list(self.args.out.glob("*.tmp")), [])
+        existing = self.args.out / f".{path.name}-occupied.tmp"
+        existing.write_bytes(b"another writer")
+        with patch("measure.uuid4", return_value="occupied"), self.assertRaises(FileExistsError):
+            measure.write(path, {}, replace=True)
+        self.assertEqual(existing.read_bytes(), b"another writer")
+        with patch("measure.os.fsync", side_effect=OSError("full")), self.assertRaises(OSError):
+            measure.write(path, {}, replace=True)
+        self.assertEqual(list(self.args.out.glob("*.tmp")), [existing])
+        self.assertEqual(load(path), {"first": True})
+
+    @patch("measure.windows_sample.boot_id")
+    @patch("measure.subprocess.Popen")
+    def test_case_mismatch_before_reservation(self, popen, boot):
+        args = copy(self.args)
+        args.out = args.out.with_name(args.out.name.upper())
+        self.assertEqual(args.out, self.args.out)  # Windows Path folds case.
+        with self.assertRaisesRegex(ValueError, "exact prepared"):
+            measure.collect(args, args.out / self.series.name)
+        boot.assert_not_called()
+        popen.assert_not_called()
+        self.assertFalse(self.series.exists())
+        self.assertEqual(list(args.out.glob("boot-*.json")), [])
+
+    @patch("measure.windows_sample.boot_id")
+    @patch("measure.subprocess.Popen")
+    def test_reparse_series_pending_and_fresh_directories(self, popen, boot):
+        args = self.args
+        boot.return_value = str(uuid4())
+        pending = str(uuid4())
+        directory = self.series / f"run-{pending}"
+        directory.mkdir(parents=True)
+        marker = args.out / f"boot-{pending}.json"
+        measure.write(marker, dict(measure.marker(args, pending, 1), state="pending"))
+        original = Path.lstat
+
+        def flagged(path):
+            if path == redirected:
+                return SimpleNamespace(st_file_attributes=1024)
+            return original(path)
+
+        for redirected in (self.series, directory):
+            with patch.object(Path, "lstat", flagged), self.assertRaisesRegex(ValueError, "reparse"):
+                measure.collect(args, self.series)
+            self.assertEqual(load(marker)["state"], "pending")
+            self.assertEqual(list(directory.iterdir()), [])
+            self.assertFalse((args.out / f"boot-{boot.return_value}.json").exists())
+        for index, leaf in enumerate(("", "profile")):
+            fresh = self.series / f"fresh-{index}"
+            redirected = fresh / leaf
+            with patch.object(Path, "lstat", flagged), self.assertRaisesRegex(ValueError, "reparse"):
+                measure.launch(fresh, args, boot.return_value, 1)
+            self.assertFalse((fresh / "request.json").exists())
+        popen.assert_not_called()
+
     @patch("measure.subprocess.Popen")
     @patch("measure.windows_sample.sample")
     @patch("measure.windows_sample.boot_id")
