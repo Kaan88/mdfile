@@ -57,6 +57,8 @@ pub struct PaneState {
     pub descriptor: TabDescriptor,
     pub selection: SelectionState,
     pub scroll: ScrollState,
+    /// A selection survives lost focus, but authorization to open it does not.
+    pub activation_blocked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +213,29 @@ impl WindowState {
 
     pub fn active_tab(&self) -> &TabState {
         &self.tabs[self.active_index()]
+    }
+
+    pub fn set_activation_blocked(&mut self, blocked: bool) {
+        let index = self.active_index();
+        let tab = &mut self.tabs[index];
+        tab.panes[tab.active_pane].activation_blocked = blocked;
+    }
+
+    /// Keep the path available for explicit travel, but never apply old
+    /// native identities to a new volume, including after Reopen or Duplicate.
+    pub fn retire_bookmarks(&mut self, changed: impl Fn(&FolderPath) -> bool) {
+        for pane in self
+            .tabs
+            .iter_mut()
+            .flat_map(|tab| &mut tab.panes)
+            .chain(&mut self.closed_tabs)
+        {
+            if matches!(&pane.descriptor, TabDescriptor::Folder(tab) if changed(&tab.folder)) {
+                pane.selection = SelectionState::default();
+                pane.scroll = ScrollState::default();
+                pane.activation_blocked = true;
+            }
+        }
     }
 
     /// Guard a foreground callback, including after a reload of the same path.
@@ -412,6 +437,18 @@ impl WindowState {
             .iter()
             .filter_map(|tab| tab.listing.as_ref()?.deadline)
             .min()
+    }
+
+    /// Give an expiring snapshot one more tick to finish a selection remap.
+    /// No effect on a new residency, active listing or unexpired deadline.
+    pub fn defer_eviction(&mut self, id: ResidencyId, now: Instant, retry: Instant) {
+        if let Some(index) = self.index(id.tab)
+            && let Some(listing) = &mut self.tabs[index].listing
+            && listing.id == id
+            && listing.deadline.is_some_and(|at| at <= now)
+        {
+            listing.deadline = Some(retry);
+        }
     }
 
     fn expire(&mut self, now: Instant) {

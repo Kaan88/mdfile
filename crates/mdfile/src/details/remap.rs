@@ -261,6 +261,20 @@ impl Selected {
         self.packing.strong_count() > 0
     }
 
+    /// A restore submitted during packing must still use the original FIFO.
+    pub fn release_worker(&mut self) -> bool {
+        if self.pending() || self.packing() {
+            return false;
+        }
+        self.worker = None;
+        true
+    }
+
+    #[cfg(test)]
+    pub fn has_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+
     // Vec capacity is private to Selection. Cloning its runs strips spare
     // capacity, including after a fragmented selection collapses to Ctrl+A.
     // Do large copies on the active pane's worker before charging a bookmark.

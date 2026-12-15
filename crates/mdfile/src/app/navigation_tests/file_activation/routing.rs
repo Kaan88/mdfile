@@ -15,6 +15,7 @@ struct Host {
     mods: Mods,
     focused: bool,
     ime_clears: usize,
+    closing: bool,
 }
 
 impl InputHost for Host {
@@ -53,7 +54,9 @@ impl InputHost for Host {
     }
     fn set_cursor(&mut self, _: Cursor) {}
     fn set_dark(&mut self, _: bool) {}
-    fn timer_at(&mut self, _: &str, _: Instant) {}
+    fn timer_at(&mut self, name: &str, _: Instant) {
+        self.closing |= name == "close";
+    }
     fn cancel_timer(&mut self, _: &str) {}
 }
 
@@ -83,6 +86,7 @@ impl Host {
             mods: Mods::default(),
             focused: true,
             ime_clears: 0,
+            closing: false,
         }
     }
 

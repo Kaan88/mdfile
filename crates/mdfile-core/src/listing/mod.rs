@@ -1307,6 +1307,37 @@ where
         self.refresh(now)
     }
 
+    /// Suspend a hidden tab without running Escape's rollback I/O. A foreground
+    /// scan returns to Idle: the host owns its destination and must restart it
+    /// when shown. Refreshes keep committed rows and resume on the next poll.
+    pub fn suspend_reads(&mut self, now: Instant) -> bool {
+        if self.phase.is_loading() {
+            self.cancel_active_read();
+            self.clear_watch();
+            self.cancel_view();
+            self.bump_generation();
+            self.phase = PanePhase::Idle;
+            self.previous = None;
+            self.listing = None;
+            return true;
+        }
+        if self.active_read.is_some() {
+            self.cancel_active_read();
+            self.dirty = false;
+            self.refresh_retry = Some(now);
+        }
+        // Hidden time must not be charged to a pending watch registration.
+        if let Some(pending) = self.pending_watch.take() {
+            let attempt = pending.attempt;
+            self.abandon_pending_watch(pending);
+            self.watch_status = WatchStatus::WaitingForSlot {
+                next_attempt: attempt,
+                next_check_at: now,
+            };
+        }
+        false
+    }
+
     /// Cancels an in-flight load ([`PanePhase::Loading`] or [`PanePhase::Streaming`]).
     ///
     /// Restores the exact validity and phase of the previous content:

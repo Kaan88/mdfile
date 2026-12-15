@@ -15,6 +15,39 @@ fn ids(win: &WindowState) -> Vec<TabId> {
 }
 
 #[test]
+fn retire_only_affected_live_and_closed_bookmarks() {
+    let mut win = WindowState::new(WindowKey(1));
+    let now = Instant::now();
+    for name in ["keep", "replace", "closed"] {
+        let id = win.open_tab(folder(name), Foreground, now);
+        let (residency, _) = win.take_listing_changes(now).load.unwrap();
+        let mut pane = win.active_tab().active_pane().unwrap().clone();
+        pane.selection.cursor = Some("same".into());
+        pane.scroll.top = Some("same".into());
+        assert!(win.commit_active_pane(residency, pane));
+        if name == "closed" {
+            assert_eq!(win.close_tab(id, now), CloseOutcome::Closed);
+        }
+    }
+    win.retire_bookmarks(|f| f != &local("keep"));
+    win.reopen(now).unwrap();
+    assert!(
+        win.tabs()[1]
+            .active_pane()
+            .unwrap()
+            .selection
+            .cursor
+            .is_some()
+    );
+    for tab in &win.tabs()[2..] {
+        let pane = tab.active_pane().unwrap();
+        assert!(pane.activation_blocked);
+        assert_eq!(pane.selection, SelectionState::default());
+        assert_eq!(pane.scroll, ScrollState::default());
+    }
+}
+
+#[test]
 fn restore_twenty_only_claims_the_visible_folder() {
     let saved: Vec<_> = (0..20)
         .map(|i| match i {

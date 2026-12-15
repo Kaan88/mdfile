@@ -986,6 +986,7 @@ impl MdfileApp {
         self.tabs.retire(update, now);
         self.address.drives_changed(|c| update.changed(c));
         let affected = |folder: &mdfile_core::location::FolderPath| matches!(folder.root(),mdfile_core::location::PathRoot::Drive(c) if update.changed(*c));
+        self.window_mut().retire_bookmarks(affected);
         if self
             .queued_visit
             .as_ref()

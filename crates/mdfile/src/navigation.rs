@@ -285,6 +285,9 @@ impl History {
     pub fn clear_request(&mut self) {
         self.pending = None;
     }
+    pub fn pending_index(&self) -> Option<usize> {
+        self.pending.as_ref()?.index
+    }
     pub fn selection_superseded(&self, revision: u64) -> bool {
         self.pending
             .as_ref()
