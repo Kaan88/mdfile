@@ -95,6 +95,11 @@ pub struct AddressBar {
     debounce: Option<Instant>,
     lookup: Lookup,
     shell: OpSlot<ShellReply>,
+    #[cfg(test)]
+    pub(crate) virtual_preflight: Option<(
+        std::sync::mpsc::Sender<Alias>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -225,6 +230,8 @@ impl AddressBar {
             debounce: None,
             lookup: Lookup::default(),
             shell: OpSlot::new(),
+            #[cfg(test)]
+            virtual_preflight: None,
         };
         address.show(base);
         address
@@ -484,8 +491,36 @@ impl AddressBar {
         if text.len() > MAX_ADDRESS {
             self.bar.set_error("Address too long");
         } else if let Some(alias) = Alias::parse(text) {
-            self.start_shell(Request::Submit, now, move |_| {
-                ShellReply::Submitted(alias.resolve())
+            let deadline = now + self.net.config().stat_deadline;
+            #[cfg(test)]
+            let pause = self.virtual_preflight.take();
+            self.start_shell(Request::Submit, now, move |cancel| {
+                #[cfg(test)]
+                if pause.is_some() {
+                    assert!(alias.virtual_folder());
+                }
+                if !alias.virtual_folder() {
+                    return ShellReply::Submitted(alias.resolve());
+                }
+                #[cfg(not(test))]
+                let result = alias.open_virtual(cancel, deadline);
+                #[cfg(test)]
+                let result = mdfile_win::shell_address::recover_with(
+                    alias,
+                    cancel,
+                    deadline,
+                    None,
+                    |alias| {
+                        let (tx, release) = pause.expect("virtual dispatch requires a fake");
+                        tx.send(alias).unwrap();
+                        release.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(move || {
+                            tx.send(alias).unwrap();
+                            Ok(())
+                        })
+                    },
+                );
+                ShellReply::Submitted(result.map(|()| None))
             });
         } else if let Ok(location) = parse_address(text, Some(&self.base), &bounded_env())
             && let Some(path) = location.as_folder()

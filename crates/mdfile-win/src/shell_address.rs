@@ -80,14 +80,14 @@ fn explorer() -> io::Result<std::process::Command> {
     ))
 }
 
-/// Worker only. Bind validation and the final launch to the same drive
-/// identity, including changes published before the host processes its wake.
-pub fn recover_with<F: FnOnce() -> io::Result<()>>(
-    action: Recovery,
+/// Worker only. Check cancellation and deadline before preparation and
+/// immediately before handoff. Folder recovery also guards drive identity.
+pub fn recover_with<T, F: FnOnce() -> io::Result<()>>(
+    action: T,
     cancel: &mdfile_core::net::CancelSignal,
     deadline: std::time::Instant,
     retired: Option<&std::sync::atomic::AtomicBool>,
-    prepare: impl FnOnce(Recovery) -> io::Result<F>,
+    prepare: impl FnOnce(T) -> io::Result<F>,
 ) -> io::Result<()> {
     let check = || {
         if cancel.is_cancelled() || std::time::Instant::now() >= deadline {
@@ -228,8 +228,32 @@ impl Alias {
         )
     }
 
-    /// Returns the actual (possibly redirected) path, or `None` after handing a virtual
-    /// folder to Windows Explorer. No verification here: the stat gets its own server permit.
+    /// Only explicit submission can hand a virtual folder to Explorer.
+    pub fn open_virtual(
+        self,
+        cancel: &mdfile_core::net::CancelSignal,
+        deadline: std::time::Instant,
+    ) -> io::Result<()> {
+        if !self.virtual_folder() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(windows)]
+        {
+            recover_with(self, cancel, deadline, None, |alias| {
+                let mut command = explorer()?;
+                command.arg(alias.address());
+                Ok(move || command.spawn().map(|_| ()))
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (cancel, deadline);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// Lookup only. Virtual aliases have no filesystem path. The stat of
+    /// any resolved folder gets its own server permit.
     #[cfg(windows)]
     pub fn resolve(self) -> io::Result<Option<String>> {
         use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -242,10 +266,7 @@ impl Alias {
             Self::Pictures => FOLDERID_Pictures,
             Self::Videos => FOLDERID_Videos,
             Self::Profile => FOLDERID_Profile,
-            _ => {
-                explorer()?.arg(self.address()).spawn()?;
-                return Ok(None);
-            }
+            _ => return Ok(None),
         };
         let mut ptr = std::ptr::null_mut();
         // SAFETY: valid GUID and out pointer, current user. The returned allocation is
