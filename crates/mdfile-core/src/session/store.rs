@@ -174,16 +174,18 @@ impl Store {
         {
             return Ok(());
         }
-        self.current.set_tabs(tabs, active_index)?;
-        self.queue()
+        let mut candidate = self.current.clone();
+        candidate.set_tabs(tabs, active_index)?;
+        self.queue(candidate)
     }
 
     pub fn set_preferences(&mut self, preferences: Preferences) -> io::Result<()> {
         if self.snapshot().preferences == preferences {
             return Ok(());
         }
-        self.current.snapshot.preferences = preferences;
-        self.queue()
+        let mut candidate = self.current.clone();
+        candidate.snapshot.preferences = preferences;
+        self.queue(candidate)
     }
 
     pub fn set_placement(&mut self, placement: String) -> io::Result<()> {
@@ -193,8 +195,9 @@ impl Store {
         if self.snapshot().window.placement.as_ref() == Some(&placement) {
             return Ok(());
         }
-        self.current.snapshot.window.placement = Some(placement);
-        self.queue()
+        let mut candidate = self.current.clone();
+        candidate.snapshot.window.placement = Some(placement);
+        self.queue(candidate)
     }
 
     /// `None` (no Ready listing) preserves the last good strip. A legacy
@@ -204,11 +207,17 @@ impl Store {
         self.set_tabs(&[TabDescriptor::Folder(tab)], 0)
     }
 
-    fn queue(&self) -> io::Result<()> {
-        let snapshot = self.current.clone();
-        *self.pending.lock().unwrap() = Some(snapshot);
+    fn queue(&mut self, candidate: TabSession) -> io::Result<()> {
+        let snapshot = candidate.clone();
+        // Wake under the mailbox lock: the worker can't take the snapshot
+        // before installation, and a disconnect leaves both values intact.
+        let mut pending = self.pending.lock().unwrap();
         match self.wake.try_send(()) {
-            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+            Ok(()) | Err(TrySendError::Full(())) => {
+                *pending = Some(snapshot);
+                self.current = candidate;
+                Ok(())
+            }
             Err(TrySendError::Disconnected(())) => Err(ErrorKind::BrokenPipe.into()),
         }
     }
@@ -217,5 +226,48 @@ impl Store {
     pub fn shutdown(self, budget: Duration) -> io::Result<()> {
         drop(self.wake);
         wait(&self.done, budget)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        location::{FolderPath, PathRoot},
+        session::OpenIn,
+    };
+
+    #[test]
+    fn disconnected_writer_rejects_retries_without_replacing_the_mailbox() {
+        let (wake, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        let mut original = TabSession::default();
+        original.set_tabs(&[TabDescriptor::Home], 0).unwrap();
+        let mut store = Store {
+            current: original.clone(),
+            validate: |_| true,
+            pending: Arc::new(Mutex::new(Some(original.clone()))),
+            wake,
+            done: mpsc::channel().1,
+        };
+        let folder = TabDescriptor::folder(FolderPath::new(PathRoot::Drive('C'), vec![]));
+        let TabDescriptor::Folder(tab) = &folder else {
+            unreachable!()
+        };
+        let mut check = |set: &dyn Fn(&mut Store) -> io::Result<()>| {
+            for _ in 0..2 {
+                assert_eq!(set(&mut store).unwrap_err().kind(), ErrorKind::BrokenPipe);
+            }
+            assert_eq!(store.session(), &original);
+            assert_eq!(store.pending.lock().unwrap().as_ref(), Some(&original));
+        };
+        check(&|s| s.set_tabs(&[TabDescriptor::Home, folder.clone()], 1));
+        check(&|s| {
+            s.set_preferences(Preferences {
+                open_in: OpenIn::NewWindow,
+            })
+        });
+        check(&|s| s.set_placement("normal".into()));
+        check(&|s| s.set_committed(Some(tab.clone())));
     }
 }

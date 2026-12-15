@@ -25,7 +25,11 @@ scroll, history and other runtime state have no records.
 `snapshot().window.tab` projects the active folder, or `None` for Home
 or an empty first run. A legacy `set_committed(Some(tab))` replaces the
 whole strip even when the active visit matches. `None` preserves it.
-Placement and process preferences remain independent.
+Until full strip integration, the single-pane host uses `fits_single_visit()`
+to skip visit and sort writes for multiple tabs, Home or a non-Details view.
+Placement and process preferences remain independent. Store setters publish
+only after queue acceptance; a disconnected writer leaves the current and
+pending sessions intact. Acceptance does not guarantee durability.
 
 ## Settings format
 

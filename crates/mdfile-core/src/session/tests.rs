@@ -99,6 +99,48 @@ fn twenty_tabs_restore_in_order_without_loading_either_dead_share() {
 }
 
 #[test]
+fn trailing_nbsp_survives_strip_and_legacy_encoding() {
+    let mut visit = tab();
+    visit.folder = visit.folder.join_segment("100%\u{a0}");
+    let folder = TabDescriptor::Folder(visit);
+    let mut session = TabSession::default();
+    for tabs in [vec![folder.clone()], vec![folder, TabDescriptor::Home]] {
+        session.set_tabs(&tabs, 0).unwrap();
+        let text = session.encode();
+        assert!(text.contains("\\100%\u{a0}\n"));
+        assert_eq!(TabSession::decode(&text, validate).unwrap().tabs(), tabs);
+    }
+}
+
+#[test]
+fn active_index_only_save_reopens_on_home_without_a_load() {
+    use crate::state::{WindowKey, WindowState};
+    let dir = Temp::new();
+    let open = || Store::open(dir.file(), validate, BUDGET).unwrap();
+    let tabs = [TabDescriptor::Folder(tab()), TabDescriptor::Home];
+    let mut first = open();
+    first.set_tabs(&tabs, 0).unwrap();
+    first.shutdown(BUDGET).unwrap();
+    let mut next = open();
+    next.set_tabs(&tabs, 1).unwrap();
+    next.shutdown(BUDGET).unwrap();
+    let reopened = open();
+    let saved = reopened.session();
+    assert_eq!(saved.tabs(), tabs);
+    assert_eq!(saved.active_index(), 1);
+    let mut window = WindowState::new(WindowKey(7));
+    window.restore_tabs(saved.tabs().iter().cloned(), saved.active_index(), None);
+    assert!(
+        window
+            .take_listing_changes(std::time::Instant::now())
+            .load
+            .is_none()
+    );
+    assert!(window.tabs().iter().all(|tab| !tab.is_resident()));
+    reopened.shutdown(BUDGET).unwrap();
+}
+
+#[test]
 fn legacy_commit_replaces_even_a_matching_active_visit_and_preserves_settings() {
     let dir = Temp::new();
     let original = "[mdfile-v1]\nopen=window\n[window]\nplacement=\nview=details\nsort=modified:desc\nfolder=\\\\offline\\share\\%TEMP%=東京\n[end]\n";

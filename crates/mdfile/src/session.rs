@@ -173,6 +173,11 @@ impl Session {
             }
         }
         let Some(store) = &mut self.store else { return };
+        // Until the host owns the full strip, its startup projection is
+        // read-only, including subsequent navigations and sort installs.
+        if !store.session().fits_single_visit() {
+            return;
+        }
         if !new_visit && !recovered {
             let Some(tab) = &store.snapshot().window.tab else {
                 return;
@@ -307,6 +312,84 @@ mod tests {
         assert!(!on_system_drive(Path::new(r"C:\settings.ini"), None));
     }
 
+    fn finish(pane: &mut RealPaneListing, events: &mpsc::Receiver<()>) {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            pane.poll(Instant::now());
+            if !pane.phase().is_loading() && !pane.view_pending() {
+                return;
+            }
+            assert!(Instant::now() < end);
+            let until = pane.next_deadline().unwrap_or(end).min(end);
+            let _ = events.recv_timeout(until.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    #[test]
+    fn single_pane_ready_preserves_richer_sessions_across_placement_saves() {
+        use mdfile_core::{session::View, state::TabDescriptor};
+        let root = std::env::temp_dir().join(format!("mdfile-host-tabs-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let folder = root.join("listing");
+        fs::create_dir(&folder).unwrap();
+        let base = navigation::start_folder(&folder).unwrap();
+        let budget = Duration::from_secs(5);
+        let (wake, events) = mpsc::sync_channel(1);
+        let mut pane = real_pane_listing(&NetServices::default(), move || {
+            let _ = wake.try_send(());
+        });
+        let visit = |view| {
+            TabDescriptor::Folder(Tab {
+                folder: base.clone(),
+                sort: Sort::DEFAULT,
+                view,
+            })
+        };
+        for (i, tabs) in [
+            vec![TabDescriptor::Home, visit(View::Details)],
+            vec![TabDescriptor::Home],
+            vec![visit(View::Grid)],
+            vec![visit(View::Tree)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = root.join(format!("settings-{i}.ini"));
+            let open = || Store::open(path.clone(), |s| s == "normal", budget).unwrap();
+            let mut seed = open();
+            let active = tabs.len() - 1;
+            seed.set_tabs(&tabs, active).unwrap();
+            seed.shutdown(budget).unwrap();
+            let mut session = Session {
+                store: Some(open()),
+                ..Default::default()
+            };
+            let target = session
+                .start_folder(None, &base.clone().into(), &mut pane, Instant::now())
+                .unwrap();
+            pane.navigate(target.into(), Instant::now());
+            finish(&mut pane, &events);
+            assert!(matches!(pane.phase(), PanePhase::Ready { .. }));
+            session.installed(&pane, true);
+            assert_eq!(session.store.as_ref().unwrap().session().tabs(), tabs);
+            pane.toggle_sort(Column::Size, Instant::now());
+            finish(&mut pane, &events);
+            session.installed(&pane, false);
+            session.placement("normal".into());
+            session.store.take().unwrap().shutdown(budget).unwrap();
+            let reopened = open();
+            assert_eq!(reopened.session().tabs(), tabs);
+            assert_eq!(reopened.session().active_index(), active);
+            assert_eq!(
+                reopened.snapshot().window.placement.as_deref(),
+                Some("normal")
+            );
+            reopened.shutdown(budget).unwrap();
+        }
+        drop(pane);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn only_installed_sorts_and_successful_visits_reach_disk() {
         let root = std::env::temp_dir().join(format!("mdfile-host-session-{}", std::process::id()));
@@ -327,18 +410,7 @@ mod tests {
         let mut pane = real_pane_listing(&NetServices::default(), move || {
             let _ = wake.try_send(());
         });
-        let finish = |pane: &mut RealPaneListing| {
-            let end = Instant::now() + budget;
-            loop {
-                pane.poll(Instant::now());
-                if !pane.phase().is_loading() && !pane.view_pending() {
-                    return;
-                }
-                assert!(Instant::now() < end);
-                let until = pane.next_deadline().unwrap_or(end).min(end);
-                let _ = events.recv_timeout(until.saturating_duration_since(Instant::now()));
-            }
-        };
+        let finish = |pane: &mut RealPaneListing| finish(pane, &events);
         pane.navigate(base.clone().into(), Instant::now());
         finish(&mut pane);
         session.installed(&pane, true);

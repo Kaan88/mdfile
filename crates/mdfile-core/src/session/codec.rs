@@ -22,7 +22,10 @@ fn folder(raw: &str) -> Option<FolderPath> {
     {
         return None;
     }
-    let location = parse_address(&raw.replace('%', "%%"), None, &NoEnv).ok()?;
+    // As in FolderPath::edit_text, keep literal '%' and protect trailing
+    // whitespace from address trimming. Quotes are never part of the record.
+    let quoted = format!("\"{}\"", raw.replace('%', "%%"));
+    let location = parse_address(&quoted, None, &NoEnv).ok()?;
     let path = location.as_folder()?;
     // Windows interprets a leading slash relative to the current drive.
     #[cfg(windows)]
@@ -109,13 +112,7 @@ pub(super) fn encode(session: &TabSession) -> String {
         OpenIn::NewWindow => "window",
     };
     let placement = snapshot.window.placement.as_deref().unwrap_or_default();
-    let legacy = matches!(
-        session.tabs(),
-        [] | [TabDescriptor::Folder(Tab {
-            view: View::Details,
-            ..
-        })]
-    );
+    let legacy = session.fits_single_visit();
     let version = if legacy { "v1" } else { "v2" };
     let mut text = format!("[mdfile-{version}]\nopen={open}\n[window]\nplacement={placement}\n");
     if session.tabs.is_empty() {

@@ -105,6 +105,17 @@ impl TabSession {
         self.active_index
     }
 
+    /// Can the single-visit Details host save this without losing tab state?
+    pub fn fits_single_visit(&self) -> bool {
+        matches!(
+            self.tabs(),
+            [] | [TabDescriptor::Folder(Tab {
+                view: View::Details,
+                ..
+            })]
+        )
+    }
+
     /// Replace the whole strip or fail without changing any settings.
     pub fn set_tabs(&mut self, tabs: &[TabDescriptor], active_index: usize) -> io::Result<()> {
         if active_index >= tabs.len() || !codec::valid_tabs(tabs) {
