@@ -123,6 +123,52 @@ fn closed_and_duplicated_streams_cannot_dispatch_an_old_committed_identity() {
 }
 
 #[test]
+fn dropped_stream_navigation_stays_disarmed_through_final_sort() {
+    for sidebar in [false, true] {
+        let (fixture, mut app, _, base, _) = isolated(&format!("stream-drop-{sidebar}"));
+        let calls = fake(&mut app);
+        fill(&fixture.0.join("child"), 80);
+        let mut host = Host::new(&mut app);
+        bounded(&mut app);
+        app.navigate(&mut host, folder(base.join_segment("child")));
+        stream(&mut host, &mut app);
+        host.click(&mut app, 0, 1);
+        let selected = app.pane.as_ref().unwrap().path_at(0).unwrap();
+        assert_eq!(app.details.activation_row(), Some(0));
+        assert!(!app.details_disarmed);
+        if sidebar {
+            ctrl(&mut host, &mut app, KeyName::Char('b'), false);
+        } else {
+            host.size.0 = 1140.;
+            host.event(&mut app, Event::Resize { w: 1140., h: 800. });
+        }
+        title_only(&mut app, &mut host);
+        assert!(matches!(
+            app.pane.as_ref().unwrap().phase(),
+            PanePhase::Streaming { .. }
+        ));
+        host.event(&mut app, key(KeyName::Down, Mods::default()));
+        host.drain_until(&mut app, ready);
+        host.paint_rows(&mut app);
+        let pane = app.pane.as_ref().unwrap();
+        assert_eq!(
+            pane.path_at(app.details.activation_row().unwrap()),
+            Some(selected)
+        );
+        host.event(&mut app, enter());
+        assert!(!app.tabs.file_pending, "sidebar={sidebar}");
+        assert!(app.details_disarmed);
+        host.event(&mut app, key(KeyName::End, Mods::default()));
+        host.event(&mut app, enter());
+        assert_eq!(
+            calls.recv_timeout(STORE_WAIT).unwrap(),
+            fixture.0.join("child/row79")
+        );
+        no_launch(app, calls);
+    }
+}
+
+#[test]
 fn streamed_table_selection_seeds_first_grid_frame_after_sort() {
     let (fixture, mut app, _, base, _) = isolated("grid-stream-anchor");
     let calls = fake(&mut app);
@@ -165,10 +211,12 @@ fn streamed_table_selection_seeds_first_grid_frame_after_sort() {
     no_launch(app, calls);
 }
 
-#[test]
 #[cfg(windows)]
-fn deferred_stream_wheel_converts_details_pixels_to_grid_by_name() {
-    let (fixture, mut app, rx, base, _) = isolated("grid-hidden-wheel");
+fn pending_grid(
+    label: &str,
+    check: impl FnOnce(&mut Host, &mut MdfileApp, Tab, mdfile_core::state::ScrollState),
+) {
+    let (fixture, mut app, rx, base, _) = isolated(label);
     let calls = fake(&mut app);
     fill(&fixture.0, 160);
     let child = base.join_segment("child");
@@ -210,14 +258,141 @@ fn deferred_stream_wheel_converts_details_pixels_to_grid_by_name() {
     host.paint_rows(&mut app);
     ctrl(&mut host, &mut app, KeyName::Char('2'), true);
     assert_eq!(app.details.view(), View::Grid);
-    host.drain_until(&mut app, |a| a.hidden_reveal.is_none());
-    host.paint_rows(&mut app);
     tab.view = View::Grid;
-    let after = app.details.tab_state(app.pane.as_ref().unwrap(), tab);
-    assert_eq!(after.selection.cursor.as_deref(), Some("child".as_ref()));
-    assert_eq!(after.scroll.top, before.top);
-    assert_eq!(after.scroll.offset, 0.);
+    check(&mut host, &mut app, tab, before);
     no_launch(app, calls);
+}
+
+#[test]
+#[cfg(windows)]
+fn deferred_stream_wheel_converts_details_pixels_to_grid_by_name() {
+    pending_grid("grid-hidden-wheel", |host, app, tab, before| {
+        host.click(app, 0, 1); // rejected before the Grid frame
+        host.paint_rows(app);
+        #[cfg(feature = "a11y")]
+        {
+            use accesskit::{Action, ActionRequest, TreeId};
+            let target_node = tabs_a11y::painted_target(host, app, "row00");
+            host.event(
+                app,
+                Event::Action(ActionRequest {
+                    target_node,
+                    action: Action::ScrollIntoView,
+                    target_tree: TreeId::ROOT,
+                    data: None,
+                }),
+            );
+        }
+        host.event(app, Event::PointerMove { x: 450., y: 150. });
+        for dy in [0., 120.] {
+            host.event(
+                app,
+                Event::Wheel {
+                    dx: 0.,
+                    dy,
+                    precise: false,
+                },
+            );
+        }
+        host.event(app, key(KeyName::F(2), Mods::default()));
+        assert!(app.details.stream_scroll.is_some());
+        host.drain_until(app, |a| a.hidden_reveal.is_none());
+        host.paint_rows(app);
+        let after = app.details.tab_state(app.pane.as_ref().unwrap(), tab);
+        assert_eq!(after.selection.cursor.as_deref(), Some("child".as_ref()));
+        assert_eq!(after.scroll.top, before.top);
+        assert_eq!(after.scroll.offset, 0.);
+    });
+}
+
+#[test]
+#[cfg(windows)]
+fn grid_selection_supersedes_deferred_stream_scroll() {
+    for pointer in [false, true] {
+        pending_grid(&format!("grid-takeover-{pointer}"), |host, app, tab, _| {
+            host.paint_rows(app);
+            if pointer {
+                host.click(app, 0, 1);
+            } else {
+                host.event(app, key(KeyName::End, Mods::default()));
+            }
+            let expected = app
+                .details
+                .tab_state(app.pane.as_ref().unwrap(), tab.clone());
+            assert!(expected.selection.cursor.is_some());
+            assert!(app.details.stream_scroll.is_none());
+            host.drain_until(app, |a| a.hidden_reveal.is_none());
+            host.paint_rows(app);
+            let after = app.details.tab_state(app.pane.as_ref().unwrap(), tab);
+            assert_eq!(after.selection.cursor, expected.selection.cursor);
+            assert_eq!(after.scroll.top, expected.scroll.top);
+        });
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn grid_wheel_replaces_deferred_stream_scroll_without_cancelling_reveal() {
+    for zoom in [false, true] {
+        pending_grid(&format!("grid-wheel-owner-{zoom}"), |host, app, tab, _| {
+            host.paint_rows(app);
+            host.event(app, Event::PointerMove { x: 450., y: 150. });
+            host.mods.ctrl = zoom;
+            app.route_event(
+                host,
+                &Event::Wheel {
+                    dx: 0.,
+                    dy: -480.,
+                    precise: false,
+                },
+            );
+            let expected = app
+                .details
+                .tab_state(app.pane.as_ref().unwrap(), tab.clone())
+                .scroll;
+            host.drain_until(app, |a| a.hidden_reveal.is_none());
+            host.paint_rows(app);
+            let after = app.details.tab_state(app.pane.as_ref().unwrap(), tab);
+            assert_eq!(after.selection.cursor.as_deref(), Some("child".as_ref()));
+            assert_eq!(after.scroll.top, expected.top);
+            assert_eq!(after.scroll.offset, expected.offset);
+        });
+    }
+}
+
+#[test]
+#[cfg(all(windows, feature = "a11y"))]
+fn grid_accessibility_supersedes_deferred_stream_scroll() {
+    use accesskit::{Action, ActionRequest, TreeId};
+    for action in [Action::ScrollIntoView, Action::Focus, Action::Click] {
+        pending_grid(&format!("grid-action-{action:?}"), |host, app, tab, _| {
+            host.size.1 = 370.;
+            let target_node = tabs_a11y::painted_target(host, app, "row09");
+            host.event(
+                app,
+                Event::Action(ActionRequest {
+                    target_node,
+                    action,
+                    target_tree: TreeId::ROOT,
+                    data: None,
+                }),
+            );
+            let expected = app
+                .details
+                .tab_state(app.pane.as_ref().unwrap(), tab.clone());
+            assert!(expected.scroll.vertical > 0.);
+            host.drain_until(app, |a| a.hidden_reveal.is_none());
+            host.paint_rows(app);
+            let after = app.details.tab_state(app.pane.as_ref().unwrap(), tab);
+            if action == Action::ScrollIntoView {
+                assert_eq!(after.selection.cursor.as_deref(), Some("child".as_ref()));
+            } else {
+                assert_eq!(after.selection.cursor.as_deref(), Some("row09".as_ref()));
+            }
+            assert_eq!(after.scroll.offset, expected.scroll.offset);
+            assert_eq!(after.scroll.top, expected.scroll.top);
+        });
+    }
 }
 
 #[test]

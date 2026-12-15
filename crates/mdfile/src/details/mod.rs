@@ -1277,6 +1277,11 @@ impl Details {
         self.input_revision
     }
 
+    fn claim_rows(&mut self) {
+        self.stream_scroll = None;
+        self.input_revision = self.input_revision.wrapping_add(1);
+    }
+
     pub fn replay_claimed_rows(&self) -> bool {
         self.replay_claimed_rows
     }
@@ -1600,8 +1605,7 @@ impl Details {
         let intent = self.row_intent(event);
         let applied = self.execute_input(pane, event, mods, now, double);
         if applied && intent && self.deferred.is_none() {
-            self.stream_scroll = None;
-            self.input_revision = self.input_revision.wrapping_add(1);
+            self.claim_rows();
         }
         applied
     }

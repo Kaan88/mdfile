@@ -2,7 +2,7 @@ use super::*;
 use crate::app::tabs::TabCommand;
 use accesskit::{ActionRequest, NodeId, TreeId};
 
-fn painted_target(host: &mut Host, app: &mut MdfileApp, label: &str) -> NodeId {
+pub(super) fn painted_target(host: &mut Host, app: &mut MdfileApp, label: &str) -> NodeId {
     let mut image = mdshared_text::Bitmap::new(1280, 800);
     let mut painter = Painter::new(&mut image, &mut host.gfx, 1.);
     app.draw_content(&mut painter, host.size, true, Instant::now());

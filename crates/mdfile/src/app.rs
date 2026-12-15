@@ -521,10 +521,12 @@ impl MdfileApp {
             // A rejected row move must not leave Enter aimed at the old
             // cursor. Page controls, editors and composition own their keys.
             let dropped_move = rows_active
-                && self
-                    .pane
-                    .as_ref()
-                    .is_some_and(|p| matches!(p.phase(), PanePhase::Ready { .. }))
+                && self.pane.as_ref().is_some_and(|p| {
+                    matches!(
+                        p.phase(),
+                        PanePhase::Ready { .. } | PanePhase::Streaming { .. }
+                    )
+                })
                 && self.details.row_key_intent(event);
             if dropped_move {
                 self.details_disarmed = true;

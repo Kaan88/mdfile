@@ -283,8 +283,11 @@ impl Details {
                 return false;
             };
             self.rows.scroll = self.rows.reveal(i);
-            self.reveal_grid(i);
+            let moved = self.reveal_grid(i);
             if action == Action::ScrollIntoView {
+                if moved {
+                    self.grid_scrolled(pane);
+                }
                 return true;
             }
             self.focus_rows();
