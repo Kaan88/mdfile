@@ -315,7 +315,7 @@ fn open_store(dir: &Fixture) -> Store {
 #[test]
 fn startup_files_fail_as_folders_without_dispatch_or_replacing_the_saved_visit() {
     for explicit in [false, true] {
-        let (fixture, mut app, rx, base, _) = isolated(if explicit {
+        let (fixture, mut app, _rx, base, _) = isolated(if explicit {
             "session-cli-file"
         } else {
             "session-restored-file"
@@ -348,8 +348,7 @@ fn startup_files_fail_as_folders_without_dispatch_or_replacing_the_saved_visit()
             app.address.base().as_folder().unwrap().to_path_buf(),
             target
         );
-        finish(&mut app, &rx);
-        app.schedule_details(&mut host);
+        host.drain_until(&mut app, |a| !a.pane.as_ref().unwrap().phase().is_loading());
         assert!(matches!(
             app.pane.as_ref().unwrap().phase(),
             PanePhase::Failed(_)
