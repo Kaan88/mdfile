@@ -20,6 +20,7 @@ struct Host {
     focused: bool,
     ime_clears: usize,
     closing: bool,
+    forgotten: usize,
 }
 
 impl InputHost for Host {
@@ -56,6 +57,9 @@ impl InputHost for Host {
     fn clear_ime_focus(&mut self) {
         self.ime_clears += 1;
     }
+    fn forget_click(&mut self) {
+        self.forgotten += 1;
+    }
     fn set_cursor(&mut self, _: Cursor) {}
     fn set_dark(&mut self, _: bool) {}
     fn timer_at(&mut self, name: &str, _: Instant) {
@@ -91,6 +95,7 @@ impl Host {
             focused: true,
             ime_clears: 0,
             closing: false,
+            forgotten: 0,
         }
     }
 

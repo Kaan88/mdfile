@@ -13,15 +13,30 @@ input, capture loss, resize, scale, blur and close cancel it. A cancelled
 gesture or dismissed popup still consumes its release. Reorder resolves the
 destination ID to its pre-removal index. All mutations use `tab_command`,
 including existing Ctrl+T/W/Shift+T and Ctrl+(Shift+)Tab shortcuts.
+Consumed title and menu presses tell the host to forget the click, so the
+next press on exposed drag space cannot complete a maximize double-click.
+
+Enter during a title gesture cancels it without reaching the selected file.
+The title gate tracks painted ID order, active ID and width independently
+of the pane. A switch, reorder, membership change, resize or scale change
+blocks both edges of new strip clicks until the painter covers the full
+title. A content-only clip or an accessibility layout cannot release it.
 
 Right-click opens the six-row context menu. Move to new window is disabled.
-Overflow lists **all** tabs in one scrollable menu, highlighting the active
-one initially. Use the mouse, wheel, Up/Down, Enter or Escape. Both menus
+Both menus are placed and clipped below the title. Overflow lists **all**
+tabs under a non-selectable count heading. The heading scrolls with the
+list so the active tab can be shown initially. Wheel scrolling clears the highlight until a fresh pointer
+or keyboard selection. Use the mouse, wheel, Up/Down, Enter or Escape. Both menus
 retain stable IDs and recheck choices against live state. They dismiss
 composition, block pane commands and take the accessible tree until closed.
 
 AccessKit exposes visible tabs (Click and ShowContextMenu), painted close
-buttons, plus and overflow. Focus stays with the content outside a popup.
+buttons, plus and overflow. Visible tabs report absolute positions in the
+whole set. On Windows `accesskit_windows` 0.35.3 does not dispatch
+ShowContextMenu. Expand the **Tab menu: [active label]** virtual menu button
+to open the active tab's commands. It also accepts Click from other clients.
+Shift+F10 and Menu stay with the focused row; Ctrl+Shift+A is reserved for
+tab search. Focus stays with the content outside a popup.
 The host checks toolkit acceptance, current hit geometry and popup identity.
 Because the strip's cells are private, the accessible layout measures the
 first visible cell with `hit` and uses `chrome::tab_rects_with` for equal
@@ -39,7 +54,7 @@ cargo check --locked --offline -p mdfile --no-default-features
 cargo clippy --locked --offline -p mdfile --bin mdfile --tests --no-deps -- -D warnings
 ```
 
-222 default and 233 measurement-enabled tests passed. `routing::title`
+230 default and 241 measurement-enabled tests passed. `routing::title`
 uses the production title and content painters, event router, AccessKit tree
 and a headless host. Cases include a drag over a selected local file with
 fake dispatch, disabled and enabled menu clicks, stale popup actions, late

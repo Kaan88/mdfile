@@ -613,7 +613,7 @@ impl MdfileApp {
         if let Some(menu) = &mut self.history_menu {
             menu.draw(p, &self.pal, size.0, size.1);
         }
-        self.title.draw_popup(p, &self.pal, size);
+        self.title.draw_popup(p, &self.pal, size, self.skin.title_h);
         let ime = if self.title.modal() || self.history_menu.is_some() || self.sidebar.has_focus() {
             None
         } else if focused && !self.home() && !self.address.active() && !self.page_blocks_details() {
@@ -1524,7 +1524,7 @@ impl MdfileApp {
         let nodes = self.address.nodes(tree);
         let (details, focus) = self.pane_nodes(tree);
         let mut children = vec![];
-        self.title.nodes(tree, &mut children);
+        self.title.nodes(tree, &mut children, self.window());
         for control in CONTROLS {
             let label = control.label();
             let id = a11y::id(label);
@@ -1658,6 +1658,9 @@ impl MdfileApp {
             return true;
         }
         if self.title_barrier(cx, event) {
+            if matches!(event, Event::Press { .. }) {
+                cx.forget_click();
+            }
             return true;
         }
         if press::is_lost(event) {
@@ -1687,6 +1690,11 @@ impl MdfileApp {
                 && !self.address.modal_popup()
                 && self.tab_input(cx, event)
             {
+                if matches!(event, Event::Press { x, y, .. } if self.skin.title_rect(cx.size().0).contains(*x, *y))
+                {
+                    cx.forget_click();
+                }
+                self.reconcile_title(cx.size().0);
                 return true;
             }
             if matches!(event, Event::Resize { .. }) {
@@ -1696,6 +1704,9 @@ impl MdfileApp {
                 return true;
             }
             if self.title_input(cx, event) {
+                if matches!(event, Event::Press { .. }) {
+                    cx.forget_click();
+                }
                 return true;
             }
             if matches!(

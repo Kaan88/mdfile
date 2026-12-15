@@ -9,6 +9,7 @@ use tabs::TabCommand;
 
 #[derive(Clone, Copy)]
 enum Choice {
+    Heading,
     Select(TabId),
     Context(TabId, Row),
 }
@@ -16,6 +17,7 @@ enum Choice {
 #[derive(Default)]
 pub(super) struct Title {
     input: strip::Input,
+    painted: Option<Painted>,
     // A cancelled gesture or dismissed popup still owns its matching up.
     held: Vec<Button>,
     pointer: Option<(f32, f32)>,
@@ -27,6 +29,14 @@ pub(super) struct Title {
     targets: Vec<Accessible>,
 }
 
+// Layout and AccessKit may already describe the next frame. Pointer intent
+// belongs to the last frame that actually covered the whole strip.
+struct Painted {
+    width: f32,
+    active: TabId,
+    order: Vec<TabId>,
+}
+
 impl Title {
     pub(super) fn modal(&self) -> bool {
         self.popup.is_some()
@@ -36,9 +46,18 @@ impl Title {
         self.modal() || self.input.captured()
     }
 
-    pub(super) fn draw_popup(&mut self, p: &mut Painter, pal: &Palette, size: (f32, f32)) {
+    pub(super) fn draw_popup(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        size: (f32, f32),
+        top: f32,
+    ) {
         if let Some(menu) = &mut self.popup {
-            menu.draw(p, pal, size.0, size.1);
+            let area = Rect::new(0., top, size.0, (size.1 - top).max(0.));
+            let clip = p.clip(area);
+            menu.draw_in(p, pal, area);
+            p.restore(clip);
         }
     }
 }
@@ -84,16 +103,43 @@ impl Title {
         Some(nodes.active.unwrap_or(nodes.popup))
     }
 
-    pub(super) fn nodes(&self, tree: &mut a11y::Tree, children: &mut Vec<accesskit::NodeId>) {
+    pub(super) fn nodes(
+        &self,
+        tree: &mut a11y::Tree,
+        children: &mut Vec<accesskit::NodeId>,
+        window: &mdfile_core::state::WindowState,
+    ) {
         use accesskit::Action;
         let mut tabs = Vec::new();
+        let mut positions = window.tabs().iter().enumerate();
         let mut bounds: Option<Rect> = None;
         for a in &self.targets {
             let id = a11y::id(&a.author);
             let mut node = match a.hit {
-                Hit::Body(_) => {
-                    let mut node = a11y::tab(&a.label, &a.author, a.rect, a.selected, tabs.len());
+                Hit::Body(tab) => {
+                    let Some((index, _)) = positions.find(|(_, t)| t.id() == tab) else {
+                        continue;
+                    };
+                    let mut node = a11y::tab(&a.label, &a.author, a.rect, a.selected, index);
                     node.add_action(Action::ShowContextMenu);
+                    if a.selected {
+                        // Windows UIA supports Expand here but doesn't send
+                        // ShowContextMenu. Expose a virtual sibling for it.
+                        let author = format!("Title-Menu({tab:?})");
+                        let menu = a11y::id(&author);
+                        let mut button = a11y::menu_button(
+                            &format!("Tab menu: {}", a.label),
+                            &author,
+                            a.rect,
+                            false,
+                            false,
+                        );
+                        button.remove_action(Action::Collapse);
+                        button.remove_action(Action::Focus);
+                        button.clear_bounds();
+                        tree.add(menu, button);
+                        children.push(menu);
+                    }
                     let r = bounds.get_or_insert(a.rect);
                     r.w = a.rect.right() - r.x;
                     tabs.push(id);
@@ -115,7 +161,9 @@ impl Title {
         }
         if let Some(bounds) = bounds {
             let id = a11y::id("TitleTabs");
-            tree.add(id, a11y::tab_list("Tabs", "TitleTabs", bounds, tabs));
+            let mut list = a11y::tab_list("Tabs", "TitleTabs", bounds, tabs);
+            list.set_size_of_set(window.tabs().len());
+            tree.add(id, list);
             children.insert(0, id);
         }
     }
@@ -179,16 +227,20 @@ impl MdfileApp {
 
     fn title_action(&mut self, cx: &mut impl InputHost, req: &accesskit::ActionRequest) -> bool {
         use accesskit::Action;
-        let Some(a) = self
-            .title
-            .targets
-            .iter()
-            .find(|a| a11y::id(&a.author) == req.target_node)
-        else {
+        let active = self.window().active_tab().id();
+        let menu = req.target_node == a11y::id(&format!("Title-Menu({active:?})"));
+        let Some(a) = self.title.targets.iter().find(|a| {
+            if menu {
+                a.selected && a.hit == Hit::Body(active)
+            } else {
+                a11y::id(&a.author) == req.target_node
+            }
+        }) else {
             return false;
         };
         let (hit, x, y) = (a.hit, a.rect.x, a.rect.cy());
         let cmd = match (req.action, hit) {
+            (Action::Click | Action::Expand, Hit::Body(id)) if menu => Command::Context(id),
             (Action::Click, Hit::Body(id)) => Command::Activate(id),
             (Action::ShowContextMenu, Hit::Body(id)) => Command::Context(id),
             (Action::Click, Hit::Close(id)) => Command::Close(id),
@@ -197,7 +249,6 @@ impl MdfileApp {
             _ => return true,
         };
         let pointer = self.title.pointer;
-        let active = self.window().active_tab().id();
         let live = self.with_strip(cx.size().0, |s, _| {
             if let Hit::Close(id) = hit
                 && id != active
@@ -286,6 +337,43 @@ impl MdfileApp {
         }
         let pointer = self.title.pointer.unwrap_or((-1., -1.));
         self.with_strip(w, |s, input| s.draw(p, &pal, pointer, input));
+        if self.title_current(w) {
+            return;
+        }
+        let clip = p.clip(title);
+        p.restore(clip);
+        let (x0, y0, x1, y1) = p.dev_rect(title);
+        if clip.0 <= x0 && clip.1 <= y0 && clip.2 >= x1 && clip.3 >= y1 {
+            self.title.painted = Some(Painted {
+                width: w,
+                active: self.window().active_tab().id(),
+                order: self.window().tabs().iter().map(|t| t.id()).collect(),
+            });
+        } else {
+            self.title.painted = None;
+        }
+    }
+
+    fn title_current(&self, w: f32) -> bool {
+        self.title.painted.as_ref().is_some_and(|paint| {
+            paint.width == w
+                && paint.active == self.window().active_tab().id()
+                && self
+                    .window()
+                    .tabs()
+                    .iter()
+                    .map(|t| t.id())
+                    .eq(paint.order.iter().copied())
+        })
+    }
+
+    // Latch even if another shortcut returns to the same active ID before
+    // paint: the overflow viewport can have shifted in between.
+    pub(super) fn reconcile_title(&mut self, w: f32) {
+        if !self.title_current(w) {
+            self.title.input.cancel();
+            self.title.painted = None;
+        }
     }
 
     fn run_title(&mut self, cx: &mut impl InputHost, command: Command, x: f32) {
@@ -309,6 +397,7 @@ impl MdfileApp {
             }
         };
         self.tab_command(cx, cmd);
+        self.reconcile_title(cx.size().0);
     }
 
     fn open_title_menu(&mut self, cx: &mut impl InputHost, command: Command, x: f32) {
@@ -336,24 +425,30 @@ impl MdfileApp {
                             item
                         }
                     })
-                    .collect();
+                    .map(Into::into)
+                    .collect::<Vec<_>>();
                 (items, 240., 0)
             } else {
-                let items = s
-                    .all()
-                    .iter()
-                    .map(|t| {
-                        Item::new(Choice::Select(t.id), t.label).icon(if t.icon == glyph::HOME {
-                            glyph::HOME
-                        } else {
-                            glyph::FOLDER
+                let mut items =
+                    vec![Item::new(Choice::Heading, format!("{} tabs", s.all().len())).heading()];
+                items.extend(
+                    s.all()
+                        .iter()
+                        .map(|t| {
+                            Item::new(Choice::Select(t.id), t.label).icon(
+                                if t.icon == glyph::HOME {
+                                    glyph::HOME
+                                } else {
+                                    glyph::FOLDER
+                                },
+                            )
                         })
-                    })
-                    .collect();
-                (items, 260., active)
+                        .map(mdshared_ui::menu::MarkedItem::from),
+                );
+                (items, 260., active + 1)
             }
         });
-        let mut menu = Menu::new(items, x, self.skin.title_h, false)
+        let mut menu = Menu::new_marked(items, x, self.skin.title_h, false)
             .with_look(self.skin.address_menu())
             .min_width(width)
             .max_width(width);
@@ -396,7 +491,9 @@ impl MdfileApp {
                 close = true;
             }
             Event::Wheel { dy, .. } => {
-                menu.scroll_by(-dy);
+                if menu.scroll_by(-dy) {
+                    menu.pointer(-1., -1.);
+                }
             }
             Event::Key(k) => match k.name {
                 Some(KeyName::Up) => menu.step(false),
@@ -437,6 +534,7 @@ impl MdfileApp {
         if let Some(choice) = choice {
             let reopen = self.window().can_reopen();
             if let Some(cmd) = self.with_strip(cx.size().0, |s, _| match choice {
+                Choice::Heading => None,
                 Choice::Select(id) => s.select(id),
                 Choice::Context(id, action) => s.action(id, action, reopen),
             }) {
@@ -450,7 +548,26 @@ impl MdfileApp {
     // Runs before keyboard shortcuts and any other pointer owner.
     pub(super) fn title_barrier(&mut self, cx: &mut impl InputHost, event: &Event) -> bool {
         match *event {
-            Event::Press { button, .. } => self.title.held.retain(|b| *b != button),
+            Event::Press { button, x, y, .. } => {
+                self.title.held.retain(|b| *b != button);
+                let w = cx.size().0;
+                if self.post_first_frame_started
+                    && !self.title.modal()
+                    && self.history_menu.is_none()
+                    && !self.address.modal_popup()
+                    && self.skin.title_rect(w).contains(x, y)
+                    && x >= self.skin.tabs_left
+                    && x < self.skin.tabs_left + self.skin.title_max_w(w, chrome::NATIVE_FRAME)
+                        - chrome::DRAG_MIN
+                    && y >= self.skin.title_h - self.skin.tab_h
+                    && !self.title_current(w)
+                {
+                    self.title.input.cancel();
+                    self.title.held.push(button);
+                    cx.request_redraw(self.skin.title_rect(w));
+                    return true;
+                }
+            }
             Event::Release { button, .. } => {
                 if let Some(i) = self.title.held.iter().position(|b| *b == button) {
                     self.title.held.swap_remove(i);
@@ -460,6 +577,10 @@ impl MdfileApp {
                 }
             }
             _ => {}
+        }
+        if matches!(event, Event::Resize { .. } | Event::Scale(_)) {
+            self.title.painted = None;
+            cx.request_redraw(self.skin.title_rect(cx.size().0));
         }
         if press::is_lost(event) || matches!(event, Event::Resize { .. } | Event::CloseRequested) {
             self.title.input.cancel();
@@ -487,7 +608,8 @@ impl MdfileApp {
             if cancel {
                 self.title.input.cancel();
                 cx.request_redraw(self.skin.title_rect(cx.size().0));
-                if matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape)) {
+                if matches!(event, Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::Enter)))
+                {
                     return true;
                 }
             }
