@@ -13,6 +13,8 @@ profile starts on Home. First-frame-only exits skip deferred startup.
 After presentation, `Session::restore` hands the ordered descriptors,
 active index and lexical CLI folder to `WindowState::restore_tabs`. A CLI
 folder gets a new foreground tab even if it duplicates a saved folder.
+The absolute OS argument is quoted and percent-escaped for the address
+parser so a trailing nonbreaking space cannot redirect it to a sibling.
 Unrepresentable input shows an error on Home rather than opening a saved
 target. Saved paths never enter address submission or file dispatch.
 
@@ -33,10 +35,14 @@ Closed-tab history and runtime identities never go to disk.
 Ready commits use the displayed sort and the tab's existing view. Grid
 and Tree currently render through Details but keep their descriptors.
 Pending sorts and failed navigation leave the previous visit intact.
-When a disconnected visit owns interactive rows, a per-tab override keeps
+When a disconnected visit owns interactive rows, a window-local override keeps
 the last good descriptor until Ready, even during a reorder. Home departures
 and new CLI visits also wait for Ready; an intervening strip edit saves
-Home for an unconfirmed new slot. Closing the slot drops its override.
+Home for an unconfirmed new slot. `WindowState::session_tabs` projects
+these overrides in live strip order. Duplicate copies the fallback, and
+close transfers it to the closed stack offset, including bulk closes.
+Reopen moves it to the new ID. Only Ready clears that live tab's fallback;
+the source and its copies can finish independently.
 
 `Store::set_tabs` accepts or rejects the entire strip. A rejection reports
 the queue error and leaves the previous session intact. Placement still
@@ -57,3 +63,8 @@ error reporting.
   listings and a temporary store. It checks pending and installed sorts,
   failed navigation, reorder, close, reopen, close others and the last-tab
   close, reopening disk state for both Home and a non-Details folder.
+- `cli_preserves_trailing_nbsp_when_plain_sibling_exists` launches the
+  binary against both siblings and checks their distinct rows and saved paths.
+  The `deferred_` routing tests cover a failed CLI file, failed departure
+  from Home and simulated watch loss, including duplication, single and
+  bulk closes, reopen and independent Ready commits.

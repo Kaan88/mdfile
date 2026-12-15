@@ -305,6 +305,51 @@ fn initial_placement_is_saved_before_close() {
 
 #[cfg(windows)]
 #[test]
+fn cli_preserves_trailing_nbsp_when_plain_sibling_exists() {
+    use mdfile_core::session::TabSession;
+    let Some(fixture) = Fixture::new(true) else {
+        return;
+    };
+    let root = &fixture.0;
+    let settings = root.join("local/mdfile/settings.ini");
+    let plain = root.join("folder%TEMP%");
+    let nbsp = root.join("folder%TEMP%\u{a0}");
+    for (path, marker) in [(&plain, "plain.txt"), (&nbsp, "nbsp.txt")] {
+        fs::create_dir(path).unwrap();
+        fs::write(path.join(marker), []).unwrap();
+    }
+    for (index, path, marker) in [(0, &nbsp, "nbsp.txt"), (1, &plain, "plain.txt")] {
+        let output = run_mdfile_with_timeout(
+            root,
+            true,
+            &["--seconds".as_ref(), "1".as_ref(), path.as_os_str()],
+        );
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            output.status.success() && log.contains(&format!("first=Some(\"{marker}\")")),
+            "{log}"
+        );
+        let saved = TabSession::decode(&fs::read_to_string(&settings).unwrap(), |s| {
+            mdshared_ui::window_state::WindowState::from_setting(s).is_some()
+        })
+        .unwrap();
+        assert_eq!(saved.active_index(), index);
+        assert_eq!(
+            saved
+                .snapshot()
+                .window
+                .tab
+                .as_ref()
+                .unwrap()
+                .folder
+                .to_path_buf(),
+            *path
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn twenty_tabs_load_only_the_foreground_and_append_cli() {
     use mdfile_core::{
         address::{NoEnv, parse_address},
