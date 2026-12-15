@@ -182,8 +182,20 @@ fn recheck_queued_back_survives_rollover_and_rejects_evicted_visit() {
     let evicted = app.queued_visit.take().unwrap();
     go(&mut app, Control::Back);
     let queued = app.queued_visit.take().unwrap();
+    app.show_history();
     finish(&mut app, &rx);
     assert_eq!(app.history.origin(), Some(63));
+    // The first menu item was A at index 63; the last has been evicted.
+    let enter = Event::Key(KeyPress {
+        name: Some(KeyName::Enter),
+        mods: plain,
+        text: None,
+        repeat: false,
+    });
+    assert_eq!(app.route_history(&enter), Some((Some(62), false)));
+    app.history_menu.as_mut().unwrap().highlight(63);
+    assert_eq!(app.route_history(&enter), Some((None, true)));
+    app.history_menu = None;
     release.send(()).unwrap();
     app.queued_visit = Some(queued);
     finish(&mut app, &rx);
@@ -200,6 +212,7 @@ fn recheck_queued_back_survives_rollover_and_rejects_evicted_visit() {
 #[cfg(windows)]
 fn hidden_pending(label: &str) -> (Fixture, MdfileApp, FolderPath) {
     let (fixture, mut app, rx, base, _) = isolated(label);
+    fs::create_dir(fixture.0.join("visible")).unwrap();
     let attrib = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/attrib.exe");
     assert!(
         std::process::Command::new(attrib)
@@ -220,10 +233,133 @@ fn hidden_pending(label: &str) -> (Fixture, MdfileApp, FolderPath) {
         app.details.update(pane, update);
         std::thread::yield_now();
     }
+    app.details.layout((1280., 800.), pane.row_count());
     app.resolve_selection();
     let pane = app.pane.as_mut().unwrap();
     assert!(pane.view_pending() && pane.show_hidden());
     (fixture, app, base)
+}
+
+#[cfg(windows)]
+fn finish_reveal(app: &mut MdfileApp) {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < end);
+        app.advance_details(Instant::now());
+        if !app.details.blocks_listing() {
+            let pane = app.pane.as_mut().unwrap();
+            let update = pane.poll(Instant::now());
+            if update.changed {
+                app.details.update(pane, update);
+                app.details.layout((1280., 800.), pane.row_count());
+            }
+            app.resolve_selection();
+            if !app.pane.as_ref().unwrap().view_pending() && !app.details.blocks_listing() {
+                break;
+            }
+        }
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn late_hidden_reveal_preserves_newer_selection() {
+    for kind in [
+        "key",
+        "click",
+        "context",
+        "text",
+        "queued",
+        #[cfg(feature = "a11y")]
+        "accessible",
+    ] {
+        let (_fixture, mut app, _) = hidden_pending(kind);
+        let mods = Mods::default();
+        let key = Event::Key(KeyPress {
+            name: Some(KeyName::Home),
+            mods,
+            text: None,
+            repeat: false,
+        });
+        let text = Event::Text("v".into());
+        let events = match kind {
+            "key" => vec![key],
+            "text" => vec![text],
+            "queued" => vec![text, key],
+            "context" => vec![Event::Press {
+                x: 520.,
+                y: 130.,
+                button: Button::Right,
+                clicks: 1,
+            }],
+            "click" => vec![
+                Event::Press {
+                    x: 520.,
+                    y: 130.,
+                    button: Button::Left,
+                    clicks: 1,
+                },
+                Event::Release {
+                    x: 520.,
+                    y: 130.,
+                    button: Button::Left,
+                },
+            ],
+            #[cfg(feature = "a11y")]
+            "accessible" => {
+                let mut tree = a11y::Tree::new(a11y::id("root"));
+                let focus = app.build_nodes(&mut tree, "Navigation", 1.);
+                let update = tree.end(focus);
+                let target_node = update
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some("visible"))
+                    .unwrap()
+                    .0;
+                vec![Event::Action(accesskit::ActionRequest {
+                    target_node,
+                    action: accesskit::Action::Click,
+                    target_tree: accesskit::TreeId::ROOT,
+                    data: None,
+                })]
+            }
+            _ => unreachable!(),
+        };
+        for event in events {
+            app.details
+                .route_input(app.pane.as_mut().unwrap(), &event, mods, Instant::now());
+        }
+        if kind == "queued" {
+            assert!(app.details.queued_edits());
+        }
+        if kind == "context" {
+            assert_eq!(app.details.selection().single(), Some(0));
+        }
+        finish_reveal(&mut app);
+        let pane = app.pane.as_ref().unwrap();
+        assert_eq!(pane.row_count(), 2);
+        assert_eq!(app.details.selection().single(), Some(1), "{kind}");
+        assert_eq!(pane.row(1).unwrap().name, "visible");
+        assert!(app.select_name.is_none());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn late_hidden_reveal_preserves_modal_history_enter() {
+    let (_fixture, mut app, _) = hidden_pending("modal-reveal");
+    app.show_history();
+    assert!(app.history_menu.is_some());
+    finish_reveal(&mut app);
+    assert_eq!(app.details.selection().single(), Some(0));
+    let enter = Event::Key(KeyPress {
+        name: Some(KeyName::Enter),
+        mods: Mods::default(),
+        text: None,
+        repeat: false,
+    });
+    assert_eq!(app.route_history(&enter), Some((Some(0), false)));
 }
 
 #[cfg(windows)]

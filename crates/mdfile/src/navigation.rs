@@ -141,11 +141,14 @@ impl History {
             Control::Refresh => true,
         }
     }
-    pub fn menu(&self, skin: Skin) -> Option<Menu<usize>> {
+    pub fn menu(&self, skin: Skin) -> Option<Menu<Generation>> {
         let last = self.adjacent(false)?;
         let items = (0..=last)
             .rev()
-            .map(|i| Item::new(i, self.visits[i].folder.to_path_string()).icon(glyph::FOLDER))
+            .map(|i| {
+                Item::new(self.visit_id(i), self.visits[i].folder.to_path_string())
+                    .icon(glyph::FOLDER)
+            })
             .collect();
         let r = skin.nav_rect(0);
         Some(Menu::new(items, r.x, r.bottom() + 4., false).with_look(skin.address_menu()))

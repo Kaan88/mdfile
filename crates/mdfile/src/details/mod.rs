@@ -75,6 +75,7 @@ struct FirstPress {
 
 pub struct Details {
     reveal_pending: bool,
+    input_revision: u64,
     open: Option<Activation>,
     first: Option<FirstPress>,
     skin: Skin,
@@ -109,6 +110,7 @@ impl Details {
         let empty = Rect::new(0., 0., 0., 0.);
         let mut result = Self {
             reveal_pending: false,
+            input_revision: 0,
             open: None,
             first: None,
             skin,
@@ -745,6 +747,10 @@ impl Details {
             .take_if(|item| item.kind == mdshared_app::dirlist::Kind::File)
     }
 
+    pub fn input_revision(&self) -> u64 {
+        self.input_revision
+    }
+
     pub fn route_input(
         &mut self,
         pane: &mut RealPaneListing,
@@ -754,6 +760,22 @@ impl Details {
     ) -> InputEffect {
         let blocked = self.blocks_listing();
         let changed = self.input(pane, event, mods, now);
+        // Count accepted input at arrival, including queued gestures, rather
+        // than watching selection changes (which also occur on view remaps).
+        let intent = match event {
+            Event::Key(_)
+            | Event::Text(_)
+            | Event::Press {
+                button: Button::Left | Button::Right,
+                ..
+            } => true,
+            #[cfg(feature = "a11y")]
+            Event::Action(_) => true,
+            _ => false,
+        };
+        if changed && intent {
+            self.input_revision = self.input_revision.wrapping_add(1);
+        }
         InputEffect {
             changed,
             reschedule: changed || blocked != self.blocks_listing(),
