@@ -93,6 +93,11 @@ fn status_view_switch_requires_a_current_paint_and_complete_click() {
     assert!(!app.tabs.file_pending);
 
     view_button(&mut host, &mut app, 0, true);
+    host.event(&mut app, key(KeyName::Escape, Mods::default()));
+    view_button(&mut host, &mut app, 0, false);
+    assert_eq!(app.details.activation_row(), Some(1));
+
+    view_button(&mut host, &mut app, 0, true);
     host.size.0 = 1140.;
     host.event(&mut app, Event::Resize { w: 1140., h: 800. });
     title_only(&mut app, &mut host);
@@ -113,6 +118,91 @@ fn status_view_switch_requires_a_current_paint_and_complete_click() {
     host.paint_rows(&mut app);
     host.event(&mut app, enter());
     assert!(!app.tabs.file_pending);
+    no_launch(app, calls);
+}
+
+#[test]
+fn disabled_status_buttons_need_a_new_enabled_paint() {
+    let (_fixture, mut app, mut host, calls) = start("status-view-enable", 6);
+    ctrl(&mut host, &mut app, KeyName::Char('l'), false);
+    assert!(app.address.active());
+    host.paint_rows(&mut app);
+    host.event(&mut app, key(KeyName::Escape, Mods::default()));
+    assert!(!app.address.active());
+    title_only(&mut app, &mut host);
+    view_button(&mut host, &mut app, 0, true);
+    view_button(&mut host, &mut app, 0, false);
+    assert_eq!(app.details.view(), View::Grid);
+
+    host.paint_rows(&mut app);
+    view_button(&mut host, &mut app, 0, true);
+    view_button(&mut host, &mut app, 0, false);
+    assert_eq!(app.details.view(), View::Details);
+    no_launch(app, calls);
+}
+
+#[test]
+fn status_hover_does_not_take_a_held_navigation_button() {
+    let (_fixture, mut app, mut host, calls) = start("status-view-hover-owner", 6);
+    app.pressed.press(Target::Nav(Control::Refresh));
+    let r = app.skin.status_view(app.skin.status_views(host.size), 0);
+    host.event(
+        &mut app,
+        Event::PointerMove {
+            x: r.cx(),
+            y: r.cy(),
+        },
+    );
+    assert!(!matches!(app.hover, Some(Target::View(_))));
+    assert!(app.pressed.is(&Target::Nav(Control::Refresh)));
+    app.release_press(&mut host);
+    host.event(
+        &mut app,
+        Event::PointerMove {
+            x: r.cx(),
+            y: r.cy(),
+        },
+    );
+    assert_eq!(app.hover, Some(Target::View(View::Details)));
+    host.size.0 = 1140.;
+    host.event(&mut app, Event::Resize { w: 1140., h: 800. });
+    assert!(!matches!(app.hover, Some(Target::View(_))));
+    no_launch(app, calls);
+}
+
+#[cfg(feature = "a11y")]
+#[test]
+fn status_accessibility_click_cannot_cross_folder_visits() {
+    use accesskit::{Action, ActionRequest, TreeId};
+    let (fixture, mut app, mut host, calls) = start("status-view-visit", 6);
+    fs::write(fixture.0.join("child/item"), []).unwrap();
+    let parent_button = tabs_a11y::painted_target(&mut host, &mut app, "Details view");
+    let old_tree = Host::frame(&app);
+    let child = app
+        .address
+        .base()
+        .as_folder()
+        .unwrap()
+        .join_segment("child");
+    app.navigate(&mut host, folder(child));
+    host.drain_until(&mut app, ready);
+    host.paint_rows(&mut app);
+    host.tree = old_tree;
+    assert!(host.tree.accepts(parent_button));
+    let click = |target_node| {
+        Event::Action(ActionRequest {
+            target_node,
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            data: None,
+        })
+    };
+    host.event(&mut app, click(parent_button));
+    assert_eq!(app.details.view(), View::Grid);
+    let child_button = tabs_a11y::painted_target(&mut host, &mut app, "Details view");
+    assert_ne!(child_button, parent_button);
+    host.event(&mut app, click(child_button));
+    assert_eq!(app.details.view(), View::Details);
     no_launch(app, calls);
 }
 

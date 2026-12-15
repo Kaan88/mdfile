@@ -213,7 +213,7 @@ pub struct MdfileApp {
     // TODO(W1b): move hover and armed-button state into window-local state keyed by WindowKey.
     hover: Option<Target>,
     pressed: Armed<Target>,
-    painted_views: Option<Rect>,
+    painted_views: Option<status::PaintedViews>,
     trace: StartupTrace,
     post_first_frame_started: bool,
     opts: RunOptions,
@@ -894,6 +894,7 @@ impl MdfileApp {
     }
 
     fn begin_navigation(&mut self, dest: Destination, index: Option<usize>, now: Instant) {
+        self.invalidate_view_buttons();
         self.details_disarmed = false;
         self.sidebar.blur();
         self.address.blur();
@@ -1710,7 +1711,7 @@ impl MdfileApp {
             return true;
         }
         if press::is_lost(event) {
-            self.painted_views = None;
+            self.invalidate_view_buttons();
             if matches!(event, Event::Focus(false)) {
                 self.pages.blur();
             } else {
@@ -1745,7 +1746,7 @@ impl MdfileApp {
                 return true;
             }
             if matches!(event, Event::Resize { .. }) {
-                self.painted_views = None;
+                self.invalidate_view_buttons();
                 if matches!(self.pressed.held(), Some(Target::View(_))) {
                     self.release_press(cx);
                 }
@@ -1939,7 +1940,9 @@ impl MdfileApp {
         let w = cx.size().0;
         match event {
             Event::PointerMove { x, y } => {
-                let t = self.target(w, x, y);
+                let t = self
+                    .view_hover_at(cx.size(), x, y)
+                    .or_else(|| self.target(w, x, y));
                 if t != self.hover {
                     self.redraw_target(cx, self.hover);
                     self.redraw_target(cx, t);
