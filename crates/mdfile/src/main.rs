@@ -85,7 +85,8 @@ fn parse_options(
                 }
                 opts.start_folder = Some(arg.into())
             }
-            _ => {}
+            _ if arg.is_empty() => return Err("expected a nonempty start folder".into()),
+            _ => return Err(format!("unknown option: {}", arg.to_string_lossy())),
         }
     }
     Ok(opts)
@@ -136,6 +137,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recheck_rejects_unknown_flags_and_empty_paths() {
+        for arg in ["--statup-trace", ""] {
+            assert!(parse_options([arg.into()], None, Instant::now()).is_err());
+        }
+    }
 
     #[test]
     fn review_rejects_ambiguous_start_folders() {

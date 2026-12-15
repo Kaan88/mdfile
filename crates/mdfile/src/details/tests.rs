@@ -574,7 +574,7 @@ fn bookmark_follows_top_cursor_anchor_and_selection_across_insert_and_delete() {
 }
 
 #[test]
-fn navigation_during_large_sort_and_restore_transfers_pending_result_only_to_its_visit() {
+fn navigation_during_large_sort_and_restore_waits_for_exact_run_storage() {
     let root = Fixture::new("transfer");
     for i in 0..350 {
         fs::write(root.0.join(format!("row{i:03}")), []).unwrap();
@@ -587,11 +587,16 @@ fn navigation_during_large_sort_and_restore_transfers_pending_result_only_to_its
     pane.toggle_sort(Column::Name, Instant::now());
     finish(&mut d, &mut pane, &rx);
     assert!(d.pending());
+    assert!(d.defer_departure());
+    drain(&mut d, &mut pane);
+    assert!(!d.defer_departure());
     let saved = d.depart(&pane).unwrap();
     d.navigation();
     assert!(!d.pending());
     d.restore(&pane, saved);
     assert!(d.pending());
+    assert!(d.defer_departure());
+    drain(&mut d, &mut pane);
     let saved = d.depart(&pane).unwrap();
     d.navigation();
     d.restore(&pane, saved);
@@ -608,16 +613,126 @@ fn navigation_during_large_sort_and_restore_transfers_pending_result_only_to_its
 }
 
 #[test]
+fn recheck_enter_requires_selected_cursor() {
+    let root = Fixture::new("enter-selected");
+    for name in ["alpha", "beta"] {
+        fs::create_dir(root.0.join(name)).unwrap();
+    }
+    let (mut pane, rx) = root.pane();
+    let mut d = Details::new(Skin::look_a());
+    finish(&mut d, &mut pane, &rx);
+    let ctrl = Mods {
+        ctrl: true,
+        ..Default::default()
+    };
+    for (name, mods) in [
+        (KeyName::Down, ctrl),
+        (KeyName::Space, ctrl),
+        (
+            KeyName::Down,
+            Mods {
+                shift: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        d.reveal(0);
+        d.key(&mut pane, &key(name, mods), Instant::now());
+        d.key(
+            &mut pane,
+            &key(KeyName::Enter, Mods::default()),
+            Instant::now(),
+        );
+        assert!(d.take_open().is_none());
+    }
+    d.reveal(0);
+    click(&mut d, &mut pane, 640., 400., Mods::default());
+    assert!(d.selection().is_empty());
+    d.key(
+        &mut pane,
+        &key(KeyName::Enter, Mods::default()),
+        Instant::now(),
+    );
+    assert!(d.take_open().is_none());
+    d.reveal(1);
+    d.key(
+        &mut pane,
+        &key(KeyName::Enter, Mods::default()),
+        Instant::now(),
+    );
+    assert!(d.take_open().unwrap().matches(&pane, Some(1)));
+}
+
+#[test]
+fn recheck_fragmented_ctrl_a_queues_only_the_replacement_run() {
+    let root = Fixture::new("tight");
+    for i in 0..600 {
+        fs::write(root.0.join(format!("item{i}")), []).unwrap();
+    }
+    let (mut pane, rx) = root.pane();
+    let mut d = Details::new(Skin::look_a());
+    finish(&mut d, &mut pane, &rx);
+    for i in (0..600).step_by(2) {
+        d.selected.edit().toggle(i);
+    }
+    assert!(d.defer_departure());
+    assert!(d.pending());
+    drain(&mut d, &mut pane);
+    assert!(!d.defer_departure());
+    assert_eq!(d.selection().ranges().len(), 300);
+    d.key(
+        &mut pane,
+        &key(
+            KeyName::Char('a'),
+            Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+        ),
+        Instant::now(),
+    );
+    let release = d.pause_worker();
+    assert!(!d.defer_departure());
+    let saved = d.depart(&pane).unwrap();
+    assert_eq!(d.selected.charged(), size_of::<std::ops::Range<usize>>());
+    release.send(()).unwrap();
+    d.restore(&pane, saved);
+    drain(&mut d, &mut pane);
+    assert_eq!(d.selection().len(), 600);
+    assert_eq!(d.selected.charged(), 0);
+}
+
+#[test]
+fn recheck_pending_sparse_selection_fits_its_own_budget() {
+    with_pending("sparse-budget", |d, pane, _| {
+        drain(d, pane);
+        d.selected.budget_limit(512);
+        d.selected.background(|_| {
+            let mut selection = Selection::new();
+            selection.select_only(32);
+            Some(selection)
+        });
+        if d.defer_departure() {
+            drain(d, pane);
+        }
+        let saved = d.depart(pane).unwrap();
+        d.restore(pane, saved);
+        drain(d, pane);
+        assert_eq!(d.selection().single(), Some(32));
+    });
+}
+
+impl Details {
+    pub(crate) fn pause_worker(&mut self) -> mpsc::SyncSender<()> {
+        self.selected.pause_worker()
+    }
+}
+
+#[test]
 fn review_inflight_save_keeps_charge_when_visit_dropped() {
     with_pending("lease", |d, pane, _| {
         drain(d, pane);
-        let (send, receive) = mpsc::sync_channel(1);
-        d.selected.background(move |_| {
-            receive.recv_timeout(Duration::from_secs(5)).ok()?;
-            let mut selection = Selection::new();
-            selection.select_all(300);
-            Some(selection)
-        });
+        let send = d.pause_worker();
         let saved = d.depart(pane).unwrap();
         let reserved = d.selected.charged();
         assert!(reserved > 0);

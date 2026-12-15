@@ -1,5 +1,5 @@
-//! One lazy FIFO per pane. A departure can pass ownership of a still-pending
-//! result to a later save job; no worker ever waits on a channel.
+//! One lazy FIFO per pane. The active pane retains remaps until their exact
+//! run storage is known. Bookmark jobs only own tightly packed selections.
 use mdfile_core::listing::{Remap, Snapshot};
 use mdshared_ui::select::Selection;
 #[cfg(unix)]
@@ -92,8 +92,7 @@ type Unit = u8;
 type Offset = (usize, usize, usize);
 
 // Two passes, both on the worker for large selections. Never grow a Vec
-// past the reservation. Clone the runs to shed stale spare capacity (e.g.
-// after a fragmented select-all is replaced with one item).
+// past the reservation.
 struct Size {
     units: usize,
     count: usize,
@@ -140,9 +139,6 @@ impl Names {
             .used
             .fetch_sub(charge.bytes - size.bytes, Ordering::Relaxed);
         charge.bytes = size.bytes;
-        let compact = value.clone();
-        drop(value);
-        let value = compact;
         let mut names = Vec::with_capacity(size.units);
         let mut offsets = Vec::with_capacity(size.count);
         for i in value.iter().chain(value.cursor()).chain(value.anchor()) {
@@ -184,6 +180,7 @@ pub(super) struct Selected {
     #[cfg(test)]
     pub scans: std::cell::Cell<usize>,
     pub value: Selection,
+    tight: bool,
     worker: Option<SyncSender<Job>>,
     pending: Option<Pending>,
     pub error: Option<&'static str>,
@@ -223,6 +220,14 @@ fn mapped(
 
 impl Selected {
     #[cfg(test)]
+    pub(super) fn pause_worker(&mut self) -> std::sync::mpsc::SyncSender<()> {
+        let (send, receive) = mpsc::sync_channel(1);
+        self.submit(Box::new(move || {
+            let _ = receive.recv_timeout(std::time::Duration::from_secs(10));
+        }));
+        send
+    }
+    #[cfg(test)]
     pub(super) fn budget_limit(&mut self, bytes: usize) {
         Arc::get_mut(&mut self.budget).unwrap().limit = bytes;
     }
@@ -241,6 +246,7 @@ impl Selected {
         n
     }
     pub fn edit(&mut self) -> &mut Selection {
+        self.tight = false;
         self.count.set(None);
         self.pending = None;
         self.error = None;
@@ -255,6 +261,22 @@ impl Selected {
         self.packing.strong_count() > 0
     }
 
+    // Vec capacity is private to Selection. Cloning its runs strips spare
+    // capacity, including after a fragmented selection collapses to Ctrl+A.
+    // Do large copies on the active pane's worker before charging a bookmark.
+    pub fn prepare_save(&mut self) -> bool {
+        if self.pending() || self.packing() {
+            return false;
+        }
+        if !self.tight && self.value.ranges().len() > INLINE {
+            let value = std::mem::take(&mut self.value);
+            self.count.set(None);
+            self.background(move |_| Some(value));
+            return false;
+        }
+        true
+    }
+
     /// False means the remap failed; dependent input has no valid base.
     pub fn poll(&mut self) -> bool {
         let Some(rx) = &self.pending else { return true };
@@ -262,6 +284,7 @@ impl Selected {
             Ok((value, count)) => {
                 self.count.set(Some(count));
                 self.value = value;
+                self.tight = true;
             }
             Err(mpsc::TryRecvError::Empty) => return true,
             Err(_) => {
@@ -275,6 +298,7 @@ impl Selected {
     }
 
     pub fn remap(&mut self, maps: Vec<Remap>) {
+        self.tight = false;
         self.count.set(None);
         debug_assert!(!self.pending());
         // len() visits every run. This check stays bounded even after a
@@ -290,11 +314,17 @@ impl Selected {
     }
 
     pub fn save(&mut self, rows: &Snapshot) -> Saved {
+        debug_assert!(!self.pending());
         let slot = Saved(Arc::new(Mutex::new(None)));
         let weak = Arc::downgrade(&slot.0);
         let value = std::mem::take(&mut self.value);
-        let pending = self.pending.take();
-        if pending.is_none() && value.iter().nth(INLINE).is_none() {
+        let value = if self.tight {
+            value
+        } else {
+            debug_assert!(value.ranges().len() <= INLINE);
+            value.clone()
+        };
+        if value.iter().nth(INLINE).is_none() {
             let size = Size::measure(&value, rows);
             if let Some(charge) = self.budget.reserve(size.bytes, &weak) {
                 let names = Names::capture(value, rows, size, charge);
@@ -302,17 +332,7 @@ impl Selected {
             }
             return slot;
         }
-        // Reserve the input runs while queued. Even the most fragmented
-        // pending remap can only have one run per two visible rows.
-        let runs = if pending.is_some() {
-            rows.len().div_ceil(2)
-        } else {
-            value.ranges().len()
-        };
-        let Some(mut charge) = self
-            .budget
-            .reserve(runs * size_of::<std::ops::Range<usize>>(), &weak)
-        else {
+        let Some(mut charge) = self.budget.reserve(size_of_val(value.ranges()), &weak) else {
             return slot;
         };
         let rows = rows.clone();
@@ -323,13 +343,6 @@ impl Selected {
         self.packing = Arc::downgrade(&packing);
         self.submit(Box::new(move || {
             let _packing = packing;
-            let value = match pending {
-                None => value,
-                Some(p) => match p.result.try_recv() {
-                    Ok((value, _)) => value,
-                    Err(_) => return,
-                },
-            };
             let size = Size::measure(&value, &rows);
             // Grow only by the actual packed size, not by a speculative
             // maximum that could evict the very visit we're returning to.
@@ -388,7 +401,7 @@ impl Selected {
                 && !cancelled()
             {
                 let count = value.len();
-                let _ = tx.try_send((value, count));
+                let _ = tx.try_send((value.clone(), count));
             }
         }));
     }

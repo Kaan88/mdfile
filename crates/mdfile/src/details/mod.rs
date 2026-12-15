@@ -297,6 +297,12 @@ impl Details {
     pub fn take_open(&mut self) -> Option<Activation> {
         self.open.take()
     }
+    pub fn activation_row(&self) -> Option<usize> {
+        let selection = self.selection();
+        selection
+            .single()
+            .filter(|&row| selection.cursor() == Some(row))
+    }
 
     pub fn reset_for_target(&mut self, count: usize) {
         self.navigation();
@@ -404,8 +410,8 @@ impl Details {
 
     // Don't let repeated travel queue up old directory snapshots behind
     // name packing. The UI stays live; the Details timer retries departure.
-    pub fn defer_departure(&self) -> bool {
-        self.queued_edits() || self.selected.packing()
+    pub fn defer_departure(&mut self) -> bool {
+        self.queued_edits() || !self.selected.prepare_save()
     }
 
     pub fn blocks_listing(&self) -> bool {
@@ -1014,7 +1020,7 @@ impl Details {
         }
         match name {
             Some(Enter) if m.none() && !key.repeat => {
-                self.open = Activation::at(pane, self.selected.value.cursor());
+                self.open = Activation::at(pane, self.activation_row());
             }
             Some(Char('a')) if m.ctrl && !m.shift => {
                 self.selected.edit().select_all(self.rows.count)

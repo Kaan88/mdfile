@@ -114,7 +114,8 @@ pub struct RunOptions {
 
 pub struct MdfileApp {
     history: History,
-    queued_visit: Option<(Destination, Option<usize>)>,
+    queued_visit: Option<(Destination, Option<mdfile_core::listing::Generation>)>,
+    hidden_reveal: Option<mdfile_core::listing::Generation>,
     history_menu: Option<mdshared_ui::menu::Menu<usize>>,
     address: AddressBar,
     pane: Option<RealPaneListing>,
@@ -150,6 +151,7 @@ impl MdfileApp {
         Self {
             history: Default::default(),
             queued_visit: None,
+            hidden_reveal: None,
             history_menu: None,
             address: AddressBar::new(skin, state.process.caches.net.clone()),
             pane: None,
@@ -320,14 +322,16 @@ impl MdfileApp {
     }
 
     fn begin_navigation(&mut self, dest: Destination, index: Option<usize>, now: Instant) {
+        self.address.blur();
         self.details.blur();
         if self.details.defer_departure() {
             // Replay completed gestures against their original snapshot before
             // saving its identities. A newer destination replaces the old one.
-            self.queued_visit = Some((dest, index));
+            self.queued_visit = Some((dest, index.map(|i| self.history.visit_id(i))));
             return;
         }
         self.queued_visit = None;
+        self.hidden_reveal = None;
         let reveal = dest.select.as_ref().is_some_and(|f| f.hidden) || self.history.hidden(index);
         let Some(pane) = self.pane.as_mut() else {
             return;
@@ -381,6 +385,7 @@ impl MdfileApp {
         let Some(pane) = &mut self.pane else { return };
         let update = pane.cancel(now);
         self.history.clear_request();
+        self.hidden_reveal = None;
         self.select_name = None;
         self.details.navigation();
         self.details.update(pane, update);
@@ -433,7 +438,11 @@ impl MdfileApp {
     // Resolve against committed rows only: provisional row numbers change on the final sort.
     fn resolve_selection(&mut self) {
         let Some(pane) = &mut self.pane else { return };
-        if !self.history.ready(pane) {
+        let retry = self.hidden_reveal == Some(pane.generation());
+        if retry && pane.view_pending() {
+            return;
+        }
+        if !retry && !self.history.ready(pane) {
             return;
         }
         let Some(listing) = pane.listing().cloned() else {
@@ -442,10 +451,13 @@ impl MdfileApp {
         let Some(folder) = pane.content_location().and_then(|l| l.as_folder()).cloned() else {
             return;
         };
-        // The compact scan already has the hidden entries. Request a worker
-        // view, not a second filesystem read. Keep the original generation
-        // and target through this one retry.
-        if self.select_parent_entry
+        // Commit the interactive parent before trying to reveal its child.
+        // A later cancellation must restore this pane and this address together.
+        let saved = self.history.commit(pane);
+        self.history_menu = None;
+        self.hidden_reveal = None;
+        if !retry
+            && self.select_parent_entry
             && listing.total() > listing.len()
             && let Some(name) = &self.select_name
             && listing.row_of(&folder.to_path_buf().join(name)).is_none()
@@ -454,11 +466,10 @@ impl MdfileApp {
                 pane.set_show_hidden(true, Instant::now());
             }
             if pane.view_pending() {
+                self.hidden_reveal = Some(pane.generation());
                 return;
             }
         }
-        let saved = self.history.commit(pane);
-        self.history_menu = None;
         let Some(name) = self.select_name.take() else {
             if let Some(saved) = saved {
                 self.details.restore(pane, saved);
@@ -486,13 +497,29 @@ impl MdfileApp {
             .pane
             .as_mut()
             .is_some_and(|pane| self.details.tick(pane, now));
-        if !self.details.defer_departure()
-            && let Some((dest, index)) = self.queued_visit.take()
+        if self.address.active() {
+            self.queued_visit = None;
+        }
+        if self.queued_visit.is_some()
+            && !self.details.defer_departure()
+            && let Some((dest, id)) = self.queued_visit.take()
         {
+            let index = id.and_then(|id| self.history.index_of(id));
+            if id.is_some() && index.is_none() {
+                return active;
+            }
             self.begin_navigation(dest, index, now);
             return false;
         }
         active || self.queued_visit.is_some()
+    }
+
+    fn cancel_queued_visit(&mut self) -> bool {
+        if self.queued_visit.take().is_none() {
+            return false;
+        }
+        self.details.blur();
+        true
     }
 
     fn schedule_details(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -507,7 +534,7 @@ impl MdfileApp {
             && self.history_menu.is_none()
             && self.queued_visit.is_none()
             && let Some(pane) = &self.pane
-            && intent.matches(pane, self.details.selection().cursor())
+            && intent.matches(pane, self.details.activation_row())
             && intent.kind == mdshared_app::dirlist::Kind::Folder
             && let Some(base) = pane.content_location().and_then(|l| l.as_folder())
         {
@@ -638,6 +665,10 @@ impl MdfileApp {
         let root = tree.root();
         if let Some(menu) = &self.history_menu {
             let nodes = a11y::menu(tree, menu, "Back history", "history");
+            if let Some(popup) = tree.get_mut(nodes.popup) {
+                popup.set_expanded(true);
+                popup.add_action(accesskit::Action::Collapse);
+            }
             tree.add(root, a11y::window(title, scale, vec![nodes.popup]));
             tree.hide_behind(nodes.popup);
             return nodes.active.unwrap_or(nodes.popup);
@@ -750,8 +781,7 @@ impl App for MdfileApp {
                 }
                 if matches!(&event,Event::Key(k) if k.mods.none() && !k.repeat && k.name==Some(KeyName::Escape))
                 {
-                    if self.queued_visit.take().is_some() {
-                        self.details.blur();
+                    if self.cancel_queued_visit() {
                         self.schedule_listing(cx);
                         cx.request_redraw_all();
                         return;

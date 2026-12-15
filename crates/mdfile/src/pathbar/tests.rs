@@ -2,6 +2,12 @@ use super::*;
 use mdshared_text::Bitmap;
 use mdshared_ui::{gfx::Gfx, theme::LIGHT};
 
+impl AddressBar {
+    pub(crate) fn edit_for_test(&mut self) {
+        self.bar.begin_edit();
+    }
+}
+
 fn address() -> AddressBar {
     let mut a = AddressBar::new(Skin::look_a(), NetServices::default());
     a.show(FolderPath::new(

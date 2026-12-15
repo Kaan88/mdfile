@@ -3,7 +3,7 @@
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
 `m1/07-navigation` builds on `m1/06-details` (`0fd0f4e`), unified toolkit main
 `cd17c64e`. Windows `test.ps1` passed formatting, Clippy, no-default-features and
-161 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
+170 reported tests (network probe skipped via `MDFILE_SKIP_NET_TESTS=1`; temporary
 profile/settings, `MDFILE_NO_STATE=1`, Cargo offline). See README for the preview.**
 
 ## Read first
@@ -41,8 +41,8 @@ available. The vertical scrollbar overlays rows. Overflowing columns scroll hori
 `poll_listing` holds further view installs during large selection remaps, marquee gestures
 and restarted type searches. `ListingWake` retains missed wakes until a poll. A single lazy
 worker processes a bounded FIFO (eight queued jobs) and an independent one-result
-channel per job. A navigation transfers any pending remap to the next bookmark save;
-cancelled or replaced receivers cannot install late results. Modifier gestures replay against the installed selection.
+channel per job. Before departure, the active pane completes any pending remap and
+replays completed modifier gestures. Cancelled or replaced receivers cannot install late results.
 The Details timer also advances bounded type-to-jump slices. `accessible.rs` creates
 nodes for the viewport and off-screen cursor; avoid `a11y::list` here (all rows).
 
@@ -78,15 +78,18 @@ python tools/compare_details.py --specimen $env:MDFILE_DETAILS_SPECIMEN --refere
 Task 7: the first presented frame starts the initial listing (unless exiting). A positional
 OS path resolves lexically after presentation; the current `FolderPath` model requires
 Unicode, so unrepresentable input is reported rather than silently redirected.
-`navigation.rs` keeps 64 visits. `begin_navigation` captures before resetting Details.
+`navigation.rs` keeps 64 visits. Queued travel resolves the visit's original generation
+at execution, discarding evicted or truncated targets. `begin_navigation` captures before resetting Details.
 `poll_listing` resolves matching Ready and Disconnected snapshots after update and
-layout. Explicit targets take precedence. Up retries a missing child in a worker-prepared
+layout. Explicit targets take precedence. Up commits the parent before trying one
 hidden view of the same scan. A failed visit keeps the prior stack for Back. Escape
 restores the previous snapshot, or leaves the pane idle for explicit F5 recovery.
 The 16 MiB per-pane bookmark budget covers selected names, offsets and runs, including
-queued and in-flight payloads. Eviction preserves visits and scroll anchors. Travel
+queued and in-flight payloads. Charge actual compact runs after remapping, independent
+of folder size; copy more than 256 runs only on the worker. Eviction preserves visits and scroll anchors. Travel
 waits asynchronously for queued edits and prior packing; only one packing job retains
-a source snapshot. Details activation carries the generation, native name and kind;
+a source snapshot. Enter requires the cursor to be the sole selected row. Details
+activation carries the generation, native name and kind;
 task 12 should consume the validated intent in `schedule_details`. History is a modal
 menu for both ordinary input and AccessKit. Review tests use local temporary fixtures,
 including simulated watch loss; physical mouse/IME and screen reader checks are open.

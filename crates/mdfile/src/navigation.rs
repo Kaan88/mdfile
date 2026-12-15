@@ -85,6 +85,7 @@ pub fn shortcut(event: &Event) -> Option<Control> {
 }
 
 struct Visit {
+    id: Generation,
     folder: FolderPath,
     bookmark: Option<Bookmark>,
     hidden: bool,
@@ -103,6 +104,15 @@ pub struct History {
 }
 
 impl History {
+    // A visit keeps its original generation as identity across revisits.
+    // Another scan can commit, truncate forward history or evict the front
+    // between a shortcut arriving and the previous bookmark finishing.
+    pub fn visit_id(&self, index: usize) -> Generation {
+        self.visits[index].id
+    }
+    pub fn index_of(&self, id: Generation) -> Option<usize> {
+        self.visits.iter().position(|visit| visit.id == id)
+    }
     pub fn origin(&self) -> Option<usize> {
         self.current
     }
@@ -232,6 +242,7 @@ impl History {
                 self.visits.remove(0);
             }
             self.visits.push(Visit {
+                id: pane.generation(),
                 folder: request.folder,
                 bookmark: None,
                 hidden: pane.show_hidden(),

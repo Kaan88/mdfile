@@ -75,6 +75,185 @@ fn isolated(
 }
 
 #[test]
+fn recheck_accepted_draft_ends_when_travel_queued() {
+    let (fixture, mut app, rx, base, _) = isolated("draft");
+    for n in 0..300 {
+        fs::write(fixture.0.join(format!("row{n}")), []).unwrap();
+    }
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    let ctrl = Mods {
+        ctrl: true,
+        ..Default::default()
+    };
+    app.details.route_input(
+        app.pane.as_mut().unwrap(),
+        &Event::Key(KeyPress {
+            name: Some(KeyName::Char('a')),
+            mods: ctrl,
+            text: None,
+            repeat: false,
+        }),
+        ctrl,
+        Instant::now(),
+    );
+    let release = app.details.pause_worker();
+    app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
+    app.address.edit_for_test();
+    assert!(app.address.active());
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    assert!(app.queued_visit.is_some());
+    assert!(!app.address.active());
+    assert!(app.cancel_queued_visit());
+    assert!(app.queued_visit.is_none());
+    app.address.edit_for_test();
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    assert!(app.queued_visit.is_some());
+    app.address.edit_for_test();
+    release.send(()).unwrap();
+    app.advance_details(Instant::now());
+    assert!(app.queued_visit.is_none());
+    assert!(app.address.active());
+    assert_eq!(
+        app.address.base().as_folder(),
+        Some(&base.join_segment("child"))
+    );
+}
+
+#[test]
+fn recheck_truncated_forward_id_does_not_alias_new_visit() {
+    let (fixture, mut app, rx, base, _) = isolated("truncate");
+    fs::create_dir(fixture.0.join("other")).unwrap();
+    for path in [base.clone(), base.join_segment("child")] {
+        app.begin_navigation(folder(path), None, Instant::now());
+        finish(&mut app, &rx);
+    }
+    go(&mut app, Control::Back);
+    finish(&mut app, &rx);
+    let prior = app.history.visit_id(1);
+    let old = app.history.destination(1);
+    let other = base.join_segment("other");
+    app.begin_navigation(folder(other.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    assert_ne!(app.history.visit_id(1), prior);
+    app.queued_visit = Some((old, Some(prior)));
+    app.advance_details(Instant::now());
+    assert_eq!(app.address.base().as_folder(), Some(&other));
+    assert!(app.queued_visit.is_none());
+}
+
+#[test]
+fn recheck_queued_back_survives_rollover_and_rejects_evicted_visit() {
+    let (fixture, mut app, rx, base, _) = isolated("rollover");
+    for n in 0..300 {
+        fs::write(fixture.0.join(format!("row{n}")), []).unwrap();
+    }
+    let child = base.join_segment("child");
+    for n in 0..64 {
+        let path = if n % 2 == 0 {
+            child.clone()
+        } else {
+            base.clone()
+        };
+        app.begin_navigation(folder(path), None, Instant::now());
+        finish(&mut app, &rx);
+    }
+    let plain = Mods::default();
+    let ctrl = Mods {
+        ctrl: true,
+        ..plain
+    };
+    app.details.route_input(
+        app.pane.as_mut().unwrap(),
+        &Event::Key(KeyPress {
+            name: Some(KeyName::Char('a')),
+            mods: ctrl,
+            text: None,
+            repeat: false,
+        }),
+        ctrl,
+        Instant::now(),
+    );
+    let release = app.details.pause_worker();
+    app.begin_navigation(folder(child.clone()), None, Instant::now());
+    app.begin_navigation(app.history.destination(0), Some(0), Instant::now());
+    let evicted = app.queued_visit.take().unwrap();
+    go(&mut app, Control::Back);
+    let queued = app.queued_visit.take().unwrap();
+    finish(&mut app, &rx);
+    assert_eq!(app.history.origin(), Some(63));
+    release.send(()).unwrap();
+    app.queued_visit = Some(queued);
+    finish(&mut app, &rx);
+    assert_eq!(app.address.base().as_folder(), Some(&base));
+    assert_eq!(app.history.origin(), Some(62));
+    assert!(app.enabled(Control::Forward));
+    let generation = app.pane.as_ref().unwrap().generation();
+    app.queued_visit = Some(evicted);
+    finish(&mut app, &rx);
+    assert_eq!(generation, app.pane.as_ref().unwrap().generation());
+    assert_eq!(app.history.origin(), Some(62));
+}
+
+#[cfg(windows)]
+fn hidden_pending(label: &str) -> (Fixture, MdfileApp, FolderPath) {
+    let (fixture, mut app, rx, base, _) = isolated(label);
+    let attrib = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/attrib.exe");
+    assert!(
+        std::process::Command::new(attrib)
+            .arg("+H")
+            .arg(fixture.0.join("child"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
+    finish(&mut app, &rx);
+    go(&mut app, Control::Up);
+    let end = Instant::now() + Duration::from_secs(5);
+    let pane = app.pane.as_mut().unwrap();
+    while pane.phase().is_loading() {
+        assert!(Instant::now() < end);
+        let update = pane.poll(Instant::now());
+        app.details.update(pane, update);
+        std::thread::yield_now();
+    }
+    app.resolve_selection();
+    let pane = app.pane.as_mut().unwrap();
+    assert!(pane.view_pending() && pane.show_hidden());
+    (fixture, app, base)
+}
+
+#[cfg(windows)]
+#[test]
+fn recheck_cancel_while_parent_reveal_pending() {
+    let (_fixture, mut app, base) = hidden_pending("cancel-reveal");
+    app.begin_navigation(folder(base.join_segment("missing")), None, Instant::now());
+    app.cancel_navigation(Instant::now(), (1280., 800.));
+    let pane = app.pane.as_ref().unwrap();
+    assert!(pane.listing().is_some());
+    assert_eq!(pane.content_location(), Some(app.address.base()));
+    assert_eq!(app.address.base().as_folder(), Some(&base));
+    assert_eq!(app.history.origin(), Some(1));
+}
+
+#[cfg(windows)]
+#[test]
+fn recheck_hidden_retry_settles_after_visibility_rollback() {
+    let (_fixture, mut app, _) = hidden_pending("rollback");
+    let pane = app.pane.as_mut().unwrap();
+    // Model the terminal view failure: discard the request and restore the
+    // committed visibility without changing generation or losing rows.
+    pane.set_show_hidden(false, Instant::now());
+    for _ in 0..3 {
+        app.resolve_selection();
+    }
+    assert!(!app.pane.as_ref().unwrap().view_pending());
+    assert_eq!(app.history.origin(), Some(1));
+    assert!(app.select_name.is_none());
+}
+
+#[test]
 fn review_escape_during_return_from_failure_stops_reading() {
     let (_fixture, mut app, rx, base, _) = isolated("cancel");
     app.begin_navigation(folder(base.clone()), None, Instant::now());
@@ -389,7 +568,15 @@ fn review_history_accessibility_is_modal_and_restores_focus() {
     app.show_history();
     let popup = a11y::id("history");
     let second = a11y::item_id(popup, 1);
-    assert_eq!(frame(&app, &mut tree), a11y::item_id(popup, 0));
+    let focus = app.build_nodes(&mut tree, "Navigation", 1.);
+    let update = tree.end(focus);
+    assert_eq!(focus, a11y::item_id(popup, 0));
+    assert!(
+        update
+            .nodes
+            .iter()
+            .any(|(id, node)| *id == popup && node.supports_action(Action::Collapse))
+    );
     assert!(tree.accepts(second));
     assert!(!tree.accepts(original));
     assert!(!tree.accepts(a11y::id("Up")));
