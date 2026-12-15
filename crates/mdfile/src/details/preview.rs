@@ -80,6 +80,14 @@ impl Details {
         }
     }
 
+    // A selection made in the provisional table supersedes any incoming
+    // bookmark. The final sort remapped that table, but no Grid existed yet.
+    pub fn seed_stream_grid(&mut self) {
+        if self.grid_view() && self.grid.layout.is_none() {
+            self.restore_grid(&ScrollState::default(), Some(self.rows.visible().start));
+        }
+    }
+
     pub(super) fn remap_grid(&mut self, count: usize, map: impl FnOnce(usize) -> Option<usize>) {
         if let Some(layout) = &mut self.grid.layout {
             let anchor = layout.anchor();

@@ -518,7 +518,18 @@ impl MdfileApp {
             event
         };
         if !self.route_to_details(event) {
-            if matches!(event, Event::Press { .. }) {
+            // A rejected row move must not leave Enter aimed at the old
+            // cursor. Page controls, editors and composition own their keys.
+            let dropped_move = rows_active
+                && self
+                    .pane
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.phase(), PanePhase::Ready { .. }))
+                && self.details.row_key_intent(event);
+            if dropped_move {
+                self.details_disarmed = true;
+            }
+            if dropped_move || matches!(event, Event::Press { .. }) {
                 self.details.disarm_file_click();
             }
             if self.pressed.held().is_none() {
@@ -774,6 +785,7 @@ impl MdfileApp {
         if let Some((id, tab)) = window.take_listing_changes(at).load {
             if let Some(pane) = &mut self.pane {
                 // Test hosts can supply a reader with controlled backpressure.
+                self.details.set_view(tab.view);
                 pane.set_sort(tab.sort, at);
                 self.tabs.active = Some(id);
             } else {
@@ -1128,6 +1140,7 @@ impl MdfileApp {
         // Details already mapped the user's streamed selection to the final
         // sort. Commit the visit but leave that selection and its scroll alone.
         if superseded {
+            self.details.seed_stream_grid();
             self.select_name = None;
             return;
         }

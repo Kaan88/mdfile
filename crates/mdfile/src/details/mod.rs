@@ -1277,6 +1277,10 @@ impl Details {
         self.replay_claimed_rows
     }
 
+    pub fn row_key_intent(&self, event: &Event) -> bool {
+        !self.composing && matches!(event, Event::Key(_)) && self.row_intent(event)
+    }
+
     fn row_intent(&self, event: &Event) -> bool {
         let printable = |s: &str| s.chars().any(|c| !c.is_control());
         match event {
@@ -1291,6 +1295,7 @@ impl Details {
                             && !m.control
                             && match k.name {
                                 Some(Up | Down | Home | End | PageUp | PageDown) => true,
+                                Some(Left | Right) => self.grid_view(),
                                 Some(Char('a')) => m.ctrl && !m.shift,
                                 Some(Space) => m.ctrl,
                                 _ => false,
