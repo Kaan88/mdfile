@@ -33,6 +33,14 @@ indices. `get` maps a single anchor. Move the remap and large selections to a wo
 `selection.remap(map.mapping())`, then discard the map; it holds both snapshots. Reject obsolete
 worker results on selection or view changes, not just navigation. Renames invalidate the old path.
 
+Background refresh pressure keeps the last rows and watch, retries at 100/200/400 ms, then
+reports `refresh_error()` until the next successful scan. Local watches renew every 30 s.
+Remote watches reconcile once on activation; there is no periodic share read. Focus gain calls
+`recover_remote(now)` and plain F5 calls `refresh_visible(now)` after PathBar handling. A lost
+connection gets one recovery attempt after 30 s, subject to shared quarantine. Task 10 can
+also call `recover_remote` on an explicit reconnect from the volume feed; the current host
+has no OS network-change event. Reschedule the pane deadline after either call.
+
 Task 8 review notes: until task 10 installs a classifier, unclassified address probes use
 independent per-letter permits without UNC quarantine. Known mappings share the server's
 UNC limits. `navigate_with_hidden` reveals a hidden target on the incoming generation while

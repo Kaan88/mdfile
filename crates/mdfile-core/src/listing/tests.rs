@@ -1678,6 +1678,294 @@ fn cancel_during_connecting_restores_ready_folder_or_returns_idle() {
 }
 
 #[test]
+fn review_background_pressure_keeps_rows_and_retries_the_invalidation() {
+    let dir = local_folder(&["busy"]);
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    pane.navigate(dir.clone(), at_ms(0));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "old", Kind::File)]);
+    pane.poll(at_ms(1));
+    let watch = pane.watcher().latest();
+    pane.reader_mut().fail_next_start = Some(io::ErrorKind::WouldBlock.into());
+    watch.push_signal(Signal::Rescan);
+    pane.poll(at_ms(10));
+    assert_eq!(visible_names(&pane), ["old"]);
+    assert!(pane.is_watching());
+    let retry = pane.next_deadline().unwrap();
+    assert!(retry > at_ms(10) && retry < at_secs(2));
+    watch.push_signal(Signal::Rescan);
+    pane.poll(at_ms(11));
+    assert_eq!(pane.reader().start_count(), 1);
+    pane.tick(retry);
+    assert_eq!(pane.reader().start_count(), 2);
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "new", Kind::File)]);
+    pane.poll(retry);
+    assert_eq!(visible_names(&pane), ["new"]);
+    assert!(!watch.is_dropped());
+}
+
+#[test]
+fn review_disposal_pressure_has_bounded_retries_without_tearing_down_watch() {
+    let dir = local_folder(&["large"]);
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    pane.navigate(dir.clone(), at_ms(0));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "kept", Kind::File)]);
+    pane.poll(at_ms(1));
+    let watch = pane.watcher().latest();
+    watch.push_signal(Signal::Rescan);
+    let mut now = at_ms(10);
+    pane.poll(now);
+    for attempt in 0..4 {
+        let read = pane.reader().latest();
+        read.push_event(ReaderEvent::Complete {
+            id: read.id,
+            result: Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "disposal credit exhausted",
+            )),
+        });
+        pane.poll(now);
+        assert_eq!(visible_names(&pane), ["kept"]);
+        assert!(pane.is_watching());
+        let next = pane.next_deadline().unwrap();
+        assert!(next > now);
+        if attempt == 3 {
+            assert!(next >= at_secs(30));
+            assert_eq!(pane.refresh_error().unwrap().kind, ListingErrorKind::Busy);
+        } else {
+            assert!(next < at_secs(5));
+            pane.tick(next);
+            now = next;
+        }
+    }
+    assert_eq!(pane.reader().start_count(), 5);
+    assert!(!watch.is_dropped());
+    watch.push_signal(Signal::Rescan);
+    pane.poll(at_secs(2));
+    pane.reader().latest().complete_ok(vec![]);
+    pane.poll(at_secs(3));
+    assert!(pane.refresh_error().is_none());
+    assert!(pane.is_empty());
+}
+
+#[test]
+fn review_network_error_during_scan_rejects_later_success() {
+    for background in [false, true] {
+        let dir = unc_folder("nas", "media", &[]);
+        let mut pane = PaneListing::with_reachability(
+            FakeReader::new(),
+            FakeWatcher::new(),
+            FakeReachability::default(),
+        );
+        pane.navigate(dir.clone(), at_ms(0));
+        if background {
+            pane.reader()
+                .latest()
+                .complete_ok(vec![make_entry(&dir, "kept", Kind::File)]);
+            pane.poll(at_ms(1));
+            assert!(pane.active_read_id().is_some());
+        }
+        let scan = pane.reader().latest();
+        let partial = make_entry(&dir, "partial", Kind::File);
+        scan.push_batch(vec![partial.clone()]);
+        pane.poll(at_ms(3));
+        scan.push_error(io::ErrorKind::ConnectionReset.into());
+        scan.push_batch(vec![partial.clone()]);
+        scan.complete_ok(vec![partial]);
+        let update = pane.poll(at_ms(4));
+        assert!(scan.is_cancelled());
+        assert_eq!(pane.reachability().timeout_calls, 1);
+        assert_eq!(pane.reachability().reachable_calls, usize::from(background));
+        assert!(update.remaps.is_empty() && update.provisional_remap.is_none());
+        if background {
+            assert!(matches!(pane.phase(), PanePhase::Disconnected { .. }));
+            assert_eq!(visible_names(&pane), ["kept"]);
+        } else {
+            assert!(matches!(
+                pane.phase(),
+                PanePhase::Failed(ListingError {
+                    kind: ListingErrorKind::Unreachable,
+                    ..
+                })
+            ));
+            assert!(pane.is_empty());
+        }
+    }
+}
+
+#[test]
+fn review_dirty_quarantined_refresh_resumes_deferred_view() {
+    let cache = crate::net::ReachabilityCache::unc_only();
+    let dir = unc_folder("nas", "media", &[]);
+    let mut pane =
+        PaneListing::with_reachability(FakeReader::new(), FakeWatcher::new(), cache.clone());
+    pane.navigate(dir.clone(), at_ms(0));
+    pane.reader().latest().complete_ok(vec![]);
+    pane.poll(at_ms(1));
+    let watch = pane.watcher().latest();
+    watch.push_signal(Signal::Rescan);
+    pane.poll(at_ms(3));
+    pane.set_filter("txt", at_ms(4));
+    cache.record_timeout_location(&unc_folder("nas", "other", &[]), at_ms(5));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "fresh.txt", Kind::File)]);
+    pane.poll(at_ms(6));
+    assert!(matches!(pane.phase(), PanePhase::Disconnected { .. }));
+    assert_eq!(pane.reader().start_count(), 2);
+    assert_eq!(visible_names(&pane), ["fresh.txt"]);
+    // Fake view submission returns WouldBlock; the retry proves it was requested.
+    assert!(pane.view_pending());
+    assert!(pane.next_deadline().is_some());
+}
+
+#[test]
+fn review_periodic_local_renewal_replaces_silent_watch_despite_recent_changes() {
+    let dir = local_folder(&["silent"]);
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    pane.navigate(dir.clone(), at_ms(0));
+    pane.reader().latest().complete_ok(vec![]);
+    pane.poll(at_ms(1));
+    let silent = pane.watcher().latest();
+    silent.push_signal(Signal::Rescan);
+    pane.poll(at_secs(28));
+    pane.reader().latest().complete_ok(vec![]);
+    pane.poll(at_secs(29));
+    pane.poll(at_secs(31));
+    pane.poll(at_secs(32));
+    assert_eq!(pane.watcher().start_count(), 2);
+    assert!(silent.is_dropped());
+    if pane.active_read_id().is_some() {
+        pane.reader().latest().complete_ok(vec![]);
+        pane.poll(at_secs(33));
+    }
+    let before = pane.reader().start_count();
+    pane.watcher().latest().push_signal(Signal::Rescan);
+    pane.poll(at_secs(34));
+    assert_eq!(pane.reader().start_count(), before + 1);
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "new", Kind::File)]);
+    pane.poll(at_secs(35));
+    assert_eq!(visible_names(&pane), ["new"]);
+}
+
+#[test]
+fn review_reconnect_is_one_shot_and_focus_respects_shared_quarantine() {
+    let cache = crate::net::ReachabilityCache::unc_only();
+    let dir = unc_folder("nas", "music", &[]);
+    let mut pane = PaneListing::with_reachability(FakeReader::new(), FakeWatcher::new(), cache);
+    pane.navigate(dir.clone(), at_ms(0));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "old", Kind::File)]);
+    pane.poll(at_ms(1));
+    pane.reader()
+        .latest()
+        .push_error(io::ErrorKind::HostUnreachable.into());
+    pane.poll(at_secs(1));
+    assert_eq!(pane.next_deadline(), Some(at_secs(31)));
+    pane.recover_remote(at_secs(4));
+    pane.refresh_visible(at_secs(5));
+    assert_eq!(pane.reader().start_count(), 2);
+    pane.tick(at_secs(31));
+    assert_eq!(pane.reader().start_count(), 3);
+    assert!(matches!(pane.phase(), PanePhase::Disconnected { .. }));
+    assert_eq!(visible_names(&pane), ["old"]);
+    pane.reader()
+        .latest()
+        .complete_err(io::ErrorKind::TimedOut.into());
+    pane.poll(at_secs(32));
+    assert_eq!(pane.next_deadline(), None);
+    pane.tick(at_secs(80));
+    assert_eq!(pane.reader().start_count(), 3);
+    pane.recover_remote(at_secs(81));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "new", Kind::File)]);
+    pane.poll(at_secs(82));
+    assert!(pane.is_watching());
+    assert_eq!(visible_names(&pane), ["new"]);
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "updated", Kind::File)]);
+    pane.poll(at_secs(83));
+    assert_eq!(visible_names(&pane), ["updated"]);
+    assert_eq!(pane.next_deadline(), None);
+    assert_eq!(pane.reader().start_count(), 5);
+}
+
+#[test]
+fn review_renewal_retries_are_bounded_while_old_watch_still_delivers() {
+    let dir = local_folder(&["renew"]);
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    pane.navigate(dir.clone(), at_ms(0));
+    pane.reader().latest().complete_ok(vec![]);
+    pane.poll(at_ms(1));
+    let old = pane.watcher().latest();
+    for _ in 0..MAX_WATCH_START_ATTEMPTS {
+        pane.watcher_mut()
+            .fail_next_start
+            .push_back(io::Error::other("backend unavailable"));
+    }
+    let mut now = at_secs(31);
+    pane.tick(now);
+    pane.reader().latest().complete_ok(vec![]);
+    pane.poll(now);
+    for _ in 1..MAX_WATCH_START_ATTEMPTS {
+        now += WATCH_RETRY_DELAY;
+        pane.poll(now);
+    }
+    assert!(matches!(
+        pane.watch_status(),
+        WatchStatus::Failed {
+            next_retry_at: None,
+            ..
+        }
+    ));
+    assert!(!old.is_dropped());
+    old.push_signal(Signal::Rescan);
+    pane.poll(now);
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "new", Kind::File)]);
+    pane.poll(now);
+    assert_eq!(visible_names(&pane), ["new"]);
+    pane.tick(at_secs(62));
+    assert_eq!(pane.watcher().start_count(), 1);
+}
+
+#[test]
+fn review_remote_watch_activation_closes_registration_gap_once() {
+    let dir = unc_folder("nas", "media", &[]);
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::manual());
+    pane.navigate(dir.clone(), at_ms(0));
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "before", Kind::File)]);
+    pane.poll(at_ms(1));
+    // Mutation before registration: no native notification will arrive.
+    pane.watcher().latest().finish_ok();
+    pane.poll(at_secs(1));
+    assert_eq!(pane.reader().start_count(), 2);
+    assert_eq!(visible_names(&pane), ["before"]);
+    pane.reader()
+        .latest()
+        .complete_ok(vec![make_entry(&dir, "after", Kind::File)]);
+    pane.poll(at_secs(2));
+    assert_eq!(visible_names(&pane), ["after"]);
+    pane.tick(at_secs(100));
+    assert_eq!(pane.next_deadline(), None);
+    assert_eq!(pane.watcher().start_count(), 1);
+    assert_eq!(pane.reader().start_count(), 2);
+}
+
+#[test]
 fn local_watcher_coalesces_invalidations_and_reloads_on_loss() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     let dir = local_folder(&["Work"]);
@@ -1713,7 +2001,8 @@ fn local_watcher_coalesces_invalidations_and_reloads_on_loss() {
         .complete_ok(vec![make_entry(&dir, "d.txt", Kind::File)]);
     pane.poll(at_ms(70));
     assert_eq!(visible_names(&pane), vec!["d.txt"]);
-    assert_eq!(pane.next_deadline(), Some(at_ms(30_070)));
+    // Renewal is measured from registration, independent of scan completions.
+    assert_eq!(pane.next_deadline(), Some(at_ms(30_005)));
 
     // Local watcher Lost triggers a reload; if folder was deleted, transitions to Failed.
     let watch2 = pane.watcher().latest();

@@ -782,7 +782,6 @@ struct ActiveRead<H> {
     handle: H,
     stream: StreamBuffer,
     batches_received: usize,
-    entry_errors: usize,
     view: CompactView,
     /// Background watcher refreshes never displace the visible rows with partial data.
     background: bool,
@@ -830,6 +829,11 @@ where
     view_attempts: u8,
     view_error: Option<io::Error>,
     reconcile_at: Option<Instant>,
+    refresh_retry: Option<Instant>,
+    reconnect_at: Option<Instant>,
+    reconnect_used: bool,
+    refresh_failures: u8,
+    refresh_error: Option<ListingError>,
     dirty: bool,
     previous: Option<PreviousContent>,
     active_read: Option<ActiveRead<R::Read>>,
@@ -876,6 +880,11 @@ where
             view_attempts: 0,
             view_error: None,
             reconcile_at: None,
+            refresh_retry: None,
+            reconnect_at: None,
+            reconnect_used: false,
+            refresh_failures: 0,
+            refresh_error: None,
             dirty: false,
             previous: None,
             active_read: None,
@@ -922,7 +931,7 @@ where
 
     /// Returns `true` when a live folder watcher is registered and active.
     pub fn is_watching(&self) -> bool {
-        matches!(self.watch_status, WatchStatus::Active) && self.active_watch.is_some()
+        self.active_watch.is_some()
     }
 
     /// Returns the number of still-in-flight watcher registrations tracked for `server_key`
@@ -1121,6 +1130,8 @@ where
             watch_deadline,
             self.view_retry,
             self.reconcile_at,
+            self.refresh_retry,
+            self.reconnect_at,
             self.active_read
                 .as_ref()
                 .filter(|r| r.background)
@@ -1343,7 +1354,6 @@ where
             self.cancel_active_read();
             if self.reachability.is_remote(&location) {
                 self.disconnect_remote(location, now);
-                self.request_view(now);
             } else {
                 return self.refresh(now);
             }
@@ -1420,6 +1430,11 @@ where
 
     fn clear_watch(&mut self) {
         self.reconcile_at = None;
+        self.refresh_retry = None;
+        self.reconnect_at = None;
+        self.reconnect_used = false;
+        self.refresh_failures = 0;
+        self.refresh_error = None;
         self.dirty = false;
         if let Some(pending) = self.pending_watch.take() {
             self.abandon_pending_watch(pending);
@@ -1486,7 +1501,6 @@ where
                     view: self.target_view.clone(),
                     background: false,
                     batches_received: 0,
-                    entry_errors: 0,
                 });
                 self.phase = PanePhase::Loading {
                     target: location,
@@ -1522,7 +1536,8 @@ where
         if let Some(pending) = self.pending_watch.take() {
             self.abandon_pending_watch(pending);
         }
-        self.active_watch = None;
+        // During local renewal keep draining the old registration until its
+        // replacement is live. Navigation already called clear_watch().
 
         let Some(folder_path) = location.as_folder() else {
             self.watch_status = WatchStatus::Inactive;
@@ -1634,8 +1649,14 @@ where
                     generation: pending.generation,
                     handle,
                 });
-                self.schedule_reconcile(now);
                 self.watch_status = WatchStatus::Active;
+                if self.reachability.is_remote(&pending.location) {
+                    // No periodic reads on shares. Cover the gap between the
+                    // initial enumeration and successful native registration.
+                    self.recover_remote(now);
+                } else {
+                    self.schedule_reconcile(now);
+                }
                 true
             }
             WatchStart::Failed(err) => {
@@ -1671,11 +1692,26 @@ where
     }
 
     fn disconnect_remote(&mut self, location: Location, now: Instant) {
+        let reconnect_used = self.reconnect_used;
+        self.cancel_active_read();
         self.clear_watch();
-        self.phase = PanePhase::Disconnected {
-            location,
-            since: now,
-        };
+        self.reconnect_used = reconnect_used;
+        if !matches!(self.phase, PanePhase::Disconnected { .. }) {
+            self.phase = PanePhase::Disconnected {
+                location,
+                since: now,
+            };
+            // A single recovery opportunity after the quarantine, never a
+            // periodic probe. A failed reconnect retains the original date.
+            if !reconnect_used {
+                self.reconnect_at = Some(now + crate::net::UNREACHABLE_TTL);
+            }
+        }
+        // A deferred view belongs to the retained snapshot even if another
+        // pane quarantined the server before a dirty follow-up could start.
+        if !self.view_pending() && self.committed_view != self.target_view {
+            self.request_view(now);
+        }
     }
 
     fn record_watch_failure(&mut self, reason: String, attempts: u32, now: Instant) {

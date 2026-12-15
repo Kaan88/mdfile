@@ -8,7 +8,7 @@ use mdfile_core::listing::real::{RealFolderReader, real_pane_listing};
 use mdfile_core::listing::{FolderReader, PanePhase, ReadHandle, ReaderEvent, WatchStatus};
 use mdfile_core::location::PathRoot;
 use mdfile_core::net::{
-    CancelIoOutcome, MappedDriveTable, NetConfig, NetServices, ServerKey, SyncIoCanceller,
+    CancelIoOutcome, MappedDriveTable, NetConfig, NetServices, OpKind, ServerKey, SyncIoCanceller,
     ThreadIoCancel,
 };
 use mdshared_app::dirlist::{BatchOptions, Kind};
@@ -107,11 +107,14 @@ fn real_adapter_smoke_lists_temp_dir_and_registers_watch_async() {
 
     // Poll until the background CompactRead completes AND the async watcher registers.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while (pane.phase().is_loading() || matches!(pane.watch_status(), WatchStatus::Pending { .. }))
+    while (pane.active_read_id().is_some()
+        || matches!(pane.watch_status(), WatchStatus::Pending { .. }))
         && Instant::now() < deadline
     {
         pane.poll(Instant::now());
-        if pane.phase().is_loading() || matches!(pane.watch_status(), WatchStatus::Pending { .. }) {
+        if pane.active_read_id().is_some()
+            || matches!(pane.watch_status(), WatchStatus::Pending { .. })
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -159,13 +162,38 @@ fn remote_classified_drive_streams_via_net_worker_and_releases_permits() {
     pane.navigate(location.clone(), Instant::now());
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while (pane.phase().is_loading() || matches!(pane.watch_status(), WatchStatus::Pending { .. }))
+    while (pane.active_read_id().is_some()
+        || matches!(pane.watch_status(), WatchStatus::Pending { .. }))
         && Instant::now() < deadline
     {
         pane.poll(Instant::now());
-        if pane.phase().is_loading() || matches!(pane.watch_status(), WatchStatus::Pending { .. }) {
+        if pane.active_read_id().is_some()
+            || matches!(pane.watch_status(), WatchStatus::Pending { .. })
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    if expected_server.is_some() {
+        let now = Instant::now();
+        let held: Vec<_> = (0..net.config().max_ops_per_server)
+            .map(|_| net.acquire(&location, OpKind::FolderRead, now).unwrap())
+            .collect();
+        pane.recover_remote(now);
+        assert_eq!(pane.row_count(), 3);
+        assert!(pane.is_watching());
+        assert!(pane.active_read_id().is_none());
+        assert!(net.reachability().check_location(&location, now).is_none());
+        let retry = pane.next_deadline().expect("busy admission retry");
+        drop(held);
+        pane.tick(retry);
+        assert!(pane.active_read_id().is_some());
+        while pane.active_read_id().is_some() && Instant::now() < deadline {
+            pane.poll(Instant::now().max(retry));
+            std::thread::yield_now();
+        }
+        assert!(pane.active_read_id().is_none());
+        assert!(pane.refresh_error().is_none());
     }
 
     let entries: Vec<(String, Kind, u64)> = pane

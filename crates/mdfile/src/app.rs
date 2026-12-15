@@ -24,6 +24,7 @@ use mdshared_ui::chrome::{self, WinButton};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::glyph;
 use mdshared_ui::host::{App, Button, Cx, Event, Presented};
+use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::press::{self, Armed};
 use mdshared_ui::theme::{DARK, LIGHT, Palette};
 
@@ -36,6 +37,12 @@ pub enum Msg {
     Theme,
     Address,
     Listing,
+}
+
+// Only reached after the address bar has had first refusal.
+fn listing_refresh_key(event: &Event) -> bool {
+    matches!(event, Event::Key(k) if k.name == Some(KeyName::F(5))
+        && !k.repeat && k.mods == Mods::default())
 }
 
 /// Interactive targets in the empty M1 task 1 window.
@@ -279,7 +286,10 @@ impl MdfileApp {
             match phase {
                 PanePhase::Idle => String::new(),
                 PanePhase::Failed(err) => err.summary.clone(),
-                PanePhase::Disconnected { .. } => "Connection lost".into(),
+                PanePhase::Disconnected { .. } => "Connection lost · F5 to retry".into(),
+                PanePhase::Ready { .. } if let Some(error) = pane.refresh_error() => {
+                    format!("{} · Showing previous items · F5 to retry", error.summary)
+                }
                 PanePhase::Loading { .. } if pane.is_showing_previous() => {
                     format!("{} items", pane.row_count())
                 }
@@ -407,7 +417,19 @@ impl App for MdfileApp {
                 cx.set_dark(dark);
                 cx.request_redraw_all();
             }
-            Event::Focus(_) => cx.request_redraw_all(),
+            _ if matches!(event, Event::Focus(true)) || listing_refresh_key(&event) => {
+                if let Some(pane) = &mut self.pane {
+                    if matches!(event, Event::Focus(true)) {
+                        pane.recover_remote(cx.now());
+                    } else {
+                        pane.refresh_visible(cx.now());
+                    }
+                }
+                self.schedule_listing(cx);
+                self.resolve_selection();
+                cx.request_redraw_all();
+            }
+            Event::Focus(false) => cx.request_redraw_all(),
             Event::CloseRequested => {
                 self.state.close_window(self.window_key);
                 cx.exit();
@@ -556,6 +578,27 @@ impl App for MdfileApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_nonrepeating_f5_refreshes_the_listing() {
+        let key = |mods, repeat| {
+            Event::Key(mdshared_ui::host::KeyPress {
+                name: Some(KeyName::F(5)),
+                mods,
+                repeat,
+                text: None,
+            })
+        };
+        assert!(listing_refresh_key(&key(Mods::default(), false)));
+        assert!(!listing_refresh_key(&key(Mods::default(), true)));
+        assert!(!listing_refresh_key(&key(
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            false
+        )));
+    }
 
     #[test]
     fn prepared_views_remap_ranges_and_anchors_and_ignore_superseded_results() {
