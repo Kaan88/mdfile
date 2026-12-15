@@ -704,6 +704,7 @@ impl MdfileApp {
     fn cancel_launches(&mut self) {
         self.pages.cancel();
         self.files.close();
+        self.address.blur();
     }
 
     fn close(&mut self, cx: &mut Cx<'_, Msg>) {

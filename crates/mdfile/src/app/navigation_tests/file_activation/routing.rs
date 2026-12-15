@@ -172,6 +172,46 @@ fn preedit() -> Event {
     Event::Preedit(Preedit::new("かな".into(), None))
 }
 
+#[test]
+fn joined_pages_virtual_preflight_observes_close_travel_and_timeout() {
+    use mdfile_win::shell_address::Alias;
+    for mode in ["close", "travel", "timeout", "complete"] {
+        let (_fixture, mut app, _rx, base, _) = isolated(&format!("alias-{mode}"));
+        let calls = fake(&mut app);
+        let mut host = Host::new(&mut app);
+        let (sent, observed) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        app.address.virtual_preflight = Some((sent, paused));
+        host.edit_address(&mut app);
+        let alias = Alias::RecycleBinFolder;
+        host.event(&mut app, Event::Text(alias.address()));
+        host.event(&mut app, enter());
+        assert_eq!(observed.recv_timeout(STORE_WAIT).unwrap(), alias);
+        match mode {
+            "close" => app.cancel_launches(),
+            "travel" => app.begin_navigation(folder(base), None, Instant::now()),
+            "timeout" => {
+                assert!(
+                    app.address
+                        .poll(Instant::now() + Duration::from_secs(60))
+                        .is_none()
+                );
+            }
+            _ => {}
+        }
+        resume.send(()).unwrap();
+        if mode == "complete" {
+            assert_eq!(observed.recv_timeout(STORE_WAIT).unwrap(), alias);
+        }
+        assert_eq!(
+            observed.recv_timeout(STORE_WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "{mode}"
+        );
+        no_launch(app, calls);
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn joined_pages_paused_explorer_checks_published_drive_before_host_wake() {
