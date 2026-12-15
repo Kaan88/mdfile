@@ -119,7 +119,8 @@ fn start_with_delay(
     // Session initialization and navigation sample the same instant; only
     // the check after preparing the visit observes the simulated delay.
     let samples = std::cell::Cell::new(0);
-    app.start_visit_with_clock(&mut host, pane, || {
+    app.pane = Some(pane);
+    app.start_visit_with_clock(&mut host, || {
         samples.set(samples.get() + 1);
         if samples.get() <= 2 {
             started

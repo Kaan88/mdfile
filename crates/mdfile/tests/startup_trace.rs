@@ -305,6 +305,108 @@ fn initial_placement_is_saved_before_close() {
 
 #[cfg(windows)]
 #[test]
+fn twenty_tabs_load_only_the_foreground_and_append_cli() {
+    use mdfile_core::{
+        address::{NoEnv, parse_address},
+        listing::{Column, Sort},
+        session::{Tab, TabSession, View},
+        state::TabDescriptor,
+    };
+    let Some(fixture) = Fixture::new(true) else {
+        return;
+    };
+    let root = &fixture.0;
+    let settings = root.join("local/mdfile/settings.ini");
+    fs::create_dir(settings.parent().unwrap()).unwrap();
+    let local = root.join("live");
+    fs::create_dir(&local).unwrap();
+    fs::write(local.join("a"), b"a").unwrap();
+    fs::write(local.join("z"), b"larger").unwrap();
+    let folder = |path: &Path| {
+        parse_address(&path.to_str().unwrap().replace('%', "%%"), None, &NoEnv)
+            .unwrap()
+            .as_folder()
+            .unwrap()
+            .clone()
+    };
+    let mut tabs = (0..20)
+        .map(|i| {
+            if i == 3 {
+                return TabDescriptor::Home;
+            }
+            let path = match i {
+                2 | 19 => PathBuf::from(format!(r"\\offline.invalid\share\{i}")),
+                7 => local.clone(),
+                _ => root.join(format!("inactive-{i}")),
+            };
+            TabDescriptor::Folder(Tab {
+                folder: folder(&path),
+                view: [View::Details, View::Grid, View::Tree][i % 3],
+                sort: Sort {
+                    column: Column::Size,
+                    descending: i % 2 != 0,
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+    for (active, append) in [(3, false), (7, false), (7, true)] {
+        let mut session = TabSession::default();
+        session.set_tabs(&tabs, active).unwrap();
+        fs::write(&settings, session.encode()).unwrap();
+        let mut args = vec!["--seconds".as_ref(), "1".as_ref()];
+        let cli = root.join("profile");
+        if append {
+            args.push(cli.as_os_str());
+            tabs.push(TabDescriptor::folder(folder(&cli)));
+        }
+        let output = run_mdfile_with_timeout(root, true, &args);
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            output.status.success()
+                && !log.contains("session disabled")
+                && !log.contains("not confirmed")
+                && !log.contains("cannot queue"),
+            "{log}"
+        );
+        let active = if append { 20 } else { active };
+        assert!(
+            log.contains(&format!(
+                "tabs={} active={active} home={}",
+                tabs.len(),
+                active == 3
+            )),
+            "{log}"
+        );
+        let loads: Vec<_> = log
+            .lines()
+            .filter_map(|s| s.strip_prefix("mdfile: listing folder="))
+            .collect();
+        if active == 3 {
+            assert!(loads.is_empty() && !log.contains("mdfile: ready"), "{log}");
+        } else {
+            let expected = if append { &cli } else { &local };
+            assert_eq!(loads, [expected.to_str().unwrap()], "{log}");
+            assert!(
+                log.contains(if append {
+                    "sort=Name descending=false rows=0"
+                } else {
+                    "sort=Size descending=true rows=2 first=Some(\"z\")"
+                }),
+                "{log}"
+            );
+        }
+        let disk = TabSession::decode(&fs::read_to_string(&settings).unwrap(), |s| {
+            mdshared_ui::window_state::WindowState::from_setting(s).is_some()
+        })
+        .unwrap();
+        assert_eq!(disk.tabs(), tabs);
+        assert_eq!(disk.active_index(), active);
+        assert!(disk.snapshot().window.placement.is_some());
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn window_restores_installed_sort_and_honors_explicit_folder_and_no_state() {
     let Some(fixture) = Fixture::new(true) else {
         return;

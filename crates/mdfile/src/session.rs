@@ -1,17 +1,17 @@
-//! M1 bridge between the process store and the single window's placement
-//! and committed visit. See docs/M1-SESSION.md for startup and error policy.
+//! Window placement and the complete ordered tab strip. See docs/M2-TAB-RESTORE.md.
 use crate::{app::Msg, navigation};
 use mdfile_core::{
     listing::{Generation, PanePhase, real::RealPaneListing},
-    location::{FolderPath, Location},
-    session::{Start, Store, Tab, WindowSession},
+    location::Location,
+    session::Store,
+    state::{TabDescriptor, TabId, WindowState as Tabs},
     trace::StartupTrace,
 };
 use mdshared_ui::{
     host::Cx,
     window_state::{Saver, WindowState},
 };
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 const STARTUP_WAIT: Duration = Duration::from_millis(10);
 const CLOSE_WAIT: Duration = Duration::from_millis(200);
@@ -41,8 +41,12 @@ pub struct Session {
     #[cfg(feature = "measure-m1")]
     setter_error: Option<std::io::Error>,
     awaiting_ready: Option<Generation>,
+    // Home/CLI loads and disconnected visits can own a pane before Ready.
+    // Hold the last good descriptor even across reorders and tab switches.
+    deferred: BTreeMap<TabId, TabDescriptor>,
     state_enabled: bool,
     place: Saver,
+    trace: bool,
     trace_first_visit: bool,
 }
 
@@ -53,9 +57,10 @@ impl Session {
     }
 
     pub fn open(cx: &mut Cx<'_, Msg>, trace: &mut StartupTrace) -> Self {
+        let enabled = std::env::var_os("MDFILE_SESSION_TRACE").as_deref() == Some("1".as_ref());
         let mut session = Self {
-            trace_first_visit: std::env::var_os("MDFILE_SESSION_TRACE").as_deref()
-                == Some("1".as_ref()),
+            trace: enabled,
+            trace_first_visit: enabled,
             ..Self::default()
         };
         if std::env::var_os("MDFILE_NO_STATE").is_some() {
@@ -127,22 +132,88 @@ impl Session {
 
     /// Only after presentation. A saved path never enters address submission
     /// or file activation, even if what used to be a directory is now a file.
-    pub fn start_folder(
-        &self,
+    pub fn restore(
+        &mut self,
+        window: &mut Tabs,
         explicit: Option<&Path>,
         base: &Location,
-        pane: &mut RealPaneListing,
-        now: std::time::Instant,
-    ) -> Option<FolderPath> {
-        let empty = WindowSession::default();
-        let window = self.store.as_ref().map_or(&empty, |s| &s.snapshot().window);
-        match window.start(explicit) {
-            Start::Explicit(path) => navigation::start_folder(path),
-            Start::Default => base.as_folder().cloned(),
-            Start::Restore(tab) => {
-                pane.set_sort(tab.sort, now);
-                Some(tab.folder.clone())
-            }
+    ) -> Result<(), ()> {
+        let saved = self.store.as_ref().map(Store::session);
+        let tabs = saved.map_or(&[][..], |s| s.tabs());
+        let active = saved.map_or(0, |s| s.active_index());
+        let folder = match explicit {
+            Some(path) => navigation::start_folder(path),
+            // Keep the M1 disabled/failed-open fallback. A new writable
+            // profile with no saved visits starts on Home.
+            None if saved.is_none() => base.as_folder().cloned(),
+            None => None,
+        };
+        let invalid = explicit.is_some() && folder.is_none();
+        let error_home = invalid.then_some(TabDescriptor::Home);
+        window.restore_tabs(
+            tabs.iter().cloned().chain(error_home),
+            if invalid { tabs.len() } else { active },
+            folder,
+        );
+        if self.trace {
+            eprintln!(
+                "mdfile: tabs={} active={} home={}",
+                window.tabs().len(),
+                window.active_index(),
+                window.active_tab().active_pane().unwrap().descriptor == TabDescriptor::Home
+            );
+        }
+        if invalid {
+            return Err(());
+        }
+        if saved.is_some() && explicit.is_some() {
+            // Don't persist a CLI file or failed folder as a good visit.
+            // Until Ready an intervening strip edit can save its slot as Home.
+            self.deferred
+                .insert(window.active_tab().id(), TabDescriptor::Home);
+        } else if tabs.is_empty() && saved.is_some() {
+            self.capture(window);
+        }
+        Ok(())
+    }
+
+    pub fn trace_listing(&self, tab: &mdfile_core::session::Tab) {
+        if self.trace {
+            eprintln!("mdfile: listing folder={}", tab.folder);
+        }
+    }
+
+    pub fn defer(&mut self, window: &Tabs) {
+        if self.store.is_some() {
+            let tab = window.active_tab();
+            self.deferred
+                .entry(tab.id())
+                .or_insert_with(|| tab.active_pane().unwrap().descriptor.clone());
+        }
+    }
+
+    pub fn ready(&mut self, window: &Tabs, changed: bool) {
+        if self.deferred.remove(&window.active_tab().id()).is_some() || changed {
+            self.capture(window);
+        }
+    }
+
+    pub fn capture(&mut self, window: &Tabs) {
+        let Some(store) = &mut self.store else { return };
+        self.deferred
+            .retain(|id, _| window.tabs().iter().any(|tab| tab.id() == *id));
+        let tabs: Vec<_> = window
+            .tabs()
+            .iter()
+            .map(|tab| {
+                self.deferred
+                    .get(&tab.id())
+                    .unwrap_or(&tab.active_pane().unwrap().descriptor)
+                    .clone()
+            })
+            .collect();
+        if let Err(e) = store.set_tabs(&tabs, window.active_index()) {
+            self.queue_failed("session", e);
         }
     }
 
@@ -171,27 +242,6 @@ impl Session {
                     pane.row(0).map(|e| e.name)
                 );
             }
-        }
-        let Some(store) = &mut self.store else { return };
-        // Until the host owns the full strip, its startup projection is
-        // read-only, including subsequent navigations and sort installs.
-        if !store.session().fits_single_visit() {
-            return;
-        }
-        if !new_visit && !recovered {
-            let Some(tab) = &store.snapshot().window.tab else {
-                return;
-            };
-            if location.as_folder() != Some(&tab.folder)
-                || pane
-                    .displayed_view()
-                    .is_none_or(|view| view.sort == tab.sort)
-            {
-                return;
-            }
-        }
-        if let Err(e) = store.set_committed(Tab::committed(pane)) {
-            self.queue_failed("session", e);
         }
     }
 
@@ -257,11 +307,6 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdfile_core::{
-        listing::{Column, Sort, real::real_pane_listing},
-        net::NetServices,
-    };
-    use std::{fs, sync::mpsc, time::Instant};
 
     #[cfg(feature = "measure-m1")]
     #[test]
@@ -310,141 +355,5 @@ mod tests {
             assert!(!on_system_drive(Path::new(path), root), "{path}");
         }
         assert!(!on_system_drive(Path::new(r"C:\settings.ini"), None));
-    }
-
-    fn finish(pane: &mut RealPaneListing, events: &mpsc::Receiver<()>) {
-        let end = Instant::now() + Duration::from_secs(5);
-        loop {
-            pane.poll(Instant::now());
-            if !pane.phase().is_loading() && !pane.view_pending() {
-                return;
-            }
-            assert!(Instant::now() < end);
-            let until = pane.next_deadline().unwrap_or(end).min(end);
-            let _ = events.recv_timeout(until.saturating_duration_since(Instant::now()));
-        }
-    }
-
-    #[test]
-    fn single_pane_ready_preserves_richer_sessions_across_placement_saves() {
-        use mdfile_core::{session::View, state::TabDescriptor};
-        let root = std::env::temp_dir().join(format!("mdfile-host-tabs-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let folder = root.join("listing");
-        fs::create_dir(&folder).unwrap();
-        let base = navigation::start_folder(&folder).unwrap();
-        let budget = Duration::from_secs(5);
-        let (wake, events) = mpsc::sync_channel(1);
-        let mut pane = real_pane_listing(&NetServices::default(), move || {
-            let _ = wake.try_send(());
-        });
-        let visit = |view| {
-            TabDescriptor::Folder(Tab {
-                folder: base.clone(),
-                sort: Sort::DEFAULT,
-                view,
-            })
-        };
-        for (i, tabs) in [
-            vec![TabDescriptor::Home, visit(View::Details)],
-            vec![TabDescriptor::Home],
-            vec![visit(View::Grid)],
-            vec![visit(View::Tree)],
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let path = root.join(format!("settings-{i}.ini"));
-            let open = || Store::open(path.clone(), |s| s == "normal", budget).unwrap();
-            let mut seed = open();
-            let active = tabs.len() - 1;
-            seed.set_tabs(&tabs, active).unwrap();
-            seed.shutdown(budget).unwrap();
-            let mut session = Session {
-                store: Some(open()),
-                ..Default::default()
-            };
-            let target = session
-                .start_folder(None, &base.clone().into(), &mut pane, Instant::now())
-                .unwrap();
-            pane.navigate(target.into(), Instant::now());
-            finish(&mut pane, &events);
-            assert!(matches!(pane.phase(), PanePhase::Ready { .. }));
-            session.installed(&pane, true);
-            assert_eq!(session.store.as_ref().unwrap().session().tabs(), tabs);
-            pane.toggle_sort(Column::Size, Instant::now());
-            finish(&mut pane, &events);
-            session.installed(&pane, false);
-            session.placement("normal".into());
-            session.store.take().unwrap().shutdown(budget).unwrap();
-            let reopened = open();
-            assert_eq!(reopened.session().tabs(), tabs);
-            assert_eq!(reopened.session().active_index(), active);
-            assert_eq!(
-                reopened.snapshot().window.placement.as_deref(),
-                Some("normal")
-            );
-            reopened.shutdown(budget).unwrap();
-        }
-        drop(pane);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn only_installed_sorts_and_successful_visits_reach_disk() {
-        let root = std::env::temp_dir().join(format!("mdfile-host-session-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let path = root.join("settings.ini");
-        let folder = root.join("listing");
-        fs::create_dir(&folder).unwrap();
-        fs::write(folder.join("a"), b"small").unwrap();
-        fs::write(folder.join("b"), b"much larger").unwrap();
-        let base = navigation::start_folder(&folder).unwrap();
-        let budget = Duration::from_secs(5);
-        let open = || Store::open(path.clone(), |_| false, budget).unwrap();
-        let mut session = Session {
-            store: Some(open()),
-            ..Session::default()
-        };
-        let (wake, events) = mpsc::sync_channel(1);
-        let mut pane = real_pane_listing(&NetServices::default(), move || {
-            let _ = wake.try_send(());
-        });
-        let finish = |pane: &mut RealPaneListing| finish(pane, &events);
-        pane.navigate(base.clone().into(), Instant::now());
-        finish(&mut pane);
-        session.installed(&pane, true);
-        let sorted = Sort {
-            column: Column::Size,
-            descending: true,
-        };
-        pane.set_sort(sorted, Instant::now());
-        session.installed(&pane, false);
-        let saved = |session: &Session| {
-            session
-                .store
-                .as_ref()
-                .unwrap()
-                .snapshot()
-                .window
-                .tab
-                .clone()
-                .unwrap()
-        };
-        assert_eq!(saved(&session).sort, Sort::DEFAULT);
-        finish(&mut pane);
-        session.installed(&pane, false);
-        assert_eq!(saved(&session).sort, sorted);
-        pane.navigate(base.join_segment("missing").into(), Instant::now());
-        finish(&mut pane);
-        assert!(matches!(pane.phase(), PanePhase::Failed(_)));
-        session.installed(&pane, false);
-        drop(pane);
-        session.store.take().unwrap().shutdown(budget).unwrap();
-        let reopened = open();
-        let tab = reopened.snapshot().window.tab.as_ref().unwrap();
-        assert_eq!((&tab.folder, tab.sort), (&base, sorted));
-        reopened.shutdown(budget).unwrap();
-        fs::remove_dir_all(root).unwrap();
     }
 }
