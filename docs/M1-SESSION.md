@@ -100,13 +100,20 @@ monitor-relative logical bounds when available, then the first committed
 folder, installed sort, row count and first visible entry name to stderr.
 This is separate from startup JSON. The integration test enables persistence
 only for isolated child processes and checks the no-state child separately.
+On Windows the fixture explicitly skips before creating directories if TEMP
+is not on the system drive. The placement check uses a monitor-sized restore
+to measure the available work area, then insets the test window in physical
+pixels while respecting the 640×420 logical minimum. If neither axis can
+shrink, only the distinct-bounds assertion is skipped. One physical pixel
+of adjustment is allowed. A separate restart checks that the settled state
+is byte-identical and the writer never acquires a lock.
 
 Windows run, 2026-12-15: the first CLI visit saved `saved %literal%` and a
 parseable placement. The two files listed with `a.txt` first by name. After
-seeding a distinct 768×480 rectangle at (64, 64) and size descending, a
-no-argument restart checked the measured bounds to within one physical
-pixel and reported the same folder and `z.txt` first. Settings bytes stayed identical
-and no lock was recreated. The no-state run showed `default.txt` from the
+measuring a 3440×1392 work area, the test seeded a 720×500 rectangle at
+(1360, 446) and size descending. Both no-argument restarts reported those
+bounds, the same folder and `z.txt` first. On the settled restart settings
+bytes stayed identical and no lock was recreated. The no-state run showed `default.txt` from the
 disposable profile; an explicit second folder showed `override.txt` and
 replaced the saved visit. The host unit test separately changes sort through
 the real pane and verifies that pending sort and failed navigation do not

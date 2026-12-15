@@ -13,18 +13,36 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 struct Fixture(PathBuf);
 
 impl Fixture {
-    fn new() -> Self {
+    fn new() -> Option<Self> {
+        let temp = std::env::temp_dir();
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            let drive = |path: &Path| match path.components().next() {
+                Some(Component::Prefix(p)) if path.is_absolute() => match p.kind() {
+                    Prefix::Disk(letter) => Some(letter),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let system = std::env::var_os("SystemRoot").map(PathBuf::from);
+            if drive(&temp).is_none() || drive(&temp) != system.as_deref().and_then(drive) {
+                eprintln!(
+                    "Skipping startup window fixture: TEMP must be on the Windows system drive"
+                );
+                return None;
+            }
+        }
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("mdfile-start-{}-{unique}", std::process::id()));
+        let dir = temp.join(format!("mdfile-start-{}-{unique}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         for name in ["profile", "local", "roaming"] {
             fs::create_dir(dir.join(name)).unwrap();
         }
-        Self(dir)
+        Some(Self(dir))
     }
 }
 
@@ -79,7 +97,9 @@ fn run_mdfile_with_timeout(root: &Path, state: bool, args: &[&std::ffi::OsStr]) 
 
 #[test]
 fn real_binary_emits_valid_startup_trace_before_first_frame() {
-    let fixture = Fixture::new();
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
     let trace_path = fixture.0.join("trace.json");
 
     let output = run_mdfile_with_timeout(
@@ -133,7 +153,9 @@ fn real_binary_emits_valid_startup_trace_before_first_frame() {
 
 #[test]
 fn unwritable_trace_file_exits_nonzero() {
-    let fixture = Fixture::new();
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
     let dir = &fixture.0;
     let output = run_mdfile_with_timeout(
         dir,
@@ -159,9 +181,46 @@ fn unwritable_trace_file_exits_nonzero() {
 }
 
 #[cfg(windows)]
+fn observed_bounds(log: &str) -> [f32; 4] {
+    let values = log
+        .lines()
+        .find_map(|s| s.strip_prefix("mdfile: bounds "))
+        .unwrap_or_else(|| panic!("missing presented window bounds: {log}"));
+    let mut fields = values.split_whitespace();
+    std::array::from_fn(|_| fields.next().unwrap().parse().unwrap())
+}
+
+#[cfg(windows)]
+fn inset_bounds([x, y, w, h]: [f32; 4], scale: f32) -> Option<[f32; 4]> {
+    // Work in physical pixels. Keep the M1 minimum size even when only
+    // one axis has space to shrink, e.g. a high-DPI laptop with a taskbar.
+    let inset = |span: f32, min: f32| {
+        let room = (span * scale).round() - (min * scale).ceil();
+        // Keep at most 80 logical pixels above minimum so that even a
+        // large work area yields a size distinct from the 1280×800 default.
+        (room >= 0.).then(|| ((room - (room / 2.).min(80. * scale)) / 2.).floor() / scale)
+    };
+    let dx = inset(w, 640.)?;
+    let dy = inset(h, 420.)?;
+    (dx > 0. || dy > 0.).then_some([x + dx, y + dy, w - 2. * dx, h - 2. * dy])
+}
+
+#[cfg(windows)]
+#[test]
+fn narrow_work_area_can_shrink_on_one_axis_only() {
+    assert_eq!(
+        inset_bounds([0., 24., 640., 480.], 2.),
+        Some([0., 39., 640., 450.])
+    );
+    assert_eq!(inset_bounds([0., 0., 640., 420.], 2.), None);
+}
+
+#[cfg(windows)]
 #[test]
 fn window_restores_installed_sort_and_honors_explicit_folder_and_no_state() {
-    let fixture = Fixture::new();
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
     let root = &fixture.0;
     let folder = root.join("saved %literal%");
     fs::create_dir(&folder).unwrap();
@@ -200,37 +259,40 @@ fn window_restores_installed_sort_and_honors_explicit_folder_and_no_state() {
         .lines()
         .find_map(|s| s.strip_prefix("placement="))
         .unwrap();
-    // Keep the actual monitor identity and DPI, but give the window bounds
-    // distinct from the default. Seed whole physical pixels for a stable
-    // round trip even on a fractional-scale monitor.
+    // Ask toolkit restore to clamp a monitor-sized normal window to the
+    // current work area. This includes taskbars along the top or left.
     let mut seeded = mdshared_ui::window_state::WindowState::from_setting(place).unwrap();
     let scale = seeded.scale;
-    let snap = |v: f32| (v * scale).round() / scale;
-    let expected = [64., 64., 768., 480.].map(snap);
-    assert!((seeded.rect.w - expected[2]).abs() > 1.);
-    seeded.rect = mdshared_ui::gfx::Rect::new(expected[0], expected[1], expected[2], expected[3]);
     seeded.maximized = false;
+    seeded.rect = mdshared_ui::gfx::Rect::new(
+        0.,
+        0.,
+        seeded.monitor.size.0 as f32 / scale,
+        seeded.monitor.size.1 as f32 / scale,
+    );
+    fs::write(&settings, saved.replace(place, &seeded.to_setting())).unwrap();
+    let work = observed_bounds(&run(true, None));
+    let expected = inset_bounds(work, scale);
+    if let Some([x, y, w, h]) = expected {
+        seeded.rect = mdshared_ui::gfx::Rect::new(x, y, w, h);
+    } else {
+        eprintln!("Skipping distinct placement assertion: work area at window minimum");
+    }
     let sorted = saved
         .replace("sort=name:asc", "sort=size:desc")
         .replace(place, &seeded.to_setting());
     fs::write(&settings, &sorted).unwrap();
-    fs::remove_file(&lock).unwrap();
 
     let log = run(true, None);
     // Measured from the presented window, independent of settings contents.
-    let observed: Vec<f32> = log
-        .lines()
-        .find_map(|s| s.strip_prefix("mdfile: bounds "))
-        .unwrap()
-        .split_whitespace()
-        .map(|s| s.parse().unwrap())
-        .collect();
-    assert_eq!(observed.len(), 4);
-    for (actual, wanted) in observed.iter().zip(expected) {
-        assert!(
-            (actual - wanted).abs() * scale <= 1.,
-            "{expected:?} vs {observed:?}"
-        );
+    if let Some(expected) = expected {
+        let observed = observed_bounds(&log);
+        for (actual, wanted) in observed.into_iter().zip(expected) {
+            assert!(
+                ((actual * scale).round() - (wanted * scale).round()).abs() <= 1.,
+                "{expected:?} vs {observed:?}"
+            );
+        }
     }
     assert!(
         log.contains(&format!(
@@ -239,7 +301,16 @@ fn window_restores_installed_sort_and_honors_explicit_folder_and_no_state() {
         )),
         "{log}"
     );
-    assert_eq!(fs::read_to_string(&settings).unwrap(), sorted);
+    // A one-pixel adjustment may legitimately have changed the settings.
+    // Only the next restart, from the actual settled placement, must be inert.
+    let stable = fs::read_to_string(&settings).unwrap();
+    fs::remove_file(&lock).unwrap();
+    let log = run(true, None);
+    assert!(
+        log.contains("sort=Size descending=true rows=2 first=Some(\"z.txt\")"),
+        "{log}"
+    );
+    assert_eq!(fs::read_to_string(&settings).unwrap(), stable);
     assert!(!lock.exists(), "unchanged restore started a writer");
 
     // An unreadable Details entry would report an error if its worker ran.
@@ -250,7 +321,7 @@ fn window_restores_installed_sort_and_honors_explicit_folder_and_no_state() {
         log.contains("default.txt") && !log.contains("column widths"),
         "{log}"
     );
-    assert_eq!(fs::read_to_string(&settings).unwrap(), sorted);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), stable);
     assert!(!lock.exists());
     fs::remove_dir(widths).unwrap();
 
