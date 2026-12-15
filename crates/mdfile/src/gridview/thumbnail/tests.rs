@@ -54,11 +54,10 @@ fn file(name: &str) -> CompactEntry<'_> {
 
 fn idle(c: &Controller) {
     let start = Instant::now();
-    while !c.pool.is_idle() {
+    while c.pool.counts() != (0, 0) {
         assert!(start.elapsed() < WAIT);
         thread::yield_now();
     }
-    assert_eq!(c.pool.lost(), 0);
 }
 
 fn controller(reader: Arc<Reader>) -> Controller {
@@ -285,6 +284,179 @@ fn ineligible_rows_never_submit_and_failures_are_bounded() {
 }
 
 #[test]
+fn reverse_scroll_keeps_four_prepared_squares_without_rereading() {
+    // Black 768x768 monochrome PNG.
+    let mut png = vec![
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 3, 0, 0, 0, 3, 0, 1, 0,
+        0, 0, 0, 187, 250, 61, 35, 0, 0, 0, 95, 73, 68, 65, 84, 120, 156, 237, 193, 1, 13, 0, 0, 0,
+        194, 160, 247, 79, 109, 14, 55, 160,
+    ];
+    png.resize(130, 0);
+    png.extend([
+        190, 13, 35, 15, 0, 1, 127, 202, 121, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]);
+    let size = png.len() as u64;
+    let (tx, rx) = mpsc::channel();
+    let mut c = controller(Arc::new(move |path, _, _, _, _, _| {
+        tx.send(path.to_owned()).unwrap();
+        Ok(png.clone())
+    }));
+    let mut bitmap = Bitmap::new(4400, 1080);
+    let mut gfx = Gfx::new();
+    let layout = Layout::new(Rect::new(0., 0., 1100., 270.), Size::Huge, 5, 0.);
+    let names = ["X.png", "A.png", "B.png", "C.png", "D.png", "E.png"];
+    let mut draw = |c: &mut Controller, start: usize| {
+        layout.draw(
+            &mut Painter::new(&mut bitmap, &mut gfx, 4.),
+            &Style {
+                skin: &Skin::look_a(),
+                pal: &LIGHT,
+                selected: &Default::default(),
+                hover: None,
+            },
+            |i| {
+                Some(CompactEntry {
+                    size,
+                    ..file(names[start + i])
+                })
+            },
+            &mut c.frame(4.),
+        );
+        std::array::from_fn::<_, 5, _>(|i| {
+            let at = 4 * (464 * 4400 + 472 + i * 864);
+            bitmap.pixels[at..at + 3] == [0; 3]
+        })
+    };
+    draw(&mut c, 1);
+    idle(&c);
+    assert_eq!(draw(&mut c, 1), [true; 5]);
+    assert_eq!(rx.try_iter().count(), 5);
+    assert!(c.retained >= 5 * 2 * 4 * 768 * 768);
+    let shifted = draw(&mut c, 0);
+    idle(&c);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [Path::new("photos").join("X.png")]
+    );
+    assert_eq!(shifted[1..], [true; 4]);
+    assert_eq!(draw(&mut c, 0), [true; 5]);
+}
+
+#[test]
+fn cancelled_long_keys_and_active_folder_fit_alongside_admissions() {
+    let (tx, rx) = mpsc::channel();
+    let mut c = controller(Arc::new(move |_, _, _, _, _, _| {
+        let (release, wait) = mpsc::channel::<()>();
+        tx.send(release).unwrap();
+        let _ = wait.recv_timeout(WAIT);
+        Ok(PNG.to_vec())
+    }));
+    let folder = PathBuf::from("a".repeat(98_000));
+    c.activate(&folder);
+    let mut f = c.frame(4.);
+    f.request(0, &file("A.png"), 768);
+    f.request(1, &file("B.png"), 768);
+    let _first = rx.recv_timeout(WAIT).unwrap();
+    let _second = rx.recv_timeout(WAIT).unwrap();
+    let blocked: usize = c.slots.iter().map(|s| s.key.path.capacity()).sum();
+    c.activate(&folder);
+    let mut f = c.frame(4.);
+    for i in 0..16 {
+        f.request(i, &file(&format!("{i}.png")), 768);
+    }
+    assert!(blocked <= 2 * 101_025);
+    assert_eq!(c.pending, 4);
+    assert!(blocked + c.folder.as_ref().unwrap().capacity() + c.retained + 96_000 <= 24_000_000);
+    c.retire();
+}
+
+#[test]
+fn reverse_scroll_preserves_all_fifteen_overlapping_admissions() {
+    let (tx, rx) = mpsc::channel();
+    let mut c = controller(Arc::new(move |_, _, _, _, _, _| {
+        let (release, wait) = mpsc::channel::<()>();
+        tx.send(release).unwrap();
+        let _ = wait.recv_timeout(WAIT);
+        Ok(PNG.to_vec())
+    }));
+    let names: Vec<_> = (0..17).map(|i| format!("{i}.png")).collect();
+    let pane = Rect::new(0., 0., 108., 2032.);
+    let mut bitmap = Bitmap::new(108, 2032);
+    let mut gfx = Gfx::new();
+    let mut draw = |c: &mut Controller, scroll| {
+        Layout::new(pane, Size::Small, names.len(), scroll).draw(
+            &mut Painter::new(&mut bitmap, &mut gfx, 1.),
+            &Style {
+                skin: &Skin::look_a(),
+                pal: &LIGHT,
+                selected: &Default::default(),
+                hover: None,
+            },
+            |i| Some(file(&names[i])),
+            &mut c.frame(1.),
+        );
+    };
+    draw(&mut c, 126.);
+    let _first = rx.recv_timeout(WAIT).unwrap();
+    let _second = rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(c.pending, 16);
+    let before: Vec<_> = c.slots.iter().map(|s| s.key.clone()).collect();
+    draw(&mut c, 0.);
+    assert_eq!(c.pending, 16);
+    assert_eq!(
+        before
+            .iter()
+            .filter(|key| c.slots.iter().any(|s| Arc::ptr_eq(&s.key, key)))
+            .count(),
+        15
+    );
+    assert!(
+        c.slots
+            .iter()
+            .any(|s| Path::new(&s.key.path).ends_with("0.png"))
+    );
+    c.retire();
+}
+
+#[test]
+fn warm_idle_burst_makes_progress_while_first_read_is_blocked() {
+    for _ in 0..8 {
+        let (tx, rx) = mpsc::channel();
+        let mut c = controller(Arc::new(move |path, _, _, _, _, _| {
+            if !path.ends_with("warm.png") {
+                let (release, wait) = mpsc::channel::<()>();
+                tx.send(release).unwrap();
+                let _ = wait.recv_timeout(WAIT);
+            }
+            Ok(PNG.to_vec())
+        }));
+        c.frame(1.).request(0, &file("warm.png"), 64);
+        idle(&c);
+        let mut f = c.frame(1.);
+        f.request(1, &file("first.png"), 64);
+        f.request(2, &file("second.png"), 64);
+        let first = rx.recv_timeout(WAIT).unwrap();
+        let second = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("second worker stranded");
+        // Leave one read blocked. Its peer must take the rest of the FIFO,
+        // not just jobs assigned to one lane.
+        for i in 3..=OUTSTANDING {
+            f.request(i, &file(&format!("{i}.png")), 64);
+        }
+        second.send(()).unwrap();
+        for _ in 3..=OUTSTANDING {
+            rx.recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .send(())
+                .unwrap();
+        }
+        first.send(()).unwrap();
+        idle(&c);
+    }
+}
+
+#[test]
 fn blocked_pair_refresh_with_identical_identity_and_nonjoining_drop() {
     let (tx, rx) = mpsc::channel();
     let (observed, cancelled) = mpsc::channel();
@@ -301,8 +473,7 @@ fn blocked_pair_refresh_with_identical_identity_and_nonjoining_drop() {
     }
     let first = rx.recv_timeout(WAIT).unwrap();
     let second = rx.recv_timeout(WAIT).unwrap();
-    assert_eq!(c.pool.running(), 2);
-    assert_eq!(c.pool.pending(), OUTSTANDING - 2);
+    assert_eq!(c.pool.counts(), (2, OUTSTANDING - 2));
     c.activate(Path::new("photos"));
     c.frame(1.).request(0, &file("0.png"), 96);
     first.send(()).unwrap();

@@ -183,12 +183,28 @@ impl Layout {
         }
         let clip = p.clip(self.area);
         let (first, local) = self.viewport();
+        let edge = self.size.edge();
+        let pixels = (edge * p.scale).ceil() as u32;
+        // Protect the entire viewport before a leading miss can evict a later
+        // hit. Keep just the borrowed visible rows, reading each exactly once.
+        let mut visible = Vec::new();
         for i in local.visible().map(|i| first + i) {
             let cell = self.cell(i);
             if cell.bottom() <= self.area.y || cell.y >= self.area.bottom() {
                 continue;
             }
-            let Some(mut entry) = row(i) else { continue };
+            let Some(entry) = row(i) else { continue };
+            let attrs = entry.attributes;
+            let eligible = entry.kind == Kind::File
+                && !attrs.offline
+                && !attrs.placeholder
+                && attrs.reparse == ReparseKind::None;
+            if eligible {
+                thumbnails.mark_visible(&entry, pixels);
+            }
+            visible.push((i, cell, entry, eligible));
+        }
+        for (i, cell, mut entry, eligible) in visible {
             let pal = style.pal;
             let fill = if style.hover == Some(i) {
                 style.skin.row_hover[usize::from(pal.dark)]
@@ -200,15 +216,10 @@ impl Layout {
             if fill != pal.page {
                 p.rbox(cell, style.skin.radius, fill);
             }
-            let edge = self.size.edge();
             let slot = Rect::new(cell.x + 8., cell.y + 8., edge, edge);
             let attrs = entry.attributes;
-            let thumb = if entry.kind == Kind::File
-                && !attrs.offline
-                && !attrs.placeholder
-                && attrs.reparse == ReparseKind::None
-            {
-                thumbnails.request(i, &entry, (edge * p.scale).ceil() as u32)
+            let thumb = if eligible {
+                thumbnails.request(i, &entry, pixels)
             } else {
                 Thumbnail::Icon
             };
@@ -260,6 +271,8 @@ pub enum Thumbnail<'a> {
 }
 
 pub trait Thumbnails {
+    fn mark_visible(&mut self, _entry: &CompactEntry<'_>, _pixels: u32) {}
+
     fn request(&mut self, index: usize, entry: &CompactEntry<'_>, pixels: u32) -> Thumbnail<'_>;
 }
 

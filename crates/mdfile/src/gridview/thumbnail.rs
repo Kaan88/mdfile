@@ -1,23 +1,30 @@
 //! One UI-owned controller for the active grid. Only the reader can touch a file.
 
+use self::workers::Workers;
 use super::{CompactEntry, Kind, Picture, ReparseKind, Thumbnail, Thumbnails};
-use mdshared_app::pool::{Pool, Token};
 use mdshared_text::image::{self, Image, Limits};
 use std::{
     collections::VecDeque,
     ffi::OsString,
     io,
-    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::SystemTime,
 };
 
 #[cfg(test)]
 mod tests;
+mod workers;
 
-// Leave room for slot/key storage, pool bookkeeping and the active folder.
-const BUDGET: usize = 24_000_000 - 256_000;
+const MAX_FOLDER: usize = 100_000;
+const MAX_NAME: usize = 1024;
+const MAX_PATH: usize = MAX_FOLDER + 1 + MAX_NAME;
+// A cancelled read can outlive eviction on each worker. Reserve its key
+// independently of the live slots, even across repeated epoch changes.
+const BUDGET: usize = 24_000_000 - MAX_FOLDER - 2 * MAX_PATH - 96_000;
 const SLOTS: usize = 256;
 const OUTSTANDING: usize = 16;
 const MAX_EDGE: u32 = 768;
@@ -52,8 +59,8 @@ impl Key {
         4 * (self.edge as usize).pow(2)
     }
 
-    fn load(&self, read: &Reader, token: &Token) -> Option<Image> {
-        let stop = || token.cancelled();
+    fn load(&self, read: &Reader, cancelled: &AtomicBool) -> Option<Image> {
+        let stop = || cancelled.load(Ordering::Relaxed);
         if stop() {
             return None;
         }
@@ -94,8 +101,8 @@ struct Slot {
 }
 
 pub(crate) struct Controller {
-    pool: Pool<Arc<Key>, Option<Image>>,
-    read: Arc<Reader>,
+    pool: Workers,
+    epoch: u64,
     folder: Option<PathBuf>,
     slots: VecDeque<Slot>,
     retained: usize,
@@ -105,8 +112,8 @@ pub(crate) struct Controller {
 impl Controller {
     pub(crate) fn new(read: Arc<Reader>, wake: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
-            pool: Pool::new(2, wake),
-            read,
+            pool: Workers::new(read, wake),
+            epoch: 0,
             folder: None,
             slots: VecDeque::new(),
             retained: 0,
@@ -115,16 +122,18 @@ impl Controller {
     }
 
     /// Call for each installed local snapshot, even a refresh with identical
-    /// stamps, folder and pane generation. The pool epoch is independent.
+    /// stamps, folder and pane generation. The controller epoch is independent.
     pub(crate) fn activate(&mut self, folder: &Path) {
         self.retire();
-        if folder.as_os_str().len() <= 100_000 {
-            self.folder = Some(folder.to_owned());
+        if folder.as_os_str().len() <= MAX_FOLDER {
+            let folder = folder.to_owned();
+            self.folder = (folder.capacity() <= MAX_FOLDER).then_some(folder);
         }
     }
 
     pub(crate) fn retire(&mut self) {
-        self.pool.set_generation(self.pool.generation() + 1);
+        self.epoch += 1;
+        self.pool.clear();
         self.folder = None;
         self.slots.clear();
         self.retained = 0;
@@ -212,24 +221,17 @@ impl Controller {
             self.remove(i);
         }
         while self.slots.len() == SLOTS || self.retained + charge > BUDGET {
-            if self.slots.front().is_none_or(|s| s.visible) {
+            let Some(i) = self.slots.iter().position(|s| !s.visible) else {
                 return if self.pending > 0 {
                     Thumbnail::Pending
                 } else {
                     Thumbnail::Icon
                 };
-            }
-            self.remove(0);
+            };
+            self.remove(i);
         }
         let key = Arc::new(key);
-        let job = key.clone();
-        let read = self.read.clone();
-        let submitted = self.pool.submit(key.clone(), 0, key.epoch, move |token| {
-            // Convert unwinding reader failures into ordinary negative hits;
-            // a lost pool result would otherwise strand its reservation.
-            catch_unwind(AssertUnwindSafe(|| job.load(&*read, token))).unwrap_or(None)
-        });
-        let (state, charge, result) = if matches!(submitted, Ok(true)) {
+        let (state, charge, result) = if self.pool.submit(key.clone()) {
             self.pending += 1;
             (State::Pending, charge, Thumbnail::Pending)
         } else {
@@ -251,11 +253,9 @@ pub(crate) struct Frame<'a> {
     scale: f32,
 }
 
-impl Thumbnails for Frame<'_> {
-    fn request(&mut self, _: usize, entry: &CompactEntry<'_>, edge: u32) -> Thumbnail<'_> {
-        let Some(folder) = &self.controller.folder else {
-            return Thumbnail::Icon;
-        };
+impl Frame<'_> {
+    fn key(&self, entry: &CompactEntry<'_>, edge: u32) -> Option<Key> {
+        let folder = self.controller.folder.as_ref()?;
         let name = Path::new(entry.name);
         let attrs = entry.attributes;
         if entry.kind != Kind::File
@@ -266,7 +266,7 @@ impl Thumbnails for Frame<'_> {
             || !(1..=MAX_EDGE).contains(&edge)
             || !self.scale.is_finite()
             || self.scale <= 0.
-            || entry.name.len() > 1024
+            || entry.name.len() > MAX_NAME
             || name.file_name() != Some(entry.name)
             || entry
                 .name
@@ -279,16 +279,41 @@ impl Thumbnails for Frame<'_> {
                     .any(|s| ext.eq_ignore_ascii_case(s))
             })
         {
-            return Thumbnail::Icon;
+            return None;
         }
-        self.controller.lookup(Key {
-            path: folder.join(name).into_os_string(),
+        // Path::join can double a long parent's capacity for one short leaf.
+        let mut path = PathBuf::with_capacity(folder.as_os_str().len() + 1 + entry.name.len());
+        path.push(folder);
+        path.push(name);
+        path.shrink_to_fit();
+        if path.capacity() > MAX_PATH {
+            return None;
+        }
+        Some(Key {
+            path: path.into_os_string(),
             size: entry.size,
             modified: entry.modified,
             created: entry.created,
             edge,
             scale: self.scale.to_bits(),
-            epoch: self.controller.pool.generation(),
+            epoch: self.controller.epoch,
         })
+    }
+}
+
+impl Thumbnails for Frame<'_> {
+    fn mark_visible(&mut self, entry: &CompactEntry<'_>, edge: u32) {
+        if let Some(key) = self.key(entry, edge)
+            && let Some(slot) = self.controller.slots.iter_mut().find(|s| *s.key == key)
+        {
+            slot.visible = true;
+        }
+    }
+
+    fn request(&mut self, _: usize, entry: &CompactEntry<'_>, edge: u32) -> Thumbnail<'_> {
+        match self.key(entry, edge) {
+            Some(key) => self.controller.lookup(key),
+            None => Thumbnail::Icon,
+        }
     }
 }
