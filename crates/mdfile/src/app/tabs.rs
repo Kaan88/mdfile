@@ -29,6 +29,7 @@ struct Resident {
     address: FolderPath,
     history: History,
     details: Details,
+    disarmed: bool,
     pages: pages::Pages,
     reveal: Option<(Generation, u64)>,
     select: Option<String>,
@@ -208,7 +209,13 @@ impl MdfileApp {
     pub(super) fn tab_input(&mut self, cx: &mut impl InputHost, event: &Event) -> bool {
         if self.tabs.awaiting_paint {
             match event {
-                Event::Press { .. } | Event::Release { .. } | Event::Wheel { .. } => return true,
+                Event::Press { .. } => {
+                    // The user may be trying to replace the selection. A
+                    // later paint is not consent to open the old one.
+                    self.details_disarmed = true;
+                    return true;
+                }
+                Event::Release { .. } | Event::Wheel { .. } => return true,
                 #[cfg(feature = "a11y")]
                 Event::Action(_) => return true,
                 _ => {}
@@ -326,7 +333,7 @@ impl MdfileApp {
         self.queued_visit = None;
         self.toast = None;
         self.hover = None;
-        self.details_disarmed = false;
+        let disarmed = std::mem::take(&mut self.details_disarmed);
         self.session.retire_visit();
         if self.tabs.file_pending {
             self.files.close();
@@ -342,6 +349,7 @@ impl MdfileApp {
                     address: self.address.base().as_folder().unwrap().clone(),
                     history: std::mem::take(&mut self.history),
                     details: self.details.exchange_tab(Details::new(self.skin)),
+                    disarmed,
                     pages: std::mem::take(&mut self.pages),
                     reveal: self.hidden_reveal.take(),
                     select: self.select_name.take(),
@@ -422,6 +430,7 @@ impl MdfileApp {
                 self.address.show(r.address);
                 self.history = r.history;
                 self.details.exchange_tab(r.details);
+                self.details_disarmed = r.disarmed;
                 self.pages = r.pages;
                 self.hidden_reveal = r.reveal;
                 self.select_name = r.select;

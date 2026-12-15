@@ -19,6 +19,83 @@ fn ready(app: &MdfileApp) -> bool {
     matches!(app.pane.as_ref().unwrap().phase(), PanePhase::Ready { .. })
 }
 
+fn title_only(app: &mut MdfileApp, host: &mut Host) {
+    let mut image = mdshared_text::Bitmap::new(host.size.0 as _, host.size.1 as _);
+    let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+    p.clip(app.skin.title_rect(host.size.0));
+    app.draw_content(&mut p, host.size, true, Instant::now());
+}
+
+#[test]
+fn title_only_redraw_does_not_enable_unpainted_tab_targets() {
+    let (_fixture, mut app, rx, base, _) = isolated("tabs-title-only");
+    let calls = fake(&mut app);
+    let child = base.join_segment("child");
+    app.places.fixture_pin(child.clone());
+    app.begin_navigation(folder(base), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.paint_rows(&mut app);
+    ctrl(&mut host, &mut app, KeyName::Char('t'), false);
+    title_only(&mut app, &mut host);
+    let pin = |app: &mut MdfileApp, host: &mut Host| {
+        let (x, y, button) = (50., 300., Button::Left);
+        host.event(
+            app,
+            Event::Press {
+                x,
+                y,
+                button,
+                clicks: 1,
+            },
+        );
+        host.event(app, Event::Release { x, y, button });
+    };
+    pin(&mut app, &mut host);
+    assert!(app.home());
+    ctrl(&mut host, &mut app, KeyName::Tab, true);
+    assert!(!app.home());
+    title_only(&mut app, &mut host);
+    pin(&mut app, &mut host);
+    assert!(ready(&app));
+    host.paint_rows(&mut app);
+    pin(&mut app, &mut host);
+    assert_eq!(app.address.base().as_folder(), Some(&child));
+    no_launch(app, calls);
+}
+
+#[test]
+fn dropped_tab_press_disarms_enter_until_fresh_row_input() {
+    for (row, partial) in [(0, false), (1, true)] {
+        let (fixture, mut app, rx, base, _) = isolated(&format!("tabs-dropped-{row}"));
+        let calls = fake(&mut app);
+        fs::write(fixture.0.join("alpha"), []).unwrap();
+        app.begin_navigation(folder(base.clone()), None, Instant::now());
+        finish(&mut app, &rx);
+        let mut host = Host::new(&mut app);
+        host.paint_rows(&mut app);
+        host.click(&mut app, row, 1);
+        ctrl(&mut host, &mut app, KeyName::Char('t'), false);
+        ctrl(&mut host, &mut app, KeyName::Tab, true);
+        if partial {
+            title_only(&mut app, &mut host);
+        }
+        host.click(&mut app, 1 - row, 1);
+        host.paint_rows(&mut app);
+        assert_eq!(app.details.selection().single(), Some(row));
+        host.event(&mut app, enter());
+        assert_eq!(app.address.base().as_folder(), Some(&base));
+        assert!(!app.tabs.file_pending);
+        host.click(&mut app, 0, 1);
+        host.event(&mut app, enter());
+        assert_eq!(
+            app.address.base().as_folder(),
+            Some(&base.join_segment("child"))
+        );
+        no_launch(app, calls);
+    }
+}
+
 #[test]
 fn background_is_lazy_and_reopen_and_eviction_restore_names() {
     let (fixture, mut app, rx, base, _) = isolated("tabs-lazy");

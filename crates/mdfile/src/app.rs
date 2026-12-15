@@ -551,7 +551,21 @@ impl MdfileApp {
         now: Instant,
     ) -> (Option<Rect>, Option<Instant>) {
         self.layout_content(size);
-        self.tabs.awaiting_paint = false;
+        if self.tabs.awaiting_paint {
+            // A title-only draw still rebuilds all hit boxes. Only release
+            // them once the address, sidebar and pane are inside the clip.
+            let top = self.skin.title_h;
+            let content = Rect::new(0., top, size.0, (size.1 - top).max(0.));
+            let clip = p.clip(content);
+            p.restore(clip);
+            let (left, top, right, bottom) = p.dev_rect(content);
+            self.tabs.awaiting_paint = left >= right
+                || top >= bottom
+                || clip.0 > left
+                || clip.1 > top
+                || clip.2 < right
+                || clip.3 < bottom;
+        }
         let expires = if self.home() {
             let r = self.details.pane_rect(size);
             let x = r.x + self.skin.row_inset * 2.;
