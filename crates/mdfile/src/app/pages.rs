@@ -721,7 +721,7 @@ impl MdfileApp {
         (root, active)
     }
 
-    pub(super) fn page_input(&mut self, cx: &mut impl InputHost, event: &Event) {
+    pub(super) fn page_input(&mut self, cx: &mut impl InputHost, event: &Event, rows_active: bool) {
         self.drain_drives(cx);
         if self.details_disarmed
             && matches!(event, Event::Key(k) if matches!(k.name,Some(KeyName::Enter|KeyName::Space)))
@@ -739,7 +739,12 @@ impl MdfileApp {
             }
             return;
         }
-        if self.queued_visit.is_some() || self.address.modal_popup() || self.history_menu.is_some()
+        // A press dismissing the address editor can disarm restored rows
+        // above, but must not also press a page button.
+        if (!rows_active && matches!(event, Event::Press { .. }))
+            || self.queued_visit.is_some()
+            || self.address.modal_popup()
+            || self.history_menu.is_some()
         {
             return;
         }
