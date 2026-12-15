@@ -13,14 +13,15 @@ import numpy as np
 from PIL import Image
 
 
-def capture(chrome, output, theme, scale):
-    page = Path(__file__).resolve().parents[1] / "docs/mockups/03-details.html"
+def capture(chrome, output, theme, scale, page=None):
+    page = page or Path(__file__).resolve().parents[1] / "docs/mockups/03-details.html"
     with tempfile.TemporaryDirectory(dir=output.parent) as profile:
         fresh = Path(profile) / "capture.png"
         subprocess.run([
             str(chrome), "--headless", "--disable-background-networking",
             "--disable-sync", "--no-first-run", "--disable-extensions",
-            "--disable-gpu", f"--user-data-dir={profile}",
+            "--disable-gpu", "--host-resolver-rules=MAP * ~NOTFOUND",
+            f"--user-data-dir={profile}",
             f"--force-device-scale-factor={scale}", "--window-size=1280,800",
             f"--screenshot={fresh}",
             f"{page.as_uri()}?thumb=1&look=a&theme={theme}",

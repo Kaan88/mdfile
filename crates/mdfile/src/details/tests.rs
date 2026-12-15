@@ -11,15 +11,15 @@ use mdshared_ui::{
 };
 use std::{fs, path::PathBuf, sync::mpsc, time::Duration};
 
-pub(super) struct Fixture(pub(super) PathBuf);
+pub(crate) struct Fixture(pub(crate) PathBuf);
 impl Fixture {
-    pub(super) fn new(label: &str) -> Self {
+    pub(crate) fn new(label: &str) -> Self {
         let path =
             std::env::temp_dir().join(format!("mdfile-details-{label}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
-    pub(super) fn pane(&self) -> (RealPaneListing, mpsc::Receiver<()>) {
+    pub(crate) fn pane(&self) -> (RealPaneListing, mpsc::Receiver<()>) {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut pane = real_pane_listing(&NetServices::default(), move || {
             let _ = tx.try_send(());
@@ -37,7 +37,7 @@ impl Drop for Fixture {
     }
 }
 
-pub(super) fn finish(d: &mut Details, pane: &mut RealPaneListing, rx: &mpsc::Receiver<()>) {
+pub(crate) fn finish(d: &mut Details, pane: &mut RealPaneListing, rx: &mpsc::Receiver<()>) {
     let until = Instant::now() + Duration::from_secs(10);
     loop {
         let now = Instant::now();

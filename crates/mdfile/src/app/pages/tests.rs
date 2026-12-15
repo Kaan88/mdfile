@@ -1,0 +1,376 @@
+use super::*;
+use crate::details::tests::{Fixture, finish};
+use mdfile_core::{
+    listing::{
+        CompactView, FolderReader, ListingError, PaneListing, ReadHandle, ReaderEvent, ReaderId,
+        Snapshot, real::RealFolderWatcher,
+    },
+    location::Location,
+};
+use mdshared_app::dirlist::{BatchOptions, ViewJob};
+use mdshared_text::Bitmap;
+use mdshared_ui::{gfx::Gfx, host::KeyPress};
+use std::fs;
+
+fn share() -> Location {
+    FolderPath::new(PathRoot::unc("nas", "media"), vec![]).into()
+}
+
+#[test]
+fn explicit_recovery_uses_worker_deadline_and_shared_quarantine() {
+    let mut pages = Pages::default();
+    let now = Instant::now();
+    let net = NetServices::default();
+    net.reachability().record_timeout_location(&share(), now);
+    let request = Recovery::Explorer(share().as_folder().unwrap().clone());
+    assert!(
+        pages
+            .start_recovery(&net, request, now, || panic!("quarantined"))
+            .is_err()
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let at = pages
+        .start_recovery(&net, Recovery::NetworkSettings, now, move || {
+            tx.send(()).unwrap()
+        })
+        .unwrap();
+    assert_eq!(at, now + net.config().stat_deadline);
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let SlotPoll::Ready(_, Err(fake)) = pages.worker.poll_io(now) else {
+        panic!("missing dispatch")
+    };
+    assert_eq!(fake.to_string(), "fake: NetworkSettings");
+    assert!(net.reachability().check_location(&share(), now).is_some());
+    let root = Fixture::new("fake-explorer");
+    let folder = navigation::start_folder(&root.0).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    pages
+        .start_recovery(&net, Recovery::Explorer(folder.clone()), now, move || {
+            tx.send(()).unwrap()
+        })
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let SlotPoll::Ready(_, Err(fake)) = pages.worker.poll_io(now) else {
+        panic!("missing dispatch")
+    };
+    assert_eq!(fake.to_string(), format!("fake: Explorer({folder:?})"));
+}
+
+struct Reader(Option<io::Error>);
+impl FolderReader for Reader {
+    type Read = Self;
+    fn start_read(&mut self, _: &FolderPath, _: BatchOptions, _: CompactView) -> io::Result<Self> {
+        Ok(Self(self.0.take()))
+    }
+    fn prepare(&self, _: &Snapshot, _: CompactView) -> io::Result<ViewJob> {
+        unreachable!()
+    }
+}
+impl ReadHandle for Reader {
+    fn id(&self) -> ReaderId {
+        ReaderId::new(1)
+    }
+    fn take_events(&mut self) -> Vec<ReaderEvent> {
+        self.0
+            .take()
+            .map(|e| ReaderEvent::Complete {
+                id: self.id(),
+                result: Err(e),
+            })
+            .into_iter()
+            .collect()
+    }
+    fn cancel(&mut self) {}
+}
+
+fn key(name: KeyName) -> Event {
+    Event::Key(KeyPress {
+        name: Some(name),
+        repeat: false,
+        text: None,
+        mods: Mods::default(),
+    })
+}
+
+#[cfg(windows)]
+#[test]
+fn dropped_share_keeps_scan_stamp_and_blocks_row_activation() {
+    use mdfile_core::net::MappedDriveTable;
+    let root = Fixture::new("page-watch");
+    fs::create_dir(root.0.join("visible")).unwrap();
+    let folder = navigation::start_folder(&root.0).unwrap();
+    let PathRoot::Drive(letter) = *folder.root() else {
+        panic!("local fixture required")
+    };
+    let drives = Arc::new(MappedDriveTable::new());
+    let net = NetServices::with_classifier(drives.clone());
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut pane = real_pane_listing(&net, move || {
+        let _ = tx.try_send(());
+    });
+    let mut s = Skin::look_a();
+    s.sidebar_w = 375.;
+    let mut app = MdfileApp::new(
+        s,
+        false,
+        StartupTrace::new(Instant::now(), false),
+        RunOptions::default(),
+        Arc::new(AtomicI32::new(0)),
+    );
+    pane.navigate(folder.into(), Instant::now());
+    finish(&mut app.details, &mut pane, &rx);
+    app.pages.observe(&pane);
+    let stamp = app.pages.scan.unwrap();
+    app.details.reveal(0);
+    app.details.route_input(
+        &mut pane,
+        &key(KeyName::Enter),
+        Mods::default(),
+        Instant::now(),
+    );
+    let queued = app.details.take_open().unwrap();
+    drives.set_remote_unknown(letter);
+    let update = pane.handle_watch_report(
+        pane.generation(),
+        vec![mdshared_app::dirwatch::Signal::Lost],
+        stamp.0 + Duration::from_secs(10),
+    );
+    app.pages.observe(&pane);
+    app.details.update(&pane, update);
+    assert_eq!(app.pages.scan, Some(stamp));
+    assert!(!queued.matches(&pane, Some(0)));
+    assert_eq!(kind(&pane), Some(Kind::Lost));
+    assert_eq!(pane.row_count(), 1);
+    app.pane = Some(pane);
+    let mut image = Bitmap::new(640, 420);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut image, &mut gfx, 1.);
+    app.draw_page(&mut p, (640., 420.), true);
+    let page = &app.pages.painted.as_ref().unwrap().1;
+    assert!(page.status.starts_with("1 item · as of "));
+    let (command, rect) = page.buttons[0];
+    assert_eq!(command, Retry);
+    assert!(rect.x >= s.sidebar_w && rect.right() <= 640.);
+    assert_eq!(app.details.pane_rect((640., 420.)).x, s.sidebar_w);
+    assert!(app.page_blocks_details());
+    assert_eq!(app.pages.input(&key(KeyName::Enter)), Some(Retry));
+}
+
+#[test]
+fn deadlines_and_denial_use_the_live_listing_model() {
+    let mut pane = PaneListing::new(
+        Reader(None),
+        RealFolderWatcher::new(|| panic!("unexpected watcher")),
+    );
+    let start = Instant::now();
+    pane.navigate(share(), start);
+    for (ms, expected) in [
+        (149, Kind::Quiet),
+        (150, Kind::Progress),
+        (1999, Kind::Progress),
+        (2000, Kind::Connecting),
+        (14999, Kind::Connecting),
+        (15000, Kind::Failed),
+    ] {
+        pane.poll(start + Duration::from_millis(ms));
+        assert_eq!(classify(pane.phase(), true), Some(expected));
+    }
+    let timeout = Page::new(pane.phase(), Kind::Failed, 0, "", true, false);
+    assert!(timeout.system.contains("15 seconds"));
+    assert_eq!(
+        timeout.buttons.iter().map(|b| b.0).collect::<Vec<_>>(),
+        [Retry, Back, Settings]
+    );
+    pane.reader_mut().0 = Some(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Permission refused by fixture",
+    ));
+    let later = start + Duration::from_secs(60);
+    pane.navigate(
+        FolderPath::new(PathRoot::Drive('C'), vec!["fixture".into()]).into(),
+        later,
+    );
+    pane.poll(later);
+    let denied = Page::new(pane.phase(), Kind::Failed, 0, "", false, false);
+    assert_eq!(denied.system, "Permission refused by fixture");
+    assert_eq!(
+        denied.buttons.iter().map(|b| b.0).collect::<Vec<_>>(),
+        [Retry, Explorer]
+    );
+    let mut pages = Pages {
+        painted: Some((pane.generation(), denied)),
+        ..Default::default()
+    };
+    pages.input(&key(KeyName::Tab));
+    pages.input(&key(KeyName::Right));
+    assert_eq!(pages.input(&key(KeyName::Enter)), Some(Explorer));
+    pages.cancel();
+    assert_eq!(pages.input(&key(KeyName::Enter)), None);
+}
+
+#[test]
+fn empty_and_filtered_are_distinct_and_require_explicit_focus() {
+    let root = Fixture::new("empty-page");
+    let (mut pane, rx) = root.pane();
+    let mut details = Details::new(Skin::look_a());
+    finish(&mut details, &mut pane, &rx);
+    assert_eq!(kind(&pane), Some(Kind::Empty));
+    let mut page = Page::new(pane.phase(), Kind::Empty, 0, "", false, false);
+    assert_eq!(page.heading, "This folder is empty.");
+    page.buttons[0].1 = Rect::new(250., 200., 150., 28.);
+    let mut pages = Pages {
+        painted: Some((pane.generation(), page)),
+        ..Default::default()
+    };
+    assert_eq!(pages.input(&key(KeyName::Enter)), None);
+    pages.input(&key(KeyName::Tab));
+    assert_eq!(pages.input(&key(KeyName::Space)), Some(Explorer));
+    pane.navigate(
+        navigation::start_folder(&root.0).unwrap().into(),
+        Instant::now(),
+    );
+    assert!(!pages.matches(&pane));
+    assert_eq!(
+        Page::new(
+            &PanePhase::Ready { location: share() },
+            Kind::Empty,
+            0,
+            "",
+            false,
+            true
+        )
+        .heading,
+        "No visible items"
+    );
+}
+
+#[test]
+fn mockup_17_painter_and_actions() {
+    let root = Fixture::new("lost-page");
+    let output = std::env::var_os("MDFILE_PAGES_SPECIMEN");
+    for name in ["Films", "Müzik", "Series", "Photos archive"] {
+        fs::create_dir(root.0.join(name)).unwrap();
+    }
+    for (name, kb) in [("holiday-video.mp4", 418204), ("subtitles-ep04.tr.srt", 61)] {
+        fs::File::create_new(root.0.join(name))
+            .unwrap()
+            .set_len(if output.is_some() { kb * 1024 } else { 0 })
+            .unwrap();
+    }
+    let (mut pane, rx) = root.pane();
+    let s = Skin::look_a();
+    let mut d = Details::new(s);
+    finish(&mut d, &mut pane, &rx);
+    let now = Instant::now();
+    let mut gfx = Gfx::new();
+    let size = (1280., 800.);
+    let err = ListingError::unreachable(
+        share(),
+        "The network path was not found. (0x80070035)".into(),
+    );
+    for (name, phase) in [
+        (
+            "connecting",
+            PanePhase::Loading {
+                target: share(),
+                stage: LoadStage::Connecting,
+                started_at: now,
+            },
+        ),
+        ("offline", PanePhase::Failed(err)),
+        (
+            "lost",
+            PanePhase::Disconnected {
+                location: share(),
+                since: now,
+            },
+        ),
+        (
+            "denied",
+            PanePhase::Failed(ListingError::from_io(
+                share(),
+                &io::Error::new(io::ErrorKind::PermissionDenied, "Access is denied."),
+                true,
+            )),
+        ),
+        ("empty", PanePhase::Ready { location: share() }),
+    ] {
+        let kind = classify(&phase, true).unwrap();
+        let page = Page::new(&phase, kind, 6, "19:42", true, false);
+        let mut pages = Pages {
+            painted: Some((pane.generation(), page)),
+            ..Default::default()
+        };
+        for pal in [LIGHT, DARK] {
+            for scale in [1., 1.25, 1.5] {
+                let mut image = Bitmap::new((1280. * scale) as _, (800. * scale) as _);
+                let mut p = Painter::new(&mut image, &mut gfx, scale);
+                p.fill(Rect::new(0., 0., size.0, size.1), pal.page);
+                let lost = kind == Kind::Lost;
+                d.layout_below(
+                    size,
+                    if lost { 6 } else { 0 },
+                    if lost { s.page_banner } else { 0. },
+                );
+                let status = &pages.painted.as_ref().unwrap().1.status;
+                d.draw(
+                    &mut p,
+                    &pal,
+                    lost.then_some(&pane),
+                    false,
+                    Some(if kind == Kind::Empty {
+                        "0 items"
+                    } else {
+                        status
+                    }),
+                );
+                pages.paint(&mut p, &pal, s, d.pane_rect(size), true);
+                if let Some(dir) = &output {
+                    let path = PathBuf::from(dir).join(format!(
+                        "{name}-{}-{}.png",
+                        if pal.dark { "dark" } else { "light" },
+                        (scale * 100.) as u32
+                    ));
+                    image.write_png(&path).unwrap();
+                }
+            }
+        }
+        for (cmd, r) in pages.painted.as_ref().unwrap().1.buttons.clone() {
+            assert!(r.x >= 240. && r.right() <= 1280. && r.h == 28.);
+            let press = Event::Press {
+                x: r.cx(),
+                y: r.cy(),
+                button: Button::Left,
+                clicks: 1,
+            };
+            let release = Event::Release {
+                x: r.cx(),
+                y: r.cy(),
+                button: Button::Left,
+            };
+            assert_eq!(pages.input(&release), None);
+            pages.input(&press);
+            pages.blur();
+            assert_eq!(pages.input(&release), None);
+            pages.input(&press);
+            assert_eq!(pages.input(&release), Some(cmd));
+            #[cfg(feature = "a11y")]
+            {
+                let mut tree = a11y::Tree::new(a11y::id("Listing.Page"));
+                let (_, focus) = pages.nodes(&mut tree).unwrap();
+                tree.end(focus);
+                let id = button_id(pane.generation(), kind, cmd);
+                assert!(tree.accepts(id));
+                assert!(!tree.accepts(a11y::id("Details.Items")));
+                let click = Event::Action(accesskit::ActionRequest {
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: id,
+                    action: accesskit::Action::Click,
+                    data: None,
+                });
+                assert_eq!(pages.input(&click), Some(cmd));
+            }
+            pages.blur();
+        }
+    }
+}

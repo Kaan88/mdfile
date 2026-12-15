@@ -5,7 +5,7 @@ mod jump;
 mod paint;
 mod remap;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod widths;
 
 use crate::skin::Skin;
@@ -46,7 +46,7 @@ pub struct Activation {
 }
 impl Activation {
     fn at(pane: &RealPaneListing, row: Option<usize>) -> Option<Self> {
-        if pane.is_showing_previous() {
+        if pane.is_showing_previous() || matches!(pane.phase(), PanePhase::Disconnected { .. }) {
             return None;
         }
         let entry = pane.row(row?)?;
@@ -74,6 +74,8 @@ pub struct Details {
     skin: Skin,
     header: Rect,
     body: Rect,
+    dimmed: bool,
+    previous_viewport: bool,
     status: Rect,
     table: Table,
     widths: widths::Widths,
@@ -109,6 +111,8 @@ impl Details {
             skin,
             header: empty,
             body: empty,
+            dimmed: false,
+            previous_viewport: false,
             status: empty,
             table: Table::new(widths::columns(skin)).with_deferred_resize(false),
             widths: Default::default(),
@@ -155,12 +159,29 @@ impl Details {
     }
 
     pub fn layout(&mut self, (w, h): (f32, f32), count: usize) {
+        self.layout_below((w, h), count, 0.);
+    }
+
+    pub fn pane_rect(&self, (w, h): (f32, f32)) -> Rect {
         let s = self.skin;
+        let y = s.bar_rect(w).bottom();
+        Rect::new(
+            s.sidebar_w,
+            y,
+            (w - s.sidebar_w).max(0.),
+            (h - y - s.status_h).max(0.),
+        )
+    }
+
+    pub fn layout_below(&mut self, (w, h): (f32, f32), count: usize, banner: f32) {
+        let s = self.skin;
+        let pane = self.pane_rect((w, h));
+        self.dimmed = banner > 0.;
         self.status = Rect::new(0., h - s.status_h, w, s.status_h);
-        let x = s.sidebar_w + s.row_inset;
+        let x = pane.x + s.row_inset;
         self.header = Rect::new(
             x,
-            s.bar_rect(w).bottom(),
+            pane.y + banner,
             (w - x - s.row_inset).max(0.),
             s.header_h,
         );
@@ -312,6 +333,7 @@ impl Details {
     }
 
     pub fn navigation(&mut self) {
+        self.previous_viewport = false;
         self.reveal_pending = false;
         self.blur();
         self.replay.clear();
@@ -326,7 +348,28 @@ impl Details {
         self.rows.count = 0;
     }
 
+    pub fn begin_visit(&mut self, pane: &RealPaneListing) {
+        let previous = (self.rows.scroll, self.across);
+        self.navigation();
+        if pane.is_showing_previous() {
+            self.previous_viewport = true;
+            (self.rows.scroll, self.across) = previous;
+            self.rows.count = pane.row_count();
+        }
+    }
+
     pub fn update(&mut self, pane: &RealPaneListing, update: ListingUpdate) {
+        // A small folder can go straight from Quiet to Ready, with no
+        // intermediate empty layout to clamp the previous scroll offsets.
+        if self.previous_viewport && !pane.is_showing_previous() {
+            self.previous_viewport = false;
+            self.rows.scroll = 0.;
+            self.across = 0.;
+        }
+        if matches!(pane.phase(), PanePhase::Disconnected { .. }) {
+            self.blur();
+            self.clear_hover();
+        }
         let maps = if self.provisional {
             update.provisional_remap.into_iter().collect()
         } else {
@@ -778,7 +821,7 @@ impl Details {
             self.blur();
             return true;
         }
-        if pane.is_showing_previous() {
+        if pane.is_showing_previous() || matches!(pane.phase(), PanePhase::Disconnected { .. }) {
             return false;
         }
         if matches!(event,Event::Key(k) if k.name==Some(KeyName::Escape)) {

@@ -32,6 +32,7 @@ use crate::details::Details;
 use crate::navigation::{self, CONTROLS, Control, History};
 use crate::pathbar::{Action, AddressBar};
 use crate::skin::Skin;
+mod pages;
 
 /// Messages sent from worker threads to the window loop.
 pub enum Msg {
@@ -40,6 +41,7 @@ pub enum Msg {
     Address,
     Listing,
     Widths,
+    Recovery,
 }
 
 #[derive(Default)]
@@ -123,6 +125,7 @@ pub struct MdfileApp {
     select_name: Option<String>,
     select_parent_entry: bool,
     details: Details,
+    pages: pages::Pages,
     toast: Option<String>,
     state: AppState,
     window_key: WindowKey,
@@ -159,6 +162,7 @@ impl MdfileApp {
             select_name: None,
             select_parent_entry: false,
             details: Details::new(skin),
+            pages: Default::default(),
             toast: None,
             state,
             window_key,
@@ -346,8 +350,9 @@ impl MdfileApp {
         self.address.show(dest.folder.clone());
         self.select_name = dest.select.map(|f| f.name);
         self.toast = None;
-        self.details.navigation();
+        self.pages.depart();
         pane.navigate_with_hidden(self.address.base().clone(), reveal, now);
+        self.details.begin_visit(pane);
         self.history.request(pane, index, dest.folder);
     }
 
@@ -370,6 +375,7 @@ impl MdfileApp {
             }
             if let Some(pane) = &mut self.pane {
                 pane.refresh_visible(cx.now());
+                self.pages.observe(pane);
                 self.history.retry(pane);
                 self.schedule_listing(cx);
                 cx.request_redraw_all();
@@ -382,6 +388,7 @@ impl MdfileApp {
     }
 
     fn cancel_navigation(&mut self, now: Instant, size: (f32, f32)) {
+        self.pages.cancel();
         let Some(pane) = &mut self.pane else { return };
         let update = pane.cancel(now);
         self.history.clear_request();
@@ -572,6 +579,7 @@ impl MdfileApp {
                 return;
             };
             if update.changed {
+                self.pages.observe(pane);
                 self.details.update(pane, update);
                 self.details.layout(cx.size(), pane.row_count());
                 self.resolve_selection();
@@ -600,6 +608,7 @@ impl MdfileApp {
     }
 
     fn show_history(&mut self) {
+        self.pages.blur();
         self.queued_visit = None;
         self.details.blur();
         self.address.blur();
@@ -684,7 +693,10 @@ impl MdfileApp {
             return nodes.active.unwrap_or(nodes.popup);
         }
         let nodes = self.address.nodes(tree);
-        let (details, focus) = self.details.nodes(tree, self.pane.as_ref());
+        let (details, focus) = self
+            .pages
+            .nodes(tree)
+            .unwrap_or_else(|| self.details.nodes(tree, self.pane.as_ref()));
         let mut children = vec![];
         for control in CONTROLS {
             let label = control.label();
@@ -725,6 +737,7 @@ impl App for MdfileApp {
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         let w = cx.size().0;
         if press::is_lost(&event) {
+            self.pages.blur();
             self.let_go(cx);
             self.details.blur();
             self.schedule_listing(cx);
@@ -770,6 +783,7 @@ impl App for MdfileApp {
             if (!address_before && self.address.active())
                 || (taken && matches!(event, Event::Press { .. } | Event::Key(_)))
             {
+                self.pages.blur();
                 self.details.blur();
                 self.schedule_listing(cx);
             }
@@ -811,7 +825,13 @@ impl App for MdfileApp {
             {
                 cx.request_redraw_all();
             }
-            if (captured || !(taken || address_key))
+            // A Cancel may restore a selected row synchronously. Never replay
+            // its Enter or Release into the newly exposed list.
+            if self.page_blocks_details() {
+                if !taken && !address_key && self.pressed.held().is_none() {
+                    self.page_input(cx, &event);
+                }
+            } else if (captured || !(taken || address_key))
                 && let Some(pane) = self.pane.as_mut()
             {
                 let effect = self.details.route_input(pane, &event, cx.mods(), cx.now());
@@ -916,6 +936,7 @@ impl App for MdfileApp {
             Event::Focus(true) => {
                 if let Some(pane) = &mut self.pane {
                     pane.recover_remote(cx.now());
+                    self.pages.observe(pane);
                     self.history.retry(pane);
                 }
                 self.schedule_listing(cx);
@@ -933,6 +954,7 @@ impl App for MdfileApp {
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
         match message {
+            Msg::Recovery => self.poll_recovery(cx),
             Msg::Address => {
                 if let Some(action) = self.address.poll(cx.now()) {
                     self.address_action(cx, action);
@@ -969,6 +991,7 @@ impl App for MdfileApp {
                 self.message(cx, Msg::Address);
             }
             "listing" => self.message(cx, Msg::Listing),
+            "recovery" => self.poll_recovery(cx),
             "details" => {
                 self.schedule_details(cx);
                 cx.request_redraw_all();
@@ -1060,16 +1083,10 @@ impl App for MdfileApp {
             nav(self.hover),
             nav(self.pressed.held().copied()),
         );
-        self.details.layout(
-            cx.size(),
-            self.pane.as_ref().map_or(0, RealPaneListing::row_count),
-        );
-        self.details.draw(
+        self.draw_page(
             p,
-            &pal,
-            self.pane.as_ref(),
-            cx.focused() && !self.address.active(),
-            self.toast.as_deref(),
+            cx.size(),
+            cx.focused() && !self.address.active() && self.history_menu.is_none(),
         );
         let ime = self.address.draw(
             p,
@@ -1083,7 +1100,7 @@ impl App for MdfileApp {
         }
         cx.set_ime_focus(if self.history_menu.is_some() {
             None
-        } else if cx.focused() && !self.address.active() {
+        } else if cx.focused() && !self.address.active() && !self.page_blocks_details() {
             self.details.ime()
         } else {
             ime

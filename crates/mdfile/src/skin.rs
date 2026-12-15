@@ -83,6 +83,12 @@ pub struct Skin {
     pub sort_size: f32,
     pub row_hover: [Rgb; 2],
     pub sidebar_row_h: f32,
+    pub page_heading: f32,
+    pub page_icon: f32,
+    pub page_button: f32,
+    pub page_gap: f32,
+    pub page_banner: f32,
+    pub page_progress: f32,
 
     // Typography
     pub font_size: f32,
@@ -153,6 +159,12 @@ impl Skin {
             sort_size: 10.,
             row_hover: [rgb(0xececec), rgb(0x2b2b2b)],
             sidebar_row_h: 28.0,
+            page_heading: 17.,
+            page_icon: 40.,
+            page_button: 28.,
+            page_gap: 10.,
+            page_banner: 41.,
+            page_progress: 2.,
 
             font_size: 13.0,
             title_font_size: 13.0,

@@ -1,0 +1,456 @@
+//! Pane-local presentation of listing phases. Only the listing advances the clock.
+use super::*;
+use mdfile_core::{
+    listing::{Generation, ListingErrorKind, LoadStage},
+    location::{FolderPath, PathRoot},
+    net::{OpKind, OpSlot, SlotPoll, StartOpError},
+};
+use mdfile_win::shell_address::Recovery;
+use std::{io, time::SystemTime};
+
+mod paint;
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Cancel,
+    Retry,
+    Back,
+    Settings,
+    Explorer,
+}
+use Command::*;
+
+impl Command {
+    fn label(self) -> &'static str {
+        match self {
+            Cancel => "Cancel",
+            Retry => "Retry",
+            Back => "Go back",
+            Settings => "Open Network settings",
+            Explorer => "Open in Explorer",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Quiet,
+    Progress,
+    Connecting,
+    Failed,
+    Lost,
+    Empty,
+}
+
+fn kind(pane: &RealPaneListing) -> Option<Kind> {
+    classify(pane.phase(), pane.row_count() == 0 && !pane.view_pending())
+}
+
+fn classify(phase: &PanePhase, empty: bool) -> Option<Kind> {
+    match phase {
+        PanePhase::Loading { stage, .. } => Some(match stage {
+            LoadStage::Quiet => Kind::Quiet,
+            LoadStage::ProgressLine => Kind::Progress,
+            LoadStage::Connecting => Kind::Connecting,
+        }),
+        PanePhase::Failed(_) => Some(Kind::Failed),
+        PanePhase::Disconnected { .. } => Some(Kind::Lost),
+        PanePhase::Ready { .. } if empty => Some(Kind::Empty),
+        _ => None,
+    }
+}
+
+struct Page {
+    kind: Kind,
+    heading: String,
+    message: String,
+    system: String,
+    status: String,
+    buttons: Vec<(Command, Rect)>,
+}
+
+impl Page {
+    fn new(
+        phase: &PanePhase,
+        kind: Kind,
+        count: usize,
+        stamp: &str,
+        back: bool,
+        hidden: bool,
+    ) -> Self {
+        let mut page = Self {
+            kind,
+            heading: String::new(),
+            message: String::new(),
+            system: String::new(),
+            status: String::new(),
+            buttons: vec![],
+        };
+        let mut add = |action| page.buttons.push((action, Rect::new(0., 0., 0., 0.)));
+        match phase {
+            PanePhase::Loading {
+                stage: LoadStage::Connecting,
+                ..
+            } => {
+                page.heading = phase.connecting_label().unwrap();
+                page.message = "Still waiting for the server.".into();
+                page.status = "Connecting…".into();
+                add(Cancel);
+            }
+            PanePhase::Failed(e) => {
+                let offline = matches!(
+                    e.kind,
+                    ListingErrorKind::Unreachable | ListingErrorKind::TimedOut
+                );
+                if offline {
+                    page.heading = format!("Can't reach {}", e.location.display_path());
+                    page.message =
+                        "The server did not answer. Your other tabs and drives are not affected."
+                            .into();
+                    page.status = "Offline".into();
+                } else {
+                    page.heading = if e.offer_open_in_explorer {
+                        "Access denied"
+                    } else {
+                        "Can't open folder"
+                    }
+                    .into();
+                    page.message = e.summary.clone();
+                    page.status = page.heading.clone();
+                }
+                // An abandoned read has no OS reply. Say exactly what timed out.
+                page.system = e
+                    .system_message
+                    .clone()
+                    .unwrap_or_else(|| "The folder read timed out after 15 seconds.".into());
+                add(Retry);
+                if back {
+                    add(Back);
+                }
+                if e.offer_network_settings {
+                    add(Settings);
+                }
+                if e.offer_open_in_explorer {
+                    add(Explorer);
+                }
+            }
+            PanePhase::Disconnected { location, .. } => {
+                page.heading = format!("Connection to {} lost.", location.display_path());
+                page.message = format!("Showing the list as it was at {stamp}.");
+                page.status = format!(
+                    "{} {} · as of {stamp}",
+                    mdshared_app::fmt::count(count as u64),
+                    if count == 1 { "item" } else { "items" }
+                );
+                add(Retry);
+            }
+            PanePhase::Ready { .. } => {
+                page.heading = if hidden {
+                    "No visible items"
+                } else {
+                    "This folder is empty."
+                }
+                .into();
+                add(Explorer);
+            }
+            _ => {}
+        }
+        page
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Pages {
+    // Actions only target a painted page in the current generation.
+    painted: Option<(Generation, Page)>,
+    previous: Option<Page>,
+    focused: Option<Command>,
+    hover: Option<Command>,
+    pressed: Option<Command>,
+    scan: Option<(Instant, SystemTime)>,
+    worker: OpSlot<io::Result<()>>,
+}
+
+impl Pages {
+    pub(super) fn observe(&mut self, pane: &RealPaneListing) {
+        if let Some(at) = pane.scanned_at()
+            && self.scan.map(|s| s.0) != Some(at)
+        {
+            self.scan = Some((at, SystemTime::now()));
+        }
+        if !self.matches(pane) && self.painted.is_some() {
+            // Until the next paint, a press on the stale page must not
+            // select a row in an as-yet invisible replacement listing.
+            self.blur();
+            self.worker.cancel();
+        }
+    }
+
+    fn matches(&self, pane: &RealPaneListing) -> bool {
+        self.painted.as_ref().is_some_and(|(generation, p)| {
+            *generation == pane.generation() && Some(p.kind) == kind(pane)
+        })
+    }
+
+    pub(super) fn blur(&mut self) {
+        self.pressed = None;
+        self.focused = None;
+        self.hover = None;
+    }
+    pub(super) fn cancel(&mut self) {
+        self.blur();
+        self.painted = None;
+        self.previous = None;
+        self.worker.cancel();
+    }
+
+    pub(super) fn depart(&mut self) {
+        self.blur();
+        self.worker.cancel();
+        if let Some((_, page)) = self.painted.take()
+            && page.kind != Kind::Quiet
+        {
+            self.previous = Some(page);
+        }
+    }
+
+    fn start_recovery(
+        &mut self,
+        net: &NetServices,
+        request: Recovery,
+        now: Instant,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Instant, StartOpError> {
+        let target = match &request {
+            Recovery::Explorer(folder) => folder.clone(),
+            // Like known-folder lookup, the settings command is local even
+            // when the pane's server is in quarantine.
+            Recovery::NetworkSettings => FolderPath::new(PathRoot::Drive('C'), vec![]),
+        };
+        let deadline = now + net.config().stat_deadline;
+        self.worker.start(
+            &net.address_probes(),
+            target.into(),
+            OpKind::Stat,
+            None,
+            now,
+            wake,
+            move |cancel| dispatch(request, cancel, deadline),
+        )?;
+        Ok(deadline)
+    }
+
+    fn input(&mut self, event: &Event) -> Option<Command> {
+        let (_generation, page) = self.painted.as_ref()?;
+        let hit = |x, y| {
+            page.buttons
+                .iter()
+                .find(|(_, r)| r.contains(x, y))
+                .map(|b| b.0)
+        };
+        match event {
+            Event::PointerMove { x, y } => self.hover = hit(*x, *y),
+            Event::PointerLeave => self.hover = None,
+            Event::Press {
+                button: Button::Left,
+                x,
+                y,
+                clicks,
+                ..
+            } => {
+                self.pressed = hit(*x, *y).filter(|_| *clicks == 1);
+                self.focused = None;
+            }
+            Event::Release {
+                button: Button::Left,
+                x,
+                y,
+                ..
+            } => {
+                return self.pressed.take().filter(|a| Some(*a) == hit(*x, *y));
+            }
+            Event::Key(k) if !k.repeat && !page.buttons.is_empty() => {
+                let shift = Mods {
+                    shift: true,
+                    ..Default::default()
+                };
+                let plain = k.mods.none();
+                match k.name {
+                    Some(KeyName::Tab) if plain || k.mods == shift => {}
+                    Some(KeyName::Left | KeyName::Right) if plain => {}
+                    Some(KeyName::Enter | KeyName::Space) if plain => {
+                        // Never implicitly launch another app from an empty list.
+                        return self.focused.or_else(|| {
+                            page.buttons
+                                .first()
+                                .map(|b| b.0)
+                                .filter(|a| matches!(a, Cancel | Retry))
+                        });
+                    }
+                    _ => return None,
+                }
+                let n = page.buttons.len();
+                let reverse = k.mods.shift || k.name == Some(KeyName::Left);
+                let i = page.buttons.iter().position(|b| Some(b.0) == self.focused);
+                let next = if reverse {
+                    (i.unwrap_or(0) + n - 1) % n
+                } else {
+                    i.map_or(0, |i| (i + 1) % n)
+                };
+                self.focused = Some(page.buttons[next].0);
+            }
+            #[cfg(feature = "a11y")]
+            Event::Action(req) => {
+                let &(command, _) = page
+                    .buttons
+                    .iter()
+                    .find(|b| button_id(*_generation, page.kind, b.0) == req.target_node)?;
+                match req.action {
+                    accesskit::Action::Click => return Some(command),
+                    accesskit::Action::Focus => self.focused = Some(command),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(super) fn nodes(
+        &self,
+        tree: &mut a11y::Tree,
+    ) -> Option<(accesskit::NodeId, accesskit::NodeId)> {
+        let (generation, page) = self.painted.as_ref()?;
+        let root = a11y::id("Listing.Page");
+        let mut node = accesskit::Node::new(accesskit::Role::Group);
+        let label = format!("{} {} {}", page.heading, page.message, page.system);
+        node.set_label(if label.trim().is_empty() {
+            "Loading…"
+        } else {
+            label.trim()
+        });
+        node.set_live(accesskit::Live::Polite);
+        let mut focus = root;
+        let mut children = vec![];
+        for &(cmd, rect) in &page.buttons {
+            let id = button_id(*generation, page.kind, cmd);
+            tree.add(id, a11y::button(cmd.label(), cmd.label(), rect, false));
+            children.push(id);
+            if self.focused == Some(cmd) {
+                focus = id;
+            }
+        }
+        node.set_children(children);
+        tree.add(root, node);
+        Some((root, focus))
+    }
+}
+
+#[cfg(feature = "a11y")]
+fn button_id(generation: Generation, kind: Kind, action: Command) -> accesskit::NodeId {
+    a11y::id(&format!("Listing.{}.{kind:?}.{action:?}", generation.get()))
+}
+
+impl MdfileApp {
+    pub(super) fn page_blocks_details(&self) -> bool {
+        self.pages.painted.is_some() || self.pane.as_ref().and_then(kind).is_some()
+    }
+
+    pub(super) fn page_input(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) {
+        let Some(pane) = self.pane.as_ref() else {
+            return;
+        };
+        if !self.pages.matches(pane) {
+            return;
+        }
+        let before = (self.pages.pressed, self.pages.focused, self.pages.hover);
+        let action = self.pages.input(event);
+        if before != (self.pages.pressed, self.pages.focused, self.pages.hover) {
+            cx.request_redraw_all();
+        }
+        #[cfg(feature = "a11y")]
+        if matches!(event, Event::Action(_)) && (action.is_some() || self.pages.focused != before.1)
+        {
+            cx.cancel_ime_composition();
+            self.address.blur();
+        }
+        let Some(action) = action else { return };
+        match action {
+            Cancel => {
+                self.cancel_navigation(cx.now(), cx.size());
+                self.schedule_details(cx);
+            }
+            Back => self.control(cx, Control::Back),
+            Retry => {
+                if let Some(entry) = pane.target_location().and_then(|loc| {
+                    self.state
+                        .process
+                        .caches
+                        .net
+                        .reachability()
+                        .check_location(loc, cx.now())
+                }) {
+                    let seconds = entry.remaining(cx.now()).as_millis().div_ceil(1000);
+                    self.page_notice(
+                        cx,
+                        format!(
+                            "This server is temporarily unavailable. Try again in {seconds} s."
+                        ),
+                    );
+                } else if pane.active_read_id().is_none() {
+                    self.control(cx, Control::Refresh);
+                }
+            }
+            Settings | Explorer => {
+                let Some(folder) = pane.target_location().and_then(|l| l.as_folder()) else {
+                    return;
+                };
+                let request = if action == Explorer {
+                    Recovery::Explorer(folder.clone())
+                } else {
+                    Recovery::NetworkSettings
+                };
+                if self.pages.worker.is_pending() {
+                    return;
+                }
+                let proxy = cx.proxy();
+                match self.pages.start_recovery(
+                    &self.state.process.caches.net,
+                    request,
+                    cx.now(),
+                    move || {
+                        proxy.send(Msg::Recovery);
+                    },
+                ) {
+                    Ok(deadline) => cx.timer_at("recovery", deadline),
+                    Err(e) => self.page_notice(cx, e.to_string()),
+                }
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    fn page_notice(&mut self, cx: &mut Cx<'_, Msg>, text: String) {
+        self.toast = Some(text);
+        cx.timer_at("toast", cx.now() + Duration::from_secs(3));
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn poll_recovery(&mut self, cx: &mut Cx<'_, Msg>) {
+        match self.pages.worker.poll_io(cx.now()) {
+            SlotPoll::Ready(_, Err(e)) => self.page_notice(cx, format!("Could not open: {e}")),
+            SlotPoll::TimedOut { .. } => self.page_notice(cx, "Opening timed out.".into()),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(not(test))]
+use mdfile_win::shell_address::recover as dispatch;
+#[cfg(test)]
+fn dispatch(request: Recovery, _: &mdfile_core::net::CancelSignal, _: Instant) -> io::Result<()> {
+    Err(io::Error::other(format!("fake: {request:?}")))
+}
