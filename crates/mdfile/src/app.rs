@@ -995,6 +995,21 @@ impl MdfileApp {
     }
 
     #[cfg(feature = "a11y")]
+    fn accepts_input(
+        &self,
+        event: &Event,
+        accepts: impl FnOnce(accesskit::NodeId) -> bool,
+    ) -> bool {
+        let Event::Action(request) = event else {
+            return true;
+        };
+        // The served tree may still predate an opening menu. History owns
+        // its entire dispatch; address menus share the normal input path.
+        accepts(request.target_node)
+            && (self.history_menu.is_some() || self.address.accepts_target(request.target_node))
+    }
+
+    #[cfg(feature = "a11y")]
     fn build_nodes(&self, tree: &mut a11y::Tree, title: &str, scale: f32) -> accesskit::NodeId {
         let root = tree.root();
         if let Some(menu) = &self.history_menu {
@@ -1069,6 +1084,10 @@ impl App for MdfileApp {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        #[cfg(feature = "a11y")]
+        if !self.accepts_input(&event, |node| cx.accessibility_accepts(node)) {
+            return;
+        }
         let w = cx.size().0;
         if press::is_lost(&event) {
             self.let_go(cx);

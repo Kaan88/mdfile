@@ -686,9 +686,22 @@ impl AddressBar {
     }
 
     pub fn owns_tab(&self, reverse: bool) -> bool {
-        self.bar.field().preedit().is_some()
-            || self.bar.field_input().menu_open()
-            || (!reverse && self.bar.is_completion_open())
+        // PathBar's own_edit_key takes only plain Tab. An extra row
+        // (Retry, Cancel, Search) is not a completion suggestion.
+        self.bar.is_editing()
+            && (self.bar.field_input().menu_open()
+                || (!reverse
+                    && (self.bar.field().preedit().is_some()
+                        || (self.bar.is_completion_open() && !self.bar.completions().is_empty()))))
+    }
+
+    #[cfg(feature = "a11y")]
+    pub fn accepts_target(&self, node: mdshared_ui::a11y::accesskit::NodeId) -> bool {
+        !self.modal_popup()
+            || self
+                .bar
+                .a11y_target(&self.layout, "Address", node)
+                .is_some()
     }
 
     #[cfg(feature = "a11y")]
@@ -858,6 +871,7 @@ impl AddressBar {
             _ if mdshared_ui::press::is_lost(event) => {
                 bar.cancel();
                 if matches!(event, E::Focus(false)) {
+                    bar.preedit(None);
                     bar.end_edit();
                     bar.set_focused_item(None);
                     self.cancel_work();

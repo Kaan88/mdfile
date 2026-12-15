@@ -150,8 +150,12 @@ impl History {
         let at = match &self.pending {
             // A retired current visit still occupies its slot. Its failed
             // reopen is not a new visit from which Back should return here.
-            Some(Pending { index: Some(i), .. })
-                if *i == current && self.visits[current].retired =>
+            Some(pending)
+                if self.visits[current].retired
+                    && pending.index.map_or_else(
+                        || pending.folder == self.visits[current].folder,
+                        |i| i == current,
+                    ) =>
             {
                 current
             }

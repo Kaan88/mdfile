@@ -300,6 +300,35 @@ fn accessible_drive_ids_follow_letters_and_collapsed_children_are_inert() {
 }
 
 #[test]
+fn scrollbar_focus_follows_visible_page() {
+    use mdshared_ui::host::{Button, Event};
+    let mut side = Sidebar::new(Skin::look_a(), Preferences::default(), &fixtures());
+    side.layout(Rect {
+        h: 240.,
+        ..window()
+    });
+    side.scroll_by(9999.);
+    let (_, thumb) = side.sections.thumb(side.view).unwrap();
+    side.input(&Event::Press {
+        x: thumb.x + 1.,
+        y: thumb.cy(),
+        button: Button::Left,
+        clicks: 1,
+    });
+    let visible = |s: &Sidebar| {
+        let i = s.sections.index(s.input.focus.unwrap()).unwrap();
+        let r = s.rect(i);
+        assert!(r.y >= s.view.y && r.bottom() <= s.view.bottom());
+    };
+    visible(&side);
+    side.input(&Event::PointerMove {
+        x: thumb.x + 1.,
+        y: side.view.y,
+    });
+    visible(&side);
+}
+
+#[test]
 fn overlay_scrollbar_owns_hits_over_both_heading_and_rows() {
     let mut sidebar = Sidebar::new(Skin::look_a(), Preferences::default(), &fixtures());
     sidebar.layout(Rect {

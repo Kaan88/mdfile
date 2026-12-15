@@ -2,6 +2,34 @@ use super::*;
 use mdshared_text::Bitmap;
 use mdshared_ui::{gfx::Gfx, theme::LIGHT};
 
+#[test]
+fn extra_only_popup_does_not_claim_tab() {
+    let mut a = address();
+    a.bar.begin_edit_with("missing");
+    a.receive(Request::Submit, Err(io::ErrorKind::NotFound.into()));
+    render(&mut a);
+    assert!(a.bar.is_completion_open());
+    assert!(!a.owns_tab(false));
+}
+
+#[test]
+fn cancelled_composition_cannot_claim_tab() {
+    let mut a = address();
+    a.bar.begin_edit_with("draft");
+    render(&mut a);
+    a.test_event(&host::Event::Preedit(mdshared_ui::textfield::Preedit::new(
+        "ime".into(),
+        None,
+    )));
+    assert!(a.owns_tab(false));
+    assert!(!a.owns_tab(true));
+    a.test_event(&host::Event::Focus(false));
+    a.test_event(&host::Event::ImeDisabled);
+    assert!(!a.owns_tab(false));
+    a.bar.begin_edit_with("new");
+    assert!(!a.owns_tab(false));
+}
+
 impl AddressBar {
     pub(crate) fn render_test(&mut self) {
         render(self);
