@@ -3,24 +3,54 @@
 //! The caller owns expansion intent and listing lifetimes. To collapse a folder,
 //! omit its expansion when rebuilding. Descendant expansions can stay in the
 //! input: they take effect only when their parent listing is visible again.
+//!
+//! All path matching uses exact native [`Path`] component equality (case-sensitive
+//! and lossless over [`OsStr`], without case-folding, Unicode normalization, or
+//! filesystem canonicalization). Remapping compares two projections only when
+//! their roots match and relies on the caller to ensure both projections belong
+//! to the same drive or volume incarnation.
 
 use crate::listing::{CompactEntry, Snapshot};
-use mdshared_app::dirlist::Kind;
+use mdshared_app::dirlist::{CompactListing, Kind};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fmt;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(test)]
 mod tests;
 
 /// The visible rows of one directory in their existing sort order.
+///
+/// # Contract
+///
+/// While borrowed by a [`Projection`], implementations must remain stable and
+/// mutually consistent (no interior mutability altering row counts, ordering,
+/// entry names, or bound directory):
+/// - `entry(row)` must return `Some` for every `row < row_count()`, with an
+///   `entry.name` that is a single exact [`Component::Normal`] filename (no
+///   separators, `.`, `..`, prefixes, or empty names).
+/// - `row_of(path)` must resolve a visible direct child by its full native path
+///   with case-sensitive component equality and agree with `entry(row).name`.
+/// - `directory()` should return `Some(dir)` whenever the source knows the
+///   directory it was read from (as [`Snapshot::Prepared`] and
+///   [`CompactListing`] do). [`Projection::new`] validates any `Some(dir)`
+///   against the directory path where the source is mounted and rejects
+///   mispaired listings. Implementations returning `None` opt out of automatic
+///   binding verification, and the caller is responsible for mounting them only
+///   under their true directory.
 pub trait ListingSource {
     fn row_count(&self) -> usize;
     fn entry(&self, row: usize) -> Option<CompactEntry<'_>>;
 
     /// Find a visible row by its full native path, with case-sensitive names.
     fn row_of(&self, path: &Path) -> Option<usize>;
+
+    /// The directory this listing is bound to, if known by the source.
+    fn directory(&self) -> Option<&Path> {
+        None
+    }
 }
 
 impl ListingSource for Snapshot {
@@ -34,6 +64,32 @@ impl ListingSource for Snapshot {
 
     fn row_of(&self, path: &Path) -> Option<usize> {
         Snapshot::row_of(self, path)
+    }
+
+    fn directory(&self) -> Option<&Path> {
+        match self {
+            Self::Prepared(rows) => Some(rows.folder()),
+            #[cfg(test)]
+            Self::Fixture(_) => None,
+        }
+    }
+}
+
+impl ListingSource for CompactListing {
+    fn row_count(&self) -> usize {
+        self.len()
+    }
+
+    fn entry(&self, row: usize) -> Option<CompactEntry<'_>> {
+        CompactListing::entry(self, row)
+    }
+
+    fn row_of(&self, path: &Path) -> Option<usize> {
+        CompactListing::row_of(self, path)
+    }
+
+    fn directory(&self) -> Option<&Path> {
+        Some(self.folder())
     }
 }
 
@@ -160,9 +216,14 @@ impl fmt::Debug for Projection<'_> {
 }
 
 impl<'a> Projection<'a> {
-    /// Paths use native [`Path`] component equality throughout. Supply each
-    /// expansion by the full path of its folder row. Invisible or non-folder
-    /// candidates are ignored; the first expansion for a row wins.
+    /// Builds a flat Tree projection rooted at `root`.
+    ///
+    /// Paths use exact native [`Path`] component equality throughout. Supply
+    /// each expansion by the full path of its folder row. Invisible,
+    /// non-folder, malformed, or directory-mismatched candidates are ignored;
+    /// the first valid expansion for a row wins. If the root `source` reports
+    /// a bound [`ListingSource::directory`] that does not match `root`, an
+    /// empty projection is returned.
     pub fn new(
         root: &'a Path,
         source: &'a dyn ListingSource,
@@ -296,7 +357,9 @@ impl<'a> Projection<'a> {
         }
     }
 
-    /// The native identity of a real row. Status rows have no entry path.
+    /// The native identity of a real row. Status rows and entries with
+    /// malformed names (anything other than one exact [`Component::Normal`])
+    /// return `None`.
     pub fn path_at(&self, index: usize) -> Option<PathBuf> {
         let Row::Entry {
             directory, entry, ..
@@ -304,9 +367,10 @@ impl<'a> Projection<'a> {
         else {
             return None;
         };
-        Some(directory.join(entry.name))
+        join_entry_name(directory, entry.name)
     }
 
+    /// Look up a visible entry by its exact native path.
     pub fn row_of(&self, path: &Path) -> Option<usize> {
         let listing = &self.listings[*self.by_directory.get(path.parent()?)?];
         let (local, _) = find_entry(listing.source, path)?;
@@ -329,8 +393,9 @@ impl<'a> Projection<'a> {
         }
     }
 
-    /// Remap selected entries only. Hidden, removed and status rows drop out.
-    /// Compare projections from the same root and drive incarnation.
+    /// Remap selected entries only. Hidden, removed, malformed, and status rows
+    /// drop out. Only compare projections from the same root and drive/volume
+    /// incarnation.
     pub fn remap_row(&self, previous: &Self, old_row: usize) -> Option<usize> {
         if self.root != previous.root {
             return None;
@@ -338,9 +403,18 @@ impl<'a> Projection<'a> {
         self.row_of(&previous.path_at(old_row)?)
     }
 
-    /// Remap a cursor or scroll anchor. If collapse hid an entry, use its
-    /// nearest visible collapsed ancestor. A status anchor uses its owner.
-    /// A row that disappeared inside a still-open folder does not map to it.
+    /// Remap a cursor or scroll anchor between projections of the same root and
+    /// drive/volume incarnation.
+    ///
+    /// - A surviving entry maps to its new row.
+    /// - An entry with a malformed native name is rejected (`None`) rather than
+    ///   anchored.
+    /// - A status anchor maps to its owning folder if still visible as a folder.
+    /// - If collapse or a `Listed` -> `Loading`/`Failed` transition hid an
+    ///   entry or nested status row, this falls back to its nearest visible
+    ///   ancestor folder that currently has no live listing.
+    /// - A row that disappeared inside a still-`Listed` folder (or whose
+    ///   ancestor was replaced by a non-folder) returns `None`.
     pub fn remap_anchor(&self, previous: &Self, old_row: usize) -> Option<usize> {
         if self.root != previous.root {
             return None;
@@ -349,7 +423,8 @@ impl<'a> Projection<'a> {
             Row::Entry {
                 directory, entry, ..
             } => {
-                if let Some(exact) = self.row_of(&directory.join(entry.name)) {
+                let path = join_entry_name(directory, entry.name)?;
+                if let Some(exact) = self.row_of(&path) {
                     return Some(exact);
                 }
                 Some(directory)
@@ -369,7 +444,8 @@ impl<'a> Projection<'a> {
             if let Some(row) = self.row_of(directory) {
                 return matches!(
                     self.row(row)?,
-                    Row::Entry { entry, expanded: false, .. } if entry.kind == Kind::Folder
+                    Row::Entry { entry, .. }
+                        if entry.kind == Kind::Folder && !self.by_directory.contains_key(directory)
                 )
                 .then_some(row);
             }
@@ -394,6 +470,10 @@ impl<'a> Projection<'a> {
         candidates: Vec<(&'a Path, Branch<'a>)>,
         work: &mut Vec<Work<'a>>,
     ) {
+        if !source_matches_directory(source, directory) {
+            return;
+        }
+
         let listing = self.listings.len();
         self.by_directory.insert(directory, listing);
         self.listings.push(Listing {
@@ -410,7 +490,16 @@ impl<'a> Projection<'a> {
         let mut children: Vec<_> = candidates
             .into_iter()
             .filter_map(|(child, branch)| {
+                if let Branch::Listed(child_source) = branch
+                    && !source_matches_directory(child_source, child)
+                {
+                    return None;
+                }
                 if self.by_directory.contains_key(child) {
+                    return None;
+                }
+                let (row, entry) = find_entry(source, child)?;
+                if row >= end || entry.kind != Kind::Folder {
                     return None;
                 }
                 if let Some(seen) = seen_dirs.as_mut()
@@ -418,8 +507,7 @@ impl<'a> Projection<'a> {
                 {
                     return None;
                 }
-                let (row, entry) = find_entry(source, child)?;
-                (row < end && entry.kind == Kind::Folder).then_some((row, child, branch))
+                Some((row, child, branch))
             })
             .collect();
         children.sort_by_key(|&(row, _, _)| row);
@@ -479,8 +567,25 @@ impl<'a> Projection<'a> {
     }
 }
 
+fn source_matches_directory(source: &dyn ListingSource, directory: &Path) -> bool {
+    source.directory().is_none_or(|bound| bound == directory)
+}
+
+fn single_normal_name(name: &OsStr) -> Option<&OsStr> {
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(component)), None) if component == name => Some(component),
+        _ => None,
+    }
+}
+
+fn join_entry_name(directory: &Path, name: &OsStr) -> Option<PathBuf> {
+    Some(directory.join(single_normal_name(name)?))
+}
+
 fn find_entry<'a>(source: &'a dyn ListingSource, path: &Path) -> Option<(usize, CompactEntry<'a>)> {
+    let expected = single_normal_name(path.file_name()?)?;
     let row = source.row_of(path)?;
     let entry = source.entry(row)?;
-    (entry.name == path.file_name()?).then_some((row, entry))
+    (single_normal_name(entry.name)? == expected).then_some((row, entry))
 }

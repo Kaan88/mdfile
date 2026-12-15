@@ -3,7 +3,46 @@ use crate::listing::{Column, CompactView, Sort};
 use mdshared_app::dirlist::{Attributes, Entry, ReparseKind};
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
+
+fn test_root(name: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(r"C:\{name}"))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(format!("/{name}"))
+    }
+}
+
+fn other_test_root(name: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(r"D:\{name}"))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(format!("/other/{name}"))
+    }
+}
+
+fn fs_root() -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(r"C:\")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/")
+    }
+}
+
+fn with_trailing_sep(path: &Path) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push(MAIN_SEPARATOR_STR);
+    PathBuf::from(raw)
+}
 
 fn default_view() -> CompactView {
     CompactView {
@@ -55,8 +94,9 @@ fn plain_attributes() -> Attributes {
     }
 }
 
-/// Synthetic 100k+ row source that never materializes a per-row table and
-/// counts every access to prove collapsed construction touches zero rows.
+/// Synthetic 100k+ row source that preallocates `names` so `entry()` can return
+/// borrowed `&OsStr` values, while counting every `ListingSource` call to prove
+/// `Projection::new` never enumerates untouched rows.
 struct SyntheticSource {
     directory: PathBuf,
     count: usize,
@@ -130,6 +170,10 @@ impl ListingSource for SyntheticSource {
         let row: usize = suffix.parse().ok()?;
         (row < self.count).then_some(row)
     }
+
+    fn directory(&self) -> Option<&Path> {
+        Some(&self.directory)
+    }
 }
 
 /// Lossless native-name source supporting non-UTF-8 bytes (Unix) and unpaired
@@ -171,11 +215,15 @@ impl ListingSource for NativeSource {
             .iter()
             .position(|(name, _)| name.as_os_str() == needle)
     }
+
+    fn directory(&self) -> Option<&Path> {
+        Some(&self.directory)
+    }
 }
 
 #[test]
 fn collapsed_100k_root_uses_one_span_without_enumerating_rows() {
-    let root = PathBuf::from(r"C:\bench");
+    let root = test_root("bench");
     let source = SyntheticSource::new(root.clone(), 100_000, 100);
 
     let projection = Projection::new(&root, &source, std::iter::empty());
@@ -226,7 +274,7 @@ fn collapsed_100k_root_uses_one_span_without_enumerating_rows() {
 
 #[test]
 fn expanding_two_folders_in_100k_root_touches_only_candidates() {
-    let root = PathBuf::from(r"C:\bench");
+    let root = test_root("bench");
     let source = SyntheticSource::new(root.clone(), 100_000, 100);
     let child_a_dir = root.join("item_000100");
     let child_b_dir = root.join("item_090000");
@@ -303,7 +351,7 @@ fn expanding_two_folders_in_100k_root_touches_only_candidates() {
 
 #[test]
 fn mockup_06_depth_first_tree_and_independent_sorting() {
-    let root = PathBuf::from(r"C:\dev\mdfile");
+    let root = test_root("dev").join("mdfile");
     let crates_dir = root.join("crates");
     let core_dir = crates_dir.join("mdfile-core");
     let docs_dir = root.join("docs");
@@ -428,7 +476,7 @@ fn mockup_06_depth_first_tree_and_independent_sorting() {
 
 #[test]
 fn failed_and_empty_branches_and_inert_descendants() {
-    let root = PathBuf::from(r"C:\work");
+    let root = test_root("work");
     let empty_dir = root.join("empty");
     let failed_dir = root.join("locked");
     let nested_under_failed = failed_dir.join("sub");
@@ -500,7 +548,7 @@ fn failed_and_empty_branches_and_inert_descendants() {
 
 #[test]
 fn empty_root_and_boundary_expansions() {
-    let root = PathBuf::from(r"C:\empty");
+    let root = test_root("empty");
     let empty_snap = snapshot(vec![], &default_view());
     let proj = Projection::new(&root, &empty_snap, std::iter::empty());
     assert!(proj.is_empty());
@@ -513,7 +561,7 @@ fn empty_root_and_boundary_expansions() {
     assert!(proj.parent_row(0).is_none());
 
     // Adjacent folders at row 0 and last row (row 1).
-    let dir2 = PathBuf::from(r"C:\adj");
+    let dir2 = test_root("adj");
     let a = dir2.join("a");
     let b = dir2.join("b");
     let adj_snap = snapshot(
@@ -542,14 +590,14 @@ fn empty_root_and_boundary_expansions() {
 
 #[test]
 fn ignores_non_folders_hidden_duplicates_and_unrelated_candidates() {
-    let root = PathBuf::from(r"C:\work");
+    let root = test_root("work");
     let dir_a = root.join("a");
-    let dir_a_slash = PathBuf::from(r"C:\work\a\");
+    let dir_a_slash = with_trailing_sep(&dir_a);
     let hidden_dir = root.join("secret");
     let file_b = root.join("b.txt");
     let link_c = root.join("junction");
-    let other_root = PathBuf::from(r"D:\elsewhere\a");
-    let drive_root = PathBuf::from(r"C:\");
+    let other_root = other_test_root("elsewhere").join("a");
+    let system_root = fs_root();
 
     let root_snap = snapshot(
         vec![
@@ -573,7 +621,7 @@ fn ignores_non_folders_hidden_duplicates_and_unrelated_candidates() {
             (link_c.as_path(), Branch::Loading),              // link/other: ignored
             (other_root.as_path(), Branch::Loading),          // unrelated: ignored
             (root.as_path(), Branch::Loading),                // root itself: ignored
-            (drive_root.as_path(), Branch::Loading),          // no parent: ignored
+            (system_root.as_path(), Branch::Loading),         // no parent: ignored
         ],
     );
 
@@ -598,7 +646,7 @@ fn ignores_non_folders_hidden_duplicates_and_unrelated_candidates() {
 
 #[test]
 fn exact_native_identity_case_sensitive_and_lossless() {
-    let root = PathBuf::from(r"C:\native");
+    let root = test_root("native");
 
     #[cfg(windows)]
     let (weird_dir_name, weird_file_name) = {
@@ -671,7 +719,7 @@ fn exact_native_identity_case_sensitive_and_lossless() {
 
 #[test]
 fn collapse_reexpand_and_selection_remap_lookup() {
-    let root = PathBuf::from(r"C:\tree");
+    let root = test_root("tree");
     let a = root.join("a");
     let b = a.join("b");
     let c = root.join("c");
@@ -765,7 +813,7 @@ fn collapse_reexpand_and_selection_remap_lookup() {
 
 #[test]
 fn remap_anchor_distinguishes_collapse_from_deletion_and_type_change() {
-    let root = PathBuf::from(r"C:\tree");
+    let root = test_root("tree");
     let a = root.join("a");
     let b = a.join("b");
 
@@ -845,7 +893,7 @@ fn remap_anchor_distinguishes_collapse_from_deletion_and_type_change() {
     assert_eq!(after_collapse_a.remap_anchor(&prev_loading, 2), Some(0));
 
     // Case 5: cross-root projections never remap.
-    let other_root = PathBuf::from(r"D:\other");
+    let other_root = other_test_root("other");
     let other_snap = snapshot(vec![folder(&other_root, "a")], &default_view());
     let other_proj = Projection::new(&other_root, &other_snap, std::iter::empty());
     assert_eq!(other_proj.remap_row(&prev_listed, 0), None);
@@ -853,9 +901,9 @@ fn remap_anchor_distinguishes_collapse_from_deletion_and_type_change() {
 }
 
 #[test]
-fn deep_nesting_and_unc_and_drive_roots() {
+fn deep_nesting_and_filesystem_roots() {
     // Deep hierarchy (256 levels) runs iteratively without recursion.
-    let root = PathBuf::from(r"\\server\share");
+    let root = test_root("deep");
     let mut dirs = vec![root.clone()];
     for i in 0..256 {
         dirs.push(dirs[i].join(format!("d{i}")));
@@ -889,23 +937,49 @@ fn deep_nesting_and_unc_and_drive_roots() {
     assert_eq!(proj.path_at(256), Some(leaf_path.clone()));
     assert_eq!(proj.row_of(&leaf_path), Some(256));
 
-    // Collapse top UNC child: leaf anchor falls back to row 0.
+    // Collapse top child: leaf anchor falls back to row 0.
     let collapsed = Projection::new(&root, &sources[0], std::iter::empty());
     assert_eq!(collapsed.remap_anchor(&proj, 256), Some(0));
 
-    // Drive root C:\ works cleanly too.
-    let drive_root = PathBuf::from(r"C:\");
-    let win_dir = drive_root.join("Windows");
-    let drive_snap = snapshot(vec![folder(&drive_root, "Windows")], &default_view());
-    let win_snap = snapshot(vec![file(&win_dir, "notepad.exe", 42)], &default_view());
-    let drive_proj = Projection::new(
-        &drive_root,
-        &drive_snap,
-        [(win_dir.as_path(), Branch::Listed(&win_snap))],
+    // Filesystem root (`C:\` on Windows, `/` on Unix) works cleanly too.
+    let top_root = fs_root();
+    let sub_dir = top_root.join("system");
+    let top_snap = snapshot(vec![folder(&top_root, "system")], &default_view());
+    let sub_snap = snapshot(vec![file(&sub_dir, "init.bin", 42)], &default_view());
+    let top_proj = Projection::new(
+        &top_root,
+        &top_snap,
+        [(sub_dir.as_path(), Branch::Listed(&sub_snap))],
     );
-    assert_eq!(drive_proj.parent_row(0), None);
-    assert_eq!(drive_proj.parent_row(1), Some(0));
-    assert_eq!(drive_proj.row_of(&win_dir.join("notepad.exe")), Some(1));
+    assert_eq!(top_proj.parent_row(0), None);
+    assert_eq!(top_proj.parent_row(1), Some(0));
+    assert_eq!(top_proj.row_of(&sub_dir.join("init.bin")), Some(1));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_unc_and_drive_roots() {
+    let unc = PathBuf::from(r"\\server\share");
+    let child = unc.join("docs");
+    let unc_src = NativeSource::new(unc.clone(), vec![(OsString::from("docs"), Kind::Folder)]);
+    let child_src = NativeSource::new(
+        child.clone(),
+        vec![(OsString::from("readme.txt"), Kind::File)],
+    );
+
+    let proj = Projection::new(
+        &unc,
+        &unc_src,
+        [(child.as_path(), Branch::Listed(&child_src))],
+    );
+    assert_eq!(proj.len(), 2);
+    assert_eq!(proj.parent_row(0), None);
+    assert_eq!(proj.parent_row(1), Some(0));
+    assert_eq!(proj.path_at(1), Some(child.join("readme.txt")));
+    assert_eq!(proj.row_of(&child.join("readme.txt")), Some(1));
+
+    let collapsed = Projection::new(&unc, &unc_src, std::iter::empty());
+    assert_eq!(collapsed.remap_anchor(&proj, 1), Some(0));
 }
 
 #[test]
@@ -935,7 +1009,7 @@ fn inconsistent_listing_source_cannot_return_out_of_bounds_row() {
         }
     }
 
-    let root = PathBuf::from(r"C:\lying");
+    let root = test_root("lying");
     let src = LyingSource {
         reported_len: Cell::new(2),
     };
@@ -947,7 +1021,7 @@ fn inconsistent_listing_source_cannot_return_out_of_bounds_row() {
 
 #[test]
 fn resort_and_filter_remap_selection_and_anchors() {
-    let root = PathBuf::from(r"C:\proj");
+    let root = test_root("proj");
     let docs = root.join("docs");
     let src = root.join("src");
 
@@ -1032,4 +1106,341 @@ fn resort_and_filter_remap_selection_and_anchors() {
     assert_eq!(after_filter.remap_anchor(&prev, 1), None); // still-open parent
     assert_eq!(after_filter.remap_row(&prev, 2), Some(1)); // PLAN.md survives
     assert_eq!(after_filter.remap_row(&prev, 6), Some(4)); // main.rs shifted
+}
+
+#[test]
+fn remap_anchor_falls_back_when_listed_folder_becomes_loading_or_failed() {
+    let root = test_root("tree");
+    let a = root.join("a");
+    let b = a.join("b");
+
+    let root_snap = snapshot(
+        vec![folder(&root, "a"), file(&root, "root.txt", 1)],
+        &default_view(),
+    );
+    let a_snap = snapshot(vec![folder(&a, "b"), file(&a, "a.txt", 1)], &default_view());
+    let b_snap = snapshot(vec![file(&b, "deep.txt", 1)], &default_view());
+
+    let prev_listed = Projection::new(
+        &root,
+        &root_snap,
+        [
+            (a.as_path(), Branch::Listed(&a_snap)),
+            (b.as_path(), Branch::Listed(&b_snap)),
+        ],
+    );
+    // 0: a, 1: b, 2: deep.txt, 3: a.txt, 4: root.txt
+    assert_eq!(prev_listed.row_of(&b.join("deep.txt")), Some(2));
+    assert_eq!(prev_listed.row_of(&a.join("a.txt")), Some(3));
+
+    // Also test a nested Status row under `b` when `a` transitions Listed -> Loading/Failed.
+    let prev_nested_loading = Projection::new(
+        &root,
+        &root_snap,
+        [
+            (a.as_path(), Branch::Listed(&a_snap)),
+            (b.as_path(), Branch::Loading),
+        ],
+    );
+    // 0: a, 1: b, 2: Status::Loading(b), 3: a.txt, 4: root.txt
+
+    for branch in [Branch::Loading, Branch::Failed("Network timeout")] {
+        let next_a = Projection::new(&root, &root_snap, [(a.as_path(), branch)]);
+        // 0: a (expanded: true, no live Listing), 1: Status(a), 2: root.txt
+        assert_eq!(next_a.len(), 3);
+        assert_eq!(next_a.remap_row(&prev_listed, 2), None);
+        assert_eq!(next_a.remap_row(&prev_listed, 3), None);
+        // Direct child `a/a.txt`, direct subfolder `a/b`, nested `a/b/deep.txt`,
+        // and nested status row all anchor to visible folder `a` (row 0).
+        assert_eq!(next_a.remap_anchor(&prev_listed, 1), Some(0));
+        assert_eq!(next_a.remap_anchor(&prev_listed, 2), Some(0));
+        assert_eq!(next_a.remap_anchor(&prev_listed, 3), Some(0));
+        assert_eq!(next_a.remap_anchor(&prev_nested_loading, 2), Some(0));
+        // Surviving root entry still maps directly.
+        assert_eq!(next_a.remap_anchor(&prev_listed, 4), Some(2));
+
+        // Transitioning only `b` (while `a` stays Listed) anchors `deep.txt` to `b` (row 1).
+        let next_b = Projection::new(
+            &root,
+            &root_snap,
+            [
+                (a.as_path(), Branch::Listed(&a_snap)),
+                (b.as_path(), branch),
+            ],
+        );
+        assert_eq!(next_b.remap_anchor(&prev_listed, 2), Some(1));
+        assert_eq!(next_b.remap_anchor(&prev_listed, 3), Some(3));
+    }
+
+    // Contrast: `deep.txt` removed while `b` remains Listed (now empty) -> MUST stay None.
+    let b_empty = snapshot(vec![], &default_view());
+    let still_listed_empty = Projection::new(
+        &root,
+        &root_snap,
+        [
+            (a.as_path(), Branch::Listed(&a_snap)),
+            (b.as_path(), Branch::Listed(&b_empty)),
+        ],
+    );
+    assert_eq!(still_listed_empty.remap_anchor(&prev_listed, 2), None);
+}
+
+#[test]
+fn malformed_adapter_names_cannot_escape_or_forge_identity() {
+    let root = test_root("tree");
+    let sub = root.join("sub");
+    let escape_target = root.join("sibling.txt");
+
+    let mut bad_names: Vec<OsString> = vec![
+        OsString::from(""),
+        OsString::from("."),
+        OsString::from(".."),
+        OsString::from("../sibling.txt"),
+        OsString::from("nested/child.txt"),
+        OsString::from("trailing/"),
+        OsString::from("trailing/."),
+        OsString::from("./curdir"),
+        OsString::from("/abs.txt"),
+    ];
+    #[cfg(windows)]
+    {
+        bad_names.extend([
+            OsString::from(r"..\sibling.txt"),
+            OsString::from(r"nested\child.txt"),
+            OsString::from(r"trailing\"),
+            OsString::from(r"\abs.txt"),
+            escape_target.as_os_str().to_os_string(),
+            OsString::from("C:relative.txt"),
+        ]);
+    }
+
+    let root_src = NativeSource::new(
+        root.clone(),
+        vec![
+            (OsString::from("sub"), Kind::Folder),
+            (OsString::from("sibling.txt"), Kind::File),
+        ],
+    );
+    let bad_entries: Vec<(OsString, Kind)> = bad_names
+        .iter()
+        .cloned()
+        .map(|name| (name, Kind::File))
+        .collect();
+    let bad_sub_src = NativeSource::new(sub.clone(), bad_entries);
+
+    let prev = Projection::new(
+        &root,
+        &root_src,
+        [(sub.as_path(), Branch::Listed(&bad_sub_src))],
+    );
+    let collapsed = Projection::new(&root, &root_src, std::iter::empty());
+    let loading = Projection::new(&root, &root_src, [(sub.as_path(), Branch::Loading)]);
+
+    assert_eq!(prev.row_of(&escape_target), Some(1 + bad_names.len()));
+
+    for row_idx in 1..=bad_names.len() {
+        assert_eq!(
+            prev.path_at(row_idx),
+            None,
+            "malformed name {:?} must not produce a path",
+            bad_names[row_idx - 1]
+        );
+        assert_eq!(
+            prev.remap_row(&prev, row_idx),
+            None,
+            "malformed name {:?} must not remap to another row",
+            bad_names[row_idx - 1]
+        );
+        assert_eq!(
+            collapsed.remap_row(&prev, row_idx),
+            None,
+            "malformed name {:?} must not remap on collapse",
+            bad_names[row_idx - 1]
+        );
+        assert_eq!(
+            collapsed.remap_anchor(&prev, row_idx),
+            None,
+            "malformed name {:?} must be rejected rather than anchored on collapse",
+            bad_names[row_idx - 1]
+        );
+        assert_eq!(
+            loading.remap_anchor(&prev, row_idx),
+            None,
+            "malformed name {:?} must be rejected rather than anchored on Loading",
+            bad_names[row_idx - 1]
+        );
+    }
+
+    // A malformed folder name in an adapter cannot be expanded or looked up either.
+    struct BadFolderAdapter {
+        dir: PathBuf,
+        bad_name: OsString,
+    }
+    impl ListingSource for BadFolderAdapter {
+        fn row_count(&self) -> usize {
+            1
+        }
+        fn entry(&self, row: usize) -> Option<CompactEntry<'_>> {
+            (row == 0).then(|| CompactEntry {
+                name: self.bad_name.as_os_str(),
+                kind: Kind::Folder,
+                size: 0,
+                modified: None,
+                created: None,
+                attributes: plain_attributes(),
+            })
+        }
+        fn row_of(&self, path: &Path) -> Option<usize> {
+            (path.parent() == Some(self.dir.as_path())).then_some(0)
+        }
+        fn directory(&self) -> Option<&Path> {
+            Some(&self.dir)
+        }
+    }
+
+    let bad_folder_src = BadFolderAdapter {
+        dir: root.clone(),
+        bad_name: OsString::from("evil/"),
+    };
+    let evil_dir = root.join("evil");
+    let bad_proj = Projection::new(
+        &root,
+        &bad_folder_src,
+        [(evil_dir.as_path(), Branch::Loading)],
+    );
+    assert_eq!(bad_proj.expanded_count(), 0);
+    assert_eq!(bad_proj.len(), 1);
+    assert_eq!(bad_proj.path_at(0), None);
+    assert_eq!(bad_proj.row_of(&evil_dir), None);
+}
+
+#[test]
+fn snapshot_prepared_through_projection_and_mispaired_binding() {
+    use mdshared_app::dirlist::{BatchOptions, CompactEvent, CompactRead, StreamHooks};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!(
+        "mdfile-treelist-prepared-{}-{id}",
+        std::process::id()
+    ));
+    let docs = base.join("docs");
+    let src = base.join("src");
+    std::fs::create_dir_all(&docs).expect("create docs");
+    std::fs::create_dir_all(&src).expect("create src");
+    let _guard = TempDir(base.clone());
+    std::fs::write(base.join("README.md"), b"readme").expect("write README.md");
+    std::fs::write(docs.join("PLAN.md"), b"plan").expect("write PLAN.md");
+    std::fs::write(src.join("lib.rs"), b"lib").expect("write lib.rs");
+
+    let read_prepared = |dir: &Path, view: CompactView| -> CompactListing {
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let mut read = CompactRead::start(
+            dir.to_path_buf(),
+            view,
+            BatchOptions::new(),
+            move || {
+                let _ = tx.try_send(());
+            },
+            StreamHooks::new(),
+        )
+        .expect("start CompactRead");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            for event in read.take_events() {
+                if let CompactEvent::Complete(_, result) = event {
+                    return result.expect("CompactRead complete");
+                }
+            }
+            let now = Instant::now();
+            assert!(now < deadline, "CompactRead timed out");
+            let _ = rx.recv_timeout(deadline.saturating_duration_since(now));
+        }
+    };
+
+    let root_compact = read_prepared(&base, default_view());
+    let docs_compact = read_prepared(&docs, default_view());
+    let src_compact = read_prepared(&src, default_view());
+
+    let root_snap = Snapshot::Prepared(root_compact);
+    let docs_snap = Snapshot::Prepared(docs_compact.clone());
+    let src_snap = Snapshot::Prepared(src_compact);
+
+    // 1. Valid Snapshot::Prepared root and child projection works end-to-end.
+    let valid = Projection::new(
+        &base,
+        &root_snap,
+        [(docs.as_path(), Branch::Listed(&docs_snap))],
+    );
+    // 0: docs, 1: docs/PLAN.md, 2: src, 3: README.md
+    assert_eq!(valid.len(), 4);
+    assert_eq!(valid.expanded_count(), 1);
+    assert_eq!(valid.path_at(1), Some(docs.join("PLAN.md")));
+    assert_eq!(valid.row_of(&docs.join("PLAN.md")), Some(1));
+    assert_eq!(valid.parent_row(1), Some(0));
+
+    // Trailing separator on the mounted path is component-equal and still binds cleanly.
+    let docs_trailing = with_trailing_sep(&docs);
+    let valid_trailing = Projection::new(
+        &base,
+        &root_snap,
+        [(docs_trailing.as_path(), Branch::Listed(&docs_compact))],
+    );
+    assert_eq!(valid_trailing.len(), 4);
+    assert_eq!(valid_trailing.expanded_count(), 1);
+    assert_eq!(valid_trailing.row_of(&docs.join("PLAN.md")), Some(1));
+
+    // Real Snapshot::Prepared transitions Listed -> Loading -> collapsed keep anchor on `docs`.
+    let docs_loading = Projection::new(&base, &root_snap, [(docs.as_path(), Branch::Loading)]);
+    assert_eq!(docs_loading.remap_row(&valid, 1), None);
+    assert_eq!(docs_loading.remap_anchor(&valid, 1), Some(0));
+    assert_eq!(docs_loading.remap_row(&valid, 3), Some(3));
+
+    // 2. Mispaired child: mounting `src_snap` under `docs` must be rejected, not forge `docs/lib.rs`.
+    let mispaired_child = Projection::new(
+        &base,
+        &root_snap,
+        [(docs.as_path(), Branch::Listed(&src_snap))],
+    );
+    assert_eq!(mispaired_child.expanded_count(), 0);
+    assert_eq!(mispaired_child.len(), 3);
+    assert_eq!(mispaired_child.row_of(&docs.join("lib.rs")), None);
+    assert!(matches!(
+        mispaired_child.row(0),
+        Some(Row::Entry {
+            expanded: false,
+            ..
+        })
+    ));
+
+    // A mispaired candidate followed by a valid candidate for the same folder does not poison it.
+    let recovered = Projection::new(
+        &base,
+        &root_snap,
+        [
+            (docs.as_path(), Branch::Listed(&src_snap)),
+            (docs.as_path(), Branch::Listed(&docs_snap)),
+        ],
+    );
+    assert_eq!(recovered.expanded_count(), 1);
+    assert_eq!(recovered.row_of(&docs.join("PLAN.md")), Some(1));
+
+    // 3. Mispaired root (wrong folder or wrong case): rejected as an empty projection.
+    let mispaired_root = Projection::new(&base, &docs_snap, std::iter::empty());
+    assert!(mispaired_root.is_empty());
+    assert_eq!(mispaired_root.len(), 0);
+    assert_eq!(mispaired_root.path_at(0), None);
+
+    let wrong_case_docs = base.join("DOCS");
+    let mispaired_case_root = Projection::new(&wrong_case_docs, &docs_snap, std::iter::empty());
+    assert!(mispaired_case_root.is_empty());
 }
