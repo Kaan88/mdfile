@@ -11,15 +11,15 @@ use mdshared_ui::{
 };
 use std::{fs, path::PathBuf, sync::mpsc, time::Duration};
 
-pub(super) struct Fixture(pub(super) PathBuf);
+pub(crate) struct Fixture(pub(crate) PathBuf);
 impl Fixture {
-    pub(super) fn new(label: &str) -> Self {
+    pub(crate) fn new(label: &str) -> Self {
         let path =
             std::env::temp_dir().join(format!("mdfile-details-{label}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
-    pub(super) fn pane(&self) -> (RealPaneListing, mpsc::Receiver<()>) {
+    pub(crate) fn pane(&self) -> (RealPaneListing, mpsc::Receiver<()>) {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut pane = real_pane_listing(&NetServices::default(), move || {
             let _ = tx.try_send(());
@@ -37,7 +37,7 @@ impl Drop for Fixture {
     }
 }
 
-pub(super) fn finish(d: &mut Details, pane: &mut RealPaneListing, rx: &mpsc::Receiver<()>) {
+pub(crate) fn finish(d: &mut Details, pane: &mut RealPaneListing, rx: &mpsc::Receiver<()>) {
     let until = Instant::now() + Duration::from_secs(10);
     loop {
         let now = Instant::now();
@@ -1375,6 +1375,37 @@ fn interleave_live_text_then_down_navigates_from_match() {
     );
     drain(&mut d, &mut pane);
     assert_eq!(d.selection().single(), Some(2));
+}
+
+#[test]
+fn page_review_empty_refresh_cancels_resize_and_scroll_capture() {
+    for pointer in [(846., 97.), (1270., 120.)] {
+        let root = Fixture::new("empty-capture");
+        for i in 0..32 {
+            fs::write(root.0.join(i.to_string()), []).unwrap();
+        }
+        let (mut pane, rx) = root.pane();
+        let mut d = Details::new(Skin::look_a());
+        finish(&mut d, &mut pane, &rx);
+        d.pointer = pointer;
+        d.press(Button::Left, 1, Mods::default());
+        assert!(d.captured());
+        for i in 0..32 {
+            fs::remove_file(root.0.join(i.to_string())).unwrap();
+        }
+        pane.refresh_visible(Instant::now());
+        let end = Instant::now() + Duration::from_secs(5);
+        while pane.row_count() != 0 {
+            assert!(Instant::now() < end);
+            let update = pane.poll(Instant::now());
+            if update.changed {
+                d.update(&pane, update);
+            }
+            std::thread::yield_now();
+        }
+        assert!(matches!(pane.phase(), PanePhase::Ready { .. }));
+        assert!(!d.captured(), "page took over at {pointer:?}");
+    }
 }
 
 #[test]

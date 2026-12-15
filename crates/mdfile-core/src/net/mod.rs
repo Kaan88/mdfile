@@ -146,6 +146,12 @@ pub trait DriveClassifier: Send + Sync {
         true
     }
 
+    /// Whether an explicit directory can skip the address stat for this letter.
+    /// A live classifier can isolate probes even before discovery is complete.
+    fn drive_known(&self, _letter: char) -> bool {
+        self.drive_letters_known()
+    }
+
     /// Classifies an ASCII drive letter (callers pass uppercase, implementations should handle any case).
     fn classify_drive(&self, drive_letter: char) -> DriveRemote;
 
@@ -335,7 +341,7 @@ impl UnreachableEntry {
     /// User-facing reason string explaining why the host was short-circuited.
     pub fn reason(&self) -> String {
         format!(
-            "Host {} is temporarily marked unreachable after a recent timeout.",
+            "Host {} was temporarily marked unreachable after a timeout.",
             self.server.display_host()
         )
     }

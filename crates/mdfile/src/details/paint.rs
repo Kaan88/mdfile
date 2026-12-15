@@ -53,7 +53,12 @@ impl Details {
         let px = p.px();
         let hot = self.hit();
         p.fill(
-            Rect::new(s.sidebar_w, h.bottom() - px, h.w + 2. * s.row_inset, px),
+            Rect::new(
+                h.x - s.row_inset,
+                h.bottom() - px,
+                h.w + 2. * s.row_inset,
+                px,
+            ),
             pal.line,
         );
         let clip = p.clip(h);
@@ -223,6 +228,9 @@ impl Details {
             }
         }
         select::draw_marquee(p, pal, &self.rows, self.band_area(), &self.marquee);
+        if self.dimmed {
+            p.fill_a(self.body, pal.page, 0.55);
+        }
         p.restore(clip);
         if let Some((track, thumb)) = self.track() {
             scroll::draw_scrollbar(
@@ -259,7 +267,7 @@ impl Details {
         );
     }
 
-    pub(super) fn status_text(&self, pane: Option<&RealPaneListing>) -> String {
+    pub(crate) fn status_text(&self, pane: Option<&RealPaneListing>) -> String {
         if let Some(error) = self.selected.error {
             return error.into();
         }

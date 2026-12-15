@@ -30,7 +30,7 @@ impl InputHost for Host {
     fn mods(&self) -> Mods {
         self.mods
     }
-    fn sender(&self) -> impl FnOnce(Msg) + Send + 'static {
+    fn sender(&self) -> impl Fn(Msg) + Send + Sync + 'static {
         let tx = self.tx.clone();
         move |msg| {
             let _ = tx.send(msg);
@@ -166,6 +166,214 @@ impl Host {
 
 fn preedit() -> Event {
     Event::Preedit(Preedit::new("かな".into(), None))
+}
+
+#[cfg(windows)]
+#[test]
+fn joined_pages_mapped_submit_obeys_server_admission_before_reader_start() {
+    use mdfile_core::{
+        location::PathRoot,
+        net::OpKind,
+        sidebar::{DriveUpdate, Kind, Volume},
+    };
+    let (_fixture, mut app, _rx, base, _) = isolated("pages-mapped-admission");
+    let PathRoot::Drive(c) = *base.root() else {
+        panic!()
+    };
+    let calls = fake(&mut app);
+    let net = app.state.process.caches.net.clone();
+    app.pane = Some(real_pane_listing(&net, || {}));
+    let mut host = Host::new(&mut app);
+    // Feed a synthetic mapping for the fixture's local letter. Even if
+    // admission regresses the only submitted path is a temporary directory.
+    let mut update = DriveUpdate::disconnected(if c == 'Z' { 'Y' } else { 'Z' }).unwrap();
+    let mut volume = Volume::fast(format!("{c}:\\").into(), Kind::Network);
+    volume.identity_confirmed = true;
+    volume.remote_target = Some(r"\\fixture\media".into());
+    update.rows.push(volume);
+    app.places.fixture_update = Some(update);
+    app.route_message(&mut host, Msg::Places);
+    let unc = FolderPath::new(PathRoot::unc("fixture", "media"), vec![]).into();
+    let held: Vec<_> = (0..net.config().max_ops_per_server)
+        .map(|_| {
+            net.acquire(&unc, OpKind::FolderRead, Instant::now())
+                .unwrap()
+        })
+        .collect();
+    host.edit_address(&mut app);
+    host.event(&mut app, Event::Text(format!("{}\\", base.edit_text())));
+    host.event(&mut app, enter());
+    assert!(!app.address.active());
+    let pane = app.pane.as_ref().unwrap();
+    assert_eq!(pane.target_location().unwrap().as_folder(), Some(&base));
+    assert!(
+        matches!(pane.phase(),PanePhase::Failed(e) if e.kind==mdfile_core::listing::ListingErrorKind::Busy)
+    );
+    assert!(pane.active_read_id().is_none());
+    drop(held);
+    net.reachability()
+        .record_timeout_location(&unc, Instant::now());
+    host.event(&mut app, key(KeyName::F(5), Mods::default()));
+    // F5 preserves the original error under quarantine. A new explicit
+    // visit instead reports that the read was skipped.
+    assert!(app.pane.as_ref().unwrap().active_read_id().is_none());
+    host.edit_address(&mut app);
+    host.event(&mut app, Event::Text(format!("{}\\", base.edit_text())));
+    host.event(&mut app, enter());
+    assert!(matches!(app.pane.as_ref().unwrap().phase(),PanePhase::Failed(e) if e.cached_failure));
+    no_launch(app, calls);
+}
+
+#[cfg(all(windows, feature = "a11y"))]
+#[test]
+fn joined_pages_live_layout_popup_and_retired_recovery() {
+    use accesskit::{Action as A, ActionRequest, TreeId};
+    use mdfile_core::{location::PathRoot, sidebar::DriveUpdate};
+    let (_fixture, mut app, rx, base, _) = isolated("pages-dispatch");
+    let PathRoot::Drive(letter) = *base.root() else {
+        panic!()
+    };
+    let calls = fake(&mut app);
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    let draw = |host: &mut Host, app: &mut MdfileApp, width: f32| {
+        let mut image = mdshared_text::Bitmap::new(width as _, 800);
+        let mut painter = Painter::new(&mut image, &mut host.gfx, 1.);
+        app.draw_content(&mut painter, (width, 800.), true, Instant::now());
+        let mut tree = a11y::Tree::new(a11y::id("root"));
+        let focus = app.build_nodes(&mut tree, "Files", 1.);
+        let snapshot = tree.end(focus);
+        let (id, node) = snapshot
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Open in Explorer"))
+            .unwrap();
+        assert!(!tree.accepts(a11y::id("Details.Items")));
+        host.tree = tree;
+        (*id, node.bounds().unwrap(), focus)
+    };
+    for (width, left) in [(699., 0.), (700., 240.), (1280., 240.)] {
+        let (_, rect, _) = draw(&mut host, &mut app, width);
+        assert_eq!(app.details.pane_rect((width, 800.)).x, left);
+        assert!(((rect.x0 + rect.x1) - (width + left) as f64).abs() < 1.);
+    }
+    let (id, rect, _) = draw(&mut host, &mut app, 1280.);
+    let invoke = || {
+        Event::Action(ActionRequest {
+            target_node: id,
+            action: A::Click,
+            target_tree: TreeId::ROOT,
+            data: None,
+        })
+    };
+    let x = rect.x0 as f32 + 5.;
+    let y = rect.y0 as f32 + 5.;
+    host.event(
+        &mut app,
+        Event::Press {
+            x,
+            y,
+            button: Button::Left,
+            clicks: 1,
+        },
+    );
+    assert!(app.pages.captured());
+    let toggle = || {
+        key(
+            KeyName::Char('b'),
+            Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+        )
+    };
+    host.event(&mut app, toggle());
+    host.event(
+        &mut app,
+        Event::Release {
+            x,
+            y,
+            button: Button::Left,
+        },
+    );
+    assert!(!app.pages.recovery_pending());
+    let (_, rect, _) = draw(&mut host, &mut app, 1280.);
+    assert!((rect.x0 + rect.x1 - 1280.).abs() < 1.);
+    host.event(&mut app, toggle());
+    draw(&mut host, &mut app, 1280.);
+    host.event(&mut app, traversal(KeyName::Tab, false));
+    assert_eq!(draw(&mut host, &mut app, 1280.).2, id);
+    host.event(&mut app, traversal(KeyName::Tab, false));
+    assert_eq!(app.region(), Region::Address);
+    host.edit_address(&mut app);
+    host.event(
+        &mut app,
+        Event::MenuKey {
+            mods: Mods::default(),
+            repeat: false,
+        },
+    );
+    app.address.render_test();
+    assert!(app.address.modal_popup());
+    host.event(&mut app, invoke());
+    assert!(!app.pages.recovery_pending());
+    host.tree = Host::frame(&app);
+    assert!(!host.accessibility_accepts(id));
+    app.address.blur();
+    draw(&mut host, &mut app, 1280.);
+    app.open_history(&mut host);
+    host.event(&mut app, invoke());
+    assert!(!app.pages.recovery_pending());
+    assert!(!Host::frame(&app).accepts(id));
+    host.event(&mut app, key(KeyName::Escape, Mods::default()));
+    draw(&mut host, &mut app, 1280.);
+    host.event(&mut app, invoke());
+    assert!(app.pages.recovery_pending());
+    let result = host.rx.recv_timeout(STORE_WAIT).unwrap();
+    assert!(matches!(result, Msg::Recovery));
+    app.places.fixture_update = DriveUpdate::disconnected(letter);
+    app.route_message(&mut host, result);
+    assert!(!app.pages.recovery_pending());
+    assert!(app.toast.is_none());
+    host.event(&mut app, invoke());
+    assert!(!app.pages.recovery_pending());
+    assert!(!Host::frame(&app).accepts(id));
+    no_launch(app, calls);
+}
+
+#[test]
+fn joined_pages_cancel_and_return_do_not_arm_a_file_before_repaint() {
+    let (fixture, mut app, rx, base, _) = isolated("pages-file");
+    fs::write(fixture.0.join("alpha"), []).unwrap();
+    let calls = fake(&mut app);
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    let mut host = Host::new(&mut app);
+    host.click(&mut app, 1, 1);
+    let intent = input(&mut app, enter()).unwrap();
+    let now = Instant::now();
+    app.begin_navigation(folder(base.join_segment("child")), None, now);
+    let at = now + Duration::from_secs(2);
+    app.pane.as_mut().unwrap().tick(at);
+    let mut image = mdshared_text::Bitmap::new(1280, 800);
+    let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+    app.draw_content(&mut p, (1280., 800.), true, at);
+    host.event(&mut app, enter());
+    assert!(matches!(
+        app.pane.as_ref().unwrap().phase(),
+        PanePhase::Ready { .. }
+    ));
+    assert_eq!(app.details.activation_row(), Some(1));
+    app.activate_file(intent, true, host.sender()).unwrap();
+    host.event(&mut app, enter());
+    host.click(&mut app, 1, 1);
+    let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
+    app.draw_content(&mut p, (1280., 800.), true, at);
+    host.click(&mut app, 1, 2);
+    no_launch(app, calls);
 }
 
 #[test]

@@ -409,6 +409,8 @@ pub struct ListingError {
     pub summary: String,
     /// Underlying OS/system error message shown in small type, if available.
     pub system_message: Option<String>,
+    /// The negative cache rejected this visit before a read started.
+    pub cached_failure: bool,
     /// Whether the error page should offer "Open Network settings".
     pub offer_network_settings: bool,
     /// Whether the error page should offer "Open in Explorer" (access denied).
@@ -474,6 +476,7 @@ impl ListingError {
             kind,
             summary,
             system_message: Some(err.to_string()),
+            cached_failure: false,
             offer_network_settings,
             offer_open_in_explorer,
         }
@@ -487,6 +490,7 @@ impl ListingError {
             kind: ListingErrorKind::TimedOut,
             summary: format!("Timed out waiting for {display}."),
             system_message: None,
+            cached_failure: false,
             offer_network_settings: true,
             offer_open_in_explorer: false,
         }
@@ -500,6 +504,7 @@ impl ListingError {
             kind: ListingErrorKind::Unreachable,
             summary: format!("Couldn't reach {display}."),
             system_message: Some(reason),
+            cached_failure: true,
             offer_network_settings: true,
             offer_open_in_explorer: false,
         }
@@ -512,6 +517,7 @@ impl ListingError {
             kind: ListingErrorKind::Io,
             summary: format!("Couldn't finish reading {display}."),
             system_message: Some("The background folder read stopped unexpectedly.".to_string()),
+            cached_failure: false,
             offer_network_settings: false,
             offer_open_in_explorer: false,
         }
@@ -853,6 +859,7 @@ where
     phase: PanePhase,
     target_view: CompactView,
     committed_view: CompactView,
+    scanned_at: Option<Instant>,
     listing: Option<Snapshot>,
     view_job: Option<ViewJob>,
     view_retry: Option<Instant>,
@@ -904,6 +911,7 @@ where
             phase: PanePhase::Idle,
             target_view: CompactView::default(),
             committed_view: CompactView::default(),
+            scanned_at: None,
             listing: None,
             view_job: None,
             view_retry: None,
@@ -1224,6 +1232,7 @@ where
                 kind: ListingErrorKind::DriveChanged,
                 summary: "Drive changed or disconnected. Press F5 to reopen.".into(),
                 system_message: None,
+                cached_failure: false,
                 offer_network_settings: false,
                 offer_open_in_explorer: false,
             });

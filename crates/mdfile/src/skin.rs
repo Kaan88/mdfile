@@ -93,6 +93,12 @@ pub struct Skin {
     pub sidebar_title_y: f32,
     pub sidebar_space_y: f32,
     pub sidebar_meter_y: f32,
+    pub page_heading: f32,
+    pub page_icon: f32,
+    pub page_button: f32,
+    pub page_gap: f32,
+    pub page_banner: f32,
+    pub page_progress: f32,
 
     // Typography
     pub font_size: f32,
@@ -173,6 +179,12 @@ impl Skin {
             sidebar_title_y: 13.0,
             sidebar_space_y: 29.375,
             sidebar_meter_y: 32.0,
+            page_heading: 17.,
+            page_icon: 40.,
+            page_button: 28.,
+            page_gap: 10.,
+            page_banner: 41.,
+            page_progress: 2.,
 
             font_size: 13.0,
             title_font_size: 13.0,

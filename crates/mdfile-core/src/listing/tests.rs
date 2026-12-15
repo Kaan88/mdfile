@@ -2369,6 +2369,7 @@ fn network_watcher_disables_periodic_reconcile_and_disconnects_on_loss() {
         }
     );
     assert_eq!(visible_names(&pane), vec!["img1.jpg"]);
+    assert_eq!(pane.scanned_at(), Some(at_ms(20)));
 
     // Retry reconnects and returns to Ready.
     let retry_time = at_secs(7);
@@ -2380,6 +2381,10 @@ fn network_watcher_disables_periodic_reconcile_and_disconnects_on_loss() {
     pane.poll(retry_time + Duration::from_millis(30));
     assert_eq!(pane.phase(), &PanePhase::Ready { location: share });
     assert_eq!(visible_names(&pane), vec!["img1.jpg", "img2.jpg"]);
+    assert_eq!(
+        pane.scanned_at(),
+        Some(retry_time + Duration::from_millis(30))
+    );
 }
 
 #[test]

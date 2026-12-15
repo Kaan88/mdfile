@@ -471,7 +471,7 @@ impl AddressBar {
         self.submit(&text, now);
     }
 
-    fn submit(&mut self, text: &str, now: Instant) {
+    fn submit(&mut self, text: &str, now: Instant) -> Option<Action> {
         self.prompt = None;
         self.pending = None;
         self.bar.set_extra_row(None);
@@ -488,12 +488,23 @@ impl AddressBar {
         {
             if path.edit_text().len() > MAX_ADDRESS {
                 self.bar.set_error("Address too long");
+            } else if (path.is_root() || text.trim().trim_matches('"').ends_with(['/', '\\']))
+                && !matches!(path.root(), PathRoot::Drive(letter)
+                    if !self.net.reachability().classifier().drive_known(*letter))
+            {
+                // During discovery keep the per-letter stat. A known mapped
+                // drive enters the shared bounded listing lane directly.
+                return Some(Action::Navigate(Destination {
+                    folder: path.clone(),
+                    select: None,
+                }));
             } else {
                 self.launch(Request::Submit, Query::Submit(path.clone()), now);
             }
         } else {
             self.error("No such folder");
         }
+        None
     }
 
     fn handle(&mut self, response: Response, now: Instant) -> Option<Action> {
@@ -514,7 +525,7 @@ impl AddressBar {
         self.cancel_work();
         match event {
             Event::TextChanged(_) => self.debounce = Some(now + Duration::from_millis(75)),
-            Event::Submitted(text) => self.submit(&text, now),
+            Event::Submitted(text) => return self.submit(&text, now),
             Event::ChevronOpened(depth, id) => {
                 self.launch(
                     Request::Menu(id),
@@ -540,7 +551,7 @@ impl AddressBar {
                 Some(Prompt::Cancel) => {
                     self.bar.end_edit();
                 }
-                Some(Prompt::Retry) => self.submit(&text, now),
+                Some(Prompt::Retry) => return self.submit(&text, now),
                 Some(Prompt::Search) => return Some(Action::Search(text)),
                 None => {}
             },
@@ -614,7 +625,7 @@ impl AddressBar {
                     self.bar.set_completions(id, items);
                 }
                 SlotPoll::Ready(_, ShellReply::Submitted(Ok(Some(path)))) => {
-                    self.submit(&path.replace('%', "%%"), now)
+                    return self.submit(&path.replace('%', "%%"), now);
                 }
                 SlotPoll::Ready(_, ShellReply::Submitted(Ok(None))) => {
                     self.pending = None;
@@ -704,7 +715,6 @@ impl AddressBar {
                 .is_some()
     }
 
-    #[cfg(feature = "a11y")]
     pub fn modal_popup(&self) -> bool {
         self.bar.field_input().menu_open()
             || (self.bar.is_popup_open() && !self.bar.is_completion_open())

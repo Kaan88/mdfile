@@ -446,7 +446,7 @@ fn joined_look_a() {
                 None,
                 None,
             );
-            app.draw_content(&mut p, (1280., 800.), true);
+            app.draw_content(&mut p, (1280., 800.), true, Instant::now());
             let pixel = |x: u32, y: u32| {
                 let at = 4 * ((y * pct / 100) * image.width + x * pct / 100) as usize;
                 [image.pixels[at + 2], image.pixels[at + 1], image.pixels[at]]
@@ -992,6 +992,142 @@ fn recheck_hidden_retry_settles_after_visibility_rollback() {
     assert!(!app.pane.as_ref().unwrap().view_pending());
     assert_eq!(app.history.origin(), Some(1));
     assert!(app.select_name.is_none());
+}
+
+#[test]
+fn page_review_address_quarantine_back_and_cancel_barrier() {
+    let (_fixture, mut app, rx, base, _) = isolated("page-address");
+    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    finish(&mut app, &rx);
+    app.details.reveal(0);
+    let now = Instant::now();
+    let server = mdfile_core::net::ServerKey::unc("nas");
+    app.pane
+        .as_ref()
+        .unwrap()
+        .reachability()
+        .record_timeout_server(&server, now);
+    let Some(Action::Navigate(dest)) = app.address.submit_for_test(r"\\nas\media") else {
+        panic!()
+    };
+    assert_eq!(dest.folder.to_path_string(), r"\\nas\media");
+    app.begin_navigation(dest, None, now);
+    assert!(matches!(
+        app.pane.as_ref().unwrap().phase(),
+        PanePhase::Failed(_)
+    ));
+    assert!(app.enabled(Control::Back));
+    let mut image = mdshared_text::Bitmap::new(1280, 800);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut p = Painter::new(&mut image, &mut gfx, 1.);
+    let expiry = now + Duration::from_secs(30);
+    for at in [now, expiry - Duration::from_millis(1), expiry] {
+        assert_eq!(
+            app.draw_page(&mut p, (1280., 800.), true, at),
+            (at < expiry).then_some(expiry)
+        );
+        assert!(app.pane.as_ref().unwrap().active_read_id().is_none());
+        #[cfg(feature = "a11y")]
+        {
+            let mut tree = a11y::Tree::new(a11y::id("window"));
+            tree.begin();
+            let focus = app.build_nodes(&mut tree, "fixture", 1.);
+            let update = tree.end(focus);
+            let label = update
+                .nodes
+                .iter()
+                .find(|n| n.0 == a11y::id("Listing.Page"))
+                .unwrap()
+                .1
+                .label()
+                .unwrap();
+            assert!(
+                label.contains("request was skipped")
+                    && label.contains("was temporarily marked unreachable after a timeout."),
+                "{label}"
+            );
+            let node = &update
+                .nodes
+                .iter()
+                .find(|n| n.0 == a11y::id("Listing.RecoveryStatus"))
+                .unwrap()
+                .1;
+            assert_eq!(
+                node.label().unwrap().contains("temporarily unavailable"),
+                at < expiry
+            );
+        }
+    }
+    go(&mut app, Control::Back);
+    finish(&mut app, &rx);
+    assert_eq!(app.details.selection().single(), Some(0));
+    let now = Instant::now();
+    app.begin_navigation(folder(base.join_segment("child")), None, now);
+    let pane = app.pane.as_mut().unwrap();
+    pane.tick(now + Duration::from_secs(2));
+    app.draw_page(&mut p, (1280., 800.), true, now);
+    app.cancel_navigation(now + Duration::from_secs(2), (1280., 800.));
+    assert!(matches!(
+        app.pane.as_ref().unwrap().phase(),
+        PanePhase::Ready { .. }
+    ));
+    let press = Event::Press {
+        x: 280.,
+        y: 129.,
+        button: Button::Left,
+        clicks: 2,
+    };
+    assert!(!app.route_to_details(&press));
+    assert!(!app.route_to_details(&Event::Key(KeyPress {
+        name: Some(KeyName::Enter),
+        text: None,
+        repeat: false,
+        mods: Mods::default()
+    })));
+    app.draw_page(&mut p, (1280., 800.), true, now);
+    assert!(app.route_to_details(&press));
+}
+
+#[test]
+fn page_review_cancel_retry_returns_to_origin_once() {
+    for stop_return in [false, true] {
+        let (_fixture, mut app, rx, base, _) = isolated("cancel-retry");
+        app.begin_navigation(folder(base.clone()), None, Instant::now());
+        finish(&mut app, &rx);
+        let id = app.history.visit_id(0);
+        app.details.reveal(0);
+        app.begin_navigation(folder(base.join_segment("missing")), None, Instant::now());
+        finish(&mut app, &rx);
+        let pane = app.pane.as_mut().unwrap();
+        assert!(matches!(pane.phase(), PanePhase::Failed(_)));
+        pane.refresh_visible(Instant::now());
+        app.pages.observe(pane);
+        app.history.retry(pane, app.details.input_revision());
+        assert!(pane.phase().is_loading());
+        app.cancel_navigation(Instant::now(), (1280., 800.));
+        assert_eq!(app.address.base().as_folder(), Some(&base));
+        let pane = app.pane.as_ref().unwrap();
+        assert_eq!(
+            pane.target_location().and_then(|l| l.as_folder()),
+            Some(&base)
+        );
+        if stop_return {
+            app.cancel_navigation(Instant::now(), (1280., 800.));
+            let pane = app.pane.as_ref().unwrap();
+            assert!(matches!(pane.phase(), PanePhase::Idle));
+            assert!(pane.active_read_id().is_none());
+        } else {
+            finish(&mut app, &rx);
+            assert!(matches!(
+                app.pane.as_ref().unwrap().phase(),
+                PanePhase::Ready { .. }
+            ));
+            assert_eq!(app.details.selection().single(), Some(0));
+            assert_eq!(app.history.visit_id(app.history.origin().unwrap()), id);
+            assert!(!app.enabled(Control::Back));
+            assert!(!app.enabled(Control::Forward));
+        }
+    }
 }
 
 #[test]

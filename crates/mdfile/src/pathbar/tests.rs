@@ -59,6 +59,23 @@ impl AddressBar {
         );
         render(self);
     }
+    pub(crate) fn submit_for_test(&mut self, text: &str) -> Option<Action> {
+        let mut gfx = Gfx::new();
+        render(self);
+        dispatch(
+            self,
+            &mut gfx,
+            host_key(
+                KeyName::Char('l'),
+                Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            ),
+        );
+        dispatch(self, &mut gfx, host::Event::Text(text.into()));
+        dispatch(self, &mut gfx, host_key(KeyName::Enter, Mods::default()))
+    }
     pub(crate) fn edit_for_test(&mut self) {
         self.bar.begin_edit();
     }
@@ -381,6 +398,59 @@ fn suggestions(a: &mut AddressBar) {
 }
 
 #[test]
+fn page_review_ambiguous_addresses_still_probe_and_select_files() {
+    let root = crate::details::tests::Fixture::new("submit-ambiguous");
+    std::fs::write(root.0.join("local.txt"), []).unwrap();
+    let base = crate::navigation::start_folder(&root.0).unwrap();
+    let mut a = address();
+    a.show(base.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.start(move || tx.send(()).unwrap());
+    assert!(a.submit_for_test("missing").is_none());
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(a.poll(Instant::now()).is_none());
+    assert_eq!(a.bar.text(), "missing");
+    assert!(a.bar.message().is_some());
+    a.blur();
+    assert!(a.submit_for_test("local.txt").is_none());
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let Some(Action::Navigate(dest)) = a.poll(Instant::now()) else {
+        panic!("file selection")
+    };
+    assert_eq!(dest.folder, base);
+    assert_eq!(dest.select.unwrap().name, "local.txt");
+}
+
+#[test]
+fn page_review_unclassified_directory_submits_use_letter_permits() {
+    let mut a = address();
+    a.start(|| panic!("saturated probes should not start"));
+    let location = parse_address(r"Z:\", None, &env).unwrap();
+    let probes = a.net.address_probes();
+    let held: Vec<_> = (0..a.net.config().max_ops_per_server)
+        .map(|_| {
+            probes
+                .acquire(&location, OpKind::Stat, Instant::now())
+                .unwrap()
+        })
+        .collect();
+    for text in [r"Z:\", r"Z:\media\"] {
+        assert!(a.submit_for_test(text).is_none());
+        assert_eq!(a.bar.extra_row().unwrap().label, "Retry");
+        assert!(a.lookup.deadline().is_none());
+        a.blur();
+    }
+    drop(held);
+    let drives = Arc::new(mdfile_core::net::MappedDriveTable::new());
+    drives.set_mapped_unc('Z', "nas");
+    let mut classified = AddressBar::new(Skin::look_a(), NetServices::with_classifier(drives));
+    assert!(matches!(
+        classified.submit_for_test(r"Z:\media\"),
+        Some(Action::Navigate(_))
+    ));
+}
+
+#[test]
 fn debounce_to_worker_then_enter_and_cancel_before_delivery() {
     let mut a = address();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -404,11 +474,19 @@ fn debounce_to_worker_then_enter_and_cancel_before_delivery() {
     assert_eq!(a.bar.completions()[0].label, "src");
     render(&mut a);
     key(&mut a, KeyName::Down);
-    key(&mut a, KeyName::Enter);
-    rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    let Some(Action::Navigate(dest)) = a.poll(Instant::now()) else {
+    let action = key(&mut a, KeyName::Enter);
+    let action = if matches!(root.as_folder().unwrap().root(), PathRoot::Drive(_)) {
+        assert!(action.is_none());
+        assert!(a.lookup.deadline().is_some());
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        a.poll(Instant::now())
+    } else {
+        action
+    };
+    let Some(Action::Navigate(dest)) = action else {
         panic!()
     };
+    assert!(a.lookup.deadline().is_none());
     assert_eq!(dest.folder, root.as_folder().unwrap().join_segment("src"));
     a.bar.set_field_text("Cargo.toml");
     key(&mut a, KeyName::Enter);

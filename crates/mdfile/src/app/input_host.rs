@@ -10,7 +10,7 @@ pub(super) trait InputHost {
     fn size(&self) -> (f32, f32);
     fn focused(&self) -> bool;
     fn mods(&self) -> Mods;
-    fn sender(&self) -> impl FnOnce(Msg) + Send + 'static;
+    fn sender(&self) -> impl Fn(Msg) + Send + Sync + 'static;
     fn address_input(&mut self, address: &mut AddressBar, event: &Event) -> (bool, Option<Action>);
     fn schedule_address(&mut self, address: &AddressBar);
     fn request_redraw(&mut self, rect: Rect);
@@ -40,7 +40,7 @@ impl InputHost for Cx<'_, Msg> {
     fn mods(&self) -> Mods {
         self.mods()
     }
-    fn sender(&self) -> impl FnOnce(Msg) + Send + 'static {
+    fn sender(&self) -> impl Fn(Msg) + Send + Sync + 'static {
         let proxy = self.proxy();
         move |msg| {
             proxy.send(msg);

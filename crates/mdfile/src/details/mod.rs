@@ -49,7 +49,7 @@ pub struct Activation {
 }
 impl Activation {
     fn at(pane: &RealPaneListing, row: Option<usize>) -> Option<Self> {
-        if pane.is_showing_previous() {
+        if pane.is_showing_previous() || matches!(pane.phase(), PanePhase::Disconnected { .. }) {
             return None;
         }
         let entry = pane.row(row?)?;
@@ -97,6 +97,8 @@ pub struct Details {
     skin: Skin,
     header: Rect,
     body: Rect,
+    dimmed: bool,
+    previous_viewport: bool,
     status: Rect,
     table: Table,
     widths: widths::Widths,
@@ -134,6 +136,8 @@ impl Details {
             skin,
             header: empty,
             body: empty,
+            dimmed: false,
+            previous_viewport: false,
             status: empty,
             table: Table::new(widths::columns(skin)).with_deferred_resize(false),
             widths: Default::default(),
@@ -207,9 +211,15 @@ impl Details {
         }
     }
 
+    #[cfg(test)]
     pub fn reserve(&mut self, size: (f32, f32), sidebar: f32, count: usize) {
-        let resized =
-            self.skin.sidebar_w != sidebar || (self.status.w, self.status.bottom()) != size;
+        self.reserve_below(size, sidebar, count, false);
+    }
+
+    pub fn reserve_below(&mut self, size: (f32, f32), sidebar: f32, count: usize, lost: bool) {
+        let resized = self.dimmed != lost
+            || self.skin.sidebar_w != sidebar
+            || (self.status.w, self.status.bottom()) != size;
         let cursor = self
             .selection()
             .cursor()
@@ -218,7 +228,7 @@ impl Details {
             self.invalidate_coordinates();
         }
         self.skin.sidebar_w = sidebar;
-        self.layout(size, count);
+        self.layout_below(size, count, if lost { self.skin.page_banner } else { 0. });
         if resized {
             if let Some(k) = self.header_focus {
                 self.focus_column(k);
@@ -244,12 +254,29 @@ impl Details {
     }
 
     pub fn layout(&mut self, (w, h): (f32, f32), count: usize) {
+        self.layout_below((w, h), count, 0.);
+    }
+
+    pub fn pane_rect(&self, (w, h): (f32, f32)) -> Rect {
         let s = self.skin;
+        let y = s.bar_rect(w).bottom();
+        Rect::new(
+            s.sidebar_w,
+            y,
+            (w - s.sidebar_w).max(0.),
+            (h - y - s.status_h).max(0.),
+        )
+    }
+
+    pub fn layout_below(&mut self, (w, h): (f32, f32), count: usize, banner: f32) {
+        let s = self.skin;
+        let pane = self.pane_rect((w, h));
+        self.dimmed = banner > 0.;
         self.status = Rect::new(0., h - s.status_h, w, s.status_h);
-        let x = s.sidebar_w + s.row_inset;
+        let x = pane.x + s.row_inset;
         self.header = Rect::new(
             x,
-            s.bar_rect(w).bottom(),
+            pane.y + banner,
             (w - x - s.row_inset).max(0.),
             s.header_h,
         );
@@ -414,6 +441,7 @@ impl Details {
     }
 
     pub fn navigation(&mut self) {
+        self.previous_viewport = false;
         self.reveal_pending = false;
         self.blur();
         self.replay.clear();
@@ -427,7 +455,39 @@ impl Details {
         self.rows.count = 0;
     }
 
+    pub fn begin_visit(&mut self, pane: &RealPaneListing) {
+        let previous = (self.rows.scroll, self.across);
+        self.navigation();
+        if pane.is_showing_previous() {
+            self.previous_viewport = true;
+            (self.rows.scroll, self.across) = previous;
+            self.rows.count = pane.row_count();
+        }
+    }
+
+    pub fn reset_page_input(&mut self) {
+        self.blur();
+        self.clear_hover();
+        self.header_focus = None;
+    }
+
     pub fn update(&mut self, pane: &RealPaneListing, update: ListingUpdate) {
+        // A small folder can go straight from Quiet to Ready, with no
+        // intermediate empty layout to clamp the previous scroll offsets.
+        if self.previous_viewport && !pane.is_showing_previous() {
+            self.previous_viewport = false;
+            self.rows.scroll = 0.;
+            self.across = 0.;
+        }
+        // The painted page owns releases until redraw. End captures both
+        // entering and leaving the snapshot, but not on ordinary refreshes.
+        if matches!(pane.phase(), PanePhase::Disconnected { .. }) != self.dimmed
+            || (matches!(pane.phase(), PanePhase::Ready { .. })
+                && pane.row_count() == 0
+                && !pane.view_pending())
+        {
+            self.reset_page_input();
+        }
         let maps = if self.provisional {
             update.provisional_remap.into_iter().collect()
         } else {
@@ -935,6 +995,40 @@ impl Details {
         }
         if pane.is_showing_previous() {
             return false;
+        }
+        if matches!(pane.phase(), PanePhase::Disconnected { .. }) {
+            // Read-only snapshot: allow inspection, never header edits,
+            // context menus, activation or other command shortcuts.
+            match event {
+                Event::PointerMove { .. }
+                | Event::PointerLeave
+                | Event::Wheel { .. }
+                | Event::Release {
+                    button: Button::Left,
+                    ..
+                } => {}
+                Event::Press {
+                    button: Button::Left,
+                    y,
+                    ..
+                } if *y >= self.body.y => {}
+                Event::Key(k)
+                    if matches!(
+                        k.name,
+                        Some(
+                            KeyName::Up
+                                | KeyName::Down
+                                | KeyName::Home
+                                | KeyName::End
+                                | KeyName::PageUp
+                                | KeyName::PageDown
+                                | KeyName::Escape
+                        )
+                    ) => {}
+                #[cfg(feature = "a11y")]
+                Event::Action(_) => {}
+                _ => return false,
+            }
         }
         if matches!(event,Event::Key(k) if k.name==Some(KeyName::Escape)) {
             self.blur();

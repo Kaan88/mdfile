@@ -7,6 +7,17 @@ use mdshared_ui::a11y::{
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const LIST: &str = "Details.Items";
+const PAGES: [(&str, &str, Action); 2] = [
+    ("Details.PreviousPage", "Previous page", Action::ScrollUp),
+    ("Details.NextPage", "Next page", Action::ScrollDown),
+];
+
+fn paging(target: NodeId) -> Option<Action> {
+    PAGES
+        .iter()
+        .find(|(id, _, _)| a11y::id(id) == target)
+        .map(|item| item.2)
+}
 const HEADERS: [&str; 4] = [
     "Details.Name",
     "Details.Modified",
@@ -28,6 +39,22 @@ fn row_id(pane: Option<&RealPaneListing>, i: usize) -> NodeId {
 }
 
 impl Details {
+    pub fn action_takes_focus(&self, req: &a11y::accesskit::ActionRequest) -> bool {
+        matches!(req.action, Action::Focus | Action::Click) && paging(req.target_node).is_none()
+    }
+
+    fn page_offset(&self, action: Action) -> f32 {
+        let delta = (self.rows.view - self.rows.row_h).max(self.rows.row_h);
+        self.rows.clamp_scroll(
+            self.rows.scroll
+                + if action == Action::ScrollDown {
+                    delta
+                } else {
+                    -delta
+                },
+        )
+    }
+
     fn accessible_rows(&self) -> impl Iterator<Item = usize> {
         let visible = self.rows.visible();
         let extra = self
@@ -56,7 +83,7 @@ impl Details {
                 });
             }
             let cell = self.table.cell(self.grid(self.header), k);
-            let mut node = a11y::button(&label, author, cell, !col.sortable);
+            let mut node = a11y::button(&label, author, cell, !col.sortable || self.dimmed);
             if let Some(r) = a11y::clip(cell, self.header) {
                 node.set_bounds(a11y::bounds(r));
             } else {
@@ -95,10 +122,40 @@ impl Details {
         node.set_bounds(a11y::bounds(self.body));
         node.set_multiselectable();
         node.set_size_of_set(self.rows.count);
+        if self.dimmed {
+            node.set_read_only();
+            node.add_action(Action::ScrollUp);
+            node.add_action(Action::ScrollDown);
+        }
         node.add_action(Action::Focus);
         node.set_children(ids);
         tree.add(list, node);
         children.push(list);
+        // accesskit_windows 0.35 does not expose container scroll actions
+        // through UIA. Give each half of the scrollbar an Invoke alternative.
+        if self.dimmed
+            && let Some((track, _)) = self.track()
+        {
+            for (i, (author, label, action)) in PAGES.into_iter().enumerate() {
+                let id = a11y::id(author);
+                let h = track.h / 2.;
+                let mut node = Node::new(Role::Button);
+                node.set_label(label);
+                node.set_author_id(author);
+                node.set_bounds(a11y::bounds(Rect {
+                    h,
+                    y: track.y + i as f32 * h,
+                    ..track
+                }));
+                if self.page_offset(action) == self.rows.scroll {
+                    node.set_disabled();
+                } else {
+                    node.add_action(Action::Click);
+                }
+                tree.add(id, node);
+                children.push(id);
+            }
+        }
         let container = a11y::id("Details");
         let area = Rect {
             h: self.body.bottom() - self.header.y,
@@ -109,11 +166,19 @@ impl Details {
     }
 
     pub(super) fn accepts(&self, pane: &RealPaneListing, target: NodeId, action: Action) -> bool {
+        if let Some(direction) = paging(target) {
+            return self.dimmed
+                && action == Action::Click
+                && self.track().is_some()
+                && self.page_offset(direction) != self.rows.scroll;
+        }
         if target == a11y::id(LIST) {
-            return action == Action::Focus;
+            return action == Action::Focus
+                || (self.dimmed && matches!(action, Action::ScrollUp | Action::ScrollDown));
         }
         if let Some(k) = HEADERS.iter().position(|s| a11y::id(s) == target) {
-            return self.table.columns()[k].sortable
+            return !self.dimmed
+                && self.table.columns()[k].sortable
                 && matches!(action, Action::Click | Action::Focus);
         }
         matches!(
@@ -139,7 +204,14 @@ impl Details {
             if action == Action::Click {
                 pane.toggle_sort(SORT[k], now);
             }
+        } else if let Some(direction) = paging(target) {
+            self.rows.scroll = self.page_offset(direction);
+            return true;
         } else if target == a11y::id(LIST) {
+            if matches!(action, Action::ScrollUp | Action::ScrollDown) {
+                self.rows.scroll = self.page_offset(action);
+                return true;
+            }
             self.focus_rows();
         } else {
             let Some(i) = self

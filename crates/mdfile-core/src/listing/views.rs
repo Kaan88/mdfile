@@ -5,6 +5,11 @@ use super::*;
 const RECONCILE_AFTER: Duration = Duration::from_secs(30);
 
 impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
+    /// Time of the last successful scan, unaffected by sorting, watch loss or retries.
+    pub fn scanned_at(&self) -> Option<Instant> {
+        self.scanned_at
+    }
+
     /// Requested settings, which may still be in flight.
     pub fn sort(&self) -> Sort {
         self.target_view.sort
@@ -345,6 +350,7 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
                             now,
                         ),
                         Ok(next) => {
+                            self.scanned_at = Some(now);
                             self.refresh_failures = 0;
                             self.refresh_error = None;
                             self.reachability.reachable_for(

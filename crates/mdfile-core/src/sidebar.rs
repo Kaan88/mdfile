@@ -165,10 +165,15 @@ pub struct DriveMap {
 #[derive(Default)]
 struct MappingState {
     table: Option<MappedDriveTable>,
+    discovered: u32,
     generation: [u64; 26],
 }
 
 impl DriveClassifier for DriveMap {
+    fn drive_known(&self, letter: char) -> bool {
+        letter.is_ascii_alphabetic()
+            && self.state.lock().unwrap().discovered & bit(letter.to_ascii_uppercase()) != 0
+    }
     fn classify_drive(&self, letter: char) -> DriveRemote {
         self.state.lock().unwrap().table.as_ref().map_or(
             if cfg!(windows) {
@@ -210,6 +215,7 @@ impl DriveMap {
     /// when the replacement enumeration has not completed or has failed.
     pub fn install(&self, update: &DriveUpdate) {
         let table = MappedDriveTable::new();
+        let mut discovered = 0;
         for letter in 'A'..='Z' {
             let Some(drive) = update
                 .rows
@@ -219,6 +225,9 @@ impl DriveMap {
                 table.set_remote_unknown(letter);
                 continue;
             };
+            if drive.kind != Kind::Unknown {
+                discovered |= bit(letter);
+            }
             if drive.is_remote() {
                 if !(drive.identity_confirmed
                     && drive
@@ -243,6 +252,7 @@ impl DriveMap {
                 state.generation[i] = state.generation[i].wrapping_add(1);
             }
         }
+        state.discovered = discovered;
         state.table = Some(table);
     }
 }
