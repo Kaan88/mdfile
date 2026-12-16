@@ -393,7 +393,7 @@ where
     Queued,
     /// Backed by a live [`PaneListing`] (loading, streaming, ready, disconnected, or failed).
     Live {
-        pane: PaneListing<R, W, C>,
+        pane: Box<PaneListing<R, W, C>>,
         /// Last generation observed in `PanePhase::Ready`; detects generation
         /// bumps (e.g. local `Signal::Lost` triggering `refresh`) so descendants
         /// are never carried across directory incarnations.
@@ -515,6 +515,12 @@ where
     }
 }
 
+type FactoryBranch<F> = BranchSlot<
+    <F as BranchFactory>::Reader,
+    <F as BranchFactory>::Watcher,
+    <F as BranchFactory>::Reachability,
+>;
+
 /// Headless branch lifecycle controller for one active Tree pane.
 pub(crate) struct TreeRuntime<F: BranchFactory> {
     factory: F,
@@ -529,7 +535,7 @@ pub(crate) struct TreeRuntime<F: BranchFactory> {
     retired_root: Option<(FolderPath, Generation)>,
     /// Expanded branches keyed by canonical `FolderPath::to_path_buf()`.
     /// `BTreeMap` keeps iteration and reconciliation deterministic.
-    branches: BTreeMap<PathBuf, BranchSlot<F::Reader, F::Watcher, F::Reachability>>,
+    branches: BTreeMap<PathBuf, FactoryBranch<F>>,
     /// Reverse lookup for O(log n) wake routing by [`BranchId`].
     id_to_path: BTreeMap<BranchId, PathBuf>,
     /// FIFO queue of admitted `BranchState::Queued` branches waiting for a load slot.
@@ -1943,7 +1949,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
         folder: &FolderPath,
         view: &CompactView,
         now: Instant,
-    ) -> PaneListing<F::Reader, F::Watcher, F::Reachability> {
+    ) -> Box<PaneListing<F::Reader, F::Watcher, F::Reachability>> {
         let mut pane = self.factory.create_branch(BranchWake {
             scope_id,
             branch_id,
@@ -1958,7 +1964,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
             pane.set_filter(&view.filter, now);
         }
         let _ = pane.navigate(Location::folder(folder.clone()), now);
-        pane
+        Box::new(pane)
     }
 }
 
