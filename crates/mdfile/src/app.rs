@@ -1078,6 +1078,7 @@ impl MdfileApp {
         let update = self.places.poll_drives(&mut self.sidebar)?;
         if update.topology_changed() {
             self.retire_drives(&update, cx.now());
+            self.on_drives_changed_for_palette(cx, &update);
             cx.schedule_address(&self.address);
             self.layout_content(cx.size());
             self.schedule_listing(cx);
@@ -1194,12 +1195,12 @@ impl MdfileApp {
     fn advance_details(&mut self, now: Instant) -> bool {
         let active = self.pane.as_mut().is_some_and(|pane| {
             let active = self.details.tick(pane, now);
-            if self.details.replay_claimed_rows() {
+            if !self.commands.is_open() && self.details.replay_claimed_rows() {
                 self.details_disarmed = false;
             }
             active
         });
-        if self.address.active() {
+        if self.address.active() || self.commands.is_open() {
             self.queued_visit = None;
         }
         if self.queued_visit.is_some()
@@ -1429,6 +1430,7 @@ impl MdfileApp {
                     cx.timer_at("toast", cx.now() + Duration::from_secs(3));
                 }
                 self.schedule_details(cx);
+                self.sync_open_command_palette(cx);
                 if let Some((initial, deadline)) = self.initial_paint
                     && cx.now() < deadline
                     && self

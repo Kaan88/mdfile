@@ -235,7 +235,7 @@ impl Details {
             && !k.repeat
         {
             let enabled = match k.name {
-                Some(KeyName::F(n @ (1 | 2))) if k.mods.none() => Some(n == 2),
+                Some(KeyName::F(2)) if k.mods.none() => Some(true),
                 // The host supplies logical characters, including shifted
                 // punctuation on US, UK and Turkish layouts.
                 Some(KeyName::Char(c @ ('1' | '2' | '!' | '@' | '"' | '\'')))

@@ -20,6 +20,9 @@ struct Host {
     mods: Mods,
     focused: bool,
     ime_clears: usize,
+    ime_cancels: usize,
+    redraws: usize,
+    listing_timers: usize,
     closing: bool,
     forgotten: usize,
 }
@@ -55,9 +58,15 @@ impl InputHost for Host {
         (taken, action)
     }
     fn schedule_address(&mut self, _: &AddressBar) {}
-    fn request_redraw(&mut self, _: Rect) {}
-    fn request_redraw_all(&mut self) {}
-    fn cancel_ime_composition(&mut self) {}
+    fn request_redraw(&mut self, _: Rect) {
+        self.redraws += 1;
+    }
+    fn request_redraw_all(&mut self) {
+        self.redraws += 1;
+    }
+    fn cancel_ime_composition(&mut self) {
+        self.ime_cancels += 1;
+    }
     fn clear_ime_focus(&mut self) {
         self.ime_clears += 1;
     }
@@ -68,6 +77,9 @@ impl InputHost for Host {
     fn set_dark(&mut self, _: bool) {}
     fn timer_at(&mut self, name: &str, _: Instant) {
         self.closing |= name == "close";
+        if name == "listing" {
+            self.listing_timers += 1;
+        }
     }
     fn cancel_timer(&mut self, _: &str) {}
 }
@@ -98,6 +110,9 @@ impl Host {
             mods: Mods::default(),
             focused: true,
             ime_clears: 0,
+            ime_cancels: 0,
+            redraws: 0,
+            listing_timers: 0,
             closing: false,
             forgotten: 0,
         }

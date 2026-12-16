@@ -3,16 +3,32 @@
 //! Commands carry permanent `CommandId` discriminants so reordering (e.g. Recent
 //! entries) and filtering never shift AccessKit row IDs or chosen dispatch.
 //! "Go to folder…" reuses the existing `AddressBar` editor (`begin_edit`).
+//!
+//! ## Scope & mockup 12 notes
+//! - A standalone top-bar opener button stands in while no `⋯` overflow menu exists
+//!   (mockup 12 places "Find a command…" inside `⋯`).
+//! - Placeholder ("Type a command…") and footer ("↑↓ move · Enter run · Esc close")
+//!   reflect the current command-only scope; `Ctrl+P` indexed go-to mode, the right-aligned
+//!   "Commands" mode hint, and file/edit/split-pane/queue actions are deferred to later milestones.
+//! - Toggle state for "Show hidden items" is placed in the label (`: on`/`: off`), reserving
+//!   the right-hand `Entry::hint` slot for shortcuts and disabled reasons.
+//! - Toolkit `a11y::palette` (`mdshared_ui/src/palette_access.rs`) intentionally omits the
+//!   query box's right-click / `Shift+F10` edit menu. While `edit_menu_open()` is true,
+//!   `command_palette_nodes` shifts focus off `nodes.field` onto the dialog node and omits
+//!   `active_descendant` so assistive technology is not told the query/results list owns keyboard input.
 
 use mdfile_core::listing::{Column, PanePhase};
+use mdfile_core::location::{FolderPath, PathRoot};
 use mdfile_core::session::View;
+use mdfile_core::sidebar::DriveUpdate;
+use mdfile_core::state::TabDescriptor;
 #[cfg(feature = "a11y")]
 use mdshared_ui::a11y::{self, accesskit};
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::glyph;
 use mdshared_ui::host::{Button, Event, KeyPress};
-use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::keys::{self, KeyName, Mods};
 use mdshared_ui::palette::{Entry, Outcome, Palette};
 use mdshared_ui::press;
 
@@ -199,10 +215,18 @@ impl CommandId {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommandState {
+    id: CommandId,
+    availability: Result<(), &'static str>,
+    show_hidden: bool,
+}
+
 pub(super) struct CommandPalette {
     palette: Palette,
     open: bool,
     painted: bool,
+    painted_size: Option<(f32, f32)>,
     ime_enabled: bool,
     preedit: bool,
     discard_ime: bool,
@@ -211,9 +235,14 @@ pub(super) struct CommandPalette {
     held: Vec<Button>,
     button_hover: bool,
     button_pressed: bool,
-    button_painted: Option<f32>,
+    button_painted: Option<(f32, Rect)>,
     window_size: (f32, f32),
     recent: Vec<CommandId>,
+    // Drive letters whose topology changed when opening or while open; blocks
+    // implicit commands from reopening or navigating onto a replaced drive
+    // before the user has seen the retired state.
+    retired_while_open: Vec<char>,
+    last_snapshot: Vec<CommandState>,
     #[cfg(feature = "a11y")]
     serial: u64,
 }
@@ -234,6 +263,7 @@ impl Default for CommandPalette {
             palette,
             open: false,
             painted: false,
+            painted_size: None,
             ime_enabled: false,
             preedit: false,
             discard_ime: false,
@@ -243,6 +273,8 @@ impl Default for CommandPalette {
             button_painted: None,
             window_size: (1280.0, 800.0),
             recent: Vec::new(),
+            retired_while_open: Vec::new(),
+            last_snapshot: Vec::new(),
             #[cfg(feature = "a11y")]
             serial: 0,
         }
@@ -260,6 +292,28 @@ impl CommandPalette {
 
     pub(super) fn set_window_size(&mut self, size: (f32, f32)) {
         self.window_size = size;
+    }
+
+    fn invalidate_paint(&mut self) {
+        self.painted = false;
+        self.painted_size = None;
+    }
+
+    fn painted_at(&self, size: (f32, f32)) -> bool {
+        self.painted && self.painted_size == Some(size)
+    }
+
+    fn record_retired_drives(&mut self, update: &DriveUpdate) {
+        for letter in 'A'..='Z' {
+            if update.changed(letter) && !self.retired_while_open.contains(&letter) {
+                self.retired_while_open.push(letter);
+            }
+        }
+    }
+
+    fn drive_retired(&self, letter: char) -> bool {
+        self.retired_while_open
+            .contains(&letter.to_ascii_uppercase())
     }
 
     fn composing(&self) -> bool {
@@ -327,19 +381,46 @@ impl CommandPalette {
     }
 
     #[cfg(test)]
+    pub(crate) fn scroll(&self) -> f32 {
+        self.palette.scroll()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn list_rect(&self) -> Rect {
+        self.palette.list_rect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_menu_open(&self) -> bool {
+        self.palette.edit_menu_open()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_menu_bounds(&self) -> Option<Rect> {
+        self.palette.edit_menu_bounds()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn button_is_pressed(&self) -> bool {
+        self.button_pressed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn button_is_painted(&self) -> bool {
+        self.button_painted.is_some()
+    }
+
+    #[cfg(test)]
     #[cfg(feature = "a11y")]
     pub(crate) fn current_author(&self) -> String {
         self.author()
     }
 }
 
-fn open_shortcut(event: &Event) -> bool {
+fn is_open_shortcut_key(event: &Event) -> bool {
     let Event::Key(k) = event else {
         return false;
     };
-    if k.repeat {
-        return false;
-    }
     match k.name {
         Some(KeyName::F(1)) => k.mods.none(),
         Some(KeyName::Char('p' | 'P')) => {
@@ -347,6 +428,11 @@ fn open_shortcut(event: &Event) -> bool {
         }
         _ => false,
     }
+}
+
+fn fully_painted(p: &Painter, eff: (i32, i32, i32, i32), rect: Rect) -> bool {
+    let (x0, y0, x1, y1) = p.dev_rect(rect);
+    x0 < x1 && y0 < y1 && eff.0 <= x0 && eff.1 <= y0 && eff.2 >= x1 && eff.3 >= y1
 }
 
 impl MdfileApp {
@@ -364,6 +450,7 @@ impl MdfileApp {
         self.post_first_frame_started
             && !self.commands.open
             && !self.commands.button_pressed
+            && self.commands.held.is_empty()
             && !self.title.busy()
             && self.history_menu.is_none()
             && !self.address.modal_popup()
@@ -372,6 +459,103 @@ impl MdfileApp {
             && !self.sidebar.captures_pointer()
             && !self.details.captured()
             && !self.pages.captured()
+    }
+
+    fn folder_on_retired_drive(&self, folder: &FolderPath) -> bool {
+        matches!(folder.root(), PathRoot::Drive(c) if self.commands.drive_retired(*c))
+    }
+
+    fn active_folder_on_retired_drive(&self) -> bool {
+        if self.commands.retired_while_open.is_empty() {
+            return false;
+        }
+        if self
+            .address
+            .base()
+            .as_folder()
+            .is_some_and(|f| self.folder_on_retired_drive(f))
+        {
+            return true;
+        }
+        if let Some(pane) = &self.pane {
+            if pane
+                .target_location()
+                .and_then(|l| l.as_folder())
+                .is_some_and(|f| self.folder_on_retired_drive(f))
+            {
+                return true;
+            }
+            if pane
+                .content_location()
+                .and_then(|l| l.as_folder())
+                .is_some_and(|f| self.folder_on_retired_drive(f))
+            {
+                return true;
+            }
+        }
+        if let Some(pane) = self.window().active_tab().active_pane()
+            && let TabDescriptor::Folder(tab) = &pane.descriptor
+            && self.folder_on_retired_drive(&tab.folder)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn command_targets_retired_drive(&self, id: CommandId) -> bool {
+        if self.commands.retired_while_open.is_empty() {
+            return false;
+        }
+        match id {
+            CommandId::Back => self
+                .address
+                .base()
+                .as_folder()
+                .and_then(|base| self.history.travel(Control::Back, base))
+                .is_some_and(|(dest, _)| self.folder_on_retired_drive(&dest.folder)),
+            CommandId::Forward => self
+                .address
+                .base()
+                .as_folder()
+                .and_then(|base| self.history.travel(Control::Forward, base))
+                .is_some_and(|(dest, _)| self.folder_on_retired_drive(&dest.folder)),
+            CommandId::Up
+            | CommandId::Refresh
+            | CommandId::DuplicateTab
+            | CommandId::ViewDetails
+            | CommandId::ViewGrid
+            | CommandId::ToggleHidden
+            | CommandId::SortByName
+            | CommandId::SortByModified
+            | CommandId::SortBySize => self.active_folder_on_retired_drive(),
+            // WindowState does not expose the closed tab's drive letter directly, so
+            // refuse reopening a closed tab while a drive change occurred in this session.
+            CommandId::ReopenClosedTab => true,
+            CommandId::NextTab | CommandId::PreviousTab => {
+                let tabs = self.window().tabs();
+                if tabs.len() <= 1 {
+                    return false;
+                }
+                let idx = self.window().active_index();
+                let target = if id == CommandId::NextTab {
+                    (idx + 1) % tabs.len()
+                } else {
+                    (idx + tabs.len() - 1) % tabs.len()
+                };
+                tabs[target]
+                    .active_pane()
+                    .is_some_and(|pane| match &pane.descriptor {
+                        TabDescriptor::Folder(tab) => self.folder_on_retired_drive(&tab.folder),
+                        TabDescriptor::Home => false,
+                    })
+            }
+            CommandId::GoToFolder
+            | CommandId::NewTab
+            | CommandId::CloseTab
+            | CommandId::CloseOtherTabs
+            | CommandId::CloseTabsToRight
+            | CommandId::ToggleSidebar => false,
+        }
     }
 
     fn folder_view_ready(&self) -> Result<(), &'static str> {
@@ -397,7 +581,7 @@ impl MdfileApp {
     }
 
     fn command_availability(&self, id: CommandId) -> Result<(), &'static str> {
-        match id {
+        let base = match id {
             CommandId::Back => {
                 if self.enabled(Control::Back) {
                     Ok(())
@@ -484,27 +668,45 @@ impl MdfileApp {
             | CommandId::SortByName
             | CommandId::SortByModified
             | CommandId::SortBySize => self.folder_view_ready(),
+        };
+        base?;
+        if self.command_targets_retired_drive(id) {
+            return Err("drive changed");
         }
+        Ok(())
+    }
+
+    fn command_snapshot(&self) -> Vec<CommandState> {
+        let show_hidden = self.pane.as_ref().is_some_and(|p| p.show_hidden());
+        CommandId::ALL
+            .iter()
+            .map(|&id| CommandState {
+                id,
+                availability: self.command_availability(id),
+                show_hidden: id == CommandId::ToggleHidden && show_hidden,
+            })
+            .collect()
     }
 
     fn command_entry(&self, id: CommandId, group: u8) -> Entry {
         let availability = self.command_availability(id);
         let enabled = availability.is_ok();
-        let hint = match availability {
-            Ok(()) => {
-                if id == CommandId::ToggleHidden {
-                    if self.pane.as_ref().is_some_and(|p| p.show_hidden()) {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                } else {
-                    id.shortcut()
-                }
+        let label = if id == CommandId::ToggleHidden && enabled {
+            if self.pane.as_ref().is_some_and(|p| p.show_hidden()) {
+                "Show hidden items: on"
+            } else {
+                "Show hidden items: off"
             }
-            Err(reason) => reason,
+        } else {
+            id.label()
         };
-        let mut entry = Entry::new(id as u32, id.label())
+        let shortcut = id.shortcut();
+        let hint: String = match availability {
+            Ok(()) => shortcut.to_string(),
+            Err(reason) if !shortcut.is_empty() => format!("{reason} · {shortcut}"),
+            Err(reason) => reason.to_string(),
+        };
+        let mut entry = Entry::new(id as u32, label)
             .icon(id.icon())
             .group(group)
             .enabled(enabled);
@@ -556,30 +758,87 @@ impl MdfileApp {
         }
     }
 
-    pub(super) fn open_command_palette(&mut self, cx: &mut impl InputHost) {
+    pub(super) fn on_drives_changed_for_palette(
+        &mut self,
+        cx: &mut impl InputHost,
+        update: &DriveUpdate,
+    ) {
+        if self.commands.open && update.topology_changed() {
+            self.commands.record_retired_drives(update);
+            self.refresh_open_command_palette(cx);
+        }
+    }
+
+    pub(super) fn sync_open_command_palette(&mut self, cx: &mut impl InputHost) {
+        if !self.commands.open {
+            return;
+        }
+        if self.command_snapshot() != self.commands.last_snapshot {
+            self.refresh_open_command_palette(cx);
+        }
+    }
+
+    fn refresh_open_command_palette(&mut self, cx: &mut impl InputHost) {
+        if !self.commands.open {
+            return;
+        }
+        self.commands.palette.cancel();
+        let entries = self.build_command_entries();
+        self.commands.last_snapshot = self.command_snapshot();
+        let size = cx.size();
+        self.commands.window_size = size;
+        self.commands.palette.set_entries(entries);
+        self.commands
+            .palette
+            .layout(Rect::new(0.0, 0.0, size.0, size.1), self.skin.title_h);
+        self.commands.invalidate_paint();
+        self.schedule_command_field(cx);
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn open_command_palette(
+        &mut self,
+        cx: &mut impl InputHost,
+        drained: Option<DriveUpdate>,
+    ) {
         if self.commands.open {
             return;
         }
+        let drained = drained.or_else(|| {
+            if self.post_first_frame_started {
+                self.drain_drives(cx)
+            } else {
+                None
+            }
+        });
         let composing = self.address.composing() || self.details.composing();
         cx.cancel_ime_composition();
         cx.clear_ime_focus();
         if composing {
             self.commands.discard_ime = true;
         }
+        self.queued_visit = None;
         self.details_disarmed = true;
         self.details.disarm_file_click();
         self.details.blur();
+        self.schedule_listing(cx);
         self.pages.cancel_pointer();
         self.sidebar.cancel_pointer();
         self.release_press(cx);
         self.address.suspend_for_palette();
         cx.schedule_address(&self.address);
 
+        self.commands.retired_while_open.clear();
+        if let Some(update) = drained.as_ref().filter(|u| u.topology_changed()) {
+            self.commands.record_retired_drives(update);
+        }
+
         #[cfg(feature = "a11y")]
         {
             self.commands.serial = self.commands.serial.wrapping_add(1);
         }
         let entries = self.build_command_entries();
+        self.commands.last_snapshot = self.command_snapshot();
         let size = cx.size();
         self.commands.window_size = size;
         self.commands.palette.open("");
@@ -588,7 +847,7 @@ impl MdfileApp {
             .palette
             .layout(Rect::new(0.0, 0.0, size.0, size.1), self.skin.title_h);
         self.commands.open = true;
-        self.commands.painted = false;
+        self.commands.invalidate_paint();
         self.commands.ime_enabled = false;
         self.commands.preedit = false;
         self.commands.button_pressed = false;
@@ -608,7 +867,9 @@ impl MdfileApp {
             self.commands.discard_ime = true;
         }
         self.commands.open = false;
-        self.commands.painted = false;
+        self.commands.invalidate_paint();
+        self.commands.retired_while_open.clear();
+        self.commands.last_snapshot.clear();
         self.commands.ime_enabled = false;
         self.commands.preedit = false;
         self.commands.palette.set_preedit(None);
@@ -624,11 +885,11 @@ impl MdfileApp {
         let Some(id) = CommandId::from_u32(raw_id) else {
             return;
         };
+        if self.post_first_frame_started {
+            self.drain_drives(cx);
+        }
         if self.command_availability(id).is_err() {
-            let entries = self.build_command_entries();
-            self.commands.palette.set_entries(entries);
-            self.commands.painted = false;
-            cx.request_redraw_all();
+            self.refresh_open_command_palette(cx);
             return;
         }
         self.close_command_palette(cx);
@@ -647,6 +908,7 @@ impl MdfileApp {
                 self.pages.blur();
                 self.details.blur();
                 cx.schedule_address(&self.address);
+                self.schedule_listing(cx);
                 self.control(cx, control);
             }
             CommandId::GoToFolder => {
@@ -654,6 +916,7 @@ impl MdfileApp {
                 self.pages.blur();
                 self.details.blur();
                 self.queued_visit = None;
+                self.schedule_listing(cx);
                 let (_, action) = self.address.begin_edit(cx.now());
                 if let Some(action) = action {
                     self.address_action(cx, action);
@@ -695,6 +958,9 @@ impl MdfileApp {
                 cx.request_redraw_all();
             }
             CommandId::ToggleSidebar => {
+                self.address.blur();
+                self.pages.blur();
+                cx.schedule_address(&self.address);
                 let key = KeyPress {
                     name: Some(KeyName::Char('b')),
                     mods: Mods {
@@ -711,6 +977,10 @@ impl MdfileApp {
                 }
             }
             CommandId::ToggleHidden => {
+                self.address.blur();
+                self.sidebar.blur();
+                self.pages.blur();
+                cx.schedule_address(&self.address);
                 if let Some(pane) = &mut self.pane {
                     let next = !pane.show_hidden();
                     pane.set_show_hidden(next, cx.now());
@@ -719,6 +989,10 @@ impl MdfileApp {
                 }
             }
             CommandId::SortByName | CommandId::SortByModified | CommandId::SortBySize => {
+                self.address.blur();
+                self.sidebar.blur();
+                self.pages.blur();
+                cx.schedule_address(&self.address);
                 let column = match id {
                     CommandId::SortByName => Column::Name,
                     CommandId::SortByModified => Column::Modified,
@@ -739,12 +1013,13 @@ impl MdfileApp {
         cx: &mut impl InputHost,
         outcome: Outcome,
         scroll_before: f32,
+        menu_before: bool,
     ) {
         match outcome {
             Outcome::Chosen(id) => self.execute_command(cx, id),
             Outcome::Closed => self.close_command_palette(cx),
             Outcome::QueryChanged => {
-                self.commands.painted = false;
+                self.commands.invalidate_paint();
                 let size = cx.size();
                 self.commands
                     .palette
@@ -753,13 +1028,19 @@ impl MdfileApp {
                 cx.request_redraw_all();
             }
             Outcome::Redraw => {
-                if (self.commands.palette.scroll() - scroll_before).abs() > f32::EPSILON {
-                    self.commands.painted = false;
+                if (self.commands.palette.scroll() - scroll_before).abs() > f32::EPSILON
+                    || self.commands.palette.edit_menu_open() != menu_before
+                {
+                    self.commands.invalidate_paint();
                 }
                 self.schedule_command_field(cx);
                 cx.request_redraw_all();
             }
             Outcome::Submitted | Outcome::None | Outcome::Unused => {
+                if self.commands.palette.edit_menu_open() != menu_before {
+                    self.commands.invalidate_paint();
+                    cx.request_redraw_all();
+                }
                 self.schedule_command_field(cx);
             }
         }
@@ -773,7 +1054,18 @@ impl MdfileApp {
                     self.commands.discard_ime = false;
                     return true;
                 }
-                Event::ImeEnabled => {
+                Event::ImeEnabled
+                | Event::Focus(_)
+                | Event::Key(_)
+                | Event::Press { .. }
+                | Event::MenuKey { .. } => {
+                    // Clean OS cancel without an orphan Text/ImeDisabled: clear once a
+                    // fresh focus transition, key, press, or new composition arrives so
+                    // subsequent genuine text is preserved.
+                    self.commands.discard_ime = false;
+                }
+                #[cfg(feature = "a11y")]
+                Event::Action(_) => {
                     self.commands.discard_ime = false;
                 }
                 _ => {}
@@ -807,8 +1099,8 @@ impl MdfileApp {
             return false;
         }
 
-        // An active press on the command button owns motion/release until up,
-        // and cancels on keyboard/a11y input.
+        // An active press on the command button owns pointer, wheel, keyboard,
+        // and accessibility input until cancelled or released.
         if self.commands.button_pressed {
             return self.held_command_button_input(cx, event);
         }
@@ -842,8 +1134,19 @@ impl MdfileApp {
             _ => {}
         }
 
-        if open_shortcut(event) && cx.focused() && self.can_open_command_palette() {
-            self.open_command_palette(cx);
+        if is_open_shortcut_key(event) {
+            let repeat = matches!(event, Event::Key(k) if k.repeat);
+            if !repeat && cx.focused() {
+                let drained = if self.post_first_frame_started {
+                    self.drain_drives(cx)
+                } else {
+                    None
+                };
+                if self.can_open_command_palette() {
+                    self.open_command_palette(cx, drained);
+                }
+            }
+            // Never let Ctrl+Shift+P or F1 fall through when unavailable or repeated.
             return true;
         }
 
@@ -873,6 +1176,7 @@ impl MdfileApp {
                 }
                 true
             }
+            Event::Wheel { .. } => true,
             Event::Release {
                 x,
                 y,
@@ -880,13 +1184,21 @@ impl MdfileApp {
             } => {
                 self.commands.button_pressed = false;
                 self.commands.take_held(Button::Left);
-                let activate = self.commands.button_painted == Some(w)
-                    && rect.is_some_and(|r| r.contains(x, y));
+                let activate = rect.is_some_and(|r| {
+                    self.commands.button_painted == Some((w, r)) && r.contains(x, y)
+                });
                 if let Some(r) = rect {
                     cx.request_redraw(r);
                 }
-                if activate && self.can_open_command_palette() {
-                    self.open_command_palette(cx);
+                if activate {
+                    let drained = if self.post_first_frame_started {
+                        self.drain_drives(cx)
+                    } else {
+                        None
+                    };
+                    if self.can_open_command_palette() {
+                        self.open_command_palette(cx, drained);
+                    }
                 }
                 true
             }
@@ -900,19 +1212,23 @@ impl MdfileApp {
                 true
             }
             Event::Key(_) | Event::Text(_) | Event::MenuKey { .. } => {
+                // Cancel the held press without leaking Enter/Esc/text/MenuKey underneath;
+                // Button::Left stays in `held` so its matching Release is still consumed.
                 self.commands.button_pressed = false;
                 if let Some(r) = rect {
                     cx.request_redraw(r);
                 }
-                open_shortcut(event)
+                true
             }
             #[cfg(feature = "a11y")]
             Event::Action(_) => {
+                // Cancel the held press and consume the competing a11y action so it cannot
+                // open the palette or act behind the held mouse button.
                 self.commands.button_pressed = false;
                 if let Some(r) = rect {
                     cx.request_redraw(r);
                 }
-                false
+                true
             }
             _ => false,
         }
@@ -926,7 +1242,7 @@ impl MdfileApp {
             }
             Event::Theme { .. } => return false,
             Event::Resize { .. } | Event::Scale(_) => {
-                self.commands.painted = false;
+                self.commands.invalidate_paint();
                 self.commands.button_painted = None;
                 self.commands.palette.cancel();
                 cx.cancel_timer("command-field");
@@ -936,6 +1252,7 @@ impl MdfileApp {
             Event::PressLost { button } => {
                 self.commands.take_held(*button);
                 if self.commands.palette.cancel() {
+                    self.commands.invalidate_paint();
                     cx.request_redraw_all();
                 }
                 cx.cancel_timer("command-field");
@@ -948,10 +1265,12 @@ impl MdfileApp {
             _ => {}
         }
 
-        // Windows IME can send Enter before the first Preedit arrives.
+        // Windows IME can send keys before the first Preedit arrives.
         match event {
             Event::ImeEnabled if cfg!(windows) => {
-                self.commands.ime_enabled = true;
+                if !self.commands.palette.edit_menu_open() {
+                    self.commands.ime_enabled = true;
+                }
                 return true;
             }
             Event::ImeEnabled => return true,
@@ -985,11 +1304,12 @@ impl MdfileApp {
                     && !text.chars().any(char::is_control)
                 {
                     let scroll_before = self.commands.palette.scroll();
+                    let menu_before = self.commands.palette.edit_menu_open();
                     let outcome =
                         self.commands
                             .palette
                             .key(&KeyName::Space, Mods::default(), Some(text));
-                    self.apply_palette_outcome(cx, outcome, scroll_before);
+                    self.apply_palette_outcome(cx, outcome, scroll_before, menu_before);
                 } else if cleared {
                     cx.request_redraw_all();
                 }
@@ -998,14 +1318,32 @@ impl MdfileApp {
             _ => {}
         }
 
+        // Reconcile pending drive updates ahead of open-palette dispatch. If a
+        // topology change disables the previously selected command and shifts
+        // selection to another row, never execute the shifted row on this Enter.
+        let selected_before = self.commands.palette.selected_id();
+        let drained = if self.post_first_frame_started {
+            self.drain_drives(cx)
+        } else {
+            None
+        };
+        if drained.as_ref().is_some_and(|u| u.topology_changed())
+            && !self.commands.palette.edit_menu_open()
+            && matches!(event, Event::Key(k) if k.name == Some(KeyName::Enter))
+            && self.commands.palette.selected_id() != selected_before
+        {
+            return true;
+        }
+
         let scroll_before = self.commands.palette.scroll();
+        let menu_before = self.commands.palette.edit_menu_open();
         let now = cx.now();
         match event {
             Event::Key(k) => {
-                if self.commands.composing()
-                    && (k.name == Some(KeyName::Enter)
-                        || (k.name == Some(KeyName::Tab) && !k.mods.shift))
-                {
+                // During active IME composition, leave all keys (Enter, Tab, arrows,
+                // Backspace/Delete, Home/End, Escape, chords) to the OS IME so nothing
+                // mutates the query, moves selection, or closes under live preedit.
+                if self.commands.composing() {
                     return true;
                 }
                 if k.repeat && matches!(k.name, Some(KeyName::Enter | KeyName::Escape)) {
@@ -1027,7 +1365,7 @@ impl MdfileApp {
                             self.commands.palette.key(name, k.mods, k.text.as_deref())
                         }
                     }
-                    None if !self.commands.palette.edit_menu_open() => {
+                    None if !self.commands.palette.edit_menu_open() && keys::types_text(k.mods) => {
                         match k
                             .text
                             .as_deref()
@@ -1043,7 +1381,7 @@ impl MdfileApp {
                     }
                     None => Outcome::None,
                 };
-                self.apply_palette_outcome(cx, outcome, scroll_before);
+                self.apply_palette_outcome(cx, outcome, scroll_before, menu_before);
             }
             Event::MenuKey { mods, repeat } => {
                 if !*repeat && mods.none() && !self.commands.composing() {
@@ -1058,7 +1396,7 @@ impl MdfileApp {
                             None,
                             gfx,
                         );
-                        self.apply_palette_outcome(cx, outcome, scroll_before);
+                        self.apply_palette_outcome(cx, outcome, scroll_before, menu_before);
                     }
                 }
             }
@@ -1070,7 +1408,7 @@ impl MdfileApp {
             } => {
                 self.commands.record_held(*button);
                 cx.forget_click();
-                if !self.commands.painted {
+                if !self.commands.painted_at(cx.size()) {
                     cx.request_redraw_all();
                     return true;
                 }
@@ -1108,7 +1446,7 @@ impl MdfileApp {
                         }
                     }
                 };
-                self.apply_palette_outcome(cx, outcome, scroll_before);
+                self.apply_palette_outcome(cx, outcome, scroll_before, menu_before);
             }
             Event::Release { x, y, button } => {
                 if !self.commands.take_held(*button) {
@@ -1116,7 +1454,17 @@ impl MdfileApp {
                     // opened: consume without activating any row.
                     return true;
                 }
-                if !self.commands.painted || *button != Button::Left {
+                if *button != Button::Left {
+                    return true;
+                }
+                if !self.commands.painted_at(cx.size()) {
+                    // A press (e.g. scrollbar track click) may have invalidated paint
+                    // before Release arrived: end capture cleanly without accepting any
+                    // stale row so subsequent hover motion cannot keep dragging.
+                    if self.commands.palette.cancel() {
+                        cx.request_redraw_all();
+                    }
+                    self.schedule_command_field(cx);
                     return true;
                 }
                 let outcome = if let Some(gfx) = cx.gfx() {
@@ -1124,10 +1472,10 @@ impl MdfileApp {
                 } else {
                     self.commands.palette.release(*x, *y)
                 };
-                self.apply_palette_outcome(cx, outcome, scroll_before);
+                self.apply_palette_outcome(cx, outcome, scroll_before, menu_before);
             }
             Event::PointerMove { x, y } => {
-                if !self.commands.painted {
+                if !self.commands.painted_at(cx.size()) {
                     return true;
                 }
                 let moved = if let Some(gfx) = cx.gfx() {
@@ -1136,6 +1484,9 @@ impl MdfileApp {
                     #[allow(deprecated)]
                     self.commands.palette.pointer_move(*x, *y)
                 };
+                if (self.commands.palette.scroll() - scroll_before).abs() > f32::EPSILON {
+                    self.commands.invalidate_paint();
+                }
                 cx.set_cursor(
                     self.commands
                         .palette
@@ -1152,10 +1503,11 @@ impl MdfileApp {
             }
             Event::Wheel { dy, .. } => {
                 if self.commands.palette.cancel() {
+                    self.commands.invalidate_paint();
                     cx.request_redraw_all();
                 }
                 if self.commands.palette.wheel(-dy) {
-                    self.commands.painted = false;
+                    self.commands.invalidate_paint();
                     cx.request_redraw_all();
                 }
             }
@@ -1181,12 +1533,17 @@ impl MdfileApp {
             match (&req.action, &req.data) {
                 (Action::Focus, _) => cx.request_redraw_all(),
                 (Action::SetValue, Some(ActionData::Value(text))) => {
+                    let composing = self.commands.composing();
+                    cx.cancel_ime_composition();
+                    if composing {
+                        self.commands.discard_ime = true;
+                    }
                     self.commands.palette.cancel();
                     self.commands.ime_enabled = false;
                     self.commands.preedit = false;
                     self.commands.palette.set_preedit(None);
                     self.commands.palette.set_query(text);
-                    self.commands.painted = false;
+                    self.commands.invalidate_paint();
                     let size = cx.size();
                     self.commands
                         .palette
@@ -1213,25 +1570,38 @@ impl MdfileApp {
         };
         match req.action {
             Action::Focus | Action::ScrollIntoView => {
-                self.commands.palette.cancel();
+                let cancelled = self.commands.palette.cancel();
                 if self.commands.palette.select(index) {
                     let size = cx.size();
                     self.commands
                         .palette
                         .layout(Rect::new(0.0, 0.0, size.0, size.1), self.skin.title_h);
-                    self.commands.painted = false;
+                    self.commands.invalidate_paint();
+                    self.schedule_command_field(cx);
+                    cx.request_redraw_all();
+                } else if cancelled {
+                    self.commands.invalidate_paint();
+                    self.schedule_command_field(cx);
                     cx.request_redraw_all();
                 }
             }
             Action::Click => {
-                self.commands.palette.cancel();
+                let cancelled = self.commands.palette.cancel();
                 let scroll_before = self.commands.palette.scroll();
+                let menu_before = self.commands.palette.edit_menu_open();
                 if self.commands.palette.select(index) {
                     let outcome = self
                         .commands
                         .palette
                         .key(&KeyName::Enter, Mods::default(), None);
-                    self.apply_palette_outcome(cx, outcome, scroll_before);
+                    self.apply_palette_outcome(cx, outcome, scroll_before, menu_before);
+                    if cancelled && self.commands.open {
+                        cx.request_redraw_all();
+                    }
+                } else if cancelled {
+                    self.commands.invalidate_paint();
+                    self.schedule_command_field(cx);
+                    cx.request_redraw_all();
                 }
             }
             _ => {}
@@ -1239,7 +1609,8 @@ impl MdfileApp {
     }
 
     pub(super) fn command_button_input(&mut self, cx: &mut impl InputHost, event: &Event) -> bool {
-        if self.commands.open
+        if !self.post_first_frame_started
+            || self.commands.open
             || self.title.busy()
             || self.history_menu.is_some()
             || self.address.modal_popup()
@@ -1282,10 +1653,16 @@ impl MdfileApp {
                 }
                 self.commands.record_held(*button);
                 cx.forget_click();
+                self.details_disarmed = true;
                 self.details.disarm_file_click();
-                if *button == Button::Left && self.commands.button_painted == Some(w) {
+                if *button == Button::Left && self.commands.button_painted == Some((w, r)) {
                     self.commands.button_pressed = true;
                     self.commands.button_hover = true;
+                } else if *button != Button::Left {
+                    self.address.blur();
+                    self.sidebar.blur();
+                    self.pages.blur();
+                    cx.schedule_address(&self.address);
                 }
                 cx.request_redraw(r);
                 true
@@ -1295,8 +1672,13 @@ impl MdfileApp {
                 if req.action == accesskit::Action::Click
                     && req.target_node == a11y::id(COMMAND_BUTTON_AUTHOR) =>
             {
+                let drained = if self.post_first_frame_started {
+                    self.drain_drives(cx)
+                } else {
+                    None
+                };
                 if rect.is_some() && self.can_open_command_palette() {
-                    self.open_command_palette(cx);
+                    self.open_command_palette(cx, drained);
                 }
                 true
             }
@@ -1311,6 +1693,8 @@ impl MdfileApp {
         };
         let skin = self.skin;
         let pal = &self.pal;
+        let bar = skin.bar_rect(w);
+        let clip = p.clip(bar);
         if self.commands.button_hover || self.commands.button_pressed {
             p.rbox(
                 rect,
@@ -1324,10 +1708,15 @@ impl MdfileApp {
         }
         let cy = ((skin.title_h + skin.bar_h * 0.5) * p.scale - 0.5).round() / p.scale;
         p.icon(glyph::MORE, skin.icon_size, rect.cx(), cy, pal.text);
-        let clip = p.clip(skin.bar_rect(w));
-        let (x0, y0, x1, y1) = p.dev_rect(rect);
-        if clip.0 <= x0 && clip.1 <= y0 && clip.2 >= x1 && clip.3 >= y1 {
-            self.commands.button_painted = Some(w);
+        let (bx0, by0, bx1, by1) = p.dev_rect(bar);
+        let eff = (
+            clip.0.max(bx0),
+            clip.1.max(by0),
+            clip.2.min(bx1),
+            clip.3.min(by1),
+        );
+        if fully_painted(p, eff, rect) {
+            self.commands.button_painted = Some((w, rect));
         }
         p.restore(clip);
     }
@@ -1344,9 +1733,33 @@ impl MdfileApp {
         self.commands
             .palette
             .draw(p, &self.pal, window, self.skin.title_h, focused);
-        let (x0, y0, x1, y1) = p.dev_rect(self.commands.palette.rect());
-        if clip.0 <= x0 && clip.1 <= y0 && clip.2 >= x1 && clip.3 >= y1 {
+        let (wx0, wy0, wx1, wy1) = p.dev_rect(window);
+        let eff = (
+            clip.0.max(wx0),
+            clip.1.max(wy0),
+            clip.2.min(wx1),
+            clip.3.min(wy1),
+        );
+        let card_ok = fully_painted(p, eff, self.commands.palette.rect());
+        let menu_ok = if self.commands.palette.edit_menu_open() {
+            self.commands
+                .palette
+                .edit_menu_bounds()
+                .is_some_and(|menu| {
+                    let x0 = menu.x.max(window.x);
+                    let y0 = menu.y.max(window.y);
+                    let x1 = menu.right().min(window.right());
+                    let y1 = menu.bottom().min(window.bottom());
+                    let visible = Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0));
+                    let (mx0, my0, mx1, my1) = p.dev_rect(menu);
+                    mx0 < mx1 && my0 < my1 && fully_painted(p, eff, visible)
+                })
+        } else {
+            true
+        };
+        if card_ok && menu_ok {
             self.commands.painted = true;
+            self.commands.painted_size = Some(size);
         }
         p.restore(clip);
         (focused && !self.commands.palette.edit_menu_open())
@@ -1363,6 +1776,13 @@ impl MdfileApp {
         }
     }
 
+    /// Build the modal command-palette accessibility subtree.
+    ///
+    /// Toolkit `a11y::palette` (`mdshared_ui/src/palette_access.rs`) intentionally
+    /// omits the query box's right-click / `Shift+F10` edit menu. While
+    /// `edit_menu_open()` is true, omit `active_descendant` and move focus off
+    /// `nodes.field` onto `nodes.popup` so screen readers do not see the field or
+    /// results list as active while keyboard input is captured by the edit menu.
     #[cfg(feature = "a11y")]
     pub(super) fn command_palette_nodes(
         &self,
@@ -1374,8 +1794,10 @@ impl MdfileApp {
             return None;
         }
         let author = self.commands.author();
+        let edit_menu_open = self.commands.palette.edit_menu_open();
         let nodes = a11y::palette(tree, &self.commands.palette, "Command palette", &author);
-        if let (Some(field), Some(active)) = (nodes.field, nodes.active)
+        if !edit_menu_open
+            && let (Some(field), Some(active)) = (nodes.field, nodes.active)
             && let Some(node) = tree.get_mut(field)
         {
             node.set_active_descendant(active);
@@ -1386,7 +1808,11 @@ impl MdfileApp {
         let root = tree.root();
         tree.add(root, a11y::window(title, scale, vec![nodes.popup]));
         tree.hide_behind(nodes.popup);
-        Some(nodes.field.unwrap_or(nodes.popup))
+        if edit_menu_open {
+            Some(nodes.popup)
+        } else {
+            Some(nodes.field.unwrap_or(nodes.popup))
+        }
     }
 
     #[cfg(feature = "a11y")]
