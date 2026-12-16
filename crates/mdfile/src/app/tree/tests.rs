@@ -836,11 +836,23 @@ fn drive_retirement_and_replacement_cancel_all_branches_and_reject_stale_complet
     assert_eq!(rt.branch_count(), 0);
     assert!(rt.projection(&root).is_none());
 
+    // Even if a caller passes the stale pre-retirement RootSnapshot before
+    // root_pane processes drives_changed, TreeRuntime refuses to re-bind the
+    // retired (folder, generation) incarnation.
+    let stale_sync = rt.sync_root(Some(&root), at_ms(22));
+    assert!(!stale_sync.changed);
+    assert!(!rt.is_active());
+    assert_eq!(
+        rt.expand(&root, &child_path, at_ms(23)),
+        ExpandOutcome::Rejected(ExpandReject::NoActiveRoot)
+    );
+
     // A stale completion from the retired drive must be ignored.
     old_read.complete_err(io::Error::new(io::ErrorKind::NotFound, "late"));
     let stale_wake = env.borrow().pop_wake().expect("stale wake");
-    let upd = rt.poll_wake(stale_wake, None, at_ms(25));
+    let upd = rt.poll_wake(stale_wake, Some(&root), at_ms(25));
     assert!(!upd.changed);
+    assert!(!rt.is_active());
     assert_eq!(rt.stats().dropped_stale_wakes, 1);
 
     // Even when a replacement drive arrives on the same letter Z: with a new root generation,

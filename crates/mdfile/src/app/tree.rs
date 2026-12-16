@@ -522,6 +522,11 @@ pub(crate) struct TreeRuntime<F: BranchFactory> {
     next_scope_id: u64,
     next_branch_id: u64,
     root: Option<ActiveRoot>,
+    /// Retired `(FolderPath, Generation)` recorded when `drives_changed`
+    /// tears down the active root scope, preventing a stale `RootSnapshot`
+    /// captured before `root_pane.drives_changed()` from re-binding the old
+    /// drive incarnation.
+    retired_root: Option<(FolderPath, Generation)>,
     /// Expanded branches keyed by canonical `FolderPath::to_path_buf()`.
     /// `BTreeMap` keeps iteration and reconciliation deterministic.
     branches: BTreeMap<PathBuf, BranchSlot<F::Reader, F::Watcher, F::Reachability>>,
@@ -557,6 +562,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
             next_scope_id: 1,
             next_branch_id: 1,
             root: None,
+            retired_root: None,
             branches: BTreeMap::new(),
             id_to_path: BTreeMap::new(),
             load_queue: VecDeque::new(),
@@ -713,11 +719,22 @@ impl<F: BranchFactory> TreeRuntime<F> {
             return self.clear_scope(now);
         };
 
+        if self
+            .retired_root
+            .as_ref()
+            .is_some_and(|(folder, generation)| {
+                folder == root_snap.folder && *generation == root_snap.generation
+            })
+        {
+            return self.clear_scope(now);
+        }
+
         let same_root = self.root.as_ref().is_some_and(|active| {
             active.folder == *root_snap.folder && active.generation == root_snap.generation
         });
 
         if !same_root {
+            self.retired_root = None;
             let mut update = self.clear_scope(now);
             let scope_id = self.alloc_scope_id();
             self.root = Some(ActiveRoot {
@@ -1356,11 +1373,13 @@ impl<F: BranchFactory> TreeRuntime<F> {
         if self.shutdown {
             return TreeUpdate::default();
         }
-        let root_replaced = self
-            .root
-            .as_ref()
-            .is_some_and(|active| update.replaced(&Location::folder(active.folder.clone())));
-        if root_replaced {
+        let replaced_root = self.root.as_ref().and_then(|active| {
+            update
+                .replaced(&Location::folder(active.folder.clone()))
+                .then(|| (active.folder.clone(), active.generation))
+        });
+        if let Some(retired) = replaced_root {
+            self.retired_root = Some(retired);
             return self.clear_scope(now);
         }
 
