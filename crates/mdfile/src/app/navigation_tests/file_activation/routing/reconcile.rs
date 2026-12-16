@@ -266,6 +266,10 @@ fn header_enter_sorts_without_rearming_rows_even_when_deferred() {
                     source != "focus"
                 );
             }
+            host.event(&mut app, key(KeyName::Up, Mods::default()));
+            host.event(&mut app, Event::Text("a".into()));
+            assert_eq!(app.details.input_revision(), revision, "{source} deferred={deferred}");
+            assert!(app.details_disarmed);
             host.event(&mut app, enter());
             if let Some(pause) = paused {
                 assert!(app.details.queued_edits());
@@ -291,6 +295,52 @@ fn header_enter_sorts_without_rearming_rows_even_when_deferred() {
             assert_eq!(app.details.input_revision(), revision);
             no_launch(app, calls);
         }
+    }
+}
+
+#[cfg(feature = "a11y")]
+#[test]
+fn queued_row_takeover_and_new_focus_epoch_classify_the_next_key_as_row_input() {
+    for source in ["pointer", "accessible", "traversal"] {
+        let (fixture, mut app, rx, base, _) = isolated(&format!("projected-{source}"));
+        let calls = fake(&mut app);
+        fs::write(fixture.0.join("alpha"), []).unwrap();
+        app.begin_navigation(folder(base), None, Instant::now());
+        finish(&mut app, &rx);
+        let mut host = Host::new(&mut app);
+        let pause = app.details.pause_worker();
+        app.details.queue_current_selection();
+        host.event(&mut app, traversal(KeyName::Tab, false));
+        assert_eq!(app.region(), Region::Header);
+        match source {
+            "pointer" => host.click(&mut app, 1, 1),
+            "accessible" => {
+                let mut request = scroll_to(&app, &mut host, "alpha");
+                if let Event::Action(req) = &mut request {
+                    req.action = accesskit::Action::Focus;
+                }
+                host.event(&mut app, request);
+            }
+            _ => {
+                host.event(&mut app, press(300., 97.));
+                host.event(&mut app, release(300., 97.));
+                host.event(&mut app, traversal(KeyName::Tab, true));
+                assert_eq!(app.region(), Region::Rows);
+            }
+        }
+        let revision = app.details.input_revision();
+        host.event(&mut app, key(KeyName::Home, Mods::default()));
+        assert_eq!(app.details.input_revision(), revision + 1, "{source}");
+        pause.send(()).unwrap();
+        let deadline = Instant::now() + STORE_WAIT;
+        while app.details.pending() || app.details.queued_edits() {
+            assert!(Instant::now() < deadline);
+            app.schedule_details(&mut host);
+            std::thread::yield_now();
+        }
+        assert_eq!(app.region(), Region::Rows);
+        assert_eq!(app.details.selection().single(), Some(0));
+        no_launch(app, calls);
     }
 }
 
