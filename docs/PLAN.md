@@ -81,7 +81,7 @@ creation and draws file rows.
 | Memory at rest, one tab, small folder | ≤ 30 MB private | Read at 3 s after start, as mdview's file does |
 | Memory, 100,000-entry folder with thumbnails | ≤ 50 MB private | Generated folder; grid view; 24 MB thumbnail cap |
 | Scrolling a 100,000-entry details list | 95% of frames ≤ 8 ms | Frame timer in the host, wheel script |
-| Exe size | ≤ 6 MB, one file, no runtime | Release build; reported with each milestone |
+| Exe size | ≤ 8 MB, one file, no runtime (raised from 6 MB by the owner on 2026-12-21; the M2 preview was 5.68 MB) | Release build; reported with each milestone, with the largest contributors listed |
 | Search, warm index | First rows ≤ 50 ms after a keystroke for name, `ext:`, `size:` and `dm:` queries on the owner's drives | Time from keystroke to first displayed rows, record pipe time separately and run the same queries in Everything. [S5 search measurements](spikes/s5-index.md#windows-and-linux-at-3504228-entries) |
 | Index service | In default mode, SCM reports PID 0 after idle exit. Report active memory separately from mdfile. First reply ≤ 2 s with a saved index | Time raw MFT startup, saved-index restart and recovery separately through first reply. Record private commit and peak pagefile usage, and check SCM after idle exit. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14) |
 | Copying files | No slower than `robocopy /MT:16` on the owner's NVMe drives, for 10,000 small files and for files of 1 GB | The production engine (§5.4 "Measuring"), with completion, flush and confirmation times recorded separately. Wall time from start to the last file, five quiet warm rounds, same and other drive, every copy compared with its source. In the first comparison Explorer's engine took 20–27 s for 10,000 files of 4 KB where `CopyFile2` with 16 copies at once took 0.8–1.0 s. [Copy speed results](spikes/copy-speed.md) |
@@ -904,6 +904,46 @@ operators that need the whole scan (`dupe:`, folder totals). It does not go into
 
 ---
 
+### 5.6 Outside code (2026-12-21)
+
+From an independent whole-app survey ([Astra's reuse review](research/astra-reuse-20261220.md)) and
+the owner's answers. Rule: proven code with years of real use, several contributors and no sign of
+being AI-written; the toolkit stays ours. Licences allowed in the exe: MIT, Apache-2.0, BSD, Zlib,
+CC0, BSL-1.0 and Unicode-3.0; MPL-2.0 only for a separate file; no GPL or LGPL. Build tools whose
+code does not end up in the exe (Inno Setup) are fine.
+
+**Use what we already have first.** The toolkit already has the palette and its fuzzy matcher
+(`mdshared-ui/src/palette.rs`, `mdshared-app/src/fuzzy.rs`), commands and key overrides, the
+outline tree, volumes (F4), window placement (W12), settings with atomic save, single instance and
+hand-over, the updater, crash reports and AccessKit. mdfile already has much of the Tree projection
+(`mdfile-core/src/treelist.rs`) and the bounded thumbnail workers. Sprawl has the query language,
+wildcards, date and size parsing and the MFT reader.
+
+| Need | Use | Where it loads |
+|---|---|---|
+| Shell context menu, icon cache, Quick access pins | Ideas and translated code from Files (MIT, `df29d75`): `ClassicContextMenuBackend.cs`, `ContextMenuSession.cs`, `IconCache.cs`, `InitializationCache.cs` and `WindowsQuickAccessService.cs`, with its licence notice. Its menu backend is a month old, so take techniques, not its architecture | Helper |
+| Quick access pins without English verb text | The shell property `System.Home.IsPinned` on Home items, as Files reads it; a missing property means "unknown", never an automatic unpin | Helper |
+| Clipboard files and drag and drop | Microsoft's DragDropVisuals sample (MIT, Windows-classic-samples `434f600`) with `SHCreateDataObject`, plus S3's code; report a move as done only after it is, by the optimised-move protocol | After the first frame |
+| WebP, HEIC, AVIF, RAW and video thumbnails | Windows' thumbnail providers (`IShellItemImageFactory`) and installed codecs; a plain note when a codec is missing (owner, 2026-12-21). JPEG and PNG stay on the toolkit's decoders | Helper, visible rows only |
+| Copy verification | Windows' SHA-256 (BCrypt) | Operation workers |
+| Search index file | `memmap2` | Service only |
+| Service bookkeeping | `windows-service` (Mullvad); S5's own code keeps the access rights and install policy | Service only |
+| Regular expressions | `regex` through Sprawl's query engine; measure it against `regex-lite` (same authors, built to be small, less Unicode) in a real build before choosing | Search workers |
+| Folder walking without the service | The toolkit's `dirlist` worker reader first; `walkdir` (already in the lock file) only if it measures better | Search workers |
+| Explorer-compatible sorting | The toolkit's comparison, checked against `StrCmpLogicalW` in fixtures | Listing workers |
+| Installer | Inno Setup (owner's choice) as an external build tool | Not in the exe |
+
+**Not used:** `nucleo-matcher` (the toolkit has a matcher), `ignore` (built for source trees),
+`clipboard-win` (does not solve the OLE completion work), `blake3` (the plan uses SHA-256),
+`image` with default features, `icu_*`, `toml`, `lnk`, `interprocess`, `known-folders`, `dirs`,
+`self_update`, Velopack, `crash-handler`, `minidumper` and `fluent-bundle` (size or overlap);
+`mft` and `usn-journal-rs` (many recent AI-made commits); `trash` (archived). Explorer++ and
+Double Commander are GPL: behaviour reference only.
+
+**Watch:** `png` 0.18.1 still panics on malformed palettes (image-png #721; fix #682 merged, not
+released). The grid workers catch decoder panics; move to a fixed release when it ships.
+`notify` 9.0.0 stays pinned; 9.0.1 is no reason to move.
+
 ## 6. Toolkit work, in the order mdfile needs it
 
 "T" = goes into `markdown-shared-rs` (another application will want it); "A" = stays in mdfile.
@@ -914,14 +954,14 @@ roadmap's rule asks.
 |---|---|---|---|---|
 | 1 | Breadcrumb bar with path completion | L6 (#395 merged; completion in mdfile) | T | M1 |
 | 2 | Listing with streamed rows, compact entries and indexes, attribute bits and off-thread preparation. [S8 F1b follow-ups](spikes/s8-lean.md#proposed-plan-follow-ups) | F1b (new) | T | M1 |
-| 3 | Volumes: drives, labels, free space, arrival/removal, never blocking; identified by volume GUID | F4 (open) | T | M1 |
+| 3 | Volumes: drives, labels, free space, arrival/removal, never blocking; identified by volume GUID | F4 (done in the toolkit, `mdshared_app::volumes`) | T | M1 |
 | 4 | Remote folders: watcher re-read off or slowed | F2 addition (new) | T | M1 |
 | 5 | Glyphs: up-arrow, home, new folder, USB drive, grid, terminal | new | T | M1 |
 | 6 | Chrome and pane drawing that take their metrics and radius from the caller (today `pub const` in `chrome.rs` and `pane.rs`), so a skin struct can drive them | CS5 (open) widened | T | M1 (design-in for 4a) |
 | 7 | Tab with a chosen icon; tab overflow menu | CS5 (open) + new | T | M2 |
 | 8 | Tree view | new | A first, T when stable | M2 |
 | 9 | Shell icons as pixels: per-file (exe, lnk, ico) and, for the option, by extension with an atlas; shell thumbnails. Called in the helper process | F5 (open) | T | M5 |
-| 10 | Window place and moves from the host | W12 (open) | T | M2 |
+| 10 | Window place and moves from the host | W12 (done in the toolkit, `window_state`) | T | M2 |
 | 11 | File operations with undo: parallel `CopyFile2`, the Recycle Bin through `IFileOperation` (replacing `trash` on Windows), exact durable tickets, per-volume policy and recovery. [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | F3 (open, XL) | T | M3 |
 | 12 | Files on the clipboard (`CF_HDROP`, preferred drop effect) | L9 (open) | T | M3 |
 | 13 | Confirm dialog and text prompt models; relative time; Insert key | CS11, CS10, CS3 (open) | T | M3 |
@@ -1197,7 +1237,7 @@ work that mdfile pins.
 | M5 | T: F7 tree, lazy submenu and native popup primitives, with command IDs scoped to their helper and menu session. Integrate the supervised helper and merged menu as in §7. [S4 F7 follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) | Immediate built-ins, stable active item when Windows entries arrive, closed-menu replies, 2 s build and submenu recovery, invalidated IDs, native popup keyboard, focus and dismissal, and classic-menu comparison for stalled selections. Repeat builds and submenu fills with real installed extensions. With Properties open, force a build or submenu timeout in the helper that owns the window. Verify that Properties stays open, the old menu commands are disabled, and Retry uses a fresh helper. |
 | M5 | T: Add the Windows host switch for winit's drop target and `Cx::run_modal` outside the app callback. [S3 host additions](spikes/s3-ole.md#3-proposed-host-additions-a-short-list-for-a-toolkit-branch) | Default host drop behavior, mdfile's replacement target, live outbound repaint with and without worker ticks, and a logged four-second hold over a lit row for Risk 3 acceptance |
 | M5 | T: Add modal-scoped invalidation. Start repaint recovery on modal exit, `ModalDropped` and failed repost after completion, and keep it pending until a visible redraw. [S3 modal recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) | Native-pump regression with no app redraw, including a full Win32 queue when the closure returns without pumping |
-| M5 | Bind Quick access shell items, use canonical pin and unpin verbs under a timeout, and reread before updating the cache. [S7 pin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | Locale-independent classification, observed shell state after both verbs and labelled local pins when sync is unavailable |
+| M5 | Read `System.Home.IsPinned` as Files does (§5.6) and test it on English and Turkish Windows before relying on verb text. Bind Quick access shell items, use canonical pin and unpin verbs under a timeout, and reread before updating the cache. [S7 pin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | Locale-independent classification, observed shell state after both verbs and labelled local pins when sync is unavailable |
 | Alongside M4 or M5 | T: W1b host refactor (L, 4–5 weeks). Use one loop with window keys, event and accessibility routing, timers and targeted messages. Preserve the existing single-window API. [S6 sizing](spikes/s6-windows.md#size-and-implementation-order) | Windows host checks and a plain Linux winit smoke test. Inject failures in window, background and surface creation. Confirm partial state is released, existing windows keep painting and the next open succeeds |
 | M6 | Integrate W1b (M, about 3 weeks). Implement New window, Move tab to new window, close-window versus quit-app behavior, and per-window session and placement restore. Preserve handover across window closure, route launch intent, and integrate per-window OLE and shell registration under one taskbar identity. [S6 sizing](spikes/s6-windows.md#size-and-implementation-order) | Check the shared queue and undo after the initiating window closes, the active-job prompt on last-window close or quit for that process, handover after close, foreground grants and the launch-route matrix below. |
 | M6 | Verify the shared Win+E and pinned taskbar Explorer button route from §3.11. [S1 launch evidence](spikes/s1-handler-keys.md) | On clean VMs, exercise each input independently and record launch fields and the actual result. With mdfile open, check New tab as default and New window as the alternative for each input. Keep explicit New window, `--open` and `--select` separate, along with the Run box, browser downloads, VS Code, shortcuts and the separate `explore` verb. Repeat on other supported Windows builds. |
