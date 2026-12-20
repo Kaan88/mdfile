@@ -1,10 +1,12 @@
 # mdfile: working notes for agents
 
-A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-15):
-`m1/integrated` combines browsing, session restore, sidebar, folder pages and
-opt-in measurement. `006abec` passed 343 default and 355 measurement-enabled
-tests (one manual SMB probe ignored in each), toolkit `cd17c64e`. See
-[trial results](docs/measurements/m1.md) for the outstanding performance targets.
+A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-20):
+M0, M1 and the finished part of M2 (tabs, lazy restore, Details and Grid, status-bar view buttons,
+headless Tree projection and renderer) merge into `main` through #35. App code `d32b55e` passed
+`test.ps1` through `windows-ci`: 493 tests, the manual SMB probe ignored. Toolkit pin `c8e3eaee`.
+See [M1 measurements](docs/measurements/m1.md) for the startup misses and the outstanding cold
+boots. Not merged: the command palette (`m2/command-palette`), the live Tree controller
+(`m2/tree-runtime`, `m2/tree-snapshot`) and the thumbnail reader (#31).
 For `test.ps1` use a temporary profile/settings,
 `MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, `MDFILE_SKIP_DISCOVERY=1`, Cargo offline.
 See README for the preview.**
@@ -186,7 +188,7 @@ with cargo's defaults.
 |---|---|---|
 | S6 several windows | **Done.** Three windows on one winit loop, pixels read back; second `host::run` fails with `RecreationAttempt`; W1b toolkit L (4–5 wk) + mdfile M (~3 wk) | Nothing for M0 |
 | S7 Recycle Bin and Quick access pins | **Done.** Both writers recycle and restore; bin and pin name sets equal before and after. Harness hardened after review, not re-run | Nothing for M0 (do not re-run against the owner's profile without asking) |
-| S8 lean baseline | **Phase 2 run and reviewed (2026-12-14, quiet PC).** 1,000 entries: list at 70.9 ms, 10.0 MiB, PLAN warm target 5/5. 100,000: list at 247.3 ms (frame 3; 115.8 ms UI-thread `set_entries`), 54.9 MiB; scroll target met; exe 3.2 MB. mdview 1.4.0 for comparison | Open under PLAN §9: five after-reboot cold starts (owner's call), Flushed needs RAMMap (ask before downloading), thumbnail grid unmeasured |
+| S8 lean baseline | **Done (2026-12-14).** Desktop quiet warm: 1,000 entries list at 70.9 ms, 10.0 MiB, PLAN warm target 5/5; 100,000 list at 247.3 ms, 54.9 MiB; exe 3.2 MB; mdview 1.4.0 compared. Laptop (i7-6700HQ) Warm, AfterReboot (ten boots) and Flushed, five measured starts per size: all ten after-reboot first frames ≤ 300 ms, nine under 150 ms; laptop warm 1,000-entry target 1/5; 100,000-entry warm complete 674.4 ms worst | Thumbnail grid unmeasured (M2); streamed-row and complete-list targets measured in M1 (task 14); no valid desktop cold series |
 | S4 merged menu | **Run and reviewed.** Google Drive's `drivefsext.dll` stalls 19 of 20 menus on this PC (stack walks); with Drive quit the native popup works (owner, 2026-12-13) | Optional owner checks: per-item keyboard, submenus, Enter/Esc, focus return. Leave Google Drive alone |
 | S3 OLE drag and drop | **Owner-tested (2026-12-14).** Deferred and both patched builds pass drag-out with long holds; the ticks-off freeze is fixed, and the revised patch (recovery kept pending until a redraw) passed a live drag. Originals intact, copy only. One open toolkit note (full Win32 queue) in `docs/spikes/s3-ole.md` | Optional owner checks: drag-in for inline/patched, Ctrl/Shift/Alt effects, Esc cancel (interactive table in the result page) |
 | S5 index service | **Done (run 3, 2026-12-14).** Warm replies ~31 ms (<50 ms), snapshot restart, replay, expired-cursor rebuild and self-removal pass; ~309 MB private commit per million names | Nothing for M0. After-reboot removal check clean (2026-12-14): SCM entry, folders and pending deletions all absent |

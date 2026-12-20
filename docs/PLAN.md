@@ -103,9 +103,10 @@ unless stated. The fixture used plain Details rows with no icons or thumbnails.
 S8 displayed the entire list at once. With 100,000 entries, the read finished at 127.5 ms median
 from process creation. F1b must measure its streamed first rows separately. Plain Details
 already used 57.6 MB median private commit. Keep the 50 MB grid budget and 24 MB thumbnail cap
-and measure both views after F1b. The five 1,000-entry after-reboot starts and the separate
-five-boot 100,000-entry series are unmeasured. Flushed mode (requires RAMMap), hand-over and
-the clean-machine runtime check are also unmeasured.
+and measure both views after F1b. The laptop completed five measured starts per size in
+Warm, AfterReboot (ten distinct boots) and Flushed. A valid desktop cold series, an external
+first-frame timestamp, the thumbnail grid, hand-over and the clean-machine runtime check
+remain unmeasured.
 [S8 target checks and follow-ups](spikes/s8-lean.md#plan-1-measurements)
 
 S5's installed C: service returned all ten warm name replies within 50 ms, with medians of
@@ -1041,7 +1042,7 @@ checks. [Spike status](spikes/README.md) ·
 | S5 index | A throwaway demand-start service whose DACL lets an interactive user start it: start it unelevated, MFT read with all names, save index + USN cursor, exit when idle, start again and replay; try `FSCTL_ENUM_USN_DATA` as the bootstrap and the unprivileged journal read; a pipe with a DACL | No UAC after install; time from StartService to first answer with and without a saved index; bytes per name on disk; replay after a day matches a fresh walk; hard links present; behaviour when the journal wrapped | Done on Windows. Run 3 passed the short installed scenario, offline and live replay, synthetic expired-cursor recovery and removal. Carry the 24-hour replay, genuine journal reset or wrap and deliberate memory-ceiling refusal into M4. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14) |
 | S6 windows | A second `host` window in one process, or the precise blockers | A sized task list for W1b, which 1.0 needs | Done on Windows. A second `host::run` returned `RecreationAttempt`. One winit loop painted, resized and closed three HWNDs with verified pixels. Toolkit W1b is L (4–5 weeks), followed by mdfile integration M (about 3 weeks) with the M1 state split. [S6 results](spikes/s6-windows.md) |
 | S7 bin and pins | Sprawl's bin writer on a folder; restore two same-named items after a restart; Explorer shows them. Enumerate Quick access; pin and unpin by verb; re-read | Restore is exact; the verbs exist or the fallback is chosen | Windows fixture run complete. Pin and unpin were independently confirmed. The inventory compared bin name sets and observed pin paths and counts. Restore after restart and a live end-to-end run of the hardened harness remain open. M3 carries the policy, quota, interruption, restore-collision and hard-link alias tests. M5 carries locale-independent pin classification and reread. [S7 results](spikes/s7-bin-pins.md) |
-| S8 lean baseline | `app_skeleton` + `dirlist` on generated folders of 1,000 and 100,000 entries: trace to first frame, memory at 3 s, scroll frame times; five after-reboot starts at 1,000 entries and a separate five at 100,000 entries | The table of section 1 filled with measured numbers, and the targets restated if needed | Quiet warm Windows runs and mdview comparison done. The five 1,000-entry after-reboot starts and the separate five-boot 100,000-entry series are open. Flushed mode (needs RAMMap) and the thumbnail grid are also open. [S8 results](spikes/s8-lean.md#phase-2-on-windows) |
+| S8 lean baseline | `app_skeleton` + `dirlist` on generated folders of 1,000 and 100,000 entries: trace to first frame, memory at 3 s, scroll frame times; five after-reboot starts at 1,000 entries and a separate five at 100,000 entries | The table of section 1 filled with measured numbers, and the targets restated if needed | Quiet desktop Warm and mdview comparison done. The laptop completed five measured starts per size in Warm, AfterReboot (ten distinct boots) and Flushed. A valid desktop cold series, an external first-frame timestamp and the thumbnail grid remain unmeasured. [S8 laptop results](spikes/s8-lean.md#laptop-follow-up) |
 
 ### M1 broken into tasks
 
