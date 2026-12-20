@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mdfile-core",
+    "crates/mdfile-win",
+    "crates/mdfile",
+]
+exclude = [
+    "spikes",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c8e3eaee9322fea9ca930d917c76abd6eb0efaf1" }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c8e3eaee9322fea9ca930d917c76abd6eb0efaf1" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c8e3eaee9322fea9ca930d917c76abd6eb0efaf1", features = ["host"] }
+notify = { version = "=9.0.0", default-features = false }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# Keep the compact directory reader, natural sort and name indexes optimized
+# for throughput even in the size-oriented Windows preview.
+[profile.release.package.mdshared-app]
+opt-level = 3

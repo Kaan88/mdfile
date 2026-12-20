@@ -1,0 +1,37 @@
+{
+  "Run": "M0-S1S2-20261214",
+  "RunIdAssigned": "retrospective",
+  "RecoveredUtc": "2026-12-14T14:29:14.7322624Z",
+  "Files": [
+    {
+      "File": "s1-launch.log",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:36:45.5404607Z",
+      "SHA256": "9F94674EB4D5626FF4993C1449D17A37982F9E122D4C1D6829D76C5E65CEDEDA"
+    },
+    {
+      "File": "outcome.txt",
+      "Phase": "original-guest-write",
+      "LastWriteUtc": "2026-12-14T13:40:08.2576561Z",
+      "SHA256": "C43B2A4466A408E203F97CB908EA173C05A9A5A6A7226A11ED215040EE0B83E8"
+    },
+    {
+      "File": "recovery-inventory.json",
+      "Phase": "evidence-recovery",
+      "LastWriteUtc": "2026-12-14T14:29:21.1217415Z",
+      "SHA256": "08D1A8A7362B00BEFA48F2CD27D1DC9840FBD1EF0D3720E8292846CA94FC1598"
+    },
+    {
+      "File": "recovery-registry64.json",
+      "Phase": "evidence-recovery",
+      "LastWriteUtc": "2026-12-14T14:29:20.9742441Z",
+      "SHA256": "FA610E5BE158F2C3BA74A171B4E9664F20373A30544360220E475E1CE6384C88"
+    },
+    {
+      "File": "recovery-desktop-candidate.png",
+      "Phase": "evidence-recovery",
+      "LastWriteUtc": "2026-12-14T14:29:21.3307896Z",
+      "SHA256": "D92EEFE8D684EA1D76A82AB0A326890C7F81D9ABB0ABECE1D145F528521AE01C"
+    }
+  ]
+}

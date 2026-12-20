@@ -1,0 +1,26 @@
+[package]
+name = "s5-service"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+memchr = "2.8"
+sha2 = "0.10.9"
+# Same windows-rs bindings as Sprawl's sprawl-core MFT reader.
+windows-sys = { version = "0.61", features = [
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_EventLog",
+    "Win32_System_Ioctl",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Wdk_Storage_FileSystem",
+    "Wdk_Foundation",
+] }

@@ -1,0 +1,1 @@
+SHOpenFolderAndSelectItems folder="C:\Users\tester\Downloads" file="C:\Users\tester\Downloads\api-reveal.txt" mode=Some("absolute") flags=0

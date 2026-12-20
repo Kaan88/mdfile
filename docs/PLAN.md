@@ -19,10 +19,11 @@ toolkit commit `745a073`. Roadmap rows (F1–F7, L4–L9, W1b, CS…) are those 
   instant search. Mouse first; every action also in a command palette.
 - **Look (decided):** the mdview family (look A) with the own drawn icons. Look B and system
   icons are possible theme options, costed in section 4a.
-- **Search:** whole-drive search works out of the box by walking. An **optional** service,
-  `mdindex`, shared with Sprawl, makes it instant: one UAC prompt at install, then it is started
-  on demand by mdfile with no prompt, answers over a named pipe, and exits when idle. Nothing
-  runs between searches.
+- **Search:** whole-drive search works out of the box by walking. The optional `mdindex` service,
+  shared with Sprawl, accelerates it. Installation is opt-in. By default the service starts on
+  demand for whole-drive search and exits after 10 idle minutes; after it exits, SCM reports PID 0
+  until the next search needs it. The saved index stays on disk by default. An Advanced switch,
+  off by default, keeps it running for owners who accept a resident process.
 - **Shell:** the context menu (one menu drawn by mdfile, with the shell's entries merged in),
   per-file icons, Properties and Quick access run in a helper process
   (`mdfile.exe --shell-host`), so third-party extensions cannot crash, hang or bloat the window.
@@ -32,9 +33,12 @@ toolkit commit `745a073`. Roadmap rows (F1–F7, L4–L9, W1b, CS…) are those 
 - **Order:** eight spikes (M0), a browsing window (M1), a pleasant browser with tabs and views
   (M2), file operations and split (M3), search (M4), the shell (M5), Explorer replacement (M6 =
   1.0).
-- **Biggest risks:** the default-handler role is unsupported by Windows; the operation engine can
-  destroy data; OLE drag and drop inside the toolkit's loop is unproven. All three are tested in
-  M0 or behind fake-file-system tests before anything depends on them.
+- **Biggest risks:** the default-handler role is unsupported by Windows, and the operation engine
+  can destroy data. The registry spikes ran in a disposable VM, with acceptance checks still
+  open for M6. The engine gets fake-file-system tests.
+  OLE drag-in and deferred drag-out worked on Windows. The toolkit still needs the modal host
+  changes and repaint recovery in section 6. [S1 results](spikes/s1-handler-keys.md) ·
+  [S2 results](spikes/s2-show-in-folder.md) · [S3 Windows result](spikes/s3-ole.md#5-windows-result)
 
 ---
 
@@ -59,27 +63,65 @@ Explorer. No commander key set by default, no single-click mode, no plug-ins, no
 
 ### Lean targets, and how each is measured
 
-mdview's own measurement file records 76.9 ms median to first frame, 26 MiB private, 44.6 MiB
-working set (both reports cite it; Fable re-measured the memory today and confirmed it, and could
-not confirm the time on a busy machine). Cold start after a reboot has never been measured.
+The earlier mdview measurement recorded 76.9 ms median to first frame, 26 MiB private and
+44.6 MiB working set. In S8's five quiet warm starts, installed mdview 1.4.0 reported 132.7 ms
+median to first visible present, 25.90 MiB viewer private commit and 44.71 MiB working set at 3 s.
+Its trace starts early in `app::run` and its workload is Markdown. S8 times from process
+creation and draws file rows.
+[S8 mdview comparison](spikes/s8-lean.md#mdview-comparison)
 
 | Target | Number | Measured by |
 |---|---|---|
 | First frame, warm, quiet machine | ≤ 100 ms from process start, with a 1,000-entry local folder listed in that frame or the next | A startup trace like mdview's `MDVIEW_STARTUP_TRACE`, 30 runs, median and worst, on the owner's PC. Kept from M1 |
 | Hand-over (a folder opened while mdfile runs) | ≤ 30 ms from the second process's start to its exit | Same trace, in the launcher path |
-| First frame, cold (after reboot) | Measured and recorded; first aim ≤ 300 ms | Five reboots, external timestamp |
+| First frame, cold (after reboot) | Owner's product goal: under about 150 ms. Initial after-reboot aim: ≤ 300 ms. | Five reboots, external timestamp. [S8 cold runs](spikes/s8-lean.md#remaining-cold-runs) |
+| Listing a 100,000-entry local folder | ≤ 150 ms median to first usable streamed rows and ≤ 300 ms worst to the complete sorted list with every row reachable | Trace both marks separately from process creation. Apply the 150 ms median and 300 ms worst limits to quiet warm runs. Record after-reboot timings separately. [S8 Windows result](spikes/s8-lean.md#phase-2-on-windows) |
 | Memory at rest, one tab, small folder | ≤ 30 MB private | Read at 3 s after start, as mdview's file does |
 | Memory, 100,000-entry folder with thumbnails | ≤ 50 MB private | Generated folder; grid view; 24 MB thumbnail cap |
 | Scrolling a 100,000-entry details list | 95% of frames ≤ 8 ms | Frame timer in the host, wheel script |
 | Exe size | ≤ 6 MB, one file, no runtime | Release build; reported with each milestone |
-| Search, warm index | First rows ≤ 50 ms after a keystroke for name, `ext:`, `size:` and `dm:` queries on the owner's drives | Pipe timing in the client, same queries run in Everything |
-| Index service | Zero processes between searches. While searching: its memory reported separately, never hidden in mdfile's number. First search of a session ≤ 2 s with a saved index | Process list before and after; Task Manager figures in the milestone report |
-| Helper process | Not running until the first right-click; gone 5 minutes after the last use | Process list in the test script |
+| Search, warm index | First rows ≤ 50 ms after a keystroke for name, `ext:`, `size:` and `dm:` queries on the owner's drives | Time from keystroke to first displayed rows, record pipe time separately and run the same queries in Everything. [S5 search measurements](spikes/s5-index.md#windows-and-linux-at-3504228-entries) |
+| Index service | In default mode, SCM reports PID 0 after idle exit. Report active memory separately from mdfile. First reply ≤ 2 s with a saved index | Time raw MFT startup, saved-index restart and recovery separately through first reply. Record private commit and peak pagefile usage, and check SCM after idle exit. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14) |
+| Helper process | Starts on first need (first right-click for menu work). Idle exit after 5 minutes, once helper-owned command windows have closed | Process and command-window lifetime in the test script. [S4 command windows](spikes/s4-menu.md#open-questions-and-plan-proposals) |
+
+S8 Windows baseline, quiet and warm, five starts per size. Times are median / worst of five
+unless stated. The fixture used plain Details rows with no icons or thumbnails.
+[S8 Windows results](spikes/s8-lean.md#phase-2-on-windows)
+
+| Measurement | 1,000 entries | 100,000 entries |
+|---|---|---|
+| First visible frame from process creation | 55.7 / 66.2 ms | 54.8 / 78.4 ms |
+| First usable rows and complete sorted list from process creation | 70.9 / 75.4 ms, frame 2 in all five | 247.3 / 289.0 ms, frame 3 in all five |
+| Folder read incl. worker launch | 1.0 / 1.2 ms | 73.4 / 77.6 ms |
+| Listing preparation on the UI thread | 0.6 / 0.6 ms | 115.8 / 129.5 ms |
+| Private commit at 3 s | 10.0 / 10.1 MiB | 54.9 / 55.0 MiB (57.6 MB median) |
+| Working set at 3 s | 25.2 / 25.2 MiB | 65.5 / 65.6 MiB |
+| Scroll draw-through-present p95 | 0.8 / 2.3 ms | 2.3 / 2.6 ms |
+| Scroll attempts ≤ 8 ms, lowest run | 99.874% | 99.802% |
+| Stripped release exe | 3.212 MB | same exe |
+
+S8 displayed the entire list at once. With 100,000 entries, the read finished at 127.5 ms median
+from process creation. F1b must measure its streamed first rows separately. Plain Details
+already used 57.6 MB median private commit. Keep the 50 MB grid budget and 24 MB thumbnail cap
+and measure both views after F1b. The laptop completed five measured starts per size in
+Warm, AfterReboot (ten distinct boots) and Flushed. A valid desktop cold series, an external
+first-frame timestamp, the thumbnail grid, hand-over and the clean-machine runtime check
+remain unmeasured.
+[S8 target checks and follow-ups](spikes/s8-lean.md#plan-1-measurements)
+
+S5's installed C: service returned all ten warm name replies within 50 ms, with medians of
+31.05 ms after raw MFT startup and 31.03 ms after saved-index restart. Raw MFT startup took
+5.59 s and the first reply took 7.06 s. The saved-index first reply took 2.70 s against the
+2 s target. Synthetic expired-cursor recovery took 8.89 s to first reply. M4 still measures
+the full query set. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14)
 
 One rule makes the start targets checkable: **before the first frame the process reads its
-settings file, its cached sidebar and its icon cache, and nothing else.** No COM, no shell, no
-network, no file-system call on a path the user chose. A test fails when a new stage appears in
-the trace before "first frame".
+settings file, its cached sidebar and its icon cache, and nothing else.** No OLE and no drop
+target registration, no shell, no network, no file-system call on a path the user chose. A test
+fails when a new stage appears in the trace before "first frame". One exception, accepted by the
+owner on 2026-12-14: winit 0.30.13 calls `CoInitializeEx` (STA) for the taskbar button on every
+window it creates, and nothing outside winit can turn that off. That plain COM start is allowed;
+it is inside the measured first-frame time. mdfile itself starts no COM before the first frame.
 
 What the brief's "one small exe" means: mdfile is one exe and needs nothing else. The search
 service is a second, optional binary that the owner chose to keep optional and on demand.
@@ -100,7 +142,7 @@ service is a second, optional binary that the owner chose to keep optional and o
 | 6 | Split on demand, per tab | Layout | One button, one key; nothing else changes until used |
 | 7 | Sidebar: Pinned, Drives, Network, Recent, Folders (tree); each collapsible; Ctrl+B hides it | Sidebar | Tree, Network and Recent start collapsed |
 | 8 | Selection as Explorer, rubber band, type-to-jump, optional check boxes | Input | Check boxes only when switched on |
-| 9 | Search box: this folder as typed; subfolders and whole drives through the index; Sprawl's query language; filter chips | Must-have, Search | A plain box; chips appear with focus |
+| 9 | This folder filters the current listing. Subfolders and Everywhere stream results by walking by default. The optional service accelerates whole-drive search. | Must-have, Search | A plain box; chips appear with focus |
 | 10 | Command palette (Ctrl+Shift+P) and go-to-anything (Ctrl+P) | Input | Invisible until called |
 | 11 | Copy, move, rename, new folder/file, delete to the bin, permanent delete; clipboard shared with Explorer | File ops | Explorer's verbs and keys |
 | 12 | Undo and redo for all of them; history that survives restart | File ops | A toast after each operation; Ctrl+Z |
@@ -302,12 +344,17 @@ image) is refused clearly in v1.
 
 ### 3.8 File operations
 
+M2 ships Rename and New folder as single journalled operations. Delete to Recycle Bin ships in M3
+after F3's durable ticket, volume policy, quota and interruption-recovery checks pass.
+[S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes)
+
 **Queue (mockup 14).** Operations under about 400 ms show nothing. Longer ones show a pill in the
 status bar ("Copying 38 of 120 · 1 min"); a click or Ctrl+J opens the Operations panel. Jobs on
 the same physical device run one at a time, jobs on different devices together; two jobs with
 overlapping paths keep their order. Waiting jobs reorder by drag; "Start now" overrides. Pause is
-per job and for all. A job that loses its share pauses itself and can resume. Closing the window
-while jobs run asks once: Finish in the background, Cancel them, Stay.
+per job and for all. A job that loses its share pauses itself and can resume. Closing a window while another window in the same
+process stays open leaves that process's queue running. Closing the last window of a
+process, or quitting that process while its jobs are active, offers Finish in the background, Cancel them or Stay.
 
 **Conflicts (mockup 15).** Found in a planning pass before anything conflicting is touched, and
 asked once in a sheet over the window: Skip these · Replace only where newer · Replace all · Keep
@@ -330,7 +377,7 @@ across restarts.
 | Move | Move back | A source folder is gone: recreate it |
 | Copy | Delete the copies that are still unchanged since we wrote them | Changed copies are kept and listed |
 | Replace | The replaced file went to the Recycle Bin first; restore it | No bin on that volume: the question said "cannot be undone" and offered Keep both |
-| Delete to the bin | Restore from the bin by the exact ticket | The bin was emptied: say so |
+| Delete to the bin | Restore the exact journalled ticket. If the destination is occupied, use the conflict sheet before restoring. [S7 bin results](spikes/s7-bin-pins.md#deletion-and-restore) | The bin was emptied: say so |
 | New folder / file | Delete it if still empty / unchanged | — |
 | Delete permanently; delete where there is no bin | Not undoable; confirmed beforehand in those words | — |
 
@@ -354,9 +401,10 @@ One box, right of the address bar; Ctrl+F focuses it.
   containing folder in a new tab with the file selected. Esc or Back returns to the folder as it
   was. The tab shows the query with a search glyph.
 - Without the service (the default), Subfolders and Everywhere stream results from a walk, and
-  Everywhere shows the offer to install it. With it, the first whole-drive search of a session
-  starts the service (no prompt) and shows walk results until it has caught up. Network shares are walked unless the user chose "Index
-  this share" (a per-user walked index, refreshed when the share is used, labelled with its age).
+  Everywhere shows the offer to install it. On a whole-drive search, call `StartService` if the installed service is stopped.
+  Show walk results until the service is ready. Network shares are walked unless the user chose
+  "Index this share" (a per-user walked index, refreshed when the share is used, labelled with
+  its age).
 
 **Query language: Sprawl's** (checked: `sprawl-core/src/query.rs:47-80`, the `HELP` table).
 Supported in v1: words (AND), `"quoted phrase"`, `*` `?`, `a|b` and `a;b`, `!not`, `<groups>`, a
@@ -374,10 +422,12 @@ underlined with the parser's message. A "?" chip opens the syntax table.
 drive label, not an icon for a UNC path. Every path question is a request to a worker with a
 deadline and a message back.
 
+Keep the previous content until the first usable batch arrives or 150 ms elapses. Show streamed
+rows as soon as they are usable. If no rows are ready at 150 ms, show the thin progress line.
+[S8 streaming follow-up](spikes/s8-lean.md#proposed-plan-follow-ups)
+
 | After | The pane shows |
 |---|---|
-| 0–150 ms | The previous content (most local folders arrive in time, so nothing flashes) |
-| 150 ms | An empty list with a thin progress line |
 | 2 s | "Connecting to \\\\nas\\media… · Cancel" |
 | failure or 15 s | An error page: a plain sentence, the system's message in small type, Retry, Go back, Open Network settings |
 
@@ -398,9 +448,16 @@ with Retry. mdfile never restarts itself as administrator.
 A tab with seven short pages: General, Appearance, File operations, Search, Windows integration,
 Keyboard, About. Each page ends in one folded "Advanced" group. No setting is needed to make the
 program look right. The default-file-manager switch is on General with a Test button and the
-sentence "You can switch back here at any time"; so is "Win+E while a window is open: New tab /
-New window" (new tab by default). Search holds the service: install, remove, idle time, "keep
-no index on disk".
+sentence "You can switch back here at any time". General holds one New tab / New window setting
+for Win+E and the pinned taskbar Explorer button when mdfile already has a window
+open. New tab is the default. The matching launch fields were observed only on build 26100.1742,
+with the inputs attributed by the worker. Explicit New window, `--open` and
+`--select` keep their own routing. Until M6, New window uses a second process with its own queue
+and undo history. [S1 launch evidence](spikes/s1-handler-keys.md) ·
+[S6 routing and sizing](spikes/s6-windows.md#size-and-implementation-order)
+
+Search holds the service settings for install, remove, idle time and "keep no index on disk".
+Its Advanced switch "Keep the search service running" is off by default.
 
 ---
 
@@ -445,7 +502,7 @@ system icons in the sidebar. Each would turn two cheap switches into a theming s
 
 ```
 mdfile/
-  Cargo.toml              workspace; pins markdown-shared-rs by commit, and mdindex-ipc + mdindex-query
+  Cargo.toml              workspace; pins markdown-shared-rs by commit from M1. Add commit pins for mdindex-ipc and mdindex-query when those crates are extracted in M4.
   crates/
     mdfile-core/          portable, no unsafe, no window: everything testable headless
       location.rs         Location { Folder(path), Home, Search(query, scope) }
@@ -496,21 +553,40 @@ XDG crate; nothing in `mdfile-core` knows Windows types.
 | Operation coordinator + one worker per busy device | the F3 engine | first operation |
 | Index client | pipe I/O | first search |
 | Volumes | a hidden window for shell change notifications | after the first frame |
-| **Helper process** (`mdfile.exe --shell-host`) | shell menu, per-file icons, shell thumbnails, Quick access, Properties, Open with | first need; exits after 5 idle minutes |
-| **Index service** (`mdindex.exe`, LocalSystem, optional) | MFT read or saved index + USN replay, queries | on demand, at the first whole-drive search; exits after 10 idle minutes |
+| **Helper process** (`mdfile.exe --shell-host`) | shell menu, per-file icons, shell thumbnails, Quick access, Properties, Open with | first need. Exits after 5 idle minutes once its command windows have closed. [S4 lifetime check](spikes/s4-menu.md#open-questions-and-plan-proposals) |
+| **Index service** (`mdindex.exe`, LocalSystem, optional) | MFT read or saved index + USN replay, queries | By default, starts on demand for whole-drive search and exits after 10 idle minutes. The Advanced switch can keep it running. |
 
 At rest with one tab: about 8 threads, the same as mdview.
 
+**Process and window state.** Split them from M1. The process owns the queue, journal, undo
+history, settings and shared caches. Each window key owns tabs, panes, selections, focus, popups
+and placement. For W1b, one winit loop opens later windows and routes events by window ID,
+including accessibility and IME, with per-window surfaces, redraws and timers. Share compatible
+drawing caches. A second `host::run` returned `RecreationAttempt`. In the Windows harness, one
+loop opened, painted, resized and closed three HWNDs. Client-pixel readbacks confirmed that the
+remaining windows still painted after the first two closes. A failed later open must report an
+error and release the partial window and its resources. Existing windows must keep running
+and the next open must succeed. Keep handover delivery alive when the published window closes.
+[S6 Windows run and host blockers](spikes/s6-windows.md)
+
 ### 5.3 The listing model (100,000+ entries)
 
-The toolkit's `dirlist` is sound in its algorithms; three additions go into the toolkit as **F1b**:
+Three additions go into the toolkit as **F1b**.
 
-1. **Streaming:** deliver batches (first after about 30 ms, then every 100 ms) merged through the
-   existing `apply` path, so a big folder's first screen appears as fast as a small one's.
-2. **A smaller entry:** today each entry owns a full `PathBuf` and a `String` (checked:
-   `dirlist.rs:95`). Store the folder once, names in one arena as OS strings (lossless for names
-   that are not valid Unicode), times as integers: about 6 MB per 100,000 entries instead of 20+.
-3. **Sorting and dropping off the UI thread** above about 20,000 entries.
+1. **Streaming.** Deliver batches (first after about 30 ms, then every 100 ms) through the existing
+   `apply` path. Present usable rows before the full list is ready and trace both milestones in §1.
+2. **Compact entries and indexes.** Store the folder once, names in one arena as lossless OS
+   strings, and times as integers. The Windows headless fixture used 44.55 MB for 100,000 entries
+   and another 13.95 MB for `Listing`. The compact entry estimate is 5.17 MB for that fixture.
+   Budget and compact the normalized-name keys and path index as well. The existing entries
+   each hold a full path, so the fixture's long root contributed to the measured entry size.
+3. **Off-thread listing preparation and disposal.** Build sort keys, indexes and the visible
+   row mapping off the UI thread as well as sorting and dropping large lists. On the quiet warm
+   100,000-entry run, `Listing::set_entries` held the UI thread for 115.8 ms median. Remeasure
+   plain Details and the grid after the change.
+
+[S8 headless allocations](spikes/s8-lean.md#headless-dirlist) ·
+[S8 Windows listing timings](spikes/s8-lean.md#phase-2-on-windows)
 
 Plus per entry: attribute bits (system, read-only, reparse kind, offline/placeholder), so that
 junctions and cloud placeholders are marked and never read by accident. The file-type text is a
@@ -540,8 +616,23 @@ as one implementation and a fake that can fail at any step as the other.
 - **Finish:** the completed journal is the undo record. Undo runs it backwards through the same
   engine as a job in the same queue. Before undoing, each item is checked for change since we
   wrote it (size, time, and file ID where available); weak evidence asks.
-- **The bin:** our own `$Recycle.Bin` writer, moved from Sprawl into the toolkit (COMPARISON row
-  5). The toolkit's current `recycle` takes one regular file on a local fixed drive (checked).
+- **The bin.** Keep the Sprawl-style `$Recycle.Bin` writer as the candidate for recycling without
+  silently deleting permanently. Journal the original volume, exact `$I` and `$R` names, original
+  UTF-16 path and source identity. Restore by that ticket and resolve destination conflicts through
+  the engine. Reconcile the exact owned orphan `$I` only after verifying its payload was restored.
+  Preserve creation and last-write times and report observed directory access-time drift. Check
+  each `IFileOperation` result when using the shell path. S7's locked fixture returned a
+  per-item failure even though the top-level call returned success. Both writers recycled every
+  eligible fixture. The shell's undelete verb restored each exact ticket, including the
+  same-basename pairs in reverse order.
+  [S7 deletion and restore](spikes/s7-bin-pins.md#deletion-and-restore)
+- **Bin policy and recovery.** On a worker, resolve policy and estimate occupancy per volume.
+  Budget the batch, refresh the quota check before committing changes and use the explicit
+  permanent-delete confirmation in §3.8 when there is no bin. Test disabled or missing settings,
+  full bins, concurrent changes, interruption between the `$I` flush and `$R` rename, and restore
+  collisions on disposable volumes. Recover from the durable journal in a fresh process and
+  test writes through a surviving hard-link name while the deleted name is in the bin.
+  [S7 volume policy and follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes)
 - **Tests on the fake file system:** for every operation kind, fail the n-th call for every n and
   assert: no source is gone unless its copy is whole; no partial file under a real name; the
   journal describes exactly what was done; undo after any prefix restores the starting tree or
@@ -550,12 +641,19 @@ as one implementation and a fake that can fail at any step as the other.
 
 ### 5.5 Search: the walk by default, an optional on-demand index service
 
-**Decision.** mdfile searches whole drives without anything installed, by walking. An optional
-service, `mdindex` (its own repository `Kaan88/mdindex`, shared with Sprawl), makes that instant.
-It is **not installed by default, started only when a search needs it, and gone when idle**.
-Reasons for a service at all: the index needs about 50 MB per million names (Sprawl's
-`CompactIndex`: "about 26 bytes an item plus the name", checked), which cannot live in a 30–50 MB
-file manager, and only a privileged process can read the file table and the change journal.
+**Decision.** mdfile searches whole drives by walking. The optional `mdindex` service (its own
+repository `Kaan88/mdindex`, shared with Sprawl) accelerates that search. Installation is opt-in.
+By default the service starts on demand for whole-drive search and exits after 10 idle minutes;
+after it exits, SCM reports PID 0 until the next search needs it. The saved index stays on disk
+by default. An Advanced switch, off by default, keeps it running for owners who accept a resident
+process.
+
+The service keeps whole-drive index memory outside the 30–50 MB file manager budget. It also
+has the privilege to enumerate and read the MFT and maintain the index of names. An unelevated
+root-directory handle can query the journal and resume
+`FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` from a saved cursor, but its sampled V3 records carried file
+and parent IDs with zero file names. The unelevated account could not enumerate the MFT.
+[S5 NTFS probes](spikes/s5-index.md#unelevated-ntfs-probes)
 
 **UAC, stated plainly.** Installing the service asks for administrator permission **once**. After
 that, neither mdfile nor Explorer ever shows a UAC prompt because of it: mdfile starts the
@@ -571,32 +669,44 @@ and Explorer has nothing to do with it. Removing the service asks once more.
    user-writable folder), registers it as a **demand-start** service running as LocalSystem with a
    write-restricted token, and sets the service's security descriptor so that interactive users
    may start it and query its status (and nothing else: not stop, not reconfigure).
-3. **First whole-drive search of a session.** mdfile calls `StartService` (no prompt), connects
-   to `\\.\pipe\mdindex` and shows walk results until the service says it is ready. The service
+3. **Whole-drive search.** On a whole-drive search, call `StartService` if the installed service is stopped.
+   Connect to `\\.\pipe\mdindex` and show walk results until the service says it is ready. The service
    either loads its saved index and replays the USN journal from the saved cursor, or, when there
    is no saved index, the journal has wrapped, the journal ID changed or the volume is a different
    one, reads the file table again.
-4. **While running** it follows the journal, so results stay live while the user is searching.
-5. **Idle exit.** Ten minutes after the last query (a setting, 1–60) it merges its changes,
-   saves the index with the journal ID and cursor in one step, and exits. Between searches there
-   is no process, no memory and no CPU.
+4. **While running** it follows the journal. Use S5's cooperative 250 ms or four-batch replay
+   limit across the requested volumes as the M4 starting point. Checkpoint at the first unread
+   USN, report catch-up and cursor lag, and verify that replay resumes from the committed cursor.
+   Retry quarantined file references in bounded work even when journal lag is zero. S5's offline
+   and live fixture results matched fresh walks after catch-up. The synthetic expired cursor
+   triggered a successful rebuild. M4 must verify a 24-hour replay and a genuine journal reset or wrap.
+   [S5 replay follow-up](spikes/s5-index.md#journal-failure-follow-up) ·
+   [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14)
+5. **Idle exit.** With the Advanced switch off, the service exits after the configured idle period, which
+   defaults to 10 minutes. If snapshot storage is enabled, it first saves the index,
+   journal ID and cursor together.
+   The idle period is adjustable from 1 to 60 minutes. When "Keep the search service running" is
+   on, the service starts automatically and stays running.
 
-**Checked today on the owner's PC, unelevated**
+**Service start rights and unelevated journal access**
 
 - A service's security descriptor can grant start to ordinary users: Windows' own `wuauserv` is
   demand-start and its descriptor gives Authenticated Users `RP` (SERVICE_START)
   (`sc sdshow wuauserv`: `(A;;CCLCSWRPLORC;;;AU)`). Microsoft's page says `StartService` needs
   exactly that right on the handle, and that by default only LocalSystem and Administrators have
   it, which is why the installer must set the descriptor.
-- `FSCTL_QUERY_USN_JOURNAL` **does** work unelevated here (`fsutil usn queryjournal C:` returned
-  the journal ID and next USN). So mdfile itself can tell, for free, whether a saved index is
-  current, behind, or invalid, before starting anything.
-- Reading is what needs administrator rights: `fsutil usn readjournal`, `fsutil usn enumdata` and
-  opening `\\.\C:` for reading all failed with "Access is denied". Microsoft's pages for the two
-  control codes say they take a volume handle and do not state the privilege; the denial is from
-  the test.
-- Not verified: `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` (both documentation URLs returned 404). If
-  it works it would let mdfile keep a walked index fresh with no service; spike S5 tries it.
+- S5 confirmed an enrolled medium-integrity client can start the demand-start service and
+  query its pipe without UAC. SCM denied stop and reconfiguration, and the pipe rejected a
+  restricted token. The spike service and its files were gone after reboot.
+  [S5 installed run](spikes/s5-index.md#third-phase-b-run-on-2026-12-14) ·
+  [S5 after-reboot removal check](spikes/s5-index.md#after-reboot-removal-check)
+- Use a one-shot diagnostic in M4 to measure the minimum working privilege set.
+  [S5 pre-install checks](spikes/s5-index.md#service-design-and-pre-install-checks)
+- `FSCTL_QUERY_USN_JOURNAL` on an unelevated NTFS root-directory handle returns the journal ID
+  and cursors. mdfile can use those to check whether a saved cursor is current, behind or
+  invalid before starting the service. The same account could not open a raw volume for
+  reading or bootstrap the whole-drive name index with `FSCTL_ENUM_USN_DATA`.
+  [S5 NTFS probes](spikes/s5-index.md#unelevated-ntfs-probes)
 
 **Access model: enrolled accounts** (settled). The pipe's DACL admits the accounts enrolled at
 install (the installing user; more through an elevated command), and they can see the name of
@@ -606,25 +716,34 @@ one-person PCs it changes nothing, and checking each result against the caller's
 costs the speed (Astra's own caveat). Each record keeps its security ID so that filtering can be
 added; it is required before the service is recommended on a shared PC.
 
-**The index file.** Flat arrays in `%ProgramData%\mdindex\`, readable only by SYSTEM and
-Administrators, memory-mapped while the service runs. **Option "Keep no index on disk"**
-(Settings → Search, off by default): the service then reads the file table at every start and
-writes nothing. It costs seconds at the first search of each session and removes the only
-standing copy of the file names; recommended for people who would rather wait than store it.
+**The index file.** Use compact flat arrays in `%ProgramData%\mdindex\`, readable only by SYSTEM
+and Administrators and mapped while the service runs. Build the compact mapped snapshot and test whether startup plus replay reaches the ≤ 2 s
+first-reply target. The spike's heap-backed snapshot took 2.70 s. The "Keep no index on disk"
+option stays off by default. When enabled, the service reads the file table at each start and
+keeps no snapshot on disk. [S5 restart timings](spikes/s5-index.md#third-phase-b-run-on-2026-12-14)
 
-**Expected numbers** (estimates from Sprawl's recorded figures; S5 and M4 measure them)
+**Installed S5 run 3, owner's C: volume, about 6.15 million names.** The client measured full
+replies for a name query including its first rows. Walk results show during startup and recovery.
+Without the service, whole-drive walks stream as they find results.
 
-| | With a saved index (default) | "Keep no index on disk" | Not installed |
-|---|---|---|---|
-| First whole-drive search of a session | About 0.5–2 s: start the service, map the file, replay the journal. Walk results show meanwhile | About 4–8 s per NTFS drive, drives in parallel (Sprawl reads a fragmented C: file table in 3.9 s and builds a search index over 3.7 million names in 0.2 s; reported) | Tens of seconds to minutes for a full drive walk; results stream as found |
-| Later searches while it runs | First rows within 50 ms of a keystroke (target; Sprawl's query is a parallel scan of the same arrays) | the same | each search walks again |
-| Between searches | 0 processes, 0 MB | 0 processes, 0 MB | — |
-| While searching | The mapped index (file-backed, about 50 MB per million names, given back when it exits) plus a few MB private | the same, built in memory | mdfile's own walk |
-| On disk | About 50 MB per million names: roughly 150–200 MB for the 3–4 million names of a well-used PC | 0 | 0 |
-| After a long gap | If the journal wrapped: one re-read, as the right-hand column | — | — |
+| Measurement | Windows result | M4 check |
+|---|---|---|
+| Raw MFT start | 5.59 s startup, 7.06 s to first reply | Track separately from restart and recovery |
+| Saved-index restart | 2.29 s startup with replay, 2.70 s to first reply | ≤ 2 s to first reply, including startup and replay |
+| Warm name replies | 31.05 ms median after raw MFT start, 31.03 ms after restart. All ten below 50 ms | Keep the 50 ms first-rows target for the query set in §1 |
+| Synthetic expired cursor | 8.89 s to first reply after rebuild | Compare after catch-up and test genuine reset or wrap |
+| Idle exit after saving | SCM stopped, PID 0, after 63.8 s with the spike's 60 s idle setting | Keep the product's 10-minute default |
+| Saved snapshot | 373.6 MB (60.74 B/name) | Size the compact file-backed format. The earlier estimate was ~50 MB per million names |
+| Active service memory | ~309 MB private commit per million names at first reply, 1.771 GiB total after raw start and 1.768 GiB after restart. Peak pagefile usage reached 1.793 GiB during recovery | Measure private commit separately from file-backed size and from mdfile |
 
-For someone who wants every search instant and accepts a resident process, an Advanced switch
-"Keep the search service running" sets it to automatic start. It is off by default.
+[S5 run 3 measurements](spikes/s5-index.md#third-phase-b-run-on-2026-12-14)
+
+Budget aggregate private commit across all volumes. Account for mapped and decoded data
+separately, including overlays, packed search views, rebuilds and transient buffers. Test
+deliberate admission refusal and verify that the last committed index and cursor remain usable.
+Under pressure, drop the packed view and use the ordered map scan so replay can keep working.
+The run stayed below the spike's 3 GiB admission ceiling. The refusal path remains for M4.
+[S5 memory follow-up](spikes/s5-index.md#what-it-shows)
 
 **Other rules, unchanged.** Keep every name of a file (hard links), unlike Sprawl's reader, which
 keeps the first (checked: `mft.rs:11`, `:1494`). Fixed NTFS volumes only by default; removable
@@ -635,7 +754,22 @@ count, `rows(handle, a..b)`, `close`, `subscribe`. The service is read-only: it 
 lists or changes a file for a client and accepts no device path. Every answer says which volumes
 it covers and how fresh it is. Uninstalling mdfile leaves the service if Sprawl uses it.
 
-**What moves out of Sprawl** into the `mdindex` repository (Sprawl then depends on it):
+**What moves out of Sprawl** into the `mdindex` repository (Sprawl then depends on it). S5 ran
+the five query, compact-index and search modules with a roughly 150-line shim for Sprawl's
+tree, nodes and path/attribute helpers. Extract them with a small adapter and portable local-time
+implementations of `local_midnight` and `local_day`, preserving local calendar dates for
+`dm:today` and related queries. Exercise Windows path fixtures on Windows. The synthetic
+Windows run had 3.50 million names and saved a 164.93 MB flat-array file (47.1 B/item).
+[S5 portability notes](spikes/s5-index.md#what-it-shows) ·
+[S5 Windows sizing](spikes/s5-index.md#windows-and-linux-at-3504228-entries)
+
+At 3.50 million items, the four-core Linux runs took 7–28 ms for the name and field-query group,
+51 ms for regex and 93 ms for the path query. The synthetic Windows scans took 22.4 ms for
+regex and 44.5 ms for the path query. Sorting the Windows path hits by size added 116.6 ms.
+In M4, measure keystroke to first displayed rows for the §1 query set, record pipe time
+separately, and report regex, path and sort costs alongside the Everything comparison.
+[S5 Linux results](spikes/s5-index.md#what-it-shows) ·
+[S5 Windows query results](spikes/s5-index.md#windows-and-linux-at-3504228-entries)
 
 | Crate | From Sprawl | Changes |
 |---|---|---|
@@ -660,8 +794,8 @@ roadmap's rule asks.
 
 | # | Item | Row | Where | Needed by |
 |---|---|---|---|---|
-| 1 | Breadcrumb bar with path completion | L6 (open) | T | M1 |
-| 2 | Listing: streaming, compact entry, attribute bits, off-thread sort | F1b (new) | T | M1 |
+| 1 | Breadcrumb bar with path completion | L6 (#395 merged; completion in mdfile) | T | M1 |
+| 2 | Listing with streamed rows, compact entries and indexes, attribute bits and off-thread preparation. [S8 F1b follow-ups](spikes/s8-lean.md#proposed-plan-follow-ups) | F1b (new) | T | M1 |
 | 3 | Volumes: drives, labels, free space, arrival/removal, never blocking; identified by volume GUID | F4 (open) | T | M1 |
 | 4 | Remote folders: watcher re-read off or slowed | F2 addition (new) | T | M1 |
 | 5 | Glyphs: up-arrow, home, new folder, USB drive, grid, terminal | new | T | M1 |
@@ -670,13 +804,24 @@ roadmap's rule asks.
 | 8 | Tree view | new | A first, T when stable | M2 |
 | 9 | Shell icons as pixels: per-file (exe, lnk, ico) and, for the option, by extension with an atlas; shell thumbnails. Called in the helper process | F5 (open) | T | M5 |
 | 10 | Window place and moves from the host | W12 (open) | T | M2 |
-| 11 | File operations with undo, including the Recycle Bin writer from Sprawl | F3 (open, XL) | T | M3 |
+| 11 | File operations with undo, including the Sprawl-style bin writer, exact durable tickets, per-volume policy and recovery. [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | F3 (open, XL) | T | M3 |
 | 12 | Files on the clipboard (`CF_HDROP`, preferred drop effect) | L9 (open) | T | M3 |
 | 13 | Confirm dialog and text prompt models; relative time; Insert key | CS11, CS10, CS3 (open) | T | M3 |
-| 14 | Shell context menu core: bind, query, **read the built menu as a plain tree** (text, state, icon pixels, lazy submenus), invoke by id, several items; and show the native popup with message forwarding as the fallback | F7 (deferred → wanted) | T; the helper process and its pipe are A | M5 |
-| 15 | OLE drag out and a full drop target; "draw a frame now" from inside the drag loop | L8 (open) | T | M5 |
-| 16 | Several windows in one process | W1b (open) | T | M6: required for 1.0 by the owner's "Win+E: new tab or new window" setting |
+| 14 | Shell context menu core for several items. Bind and query, read the menu as a tree with icons and lazy submenus, invoke by command ID scoped to the menu session, and forward messages for the native fallback. [S4 F7 follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) | F7 (deferred → wanted) | T. Helper supervision, pipe and merged presentation are A | M5 |
+| 15 | Windows host config to disable winit's drop target, default on for existing callers. Host-managed `Cx::run_modal` for outbound OLE. [S3 host additions](spikes/s3-ole.md#3-proposed-host-additions-a-short-list-for-a-toolkit-branch) | L8 (open) | T | M5 |
+| 16 | Several windows in one host loop, sized L (4–5 weeks). Start alongside M4 or M5. [S6 sizing](spikes/s6-windows.md#size-and-implementation-order) | W1b (open) | T | M6 integration requires the Windows host checks |
 | 17 | Hidden and reordered columns | L4 (open) | T | after 1.0 |
+| 18 | Modal repaint recovery for lost paints, `ModalDropped` and completed work whose wake cannot be reposted. Add the full Win32 queue regression. [S3 modal recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) | L8 host follow-up | T | M5 |
+| 19 | Rubber-band selection over `rows` (`select::Marquee`), started from empty space; in details view a drag on the icon or name starts a drag instead (§3.4) | new | T | M1 (task 6) |
+
+**Shared with Inbound (2026-12-14).** Inbound's Alternative B port study (`Kaan88/inbound`, `docs/plans/mdshared-port-antigravity/plan-alt-b.md`, same toolkit pin) needs several of these items. Build each once to both apps' needs and say so in its toolkit pull request:
+
+- Item 1 (L6) is Inbound's C3 `PathBar`. Also give it an Up button, a star toggle with a flyout, `Ctrl+L` to edit, and room for an inline filter box beside it. Completion stays mdfile's.
+- Item 15 and 18 (L8) underlie Inbound's C5 drag-out (`start_file_drag`, `CF_HDROP`, release pressed widgets on return). Start from S3's findings: the modal-loop redraw freeze and its fix.
+- Item 9 (F5) is Inbound's C4 by-extension icons, called in-process off the UI thread; mdfile calls it from its helper process. The API must work for both.
+- Item 19 is part of Inbound's C7 table polish, which also asks for double-click column-edge reset and `Shift+Left/Right` resizing.
+- Item 16 (W1b) is Inbound's optional C9 pop-out windows.
+- Items 2 and 3 serve Inbound's This PC pane (`dirlist`) and its free-space bar.
 
 Already there and used as is (checked in the catalogue and code): `host`, `chrome`, `rows`,
 `table`, `grid`, `select`, `rename`, `sections`, `pane`, `outline`, `splitter`, `palette`,
@@ -692,87 +837,144 @@ use `outline` fed by workers) and `platform::open_file` (an extension allow-list
 ## 7. Windows integration
 
 **Default folder handler.** Windows has no supported setting. Three per-user keys under
-`HKCU\Software\Classes`, each with an empty `DelegateExecute` value to mask the machine default
+`HKCU\Software\Classes`, each with an empty `REG_SZ DelegateExecute` value to mask the machine default
 (checked today against Files' own `SetFilesAsDefault.reg`):
 
 | Key | Default value | Catches |
 |---|---|---|
-| `Folder\shell\open\command` | `"…\mdfile.exe" --open "%1"` | folders opened by any program, the Run box, shortcuts |
+| `Folder\shell\open\command` | `"…\mdfile.exe" --open "%1"` | Folder open verb, including the Run box and shortcuts |
 | `Folder\shell\explore\command` | the same | "Explore" callers |
-| `CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command` | `"…\mdfile.exe"` | Win+E and the taskbar's Explorer button |
+| `CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command` | `"…\mdfile.exe"` | Shared no-argument route for Win+E and the pinned taskbar Explorer button, observed only on build 26100.1742 under worker-reported input attribution. Both follow the existing New tab / New window setting when mdfile has a window open. [S1 launch evidence](spikes/s1-handler-keys.md) |
 
-What `--open` does, before any window or font work: (1) a file-system folder → hand over to the
-running instance or start; (2) anything mdfile does not show (`::{CLSID}`, Control Panel, the
-Recycle Bin, a phone, `search-ms:`) → open it in real Explorer **without going through the verb
-we replaced** (through Explorer's automation object; assumed, spike S1), with a loop guard; (3)
-never an error for an argument it does not understand: pass it on.
+Before window or font work, `--open` hands a file-system folder to the running instance or
+starts mdfile. Namespace targets mdfile does not show (`::{CLSID}`, Control Panel, Recycle Bin,
+a phone, `search-ms:`) go through the native Explorer handoff once that path is verified.
+
+**Native Explorer handoff.** S1's desktop new-window automation probe re-entered the stub for
+Control Panel and Recycle Bin. The in-place probe logged successful navigation calls with no
+matching re-entry in the retained trace. The visual results were worker-reported. In M6, test
+in-place navigation in a positively identified native Explorer HWND, including a choice among
+several windows. Keep the re-entry guard bounded and tied to the handoff process's lifetime.
+Verify a safe way to obtain a native window when none exists and test both Control Panel and
+Recycle Bin with the handler keys still installed before promising automatic handoff.
+[S1 Explorer handoff](spikes/s1-handler-keys.md#explorer-handoff) ·
+[S1 open checks](spikes/s1-handler-keys.md#cleanup-and-open-checks)
 
 **Safe un-registration.**
 
 - Offered only by an installed copy at a stable path (not a portable copy).
-- Before writing, record for each value: key, name, type, the previous bytes or their absence,
-  and what we write. Restore is compare-and-restore: a value is put back only if it is still
-  ours; a newer third-party choice is left alone and reported.
+- Flush a lossless registry journal before editing. Record the registry view, key, value name,
+  original type and exact data or absence, and the intended type and data. Read the journal
+  explicitly as UTF-8. Compare values with their types and exact data, using ordinal comparison
+  for strings.
+- Record which mutations were attempted. On failed install, roll back only those mutations.
+  Compare-and-restore changes a value only while it still matches mdfile's write. Leave a
+  newer third-party choice in place and report it. Keep the journal until registry read-back
+  verifies the resulting state.
+  [S1 journal flaws and open checks](spikes/s1-handler-keys.md#cleanup-and-open-checks)
 - **Tested at once:** after writing, mdfile opens a test folder through the shell and checks the
   request arrived at itself; if not, it reverts and says so. The Test button repeats this for
   each route and reports them separately.
-- At each start: if the keys point at an exe that is not this one or is missing, repair or remove.
-- Restore is reachable five ways: the Settings switch, the palette, `mdfile.exe
-  --restore-explorer`, the uninstaller, and three `reg delete` lines in the README for the day
-  the exe is gone and Win+E says "application not found".
-- Explorer remains the desktop, the taskbar and the file dialogs; no key touches those.
+- At startup, use the saved journal to identify stale paths written by mdfile. Apply the
+  same compare-and-restore rules to moved-exe recovery.
+- Restore is available from Settings, the palette, `mdfile.exe --restore-explorer` and the
+  uninstaller. If the executable is missing, the README describes manual recovery from the
+  journal using the same type-and-data checks.
+- Explorer remains the desktop and taskbar shell and continues to provide the file dialogs.
+  The pinned taskbar Explorer button follows the shared launch setting in §3.11.
 
-**"Show in folder".** Programs call `SHOpenFolderAndSelectItems`, which Microsoft documents as
-opening "a Windows Explorer window" (checked). To receive the selection, mdfile registers each
-window in the shell-windows table and answers the calls down to "select this item" (Files'
-launcher does a version of this; reported). Programs that run `explorer.exe /select,` keep
-getting Explorer; that is accepted. This is the least certain piece of the role: spike S2 decides
-how much of it 1.0 promises, and the release notes publish the route-by-route result.
+**"Show in folder".** Test window registration for both folder identities used by the
+`SHOpenFolderAndSelectItems` caller matrix. On build 26100.1742, S2's combined warm run used
+two test HWNDs and separate cookies for the same folder. The path-string registration logged
+the direct API's matching `SelectItem` call. The raw file-system PIDL registration logged
+matching calls for Edge, Firefox and VS Code. With the handler keys alone, the direct API run
+logged the folder argument and returned `E_ABORT`. [S2 caller results](spikes/s2-show-in-folder.md)
+
+Determine how a production HWND represents both identities and updates its registration when
+the active tab or folder changes. Verify cold and warm delivery, and independently verify that
+revocation removes the registrations while the handler keys are still installed. Preserve
+native Explorer selection for explicit `explorer.exe /select,` calls. Publish checked app
+versions and Windows builds by route in the release notes.
+[S2 registration and open checks](spikes/s2-show-in-folder.md#pidl-diagnostics-and-open-checks)
 
 **Context menu (F7): one menu drawn by mdfile, the shell's entries merged in** (decided; mockup
 13). All of the shell's part runs in the **helper process**.
 
-1. The menu opens at once with mdfile's verbs: Open, Open with, Cut, Copy, Paste, Rename, Delete,
-   Copy path, Properties. These are mdfile's clipboard and engine, so they are undoable.
-2. Meanwhile the helper binds the parent folder and the child ID lists,
-   `GetUIObjectOf(IContextMenu)`, `QueryContextMenu` into a menu it never shows, and walks it:
-   text, state, verb (`GetCommandString`), icon (the item's bitmap turned into pixels), submenu
-   flag. It sends that tree over the pipe; mdfile adds the entries under a separator, dropping
-   the shell's own duplicates of its verbs (`cut`, `copy`, `paste`, `delete`, `rename`,
-   `properties`, `open`). Usually 100–300 ms (assumed; S4 measures); one shimmer row until then.
-3. A submenu is filled when it is opened: the helper sends the shell the "menu is about to open"
-   message through `IContextMenu2/3` and reads the result.
-4. Choosing an entry sends its id back; the helper calls `InvokeCommand`. The helper owns a
-   hidden window that parents whatever the command opens, and keeps the menu object alive until
-   mdfile's menu closes.
-5. **Fallbacks.** An owner-drawn entry (no text to read) becomes "More from <its module>…", which
-   opens the real native popup from the helper at that point. Shift+right-click and "Show the
-   Windows menu" open the whole native popup (`TrackPopupMenuEx`, as Sprawl's `shellmenu.rs` does
-   for one item; checked). If the helper does not answer in 2 s the row says "Windows entries are
-   not available · Retry"; mdfile's verbs work regardless. An already-invoked third-party command
-   is never killed.
+1. The menu opens at once with mdfile's commands (Open, Open with, Cut, Copy, Paste, Rename,
+   Delete, Copy path and Properties). File changes use mdfile's clipboard and undo engine.
+2. Meanwhile the helper binds the parent folder and child ID lists, obtains `IContextMenu`,
+   calls `QueryContextMenu` and walks the built menu for text, state, canonical verbs, icon
+   pixels and submenu flags. Keep one loading row while the helper builds the tree. Append a
+   timely reply under a separator without moving the active item. Drop duplicate verbs
+   (`cut`, `copy`, `paste`, `delete`, `rename`, `properties`, `open`) and discard replies
+   for closed menus.
+3. Fill submenus on demand through `IContextMenu2/3`. Supervise both initial builds and submenu
+   fills with a 2 s deadline including pipe delivery. On timeout, keep mdfile's commands
+   usable and show "Windows commands unavailable · Retry". Apply watchdog termination to helpers
+   that own no live command windows. If the timed-out helper owns a live command window, keep it
+   alive, disable its menu commands and route Retry through a fresh helper. Invalidate command IDs
+   from a killed helper so a replacement cannot invoke them.
+   [S4 command-window lifetime](spikes/s4-menu.md#invoke-by-id-and-recovery)
+4. Choosing a Windows command sends its ID to the helper that built the current menu. The
+   helper calls `InvokeCommand`, keeps the menu object alive for the session, and tracks any
+   command windows it owns. Gate idle exit and recycling on those windows closing. S4's
+   Properties dialog closed with the helper. The 7-Zip result survived in its own process.
+5. **Fallback.** "Show the Windows menu" and Shift+right-click open the helper's native
+   `TrackPopupMenuEx` fallback. Use the 2 s watchdog for the build before native tracking.
+   Keep the generic fallback for unreadable entries. Use a program name in "More from …"
+   only when its attribution is verified.
+
+Budget successful fresh builds at about 300 ms and warm builds at about 40 ms, and record
+deadline failures separately. In S4 the initial medians were 282 ms inside a fresh helper and
+37 ms warm round trip. The review rerun returned the drive root in 298 ms end to end. The
+other 19 of 20 selections hit the 2 s deadline, and Google Drive was identified in traced
+stalls. The native popup appeared in the owner's run with Google Drive quit. Finish the
+classic-menu and native popup interaction checks in M5. Measure helper memory after a build
+and through reuse. The initial median increase was 11,884 KiB, with one JPEG adding about
+66 MiB. [S4 Windows results](spikes/s4-menu.md) ·
+[S4 F7 follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals)
 
 Several selected items are several children of one parent. A selection across folders (search
 results) gets the shell's entries only when all share a parent. Shift asks for the extended
 verbs; the Menu key and Shift+F10 open the menu at the focused row.
 
-**OLE drag and drop (L8).** winit's own drop target is switched off (`with_drag_and_drop(false)`;
-its events carry a path and no position: checked for 0.30.13). `OleInitialize` on the UI thread
-after the first frame; our `IDropTarget` hit-tests rows, breadcrumbs, tabs and the sidebar;
-dragging out is `DoDragDrop` with our data object and a drag image. `DoDragDrop` runs its own
-loop on the UI thread, so the host needs "draw a frame now" from a callback (spike S3). External
-drops copy their paths into owned storage before the data object is released; no folder is
-enumerated during drag-over.
+**OLE drag and drop (L8).** Use a host config switch to disable winit's own target with
+`with_drag_and_drop(false)`. Call `OleInitialize` on the UI thread after the first frame and
+register mdfile's `IDropTarget` for position and effects, which winit's file events lack. It hit-tests rows, breadcrumbs, tabs
+and the sidebar. External drops copy paths into owned storage before releasing the data object.
+Drag-over performs no folder reads. Dragging out uses `DoDragDrop` with mdfile's data object and
+a drag image, queued through `Cx::run_modal` so it runs from the pump outside the host callback.
+Return the result through a host message and clear the old press on return. Own-window target
+callbacks can arrive during the drag. Use short, non-overlapping state borrows or queued
+messages and keep diagnostics at COM boundaries and teardown from panicking.
+[S3 host design](spikes/s3-ole.md#3-proposed-host-additions-a-short-list-for-a-toolkit-branch) ·
+[S3 Windows result](spikes/s3-ole.md#5-windows-result)
+
+Request pending redraws from the host during modal work, including when entering the closure.
+Use Win32 update-region invalidation only while modal work is queued or running. On exit
+schedule a full repaint and keep recovery pending until a visible redraw arrives. Retry from
+`about_to_wait` if a native loop consumes the paint. Recover on `ModalDropped` as well. A failed
+repost can also strand the wake for already-completed work. Fill the Win32 queue to its
+10,000-message limit with `ModalStarted` taking the last slot, then return from the closure
+without pumping so both native posts for `ModalEnded` fail. The regression must recover a visible repaint without an app redraw
+request. The owner verified outbound Explorer copies with ticks on and off and repeated them
+with ticks off on the revised patch. The four-second stationary hold over a lit row remains
+open. [S3 modal redraw and live retest](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14)
 
 **Clipboard (L9).** `CF_HDROP` plus the preferred drop effect, both directions. Cut rows are
 dimmed until pasted or the clipboard changes. When mdfile pastes something Explorer cut, mdfile
 moves it and reports the performed effect so Explorer does not also delete the source.
 
-**Quick access sync.** Read pinned folders by enumerating the shell's Quick access folder in the
-helper; pin and unpin with the shell's own verbs so there is one list (assumed; spike S7). Never
-read or write the jump-list files. The sidebar draws from a cached copy, so the helper is not
-needed at start. If the verbs are not there, pins are mdfile's own (imported once) and marked
-"pinned in mdfile only".
+**Quick access sync.** Enumerate folder rows in Quick access or Home in the shell helper and
+distinguish pins from frequent folders. Bind shell items and invoke the canonical
+`pintohome` and `unpinfromhome` verbs. Supervise discovery and invocation with timeouts, then
+re-read the shell view to confirm the result. S7 confirmed both changes even though the
+handler stalled. The sampled classifier used the English unpin label and found nine pins
+among twelve folders. Validate a locale-independent classifier across supported builds.
+The sidebar draws from its cache at start. Keep local pins imported once and labelled
+"pinned in mdfile only" as the fallback. Keep Jump List parsing out of the product.
+[S7 Quick access result](spikes/s7-bin-pins.md#quick-access) ·
+[S7 pin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes)
 
 **Volumes and network shares (F4).** Drive letters and types at once (no network wait); labels,
 file system and free space per drive on workers with a deadline, network drives lazily and from
@@ -787,18 +989,18 @@ tabs; credentials prompts are Windows' own.
 
 | # | Risk | Mitigation | Retired by |
 |---|---|---|---|
-| 1 | **The default-handler role is unsupported.** The keys are convention; "show in folder" needs a registered shell window; a Windows update can change either. Failure looks like "Windows is broken" | Test before building on it; verify-and-revert at the moment of switching; make mdfile good as a non-default first, so the role is the last milestone, not the foundation; publish the route-by-route result | S1, S2 |
+| 1 | **The default-handler role is unsupported.** The keys are convention; "show in folder" needs a registered shell window; a Windows update can change either. Failure looks like "Windows is broken" | Test before building on it; verify-and-revert at the moment of switching; make mdfile good as a non-default first, so the role is the last milestone, not the foundation; publish the route-by-route result | M6 acceptance informed by [S1](spikes/s1-handler-keys.md) and [S2](spikes/s2-show-in-folder.md) |
 | 2 | **The operation engine can destroy data,** above all in replace, cancel and cross-volume move | Fake-file-system tests with a failure at every step before any UI; `CopyFile2` for the bytes; temporary names; replaced files to the bin; the owner uses it on real data only after the invariants pass | M3's test suite; S7 for the bin |
-| 3 | **OLE drag and drop inside the toolkit's loop.** A modal system loop on the UI thread; no fallback keeps the brief's promise | Spike first; if it cannot be made clean, the host owns the message pump on Windows for the drag | S3 |
-| 4 | **The merged context menu.** Reading another program's menu is less exact than showing it: owner-drawn entries have no text, some entries fill in late, icons come as bitmaps of several kinds; and extensions crash, hang and bloat | The helper process; deadlines; mdfile's own verbs never depend on it; "More from <program>…" and the whole native popup as fallbacks, one key away; memory measured before and after a right-click | S4 |
+| 3 | **OLE drag and drop inside the toolkit's loop.** A nested system loop can lose a pending paint | Build the tested deferred modal path and cover failed repost after completion, including a full Win32 queue. [S3 recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) | M5 toolkit regression and drag checks |
+| 4 | **The merged context menu.** Lazy and owner-drawn items are harder to read. Shell extensions can stall builds and raise helper memory | Keep built-ins usable, supervise builds and submenus, verify attribution before showing an owner name, and keep the native popup as fallback. Measure successful latency, failures and memory through reuse. [S4 follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) | S4 and M5 F7 checks |
 | 5 | **The service:** a SYSTEM process parsing disk structures; a second binary; file names visible to enrolled users | Opt-in; read-only; restricted token; fuzzing; fixed drives only by default; local pipe with a DACL; plain consent text | S5 |
 | 6 | **Scope.** v1 is roughly an mdview of application code, plus eight open toolkit rows (one XL, three high-risk), plus the index repository | Milestones are each usable; cut lines are named (section 9) | — |
 | 7 | **Unused toolkit pieces** (`dirlist`, `rename`, `handover`) will need rework | M1 exists to shake them; budgeted | M1 |
 | 8 | **A hidden blocking call on a share** undoes "never hangs" | File-system and shell calls are not reachable from the UI modules (the types live behind the worker API); a test opens a tab on a black-holed address | M1 task 9 |
 | 9 | **Windows path edge cases:** long paths, trailing dots, reserved names, case-sensitive folders, non-Unicode names, junction loops, placeholders that download when read | OS strings end to end; `\\?\` paths in the engine; never follow links; placeholders never opened for thumbnails or hashes | M1, M3 tests |
 | 10 | **Lean numbers under real conditions:** cold start unmeasured; under load the family's start triples | Measure from M1; three separate targets (section 1) | S8 |
-| 11 | **Quick access has no documented pin contract** | Labelled local pins as the fallback | S7 |
-| 12 | **Several windows in one process (W1b)** is now needed for 1.0 and is rated L/high in the toolkit's roadmap; the host runs one window, once per process (checked: `host.rs:172`) | Sized in M0; built at the start of M6; until then "new window" is a second process and says so | S6 |
+| 11 | **Quick access has no documented pin contract** | Verify locale-independent classification and use labelled local pins as the fallback. [S7 pin results](spikes/s7-bin-pins.md#quick-access) | S7 and M5 |
+| 12 | **Several windows in one process (W1b).** A second `host::run` returned `RecreationAttempt`. The one-loop probe painted, resized and closed three Windows HWNDs with verified pixels | Split process and window state in M1. Start toolkit W1b (L, 4–5 weeks) alongside M4 or M5, then integrate in M6 (M, about 3 weeks). Isolate later-open failures. Before M6, New window uses a second process. [S6 run and sizing](spikes/s6-windows.md) | S6 and M6 acceptance |
 
 ---
 
@@ -808,37 +1010,39 @@ Sizes: S about a week of focused agent work with review, M two to three, L more.
 
 | # | Milestone | Contains | Proves | Tested by |
 |---|---|---|---|---|
-| **M0** | **Spikes** (8 × S, throwaway code in `spikes/`) | S1–S8 below | That the brief's hardest promises are buildable as designed; any failure changes this plan before code depends on it | A one-page result per spike in `docs/spikes/`, with what was run and what was not |
-| **M1** | **A browsing window** (M) | One window, one tab; details view; back, forward, up; breadcrumb bar; sidebar with pins and drives from cache; type-to-jump; open files; drawn icons; load stages for slow and offline locations; settings and session files; startup trace | The lean numbers with a real 100,000-entry folder; F1b; that the unused toolkit pieces hold | Headless tests of `mdfile-core`; the trace test; a black-holed share; the 100k scroll script |
-| **M2** | **A pleasant browser** (M) | Tabs with lazy restore; Grid view with thumbnails; Tree view; folder tree in the sidebar; palette and go-to-folder; key editor; Home; rename, new folder and delete to the bin as single journalled operations; status bar; light and dark | One pane with tabs beats Explorer for looking at files; the owner can live in it read-mostly | The acceptance walk with the mouse only (open, find, rename, go back); UIA script; 20 restored tabs with two on a dead share |
-| **M3** | **File operations and split** (L) | F3 in full on the fake file system, then the real one: copy, move, queue, conflicts, undo, verify, resume after a crash; clipboard files shared with Explorer; split with "to other pane"; Operations panel, conflict sheet, toasts | The engine's invariants; that split plus a queue gives the commander's rhythm without its face | The failure-at-every-step suite; process kills on NTFS and SMB; cut/paste both ways with Explorer; the full acceptance demo (split, move 40 photos, meet a conflict, undo) |
-| **M4** | **Search** (L; the `mdindex` work can start alongside M1) | Search box, scopes, chips, results and Ctrl+P on the walk first (no service); then the crates out of Sprawl; the optional demand-start service with MFT, saved index and USN replay; the pipe; install/remove from Settings; Sprawl moved onto the shared crates | Whole-drive search with nothing installed; Everything-speed with the service and never a UAC prompt after install; zero processes between searches. **Both must-haves are in** | The index compared with a fresh walk after an hour of use; hard links found under each name; journal reset; a removable drive swapped; the query corpus against Everything |
-| **M5** | **The shell** (L) | The helper; the merged context menu with the native popup as fallback; Properties and Open with; embedded icons for programs, shortcuts and .ico files; the "System icons" option; shell thumbnails; OLE drag and drop both ways; Quick access sync; `shell:` paths | mdfile works with other programs as Explorer does and stays lean doing it | Drag matrix (Explorer, desktop, a browser, an editor, a mail client); 7-Zip's submenu; a stalled and a killed helper; memory before and after a right-click |
-| **M6** | **Explorer replacement = 1.0** (M→L) | Several windows in one process (W1b) with one shared queue and history, and the Win+E setting (new tab / new window); the default-handler switch with test and restore; shell-window registration for "show in folder"; installer and updater; accessibility pass; two weeks as the owner's default with a log of every folder open that went wrong | The role in the brief | The route matrix on a clean VM (Win+E, Run box, browser downloads, VS Code, desktop shortcuts, virtual folders, uninstall with mdfile closed, a moved exe) |
+| **M0** | **Spikes** (8 × S, throwaway code in `spikes/`) | S1–S8 Windows runs done as of 2026-12-14. S1 and S2 ran in a disposable Windows VM | The completed runs inform the design and remaining acceptance checks below | [Spike results and open checks](spikes/README.md) |
+| **M1** | **A browsing window** (M) | One window, one tab; details view; back, forward, up; breadcrumb bar; sidebar with pins and drives from cache; type-to-jump; open files; drawn icons; load stages for slow and offline locations; settings and session files; startup trace | Browsing startup, first streamed rows, complete listing, Details memory, scroll and exe size. Process and window state are separate from M1 | Headless tests of `mdfile-core`, warm traces and separate after-reboot series, a black-holed share and the 100k scroll script. [S8 baseline](spikes/s8-lean.md#phase-2-on-windows) · [S6 sizing](spikes/s6-windows.md#size-and-implementation-order) |
+| **M2** | **A pleasant browser** (M) | Tabs with lazy restore; Grid view with thumbnails; Tree view; folder tree in the sidebar; palette and go-to-folder; key editor; Home; status bar; light and dark. Rename and new folder as single journalled operations. | One pane with tabs beats Explorer for looking at files; the owner can live in it read-mostly | The acceptance walk with the mouse only (open, find, rename, create a folder, go back), a UIA script, 20 restored tabs with two on a dead share and the thumbnail grid memory check |
+| **M3** | **File operations and split** (L) | F3 in full on the fake file system, then the real one: copy, move, queue, conflicts, undo, verify, resume after a crash; clipboard files shared with Explorer; split with "to other pane"; Operations panel, conflict sheet, toasts. Ship Delete to Recycle Bin after F3's durable ticket, volume policy, quota and interruption-recovery checks pass. | The engine's invariants; that split plus a queue gives the commander's rhythm without its face | The failure-at-every-step suite, process kills on NTFS and SMB, bin ticket recovery in a fresh process, a surviving hard-link alias, cut/paste both ways with Explorer and the full acceptance demo (split, move 40 photos, meet a conflict, undo). [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) |
+| **M4** | **Search** (L; the `mdindex` work can start alongside M1) | Search box, scopes, chips, results and Ctrl+P on the walk first (no service); then the crates out of Sprawl; the optional demand-start service with MFT, compact mapped snapshots and bounded USN replay, the pipe, install/remove from Settings and Sprawl moved onto the shared crates | Whole-drive search by walking, 50 ms warm and 2 s saved-index first reply targets, no UAC after install and SCM PID 0 after idle exit in default mode | Fresh-walk comparison including 24-hour replay, genuine journal reset or wrap, committed-cursor resume, quarantined-reference retry at zero lag, hard links, removable drive swap, deliberate memory refusal, a one-shot minimum-privilege diagnostic and keystroke-to-first-row timings against Everything. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14) · [S5 replay follow-up](spikes/s5-index.md#journal-failure-follow-up) |
+| **M5** | **The shell** (L) | The helper; the merged context menu with the native popup as fallback; Properties and Open with; embedded icons for programs, shortcuts and .ico files; the "System icons" option; shell thumbnails; OLE drag and drop both ways; Quick access sync; `shell:` paths | mdfile works with other programs as Explorer does and stays lean doing it | Drag matrix (Explorer, desktop, a browser, an editor, a mail client), modal repaint regression, 7-Zip submenu, merge and popup checks, stalled and killed helper, command-window lifetime, helper memory through reuse and pin classification and reread. Repeat builds and submenu fills with real installed extensions. With Properties open, force a build or submenu timeout in the helper that owns the window. Verify that Properties stays open, the old menu commands are disabled, and Retry uses a fresh helper. [S3 modal recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) · [S4 menu follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) · [S7 pin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) |
+| **M6** | **Explorer replacement = 1.0** (M→L overall, including M or about 3 weeks for mdfile's window integration) | Integrate W1b after the L (4–5 weeks) toolkit branch and its Windows checks, started alongside M4 or M5. One shared queue and history, the shared Win+E and pinned taskbar Explorer button setting (new tab / new window), default-handler switch with test and restore, shell-window registration, installer and updater, accessibility pass and two weeks as the owner's default with a log of misrouted opens | The role in the brief | Cross-window queue and undo, handover after closing the receiving window, and later-open failure and recovery. With mdfile open, exercise Win+E and the pinned taskbar Explorer button separately under both choices of their shared setting. Their matching launch fields were observed only on build 26100.1742 under worker-reported input attribution. Keep explicit New window, `--open` and `--select` as separate cases. The M6 acceptance rows below cover the other Windows builds, automatic handoff with zero native Explorer windows, cold selection, revocation, uninstall and moved-exe recovery. [S1 results](spikes/s1-handler-keys.md) · [S2 results](spikes/s2-show-in-folder.md) · [S6 sizing and acceptance](spikes/s6-windows.md#size-and-implementation-order) |
 
 **Where to cut if it runs long:** verify-by-hash and the per-file conflict table can follow M3;
 indexed network shares can follow M4; Quick access sync can fall back to imported pins;
-"show in folder" selection can ship after 1.0 with the folder merely opening; if S4 finds the
-shell's menu cannot be read reliably, 1.0 ships the native popup under mdfile's own short menu
-and the merged menu follows. **Not cut:** the
-journal and its tests, the helper process, and the rule that the UI thread never waits.
+"show in folder" selection can ship after 1.0 with the folder merely opening. Keep the merged
+menu for 1.0, with mdfile's commands available through shell timeouts and the native popup as
+the fallback. Keep the journal and its tests, the helper process and the rule that the UI
+thread never waits. [S4 menu follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals)
 
 ### M0 broken into tasks
 
-Each is a throwaway program outside `ref/`, with a written result. None changes the registry or
-installs a service on the owner's main account without the owner's go-ahead: S1, S2 and S5 run
-on a test account or VM.
+Each spike has a throwaway program and a written result. S1 and S2 ran in a disposable Windows
+11 VM on build 26100.1742. S5 ran on the owner's PC with approval, and removal was verified after
+reboot. S1–S8 completed their Windows spike runs by 2026-12-14. The table records outstanding
+checks. [Spike status](spikes/README.md) ·
+[S5 after-reboot removal check](spikes/s5-index.md#after-reboot-removal-check)
 
-| Task | Do | Done when |
-|---|---|---|
-| S1 handler keys | Write the three keys for a stub exe that logs its arguments; press Win+E; open folders from the Run box, a browser, a desktop shortcut; open `shell:ControlPanelFolder` and the Recycle Bin and pass them to Explorer through its automation object; sign out and in; delete the keys | A table: route → arrived / not, pass-through loops or not, Explorer restored or not |
-| S2 show in folder | A 30-line caller of `SHOpenFolderAndSelectItems`; then Edge, Firefox, VS Code, `explorer /select,`. First with only S1's keys, then with a registered shell window that logs what it is asked | The same table with "selection received" per caller, and how much COM it took |
-| S3 OLE in the host | In a copy of `app_skeleton`: winit drop off, `OleInitialize`, own `IDropTarget` with position, `DoDragDrop` of two files to and from Explorer, a row highlighted under the pointer during the drag | Both directions work; the window repaints during the drag; what the host had to expose |
-| S4 merged menu | Sprawl's `shellmenu.rs` in a second process, extended to several items. Walk the built `HMENU` into a tree (text, state, verb, icon bitmap → pixels, submenus filled on demand) and print it for 20 real files on the owner's PC; invoke by id from the tree; count owner-drawn and late-filled entries; time it. Then the fallback: the native popup shown by the helper over the main window; stall and kill the helper mid-build | A table per file type: entries read / owner-drawn / wrong; median time to the tree; invoke works; the fallback's focus, keyboard and dismissal behave |
-| S5 index | A throwaway demand-start service whose DACL lets an interactive user start it: start it unelevated, MFT read with all names, save index + USN cursor, exit when idle, start again and replay; try `FSCTL_ENUM_USN_DATA` as the bootstrap and the unprivileged journal read; a pipe with a DACL | No UAC after install; time from StartService to first answer with and without a saved index; bytes per name on disk; replay after a day matches a fresh walk; hard links present; behaviour when the journal wrapped |
-| S6 windows | A second `host` window in one process, or the precise blockers | A sized task list for W1b, which 1.0 needs |
-| S7 bin and pins | Sprawl's bin writer on a folder; restore two same-named items after a restart; Explorer shows them. Enumerate Quick access; pin and unpin by verb; re-read | Restore is exact; the verbs exist or the fallback is chosen |
-| S8 lean baseline | `app_skeleton` + `dirlist` on generated folders of 1,000 and 100,000 entries: trace to first frame, memory at 3 s, scroll frame times; five cold starts | The table of section 1 filled with measured numbers, and the targets restated if needed |
+| Task | Do | Done when | Windows status (2026-12-14) |
+|---|---|---|---|
+| S1 handler keys | Write the three keys for a stub exe that logs its arguments. Test Win+E and the pinned taskbar Explorer button separately on a clean VM. Exercise the Run box, a browser, a desktop shortcut, Control Panel and Recycle Bin. Remove the keys and check that Explorer is restored. | Record each route, the captured intent, re-entry and restoration evidence. Launch fields for Win+E and the pinned button matched on build 26100.1742 only, under worker-reported attribution. The owner decided on 2026-12-14 that both follow the existing New tab / New window setting when mdfile is open. | Done in a VM (2026-12-14). Some cells are worker-reported. Harness not for reuse. [S1 result](spikes/s1-handler-keys.md) |
+| S2 show in folder | Exercise the direct API, Edge, Firefox, VS Code and explicit `explorer /select,` with S1's keys alone, path-string and raw folder PIDL registrations, and recovery after key removal. | Record per-caller folder routing and selection, COM interfaces and the evidence limits. Carry cold activation and independent revocation into M6. | Done in a VM (2026-12-14). Some cells are worker-reported. Harness not for reuse. [S2 result](spikes/s2-show-in-folder.md) |
+| S3 OLE in the host | In a copy of `app_skeleton`: winit drop off, `OleInitialize`, own `IDropTarget` with position, `DoDragDrop` of two files to and from Explorer, a row highlighted under the pointer during the drag | Both directions work; the window repaints during the drag; what the host had to expose | Windows run complete. Deferred drag-in and drag-out and patched outbound Explorer Copy passed, including the revised ticks-off retest. Full Risk 3 acceptance still needs a logged four-second hold over a lit row and the completed-work full-queue repaint regression in M5. Further owner checks include inline and patched drag-in, modifiers, Esc and non-Copy outbound effects. [S3 results](spikes/s3-ole.md#5-windows-result) |
+| S4 merged menu | Sprawl's `shellmenu.rs` in a second process, extended to several items. Walk the built `HMENU` into a tree (text, state, verb, icon bitmap → pixels, submenus filled on demand) and print it for 20 real files on the owner's PC; invoke by id from the tree; count owner-drawn and late-filled entries; time it. Then the fallback: the native popup shown by the helper over the main window; stall and kill the helper mid-build | A table per file type: entries read / owner-drawn / wrong; median time to the tree; invoke works; the fallback's focus, keyboard and dismissal behave | Windows run complete. The drive root returned a tree and 19 of 20 review selections timed out. The owner saw the native popup work with Google Drive quit. An owner rerun is optional. F7 acceptance still requires repeated installed-extension runs, classic-menu comparison for stalled selections, and native popup keyboard, focus and dismissal checks. [S4 results](spikes/s4-menu.md) |
+| S5 index | A throwaway demand-start service whose DACL lets an interactive user start it: start it unelevated, MFT read with all names, save index + USN cursor, exit when idle, start again and replay; try `FSCTL_ENUM_USN_DATA` as the bootstrap and the unprivileged journal read; a pipe with a DACL | No UAC after install; time from StartService to first answer with and without a saved index; bytes per name on disk; replay after a day matches a fresh walk; hard links present; behaviour when the journal wrapped | Done on Windows. Run 3 passed the short installed scenario, offline and live replay, synthetic expired-cursor recovery and removal. Carry the 24-hour replay, genuine journal reset or wrap and deliberate memory-ceiling refusal into M4. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14) |
+| S6 windows | A second `host` window in one process, or the precise blockers | A sized task list for W1b, which 1.0 needs | Done on Windows. A second `host::run` returned `RecreationAttempt`. One winit loop painted, resized and closed three HWNDs with verified pixels. Toolkit W1b is L (4–5 weeks), followed by mdfile integration M (about 3 weeks) with the M1 state split. [S6 results](spikes/s6-windows.md) |
+| S7 bin and pins | Sprawl's bin writer on a folder; restore two same-named items after a restart; Explorer shows them. Enumerate Quick access; pin and unpin by verb; re-read | Restore is exact; the verbs exist or the fallback is chosen | Windows fixture run complete. Pin and unpin were independently confirmed. The inventory compared bin name sets and observed pin paths and counts. Restore after restart and a live end-to-end run of the hardened harness remain open. M3 carries the policy, quota, interruption, restore-collision and hard-link alias tests. M5 carries locale-independent pin classification and reread. [S7 results](spikes/s7-bin-pins.md) |
+| S8 lean baseline | `app_skeleton` + `dirlist` on generated folders of 1,000 and 100,000 entries: trace to first frame, memory at 3 s, scroll frame times; five after-reboot starts at 1,000 entries and a separate five at 100,000 entries | The table of section 1 filled with measured numbers, and the targets restated if needed | Quiet desktop Warm and mdview comparison done. The laptop completed five measured starts per size in Warm, AfterReboot (ten distinct boots) and Flushed. A valid desktop cold series, an external first-frame timestamp and the thumbnail grid remain unmeasured. [S8 laptop results](spikes/s8-lean.md#laptop-follow-up) |
 
 ### M1 broken into tasks
 
@@ -847,20 +1051,41 @@ work that mdfile pins.
 
 | # | Task | Depends on |
 |---|---|---|
-| 1 | Create the workspace: three crates, the toolkit pin, CI-less test script, `app.rs` from `app_skeleton` showing an empty window with the family title row and bar, every size and radius read from `skin.rs` (one skin, look A); startup trace with a "first frame" mark and the test that fails on new stages before it | — |
+| 1 | Create the workspace: three crates, the toolkit pin, CI-less test script, `app.rs` from `app_skeleton` showing an empty window with the family title row and bar, every size and radius read from `skin.rs` (one skin, look A); startup trace with a "first frame" mark and the test that fails on new stages before it. Split process-owned queue, journal, history, settings and caches from tabs, panes, selection, focus and popups owned by a window key. [S6 state split](spikes/s6-windows.md#size-and-implementation-order) | — |
+| 1a | **T: CS5 metric-driven chrome and panes.** Add backward-compatible chrome and pane layout, drawing and hit-testing variants that take caller-supplied metrics and radii, keeping look A defaults for existing applications. Pin the toolkit change and route mdfile's skin through these APIs; test default equivalence and non-default metrics. Needed before tasks 6 and 11. | 1 |
+| 1b | **T: host switch to turn off winit's drop target** (§6 item 15, from S3), so no OLE starts before first frame (winit's own taskbar `CoInitializeEx` stays, see §1); mdfile sets it once pinned. Needed before task 14's measurement. Toolkit PR Kaan88/markdown-shared-rs#391 | — |
 | 2 | `mdfile-core::location` and `address`: parse quoted paths, slashes, `file://`, UNC, `%env%`, relative paths; table-driven tests (no disk) | 1 |
-| 3 | `mdfile-core::listing`: a pane's listing over `dirlist` + `dirwatch` with the load stages (150 ms / 2 s / 15 s) as a state machine driven by a fake clock; generation numbers | 1 |
-| 4 | T: F1b part 1, streaming batches from `FolderRead` | — |
-| 5 | T: F1b part 2, the compact entry with OS-string names and attribute bits; off-thread sort | 4 |
-| 6 | Details view: `rows` + `table` + `select` over the listing; hover, selection, focus ring, type-to-jump; column widths saved | 3 |
+| 3 | `mdfile-core::listing`: a pane's listing over `dirlist` + `dirwatch` with the load stages (150 ms / 2 s / 15 s) as a state machine driven by a fake clock. Use generation numbers and apply streamed batches as they arrive. [S8 streaming follow-up](spikes/s8-lean.md#proposed-plan-follow-ups) | 1, 4 |
+| 4 | T: F1b part 1, stream usable batches from `FolderRead` before the full listing is prepared. [S8 streaming follow-up](spikes/s8-lean.md#proposed-plan-follow-ups) | — |
+| 5 | F1b part 2 integrated in `mdfile-core::listing`: `CompactRead` streams OS-string names and attribute bits; workers prepare sorted and filtered views, compact keys and path indexes, and retire large buffers. Watch changes trigger compact refreshes. [S8 headless measurements](spikes/s8-lean.md#headless-dirlist); window measurements in task 14. | 4 |
+| 6 | Details view: `rows` + `table` + `select` over the listing; hover, selection, focus ring, type-to-jump, rubber band (§6 item 19, T); column widths saved | 3 |
 | 7 | Navigation: back, forward, up with scroll and selection restore; mouse buttons 4/5; the keys of section 3.5 that apply | 6 |
-| 8 | T: L6 breadcrumb bar (segments, sibling menus, middle collapse, turns into a field); then completion requests through a worker | 2 |
+| 8 | L6 (#395) integrated on `m1/08-pathbar`: segments, sibling menus, middle collapse, editable address, bounded completion and file-target probes via task 9. `Destination` feeds the active listing; task 6 supplies Details and task 7 adds history. The explicit Search row preserves the draft and reports unavailability until search has a worker. | 2, 9 |
 | 9 | `mdfile-core::net`: reachability cache, deadlines, per-server cap, abandoned reads; test with a black-holed address that the UI thread never blocks over 16 ms | 3 |
 | 10 | T: F4 volumes (letters and types at once, labels and free space on workers, change notifications), with a cache file | — |
 | 11 | Sidebar: `sections` + `pane` with Pinned (known folders for now) and Drives from the cache; collapse state saved; Ctrl+B | 10 |
 | 12 | Open files with `ShellExecuteEx` on a worker; drawn icon set (folder + families) behind the icon-source interface of 4a, and the missing glyphs incl. the Tree view toggle (T) | 6 |
-| 13 | Session and settings files: one tab's path, view, sort, window place; atomic save; restore | 7 |
-| 14 | Measurement pass: the section-1 table on 1,000 and 100,000 entries; error pages (offline, access denied, empty folder); write `docs/measurements/m1.md` | all |
+| 13 | Session and settings files: one tab's path, view, sort, window place; atomic save and restore. Keep placement and tabs window-local and settings process-wide. [S6 state split](spikes/s6-windows.md#size-and-implementation-order) | 7 |
+| 14 | Measure browsing startup, first streamed rows, complete listing, Details memory, scroll and exe size. Run 30 quiet warm starts and track the five 1,000-entry after-reboot starts separately. Measure 100,000 entries after reboot in a separate five-boot series. Measure the thumbnail grid in M2, the index in M4, and the helper in M5. Check offline, access denied and empty-folder pages. Write `docs/measurements/m1.md`. [S8 baseline and targets](spikes/s8-lean.md#plan-1-measurements) | all |
+
+### Follow-up tasks from M0
+
+| When | Task | Tested by |
+|---|---|---|
+| M2 | Measure the 100,000-entry thumbnail grid after F1b, with its 24 MB thumbnail cap. [S8 grid follow-up](spikes/s8-lean.md#proposed-plan-follow-ups) | Private commit at 3 s against §1's 50 MB budget |
+| M3 | T: F3 durable bin tickets, policy and quota checks, per-item shell results and ticket-based restore. [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | Fresh-process journal recovery, same basenames, destination conflicts, writes through a surviving hard-link alias and disposable-volume policy, quota and interruption cases |
+| M4 | Extract the Sprawl query, index and search modules with portable local-time handling. Build the compact mapped format and its aggregate memory budget. [S5 portability and memory follow-ups](spikes/s5-index.md#what-it-shows) | Local-date and platform path fixtures, startup plus replay against the ≤ 2 s first-reply target, deliberate memory refusal and ordered-map fallback without losing the committed cursor. Measure keystroke to first displayed rows for the §1 queries and pipe time separately. Report regex, path and sort costs alongside the Everything comparison. |
+| M4 | Use a one-shot diagnostic to measure the minimum working privilege set. Use S5's cooperative 250 ms or four-batch replay limit across the requested volumes as the M4 starting point. Checkpoint at the first unread USN, report catch-up and cursor lag, and bound retries for quarantined references even at zero journal lag. [S5 privilege check](spikes/s5-index.md#service-design-and-pre-install-checks) · [S5 replay follow-up](spikes/s5-index.md#journal-failure-follow-up) | Verify that replay resumes from the committed cursor. Compare against a fresh walk after 24 hours and genuine reset or wrap, and verify a transient record failure clears without a new USN event. |
+| M5 | T: F7 tree, lazy submenu and native popup primitives, with command IDs scoped to their helper and menu session. Integrate the supervised helper and merged menu as in §7. [S4 F7 follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) | Immediate built-ins, stable active item when Windows entries arrive, closed-menu replies, 2 s build and submenu recovery, invalidated IDs, native popup keyboard, focus and dismissal, and classic-menu comparison for stalled selections. Repeat builds and submenu fills with real installed extensions. With Properties open, force a build or submenu timeout in the helper that owns the window. Verify that Properties stays open, the old menu commands are disabled, and Retry uses a fresh helper. |
+| M5 | T: Add the Windows host switch for winit's drop target and `Cx::run_modal` outside the app callback. [S3 host additions](spikes/s3-ole.md#3-proposed-host-additions-a-short-list-for-a-toolkit-branch) | Default host drop behavior, mdfile's replacement target, live outbound repaint with and without worker ticks, and a logged four-second hold over a lit row for Risk 3 acceptance |
+| M5 | T: Add modal-scoped invalidation. Start repaint recovery on modal exit, `ModalDropped` and failed repost after completion, and keep it pending until a visible redraw. [S3 modal recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) | Native-pump regression with no app redraw, including a full Win32 queue when the closure returns without pumping |
+| M5 | Bind Quick access shell items, use canonical pin and unpin verbs under a timeout, and reread before updating the cache. [S7 pin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | Locale-independent classification, observed shell state after both verbs and labelled local pins when sync is unavailable |
+| Alongside M4 or M5 | T: W1b host refactor (L, 4–5 weeks). Use one loop with window keys, event and accessibility routing, timers and targeted messages. Preserve the existing single-window API. [S6 sizing](spikes/s6-windows.md#size-and-implementation-order) | Windows host checks and a plain Linux winit smoke test. Inject failures in window, background and surface creation. Confirm partial state is released, existing windows keep painting and the next open succeeds |
+| M6 | Integrate W1b (M, about 3 weeks). Implement New window, Move tab to new window, close-window versus quit-app behavior, and per-window session and placement restore. Preserve handover across window closure, route launch intent, and integrate per-window OLE and shell registration under one taskbar identity. [S6 sizing](spikes/s6-windows.md#size-and-implementation-order) | Check the shared queue and undo after the initiating window closes, the active-job prompt on last-window close or quit for that process, handover after close, foreground grants and the launch-route matrix below. |
+| M6 | Verify the shared Win+E and pinned taskbar Explorer button route from §3.11. [S1 launch evidence](spikes/s1-handler-keys.md) | On clean VMs, exercise each input independently and record launch fields and the actual result. With mdfile open, check New tab as default and New window as the alternative for each input. Keep explicit New window, `--open` and `--select` separate, along with the Run box, browser downloads, VS Code, shortcuts and the separate `explore` verb. Repeat on other supported Windows builds. |
+| M6 | Implement the handler switch and lossless registry journal from §7. [S1 rollback notes](spikes/s1-handler-keys.md#cleanup-and-open-checks) | Verify exact type and data round trips, including date-shaped strings, ordinal string comparison and explicit UTF-8 reads. Interrupt install and rollback and introduce a competing writer. Verify rollback is limited to attempted mutations and that the journal stays until registry read-back verifies the result. Test uninstall with mdfile closed and moved-exe recovery. |
+| M6 | Verify native namespace handoff from §7 with a bounded process-lifetime guard. [S1 Explorer handoff](spikes/s1-handler-keys.md#explorer-handoff) | With the keys installed, test Control Panel and Recycle Bin starting with zero native Explorer windows and with one or several native windows. Observe the target and confirm the replaced verb is not re-entered. |
+| M6 | Verify both shell-window folder identities in the production app. [S2 PIDL and open checks](spikes/s2-show-in-folder.md#pidl-diagnostics-and-open-checks) | Test cold activation and warm delivery, active-tab and folder changes, multi-selection and other folder types. Repeat direct API, Edge, Firefox, VS Code and native `explorer /select,` cases across supported Windows builds. Repeat cross-process delivery with the non-agile registration object. Record the registering and callback thread IDs to verify STA delivery. Return a nonzero test exit status on registration or revocation failure. Independently verify revocation with S1 keys still installed after close, forced exit and interrupted or failed revocation. Publish app versions and build coverage by route. |
 
 ---
 
@@ -872,8 +1097,8 @@ work that mdfile pins.
 |---|---|---|---|
 | 1 | Look and icons | Look A with drawn icons. Look B and system icons as theme options only if cheap | Sections 4 and 4a |
 | 2 | Context menu | The merged menu drawn by mdfile; the native popup only as fallback | Sections 7, 8 (risk 4), S4, M5 |
-| 3 | Search service | Optional, least resources: not installed by default, started on demand, exits when idle | Section 5.5, S5, M4 |
-| 4 | Win+E with a window open | A setting: new tab (default) or new window | Section 3.11; several windows in one process in M6 |
+| 3 | Search service | Installation is opt-in. Demand start and idle exit are the defaults. On 2026-12-14 the owner retained the Advanced 'Keep the search service running' switch, off by default. | Section 5.5, S5, M4 |
+| 4 | Win+E and the pinned taskbar Explorer button with a window open | New tab (default) or new window. On 2026-12-14 the owner confirmed both inputs use the same setting. | Sections 3.11 and 7, M6 |
 | 5 | Search box default | This folder | Section 3.9 |
 | 6 | Compact list | Dropped. Details, Grid and Tree are the three views; Tree is its own mode | Sections 2.1, 3.5, 3.6; mockup 06 |
 | 7 | Delete on a share with no bin | Allowed after a "can't be undone" warning | Section 3.8 |
@@ -885,7 +1110,7 @@ work that mdfile pins.
 | 13 | Who may use the index | Only the accounts enrolled at install; per-user filtering before it is offered on a shared PC | Section 5.5 |
 | 14 | First window and Ctrl+T | Home for both | Section 3 |
 | 15 | Admin-only operations in v1 | None: a clear error with "Open in Explorer" | Section 3.8 |
-| 16 | Windows versions | Windows 11 22H2 and later tested; Windows 10 may work, untested | Section 1 |
+| 16 | Windows versions | Windows 11 22H2 and later are the support target. S1 and S2 exercised build 26100.1742. M6 checks other supported builds. Windows 10 may work and remains untested. | Section 1 |
 | 17 | Keep running after the last window | No; an Advanced setting | Section 3.11 |
 | 18 | Where the spikes run | S1 and S2 in a VM; S5 on the real PC; each removed afterwards | Section 9 |
 

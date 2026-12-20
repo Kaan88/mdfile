@@ -1,0 +1,1 @@
+mdview: 300 scroll frames at 1280x800 px, own work: median 1.49 ms, p90 2.57, max 44.93; mean layout 0.00 paint 1.53 compose 0.50 copy 0.31, OS present 0.32

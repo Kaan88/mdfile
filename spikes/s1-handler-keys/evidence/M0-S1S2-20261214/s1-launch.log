@@ -1,0 +1,44 @@
+1797254221.765Z pid=3020 launch parent=Some((5712, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" ") args=[]
+1797254224.035Z pid=9200 launch parent=Some((5712, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" ") args=[]
+1797254226.862Z pid=8564 launch parent=Some((5712, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\mdfile-spikes\\run folder\"") args=["--open", "C:\\Users\\tester\\mdfile-spikes\\run folder"]
+1797254229.288Z pid=3412 launch parent=Some((5712, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\mdfile-spikes\\shortcut folder\"") args=["--open", "C:\\Users\\tester\\mdfile-spikes\\shortcut folder"]
+1797254249.233Z pid=5844 launch parent=Some((5712, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0\"") args=["--open", "::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0"]
+1797254252.130Z pid=3100 launch parent=Some((5712, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"::{645FF040-5081-101B-9F08-00AA002F954E}\"") args=["--open", "::{645FF040-5081-101B-9F08-00AA002F954E}"]
+1797254252.159Z pid=3100 pass shell:RecycleBinFolder: Ok(())
+1797254252.165Z pid=6036 launch parent=Some((5712, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"::{645FF040-5081-101B-9F08-00AA002F954E}\"") args=["--open", "::{645FF040-5081-101B-9F08-00AA002F954E}"]
+1797254252.166Z pid=6036 pass guard shell:RecycleBinFolder: The file exists. (os error 80)
+1797254254.548Z pid=2616 launch parent=Some((2804, "powershell.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open shell:ControlPanelFolder ") args=["--open", "shell:ControlPanelFolder"]
+1797254254.585Z pid=2616 pass shell:ControlPanelFolder: Ok(())
+1797254254.588Z pid=9160 launch parent=Some((5712, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0\"") args=["--open", "::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0"]
+1797254261.195Z pid=8300 launch parent=Some((2804, "powershell.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open shell:RecycleBinFolder ") args=["--open", "shell:RecycleBinFolder"]
+1797254261.226Z pid=8300 pass shell:RecycleBinFolder: Ok(())
+1797254261.229Z pid=4828 launch parent=Some((5712, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"::{645FF040-5081-101B-9F08-00AA002F954E}\"") args=["--open", "::{645FF040-5081-101B-9F08-00AA002F954E}"]
+1797254261.229Z pid=4828 pass guard shell:RecycleBinFolder: The file exists. (os error 80)
+1797254306.311Z pid=6392 launch parent=Some((3284, "msedge.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]
+1797254371.344Z pid=4124 launch parent=Some((5712, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0\"") args=["--open", "::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0"]
+1797254371.390Z pid=4124 pass shell:ControlPanelFolder existing=false: Ok(())
+1797254371.397Z pid=9128 launch parent=Some((5712, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0\"") args=["--open", "::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0"]
+1797254371.398Z pid=9128 pass guard shell:ControlPanelFolder: The file exists. (os error 80)
+1797254378.342Z pid=4620 launch parent=Some((5712, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"::{645FF040-5081-101B-9F08-00AA002F954E}\"") args=["--open", "::{645FF040-5081-101B-9F08-00AA002F954E}"]
+1797254378.370Z pid=4620 pass shell:RecycleBinFolder existing=false: Ok(())
+1797254378.376Z pid=3368 launch parent=Some((5712, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"::{645FF040-5081-101B-9F08-00AA002F954E}\"") args=["--open", "::{645FF040-5081-101B-9F08-00AA002F954E}"]
+1797254378.376Z pid=3368 pass guard shell:RecycleBinFolder: The file exists. (os error 80)
+1797254386.072Z pid=4080 launch parent=Some((2804, "powershell.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --same-window shell:ControlPanelFolder ") args=["--same-window", "shell:ControlPanelFolder"]
+1797254386.121Z pid=4080 pass shell:ControlPanelFolder existing=true: Ok(())
+1797254389.483Z pid=6348 launch parent=Some((2804, "powershell.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --same-window shell:RecycleBinFolder ") args=["--same-window", "shell:RecycleBinFolder"]
+1797254389.518Z pid=6348 pass shell:RecycleBinFolder existing=true: Ok(())
+1797254452.882Z pid=2852 launch parent=Some((5500, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" ") args=[]
+1797254455.125Z pid=2724 launch parent=Some((5500, "explorer.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" ") args=[]
+1797254519.693Z pid=2336 launch parent=Some((9108, "msedge.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]
+1797254547.275Z pid=7812 launch parent=Some((5748, "s2-select.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]
+1797254617.322Z pid=4428 launch parent=Some((2164, "firefox.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]
+1797254672.125Z pid=768 launch parent=Some((6964, "Code.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]
+1797254952.351Z pid=7368 launch parent=Some((9108, "msedge.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]
+1797254955.071Z pid=7736 launch parent=Some((2164, "firefox.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]
+1797254958.256Z pid=3696 launch parent=Some((6964, "Code.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]
+1797255024.997Z pid=2196 launch parent=Some((9108, "msedge.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]
+1797255073.950Z pid=5036 launch parent=Some((2164, "firefox.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]
+1797255105.520Z pid=2956 launch parent=Some((6964, "Code.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]
+1797255163.439Z pid=4844 launch parent=Some((6856, "s2-select.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]
+1797255167.951Z pid=3948 launch parent=Some((6232, "s2-select.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]
+1797255405.541Z pid=1568 launch parent=Some((1176, "s2-select.exe")) raw=Ok("\"C:\\Users\\tester\\mdfile-spikes\\s1-handler-keys.exe\" --open \"C:\\Users\\tester\\Downloads\"") args=["--open", "C:\\Users\\tester\\Downloads"]

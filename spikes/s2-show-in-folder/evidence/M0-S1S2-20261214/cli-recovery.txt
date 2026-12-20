@@ -1,0 +1,5 @@
+Run=M0-S1S2-20261214-recovery-cli
+InputUtc=2026-12-14T14:29:55.9791402Z
+ScreenshotUtc=2026-12-14T14:29:59.0765965Z
+Command=explorer.exe /select,C:\Users\tester\Downloads\explorer-reveal.txt
+Registry64Snapshot=recovery-registry64.json

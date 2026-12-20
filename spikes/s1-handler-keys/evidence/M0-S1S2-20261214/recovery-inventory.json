@@ -1,0 +1,123 @@
+﻿{
+    "Run":  "M0-S1S2-20261214",
+    "Capture":  "evidence-recovery",
+    "Utc":  "2026-12-14T14:29:14.7322624Z",
+    "GuestUuid":  "3FC3CD06-B8CB-41B6-87F8-848491B128E4",
+    "HostName":  "INBOUND-WIN11-T",
+    "DriverTaskPresent":  false,
+    "FirefoxInstalled":  true,
+    "VSCodeInstalled":  true,
+    "FolderFixtures":  [
+                           "edge-profile",
+                           "ff-profile",
+                           "run folder",
+                           "shortcut folder"
+                       ],
+    "GuardMarkers":  [
+
+                     ],
+    "DownloadFixtures":  [
+                             "api-reveal.txt",
+                             "code-reveal.txt",
+                             "edge-reveal.txt",
+                             "explorer-reveal.txt",
+                             "firefox-reveal.txt"
+                         ],
+    "Files":  [
+                  {
+                      "Name":  "api-absolute.txt",
+                      "Bytes":  154,
+                      "LastWriteUtc":  "2026-12-14T13:32:43.2529467Z"
+                  },
+                  {
+                      "Name":  "api-both.txt",
+                      "Bytes":  142,
+                      "LastWriteUtc":  "2026-12-14T13:38:01.7757081Z"
+                  },
+                  {
+                      "Name":  "api-desktop.txt",
+                      "Bytes":  140,
+                      "LastWriteUtc":  "2026-12-14T13:32:43.4018006Z"
+                  },
+                  {
+                      "Name":  "api-ilcreate.txt",
+                      "Bytes":  140,
+                      "LastWriteUtc":  "2026-12-14T13:32:47.9188050Z"
+                  },
+                  {
+                      "Name":  "api-keys.txt",
+                      "Bytes":  269,
+                      "LastWriteUtc":  "2026-12-14T13:22:57.0735817Z"
+                  },
+                  {
+                      "Name":  "api-reduced.txt",
+                      "Bytes":  132,
+                      "LastWriteUtc":  "2026-12-14T13:29:09.6874035Z"
+                  },
+                  {
+                      "Name":  "api-restored.txt",
+                      "Bytes":  142,
+                      "LastWriteUtc":  "2026-12-14T13:39:10.9009047Z"
+                  },
+                  {
+                      "Name":  "api-window-app.txt",
+                      "Bytes":  269,
+                      "LastWriteUtc":  "2026-12-14T13:26:07.2788899Z"
+                  },
+                  {
+                      "Name":  "api-window-doc.txt",
+                      "Bytes":  289,
+                      "LastWriteUtc":  "2026-12-14T13:27:25.8277595Z"
+                  },
+                  {
+                      "Name":  "api-window-final.txt",
+                      "Bytes":  132,
+                      "LastWriteUtc":  "2026-12-14T13:28:09.9455991Z"
+                  },
+                  {
+                      "Name":  "api-window.txt",
+                      "Bytes":  289,
+                      "LastWriteUtc":  "2026-12-14T13:24:44.0622016Z"
+                  },
+                  {
+                      "Name":  "fixture.html",
+                      "Bytes":  529,
+                      "LastWriteUtc":  "2026-12-14T13:15:02.3862599Z"
+                  },
+                  {
+                      "Name":  "outcome.txt",
+                      "Bytes":  635,
+                      "LastWriteUtc":  "2026-12-14T13:40:08.2576561Z"
+                  },
+                  {
+                      "Name":  "raw-absolute.txt",
+                      "Bytes":  140,
+                      "LastWriteUtc":  "2026-12-14T13:36:45.5072725Z"
+                  },
+                  {
+                      "Name":  "raw-desktop.txt",
+                      "Bytes":  154,
+                      "LastWriteUtc":  "2026-12-14T13:36:45.3994740Z"
+                  },
+                  {
+                      "Name":  "raw-ilcreate.txt",
+                      "Bytes":  154,
+                      "LastWriteUtc":  "2026-12-14T13:36:45.2793322Z"
+                  },
+                  {
+                      "Name":  "s1-launch.log",
+                      "Bytes":  8255,
+                      "LastWriteUtc":  "2026-12-14T13:36:45.5404607Z"
+                  },
+                  {
+                      "Name":  "s2-window.log",
+                      "Bytes":  5793,
+                      "LastWriteUtc":  "2026-12-14T13:39:09.8309900Z"
+                  },
+                  {
+                      "Name":  "stop-desktop-driver",
+                      "Bytes":  0,
+                      "LastWriteUtc":  "2026-12-14T13:40:08.2559667Z"
+                  }
+              ]
+}

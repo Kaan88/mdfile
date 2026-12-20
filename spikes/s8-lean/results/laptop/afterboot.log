@@ -1,0 +1,270 @@
+2026-12-14T16:02:49.7418205+03:00 start #1 entries=1000 ac=True
+entries=1000  mode=afterreboot  series=20261214-130250-196-34e57a4b
+  process start -> main         median      35.3  worst      35.3 ms  (n=1)
+  first frame presented         median     169.7  worst     169.7 ms  (n=1)
+  list shown                    median     248.1  worst     248.1 ms  (n=1)
+  list after first frame        median      78.4  worst      78.4 ms  (n=1)
+  list frames after first       median       2.0  worst       2.0 frames  (n=1)
+  list in first two frames      0 of 1 (PLAN frame requirement)
+  list within 16.7 ms           0 of 1 (60 Hz diagnostic)
+  read incl. worker launch      median      39.0  worst      39.0 ms  (n=1)
+  worker -> UI message          median       0.1  worst       0.1 ms  (n=1)
+  set_entries                   median       1.9  worst       1.9 ms  (n=1)
+  memory sample timestamp       median   3,000.4  worst   3,000.4 ms  (n=1)
+  memory samples accepted       1 of 1 within 100 ms of 3 s
+  private commit at 3 s         median       8.4  worst       8.4 MiB  (n=1)
+  working set at 3 s            median      25.1  worst      25.1 MiB  (n=1)
+  private commit after list     median       8.4  worst       8.4 MiB  (n=1)
+  scroll file-row share         median     100.0  worst     100.0 %  (n=1)
+  scroll cost p95               median       3.3  worst       3.3 ms  (n=1)
+  scroll cost p99               median       3.9  worst       3.9 ms  (n=1)
+  scroll cost max               median       5.9  worst       5.9 ms  (n=1)
+  failed presents               median       0.0  worst       0.0 presents  (n=1)
+  failed scroll presents        median       0.0  worst       0.0 presents  (n=1)
+  attempted frames <= 8 ms      lowest     100.0 %
+  exe size: 3.212 MB
+raw lines: C:\mdfile-s8\results\windows-afterreboot-20261214-130250-196-34e57a4b.jsonl
+
+2026-12-14T16:05:54.0967781+03:00 start #2 entries=100000 ac=True
+entries=100000  mode=afterreboot  series=20261214-130554-407-0ef86e76
+  process start -> main         median      26.0  worst      26.0 ms  (n=1)
+  first frame presented         median     119.5  worst     119.5 ms  (n=1)
+  list shown                    median   1,965.5  worst   1,965.5 ms  (n=1)
+  list after first frame        median   1,846.0  worst   1,846.0 ms  (n=1)
+  list frames after first       median       2.0  worst       2.0 frames  (n=1)
+  list in first two frames      0 of 1 (PLAN frame requirement)
+  list within 16.7 ms           0 of 1 (60 Hz diagnostic)
+  read incl. worker launch      median   1,543.8  worst   1,543.8 ms  (n=1)
+  worker -> UI message          median       0.2  worst       0.2 ms  (n=1)
+  set_entries                   median     292.3  worst     292.3 ms  (n=1)
+  memory sample timestamp       median   3,000.5  worst   3,000.5 ms  (n=1)
+  memory samples accepted       1 of 1 within 100 ms of 3 s
+  private commit at 3 s         median      53.3  worst      53.3 MiB  (n=1)
+  working set at 3 s            median      64.4  worst      64.4 MiB  (n=1)
+  private commit after list     median      53.3  worst      53.3 MiB  (n=1)
+  scroll file-row share         median     100.0  worst     100.0 %  (n=1)
+  scroll cost p95               median       4.1  worst       4.1 ms  (n=1)
+  scroll cost p99               median       5.3  worst       5.3 ms  (n=1)
+  scroll cost max               median      86.3  worst      86.3 ms  (n=1)
+  failed presents               median       0.0  worst       0.0 presents  (n=1)
+  failed scroll presents        median       0.0  worst       0.0 presents  (n=1)
+  attempted frames <= 8 ms      lowest      99.8 %
+  exe size: 3.212 MB
+raw lines: C:\mdfile-s8\results\windows-afterreboot-20261214-130554-407-0ef86e76.jsonl
+
+2026-12-14T16:08:55.2507993+03:00 start #3 entries=1000 ac=True
+entries=1000  mode=afterreboot  series=20261214-130855-562-a1e5a415
+  process start -> main         median      27.3  worst      27.3 ms  (n=1)
+  first frame presented         median     139.5  worst     139.5 ms  (n=1)
+  list shown                    median     238.4  worst     238.4 ms  (n=1)
+  list after first frame        median      98.9  worst      98.9 ms  (n=1)
+  list frames after first       median       2.0  worst       2.0 frames  (n=1)
+  list in first two frames      0 of 1 (PLAN frame requirement)
+  list within 16.7 ms           0 of 1 (60 Hz diagnostic)
+  read incl. worker launch      median      53.5  worst      53.5 ms  (n=1)
+  worker -> UI message          median       0.2  worst       0.2 ms  (n=1)
+  set_entries                   median       2.6  worst       2.6 ms  (n=1)
+  memory sample timestamp       median   3,000.4  worst   3,000.4 ms  (n=1)
+  memory samples accepted       1 of 1 within 100 ms of 3 s
+  private commit at 3 s         median       8.4  worst       8.4 MiB  (n=1)
+  working set at 3 s            median      25.1  worst      25.1 MiB  (n=1)
+  private commit after list     median       8.4  worst       8.4 MiB  (n=1)
+  scroll file-row share         median     100.0  worst     100.0 %  (n=1)
+  scroll cost p95               median       3.3  worst       3.3 ms  (n=1)
+  scroll cost p99               median       4.1  worst       4.1 ms  (n=1)
+  scroll cost max               median       8.7  worst       8.7 ms  (n=1)
+  failed presents               median       0.0  worst       0.0 presents  (n=1)
+  failed scroll presents        median       0.0  worst       0.0 presents  (n=1)
+  attempted frames <= 8 ms      lowest      99.9 %
+  exe size: 3.212 MB
+raw lines: C:\mdfile-s8\results\windows-afterreboot-20261214-130855-562-a1e5a415.jsonl
+
+2026-12-14T16:12:00.1891669+03:00 start #4 entries=100000 ac=True
+entries=100000  mode=afterreboot  series=20261214-131200-511-ccd9b273
+  process start -> main         median      25.5  worst      25.5 ms  (n=1)
+  first frame presented         median     100.4  worst     100.4 ms  (n=1)
+  list shown                    median   2,222.2  worst   2,222.2 ms  (n=1)
+  list after first frame        median   2,121.8  worst   2,121.8 ms  (n=1)
+  list frames after first       median       2.0  worst       2.0 frames  (n=1)
+  list in first two frames      0 of 1 (PLAN frame requirement)
+  list within 16.7 ms           0 of 1 (60 Hz diagnostic)
+  read incl. worker launch      median   1,701.6  worst   1,701.6 ms  (n=1)
+  worker -> UI message          median       0.2  worst       0.2 ms  (n=1)
+  set_entries                   median     403.6  worst     403.6 ms  (n=1)
+  memory sample timestamp       median   3,000.2  worst   3,000.2 ms  (n=1)
+  memory samples accepted       1 of 1 within 100 ms of 3 s
+  private commit at 3 s         median      53.3  worst      53.3 MiB  (n=1)
+  working set at 3 s            median      64.4  worst      64.4 MiB  (n=1)
+  private commit after list     median      53.3  worst      53.3 MiB  (n=1)
+  scroll file-row share         median     100.0  worst     100.0 %  (n=1)
+  scroll cost p95               median       3.5  worst       3.5 ms  (n=1)
+  scroll cost p99               median       4.5  worst       4.5 ms  (n=1)
+  scroll cost max               median      35.5  worst      35.5 ms  (n=1)
+  failed presents               median       0.0  worst       0.0 presents  (n=1)
+  failed scroll presents        median       0.0  worst       0.0 presents  (n=1)
+  attempted frames <= 8 ms      lowest      99.8 %
+  exe size: 3.212 MB
+raw lines: C:\mdfile-s8\results\windows-afterreboot-20261214-131200-511-ccd9b273.jsonl
+
+2026-12-14T16:15:06.5010962+03:00 start #5 entries=1000 ac=True
+entries=1000  mode=afterreboot  series=20261214-131506-834-f1200748
+  process start -> main         median      26.5  worst      26.5 ms  (n=1)
+  first frame presented         median     110.1  worst     110.1 ms  (n=1)
+  list shown                    median     228.3  worst     228.3 ms  (n=1)
+  list after first frame        median     118.2  worst     118.2 ms  (n=1)
+  list frames after first       median       2.0  worst       2.0 frames  (n=1)
+  list in first two frames      0 of 1 (PLAN frame requirement)
+  list within 16.7 ms           0 of 1 (60 Hz diagnostic)
+  read incl. worker launch      median      61.5  worst      61.5 ms  (n=1)
+  worker -> UI message          median       0.2  worst       0.2 ms  (n=1)
+  set_entries                   median       1.9  worst       1.9 ms  (n=1)
+  memory sample timestamp       median   3,000.6  worst   3,000.6 ms  (n=1)
+  memory samples accepted       1 of 1 within 100 ms of 3 s
+  private commit at 3 s         median       8.4  worst       8.4 MiB  (n=1)
+  working set at 3 s            median      25.1  worst      25.1 MiB  (n=1)
+  private commit after list     median       8.4  worst       8.4 MiB  (n=1)
+  scroll file-row share         median     100.0  worst     100.0 %  (n=1)
+  scroll cost p95               median       3.2  worst       3.2 ms  (n=1)
+  scroll cost p99               median       4.1  worst       4.1 ms  (n=1)
+  scroll cost max               median       9.4  worst       9.4 ms  (n=1)
+  failed presents               median       0.0  worst       0.0 presents  (n=1)
+  failed scroll presents        median       0.0  worst       0.0 presents  (n=1)
+  attempted frames <= 8 ms      lowest      99.9 %
+  exe size: 3.212 MB
+raw lines: C:\mdfile-s8\results\windows-afterreboot-20261214-131506-834-f1200748.jsonl
+
+2026-12-14T16:18:07.3430125+03:00 start #6 entries=100000 ac=True
+entries=100000  mode=afterreboot  series=20261214-131807-639-ee1c16f2
+  process start -> main         median      26.3  worst      26.3 ms  (n=1)
+  first frame presented         median     123.5  worst     123.5 ms  (n=1)
+  list shown                    median   1,931.7  worst   1,931.7 ms  (n=1)
+  list after first frame        median   1,808.2  worst   1,808.2 ms  (n=1)
+  list frames after first       median       2.0  worst       2.0 frames  (n=1)
+  list in first two frames      0 of 1 (PLAN frame requirement)
+  list within 16.7 ms           0 of 1 (60 Hz diagnostic)
+  read incl. worker launch      median   1,470.0  worst   1,470.0 ms  (n=1)
+  worker -> UI message          median       0.2  worst       0.2 ms  (n=1)
+  set_entries                   median     329.6  worst     329.6 ms  (n=1)
+  memory sample timestamp       median   3,000.4  worst   3,000.4 ms  (n=1)
+  memory samples accepted       1 of 1 within 100 ms of 3 s
+  private commit at 3 s         median      53.4  worst      53.4 MiB  (n=1)
+  working set at 3 s            median      64.5  worst      64.5 MiB  (n=1)
+  private commit after list     median      53.4  worst      53.4 MiB  (n=1)
+  scroll file-row share         median     100.0  worst     100.0 %  (n=1)
+  scroll cost p95               median       3.5  worst       3.5 ms  (n=1)
+  scroll cost p99               median       4.9  worst       4.9 ms  (n=1)
+  scroll cost max               median      29.7  worst      29.7 ms  (n=1)
+  failed presents               median       0.0  worst       0.0 presents  (n=1)
+  failed scroll presents        median       0.0  worst       0.0 presents  (n=1)
+  attempted frames <= 8 ms      lowest      99.8 %
+  exe size: 3.212 MB
+raw lines: C:\mdfile-s8\results\windows-afterreboot-20261214-131807-639-ee1c16f2.jsonl
+
+2026-12-14T19:33:13.3596769+03:00 start #7 entries=1000 ac=True
+entries=1000  mode=afterreboot  series=20261214-163313-689-7db5671f
+  process start -> main         median      26.6  worst      26.6 ms  (n=1)
+  first frame presented         median     122.3  worst     122.3 ms  (n=1)
+  list shown                    median     200.8  worst     200.8 ms  (n=1)
+  list after first frame        median      78.5  worst      78.5 ms  (n=1)
+  list frames after first       median       2.0  worst       2.0 frames  (n=1)
+  list in first two frames      0 of 1 (PLAN frame requirement)
+  list within 16.7 ms           0 of 1 (60 Hz diagnostic)
+  read incl. worker launch      median      36.9  worst      36.9 ms  (n=1)
+  worker -> UI message          median       0.1  worst       0.1 ms  (n=1)
+  set_entries                   median       1.4  worst       1.4 ms  (n=1)
+  memory sample timestamp       median   3,000.4  worst   3,000.4 ms  (n=1)
+  memory samples accepted       1 of 1 within 100 ms of 3 s
+  private commit at 3 s         median       8.4  worst       8.4 MiB  (n=1)
+  working set at 3 s            median      25.1  worst      25.1 MiB  (n=1)
+  private commit after list     median       8.4  worst       8.4 MiB  (n=1)
+  scroll file-row share         median     100.0  worst     100.0 %  (n=1)
+  scroll cost p95               median       3.6  worst       3.6 ms  (n=1)
+  scroll cost p99               median       4.6  worst       4.6 ms  (n=1)
+  scroll cost max               median       6.9  worst       6.9 ms  (n=1)
+  failed presents               median       0.0  worst       0.0 presents  (n=1)
+  failed scroll presents        median       0.0  worst       0.0 presents  (n=1)
+  attempted frames <= 8 ms      lowest     100.0 %
+  exe size: 3.212 MB
+raw lines: C:\mdfile-s8\results\windows-afterreboot-20261214-163313-689-7db5671f.jsonl
+
+2026-12-14T19:36:29.4938691+03:00 start #8 entries=100000 ac=True
+entries=100000  mode=afterreboot  series=20261214-163629-797-90a90fe7
+  process start -> main         median      26.5  worst      26.5 ms  (n=1)
+  first frame presented         median     113.3  worst     113.3 ms  (n=1)
+  list shown                    median   2,356.0  worst   2,356.0 ms  (n=1)
+  list after first frame        median   2,242.6  worst   2,242.6 ms  (n=1)
+  list frames after first       median       2.0  worst       2.0 frames  (n=1)
+  list in first two frames      0 of 1 (PLAN frame requirement)
+  list within 16.7 ms           0 of 1 (60 Hz diagnostic)
+  read incl. worker launch      median   1,828.0  worst   1,828.0 ms  (n=1)
+  worker -> UI message          median       0.2  worst       0.2 ms  (n=1)
+  set_entries                   median     404.8  worst     404.8 ms  (n=1)
+  memory sample timestamp       median   3,000.3  worst   3,000.3 ms  (n=1)
+  memory samples accepted       1 of 1 within 100 ms of 3 s
+  private commit at 3 s         median      53.3  worst      53.3 MiB  (n=1)
+  working set at 3 s            median      64.5  worst      64.5 MiB  (n=1)
+  private commit after list     median      53.3  worst      53.3 MiB  (n=1)
+  scroll file-row share         median     100.0  worst     100.0 %  (n=1)
+  scroll cost p95               median       3.5  worst       3.5 ms  (n=1)
+  scroll cost p99               median       4.9  worst       4.9 ms  (n=1)
+  scroll cost max               median      31.1  worst      31.1 ms  (n=1)
+  failed presents               median       0.0  worst       0.0 presents  (n=1)
+  failed scroll presents        median       0.0  worst       0.0 presents  (n=1)
+  attempted frames <= 8 ms      lowest      99.8 %
+  exe size: 3.212 MB
+raw lines: C:\mdfile-s8\results\windows-afterreboot-20261214-163629-797-90a90fe7.jsonl
+
+2026-12-14T19:39:34.5951787+03:00 start #9 entries=1000 ac=True
+entries=1000  mode=afterreboot  series=20261214-163934-926-3ec0b556
+  process start -> main         median      27.0  worst      27.0 ms  (n=1)
+  first frame presented         median     121.8  worst     121.8 ms  (n=1)
+  list shown                    median     203.9  worst     203.9 ms  (n=1)
+  list after first frame        median      82.1  worst      82.1 ms  (n=1)
+  list frames after first       median       2.0  worst       2.0 frames  (n=1)
+  list in first two frames      0 of 1 (PLAN frame requirement)
+  list within 16.7 ms           0 of 1 (60 Hz diagnostic)
+  read incl. worker launch      median      37.6  worst      37.6 ms  (n=1)
+  worker -> UI message          median       0.2  worst       0.2 ms  (n=1)
+  set_entries                   median       1.5  worst       1.5 ms  (n=1)
+  memory sample timestamp       median   3,000.3  worst   3,000.3 ms  (n=1)
+  memory samples accepted       1 of 1 within 100 ms of 3 s
+  private commit at 3 s         median       8.4  worst       8.4 MiB  (n=1)
+  working set at 3 s            median      25.1  worst      25.1 MiB  (n=1)
+  private commit after list     median       8.4  worst       8.4 MiB  (n=1)
+  scroll file-row share         median     100.0  worst     100.0 %  (n=1)
+  scroll cost p95               median       3.3  worst       3.3 ms  (n=1)
+  scroll cost p99               median       4.2  worst       4.2 ms  (n=1)
+  scroll cost max               median      13.0  worst      13.0 ms  (n=1)
+  failed presents               median       0.0  worst       0.0 presents  (n=1)
+  failed scroll presents        median       0.0  worst       0.0 presents  (n=1)
+  attempted frames <= 8 ms      lowest      99.9 %
+  exe size: 3.212 MB
+raw lines: C:\mdfile-s8\results\windows-afterreboot-20261214-163934-926-3ec0b556.jsonl
+
+2026-12-14T19:43:46.0749379+03:00 start #10 entries=100000 ac=True
+entries=100000  mode=afterreboot  series=20261214-164346-390-a6cfe65e
+  process start -> main         median      26.5  worst      26.5 ms  (n=1)
+  first frame presented         median     123.1  worst     123.1 ms  (n=1)
+  list shown                    median   2,534.4  worst   2,534.4 ms  (n=1)
+  list after first frame        median   2,411.3  worst   2,411.3 ms  (n=1)
+  list frames after first       median       2.0  worst       2.0 frames  (n=1)
+  list in first two frames      0 of 1 (PLAN frame requirement)
+  list within 16.7 ms           0 of 1 (60 Hz diagnostic)
+  read incl. worker launch      median   1,944.5  worst   1,944.5 ms  (n=1)
+  worker -> UI message          median       0.1  worst       0.1 ms  (n=1)
+  set_entries                   median     457.7  worst     457.7 ms  (n=1)
+  memory sample timestamp       median   3,000.4  worst   3,000.4 ms  (n=1)
+  memory samples accepted       1 of 1 within 100 ms of 3 s
+  private commit at 3 s         median      53.4  worst      53.4 MiB  (n=1)
+  working set at 3 s            median      64.5  worst      64.5 MiB  (n=1)
+  private commit after list     median      53.4  worst      53.4 MiB  (n=1)
+  scroll file-row share         median     100.0  worst     100.0 %  (n=1)
+  scroll cost p95               median       3.6  worst       3.6 ms  (n=1)
+  scroll cost p99               median       4.7  worst       4.7 ms  (n=1)
+  scroll cost max               median      35.0  worst      35.0 ms  (n=1)
+  failed presents               median       0.0  worst       0.0 presents  (n=1)
+  failed scroll presents        median       0.0  worst       0.0 presents  (n=1)
+  attempted frames <= 8 ms      lowest      99.8 %
+  exe size: 3.212 MB
+raw lines: C:\mdfile-s8\results\windows-afterreboot-20261214-164346-390-a6cfe65e.jsonl
+

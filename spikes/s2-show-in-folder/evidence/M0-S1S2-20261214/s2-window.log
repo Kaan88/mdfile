@@ -1,0 +1,74 @@
+1797254682.909Z pid=2864 registered folder="C:\Users\tester\Downloads" hwnd=HWND(0x5036c) pending=10 cookie=10
+1797254752.574Z pid=2864 revoke cookie=10 result=Ok(())
+1797254752.577Z pid=2864 exit Ok(())
+1797254766.108Z pid=2288 registered folder="C:\Users\tester\Downloads" hwnd=HWND(0x50232) pending=11 cookie=11
+1797254767.207Z pid=2288 IWebBrowserApp::HWND
+1797254767.241Z pid=2288 IWebBrowser::Document
+1797254832.701Z pid=2288 revoke cookie=11 result=Ok(())
+1797254832.703Z pid=2288 exit Ok(())
+1797254844.613Z pid=2620 registered folder="C:\Users\tester\Downloads" hwnd=HWND(0x80362) pending=12 cookie=12
+1797254845.698Z pid=2620 IWebBrowserApp::HWND
+1797254845.736Z pid=2620 IWebBrowser::Document
+1797254845.784Z pid=2620 QueryService service=CDE725B0-CCC9-4519-917E-325D72FAB4CE iid=000214E3-0000-0000-C000-000000000046
+1797254874.875Z pid=2620 revoke cookie=12 result=Ok(())
+1797254874.877Z pid=2620 exit Ok(())
+1797254888.834Z pid=8252 registered folder="C:\Users\tester\Downloads" hwnd=HWND(0x12025e) pending=13 cookie=13
+1797254889.906Z pid=8252 IWebBrowserApp::HWND
+1797254889.926Z pid=8252 IWebBrowser::Document
+1797254889.931Z pid=8252 QueryService service=CDE725B0-CCC9-4519-917E-325D72FAB4CE iid=000214E3-0000-0000-C000-000000000046
+1797254889.939Z pid=8252 IShellView::SelectItem item="C:\\Users\\tester\\Downloads\\api-reveal.txt" flags=0x1d
+1797254914.279Z pid=8252 revoke cookie=13 result=Ok(())
+1797254914.282Z pid=8252 exit Ok(())
+1797254948.040Z pid=2336 registered folder="C:\Users\tester\Downloads" hwnd=HWND(0xd02d4) pending=14 cookie=14
+1797254949.651Z pid=2336 IWebBrowserApp::HWND
+1797254949.673Z pid=2336 IWebBrowser::Document
+1797254949.677Z pid=2336 QueryService service=CDE725B0-CCC9-4519-917E-325D72FAB4CE iid=000214E3-0000-0000-C000-000000000046
+1797254949.682Z pid=2336 IShellView::SelectItem item="C:\\Users\\tester\\Downloads\\api-reveal.txt" flags=0x1d
+1797255163.234Z pid=2336 IWebBrowserApp::HWND
+1797255163.235Z pid=2336 IWebBrowser::Document
+1797255163.239Z pid=2336 QueryService service=CDE725B0-CCC9-4519-917E-325D72FAB4CE iid=000214E3-0000-0000-C000-000000000046
+1797255163.247Z pid=2336 IShellView::SelectItem item="C:\\Users\\tester\\Downloads\\api-reveal.txt" flags=0x1d
+1797255380.661Z pid=2336 revoke cookie=14 result=Ok(())
+1797255380.673Z pid=2336 exit Ok(())
+1797255404.057Z pid=1428 registered folder="C:\Users\tester\Downloads" hwnd=HWND(0xb0362) pending=17 cookie=17 mode=Some("ilcreate")
+1797255405.241Z pid=1428 IWebBrowserApp::HWND
+1797255405.261Z pid=1428 IWebBrowser::Document
+1797255405.268Z pid=1428 QueryService service=CDE725B0-CCC9-4519-917E-325D72FAB4CE iid=000214E3-0000-0000-C000-000000000046
+1797255405.273Z pid=1428 IShellView::SelectItem item="C:\\Users\\tester\\Downloads\\api-reveal.txt" flags=0x1d
+1797255405.389Z pid=1428 IWebBrowserApp::HWND
+1797255405.389Z pid=1428 IWebBrowser::Document
+1797255405.390Z pid=1428 QueryService service=CDE725B0-CCC9-4519-917E-325D72FAB4CE iid=000214E3-0000-0000-C000-000000000046
+1797255405.392Z pid=1428 IShellView::SelectItem item="C:\\Users\\tester\\Downloads\\api-reveal.txt" flags=0x1d
+1797255446.599Z pid=1428 IWebBrowserApp::HWND
+1797255446.610Z pid=1428 IWebBrowser::Document
+1797255446.611Z pid=1428 QueryService service=CDE725B0-CCC9-4519-917E-325D72FAB4CE iid=000214E3-0000-0000-C000-000000000046
+1797255446.613Z pid=1428 IShellView::SelectItem item="C:\\Users\\tester\\Downloads\\edge-reveal.txt" flags=0x1d
+1797255449.433Z pid=1428 IWebBrowserApp::HWND
+1797255449.434Z pid=1428 IWebBrowser::Document
+1797255449.437Z pid=1428 QueryService service=CDE725B0-CCC9-4519-917E-325D72FAB4CE iid=000214E3-0000-0000-C000-000000000046
+1797255449.439Z pid=1428 IShellView::SelectItem item="C:\\Users\\tester\\Downloads\\firefox-reveal.txt" flags=0x1d
+1797255452.695Z pid=1428 IWebBrowserApp::HWND
+1797255452.697Z pid=1428 IWebBrowser::Document
+1797255452.700Z pid=1428 QueryService service=CDE725B0-CCC9-4519-917E-325D72FAB4CE iid=000214E3-0000-0000-C000-000000000046
+1797255452.702Z pid=1428 IShellView::SelectItem item="C:\\Users\\tester\\Downloads\\code-reveal.txt" flags=0x1d
+1797255479.634Z pid=7496 registered folder="C:\Users\tester\Downloads" hwnd=HWND(0x80352) pending=19 cookie=19 mode=None
+1797255481.724Z pid=7496 IWebBrowserApp::HWND
+1797255481.740Z pid=7496 IWebBrowser::Document
+1797255481.745Z pid=7496 QueryService service=CDE725B0-CCC9-4519-917E-325D72FAB4CE iid=000214E3-0000-0000-C000-000000000046
+1797255481.750Z pid=7496 IShellView::SelectItem item="C:\\Users\\tester\\Downloads\\api-reveal.txt" flags=0x1d
+1797255484.526Z pid=1428 IWebBrowserApp::HWND
+1797255484.527Z pid=1428 IWebBrowser::Document
+1797255484.529Z pid=1428 QueryService service=CDE725B0-CCC9-4519-917E-325D72FAB4CE iid=000214E3-0000-0000-C000-000000000046
+1797255484.531Z pid=1428 IShellView::SelectItem item="C:\\Users\\tester\\Downloads\\edge-reveal.txt" flags=0x1d
+1797255487.374Z pid=1428 IWebBrowserApp::HWND
+1797255487.375Z pid=1428 IWebBrowser::Document
+1797255487.378Z pid=1428 QueryService service=CDE725B0-CCC9-4519-917E-325D72FAB4CE iid=000214E3-0000-0000-C000-000000000046
+1797255487.379Z pid=1428 IShellView::SelectItem item="C:\\Users\\tester\\Downloads\\firefox-reveal.txt" flags=0x1d
+1797255490.654Z pid=1428 IWebBrowserApp::HWND
+1797255490.656Z pid=1428 IWebBrowser::Document
+1797255490.657Z pid=1428 QueryService service=CDE725B0-CCC9-4519-917E-325D72FAB4CE iid=000214E3-0000-0000-C000-000000000046
+1797255490.659Z pid=1428 IShellView::SelectItem item="C:\\Users\\tester\\Downloads\\code-reveal.txt" flags=0x1d
+1797255549.808Z pid=1428 revoke cookie=17 result=Ok(())
+1797255549.811Z pid=1428 exit Ok(())
+1797255549.829Z pid=7496 revoke cookie=19 result=Ok(())
+1797255549.830Z pid=7496 exit Ok(())

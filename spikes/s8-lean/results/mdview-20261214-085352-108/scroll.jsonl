@@ -1,0 +1,5 @@
+{"run":"scroll-1","frames":300,"own_work_p50_ms":1.9,"own_work_p90_ms":2.95,"own_work_max_ms":44.03,"os_present_mean_ms":0.39}
+{"run":"scroll-2","frames":300,"own_work_p50_ms":2.0,"own_work_p90_ms":3.03,"own_work_max_ms":42.14,"os_present_mean_ms":0.36}
+{"run":"scroll-3","frames":300,"own_work_p50_ms":2.0,"own_work_p90_ms":2.92,"own_work_max_ms":43.77,"os_present_mean_ms":0.36}
+{"run":"scroll-4","frames":300,"own_work_p50_ms":1.49,"own_work_p90_ms":2.57,"own_work_max_ms":44.93,"os_present_mean_ms":0.32}
+{"run":"scroll-5","frames":300,"own_work_p50_ms":1.43,"own_work_p90_ms":2.53,"own_work_max_ms":34.89,"os_present_mean_ms":0.41}

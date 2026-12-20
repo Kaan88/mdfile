@@ -51,17 +51,21 @@ no web view, no UI framework). It is the same family as mdview (markdown-viewer-
 | Question (PLAN.md §10) | Answer |
 |---|---|
 | 1 Look and icons | Look A with drawn icons. Fluent and system icons as theme options only if cheap |
+| Follow-up: visual fidelity (2026-12-15) | Follow the mockups almost down to the pixel. Compare actual renders against Look A with drawn icons at 1280×800, 1:1. |
 | 2 Context menu | The merged menu, drawn by mdfile |
 | 3 Search service | **Optional** and **least resources**: not installed by default, started on demand, exits when idle, nothing running between searches. The owner asked whether an elevated service makes Explorer ask for UAC: it doesn't (one prompt at install only) |
 | 4 Win+E with a window open | A setting: new tab (default) or new window |
+| Follow-up: Win+E and the taskbar Explorer button (2026-12-14) | Both follow the existing new tab / new window setting when mdfile has a window open |
 | 5 Search box default | This folder, as recommended |
 | 6 Compact list | Dropped. Tree and Details are separate modes |
 | 7 Delete on a share with no bin | Allow, after a warning that it can't be undone |
 | 8 Split key | `Ctrl+Shift+S` |
 | Follow-up: look B / system icons | Look B after 1.0; system icons as an Appearance switch (off by default) in M5 |
 | Follow-up: search service defaults | Keep the index file on disk; idle exit after 10 minutes |
+| Follow-up: resident search service (2026-12-14) | Keep PLAN's Advanced switch "Keep the search service running", off by default; on-demand start and idle exit stay the default |
 | Follow-up: Tree view | Owner unsure; the plan's recommendation stands provisionally (open folders remembered per folder), revisit in a build |
 | Follow-up: new window before M6 | A second process with its own queue and undo is fine for pre-1.0 builds |
+| Follow-up: COM before the first frame (2026-12-14) | No OLE or drop-target registration before the first frame. winit's own taskbar `CoInitializeEx`, which nothing outside winit can turn off, is accepted rather than patching winit |
 | Remaining defaults | Accepted as recommended: index for enrolled accounts only; Home for the first window and Ctrl+T; no admin-only operations in v1; Windows 11 22H2+; no background instance |
 | Spikes | S1 and S2 (registry) in a VM; S5 (index service) on the real PC; each removed afterwards |
 | Repository | Kaan88/mdfile, **private** |

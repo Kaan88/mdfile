@@ -1,0 +1,41 @@
+# Throwaway spike S8 (docs/PLAN.md section 9): lean baseline. Not part of any product.
+[package]
+name = "s8-lean"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own project, not a member of any workspace above it.
+[workspace]
+
+[[bin]]
+name = "s8-lean"
+path = "src/main.rs"
+
+[[bin]]
+name = "s8-gen"
+path = "src/bin/gen.rs"
+
+[dependencies]
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "745a07306ab5717c1e06f831bb4e309eddabc6df" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "745a07306ab5717c1e06f831bb4e309eddabc6df", features = ["host"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Windows: the process's creation time (trace origin) and its memory counters.
+# NOT compiled in the dry run (Linux only): the owner's first build is its first check.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

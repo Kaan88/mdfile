@@ -1,0 +1,26 @@
+[package]
+name = "s5-index-portable"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Throwaway (M0, spike S5): the portable half of the index. `src/core/` holds Sprawl's query,
+# kinds, compact, search and filter modules copied from Kaan88/sprawl at a1a3655
+# (sprawl-core itself does not build off Windows), with one marked edit in query.rs; `src/core.rs` is the small shim of
+# sprawl-core's lib.rs they need. This is the trial run of PLAN.md §5.5's mdindex-query and
+# mdindex-core move.
+[lib]
+path = "src/core.rs"
+
+[[bin]]
+name = "s5-index"
+path = "src/main.rs"
+
+[dependencies]
+regex = "1.13"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Time"] }
+
+[profile.release]
+opt-level = 3

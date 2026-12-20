@@ -1,0 +1,5 @@
+{"run":"start-1","first_hidden_present_ms":126.1,"first_visible_present_ms":130.6,"engine_jobs_at_first_frame":0,"memory":{"at_ms":3011.3,"timing":"on_time","private_bytes":27041792,"working_set_bytes":46829568}}
+{"run":"start-2","first_hidden_present_ms":129.2,"first_visible_present_ms":133.3,"engine_jobs_at_first_frame":0,"memory":{"at_ms":3009.1,"timing":"on_time","private_bytes":27262976,"working_set_bytes":46993408}}
+{"run":"start-3","first_hidden_present_ms":127.7,"first_visible_present_ms":132.7,"engine_jobs_at_first_frame":0,"memory":{"at_ms":3002.6,"timing":"on_time","private_bytes":27156480,"working_set_bytes":46878720}}
+{"run":"start-4","first_hidden_present_ms":130.2,"first_visible_present_ms":134.4,"engine_jobs_at_first_frame":0,"memory":{"at_ms":3009.7,"timing":"on_time","private_bytes":26923008,"working_set_bytes":46764032}}
+{"run":"start-5","first_hidden_present_ms":122.8,"first_visible_present_ms":127.8,"engine_jobs_at_first_frame":0,"memory":{"at_ms":3011.2,"timing":"on_time","private_bytes":27381760,"working_set_bytes":47079424}}
