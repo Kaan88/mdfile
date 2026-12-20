@@ -11,6 +11,17 @@ For `test.ps1` use a temporary profile/settings,
 `MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, `MDFILE_SKIP_DISCOVERY=1`, Cargo offline.
 See README for the preview.**
 
+**On this branch (`m3/01-ops-fake-core`, 2026-12-21):** M3 task 1 — the F3 operation
+engine's fake-file-system core — lives in `crates/mdfile-core/src/ops/`: the `Fs`
+trait, the fault-injecting `FakeFs`, the journalled executor, the planner, undo, and
+the invariant suite (32 tests; fail the n-th call for every n per operation kind,
+crash durability, undo after any prefix). It covers copy, move (same-volume rename
+and the verified cross-volume flow), rename (case-only) and new folder; replace, the
+Recycle Bin, permanent delete, pause/resume and crash recovery are later M3 tasks
+(PLAN §9 "M3 broken into tasks"). The full gate passes locally: fmt, clippy
+`-D warnings`, 525 tests, 0 failed. Independent GLM-5.4 review: pending — do not
+push or merge before it says ready.
+
 ## Read first
 
 1. `docs/BRIEF.md`: the owner's decisions. They win over everything else, the plan included.

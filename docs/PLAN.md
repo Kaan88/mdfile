@@ -1226,6 +1226,25 @@ work that mdfile pins.
 | 13 | Session and settings files: one tab's path, view, sort, window place; atomic save and restore. Keep placement and tabs window-local and settings process-wide. [S6 state split](spikes/s6-windows.md#size-and-implementation-order) | 7 |
 | 14 | Measure browsing startup, first streamed rows, complete listing, Details memory, scroll and exe size. Run 30 quiet warm starts and track the five 1,000-entry after-reboot starts separately. Measure 100,000 entries after reboot in a separate five-boot series. Measure the thumbnail grid in M2, the index in M4, and the helper in M5. Check offline, access denied and empty-folder pages. Write `docs/measurements/m1.md`. [S8 baseline and targets](spikes/s8-lean.md#plan-1-measurements) | all |
 
+### M3 broken into tasks
+
+Each is one pull request. The engine starts in `mdfile-core` (like the Tree
+projection, §6 item 8) and moves to the toolkit when stable (§6 item 11).
+Gate 1 of [the review's acceptance tests](research/astra-fileops-review-20261220.md#4-concrete-m3-acceptance-tests)
+— fail every filesystem call in sequence — is task 1's centre.
+
+| # | Task | Depends on |
+|---|---|---|
+| 1 | F3 core on the fake file system (branch `m3/01-ops-fake-core`, merged through #35-style review): the `Fs` trait (every disk call behind a trait), `FakeFs` with exhaustive fault injection (`fail_at`/`crash_at`/`crash`), the journalled executor (transitions, batching, flush-before-destructive, cancel, execution-time revalidation), the planner (identities, ancestry, conflicts, refusals, copy losses reported), undo running the journal backwards, and the invariant suite: fail the n-th call for every n per operation kind, undo after any prefix, crash durability, torn journals, refusals and decisions. Covers copy, move (same-volume rename and the verified cross-volume flow), rename (case-only through an intermediate) and new folder. | — |
+| 2 | Crash recovery: the reconciliation table of §5.4 run against the fake (destination identity matches, complete-content survivors, uncertain real-name files), idempotent recovery, the resume invariant ("a resumed job ends where an uninterrupted one would"), unfinished-journal retention. | 1 |
+| 3 | T: the real Windows adapter over `Fs`: `CopyFile2` with its callback, holds via `CreateFileW` sharing, checked `FlushFileBuffers`, identity by volume + file id, fingerprints by BCrypt SHA-256 (§5.6); the fake and the real adapter proven equivalent against the same suite. | 1 |
+| 4 | The replace flow (unique short temporary name, private same-volume backup, rename in, bin afterwards, every transition journalled first) and the conflict sheet's Replace decision. | 3 |
+| 5 | T: the Recycle Bin through `IFileOperation` in the helper process (replacing `trash` on Windows), durable tickets, per-volume policy and quota checks. [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | 3 |
+| 6 | The queue: job scheduling, per-device budgets, pause and resume, the status-bar pill, the Operations panel, toasts, and the conflict sheet wired to the planner's conflicts. | 2–5 |
+| 7 | Permanent delete (bounded parallel, folders deepest first, never a child outside the approved plan) and the no-bin warning path of §3.8. | 5 |
+| 8 | Clipboard files (`CF_HDROP`, preferred drop effect) and split with "to other pane". | 3 |
+| 9 | Real-filesystem acceptance: the failure-at-every-step suite, process kills and bin-ticket recovery on NTFS, SMB, a USB stick and FAT32/exFAT, plus the §5.4 measurements. | 2–8 |
+
 ### Follow-up tasks from M0
 
 | When | Task | Tested by |

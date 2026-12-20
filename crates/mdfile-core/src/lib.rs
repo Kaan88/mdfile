@@ -9,6 +9,7 @@ pub mod completion;
 pub mod listing;
 pub mod location;
 pub mod net;
+pub mod ops;
 pub mod session;
 pub mod sidebar;
 pub mod state;
