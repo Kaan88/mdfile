@@ -28,7 +28,9 @@ toolkit commit `745a073`. Roadmap rows (F1–F7, L4–L9, W1b, CS…) are those 
   per-file icons, Properties and Quick access run in a helper process
   (`mdfile.exe --shell-host`), so third-party extensions cannot crash, hang or bloat the window.
 - **File operations:** the toolkit's F3 engine with a write-ahead journal; every operation is
-  undoable from a toast and from a history that survives restarts.
+  undoable from a toast and from a history that survives restarts. Windows' `CopyFile2` copies
+  the bytes, several files at once; Windows' own engine (`IFileOperation`) does the Recycle Bin.
+  [Copy speed results](spikes/copy-speed.md)
 - **Never hangs:** the UI thread never calls the file system or the shell.
 - **Order:** eight spikes (M0), a browsing window (M1), a pleasant browser with tabs and views
   (M2), file operations and split (M3), search (M4), the shell (M5), Explorer replacement (M6 =
@@ -82,6 +84,7 @@ creation and draws file rows.
 | Exe size | ≤ 6 MB, one file, no runtime | Release build; reported with each milestone |
 | Search, warm index | First rows ≤ 50 ms after a keystroke for name, `ext:`, `size:` and `dm:` queries on the owner's drives | Time from keystroke to first displayed rows, record pipe time separately and run the same queries in Everything. [S5 search measurements](spikes/s5-index.md#windows-and-linux-at-3504228-entries) |
 | Index service | In default mode, SCM reports PID 0 after idle exit. Report active memory separately from mdfile. First reply ≤ 2 s with a saved index | Time raw MFT startup, saved-index restart and recovery separately through first reply. Record private commit and peak pagefile usage, and check SCM after idle exit. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14) |
+| Copying files | No slower than `robocopy /MT:16` on the owner's NVMe drives, for 10,000 small files and for files of 1 GB | Wall time from start to the last file, five quiet warm rounds, same and other drive, every copy compared with its source. In the first comparison Explorer's engine took 20–27 s for 10,000 files of 4 KB where `CopyFile2` with 16 copies at once took 0.8–1.0 s. [Copy speed results](spikes/copy-speed.md) |
 | Helper process | Starts on first need (first right-click for menu work). Idle exit after 5 minutes, once helper-owned command windows have closed | Process and command-window lifetime in the test script. [S4 command windows](spikes/s4-menu.md#open-questions-and-plan-proposals) |
 
 S8 Windows baseline, quiet and warm, five starts per size. Times are median / worst of five
@@ -608,33 +611,51 @@ as one implementation and a fake that can fail at any step as the other.
 - **Ask** once (conflicts; "no Recycle Bin on this volume"; "not enough space").
 - **Journal:** write the plan to `%LOCALAPPDATA%\mdfile\ops\<id>.journal` and flush before the
   first change; append a checksummed line as each step completes.
-- **Run:** same-volume move = a rename that never replaces. Copy = `CopyFile2` (keeps alternate
-  streams, attributes, times, sparse state; pause and cancel through its callback) to
-  `name.~mdfile-part`, then rename. Replace = the existing file goes to the bin (ticket in the
-  journal), then the new one is renamed in. Cross-volume move = copy, verify if asked, delete the
-  source last. Reparse points are acted on as themselves, never followed.
+- **Run:** same-volume move = a rename that never replaces. Copy = `CopyFile2` with
+  `COPY_FILE_FAIL_IF_EXISTS` (keeps alternate streams, attributes and times; pause and cancel
+  through its callback), straight to the real name (owner, 2026-12-20; Yazi's code and
+  rustyfiles' do the same for new files). Several files at once, sized by the slowest disk involved: one for a
+  spinning disk or a USB stick, two for a network share, up to 8 for a SATA SSD and up to 16 for
+  NVMe. Big files start first, then small ones taken from each folder in turn. Replace = copy to
+  `name.~mdfile-part`, then the existing file goes to the bin (ticket in the journal), then the
+  new one is renamed in, so a failed copy never costs the file that was there. Cross-volume move =
+  copy, verify if asked, delete the source last. Reparse points are acted on as themselves, never
+  followed.
+- **After a crash:** a copy cut off by a crash or power loss can leave one partial file per copy
+  thread under its real name. On the next start, each journalled copy that has no completion
+  line and whose destination did not exist in the plan is checked against the journal (size so
+  far, creation time, file ID) and removed only if it is still the file mdfile was writing;
+  then the job is offered to resume or undo. Cancelling needs none of this: `CopyFile2` deletes
+  its partial file itself.
 - **Finish:** the completed journal is the undo record. Undo runs it backwards through the same
   engine as a job in the same queue. Before undoing, each item is checked for change since we
   wrote it (size, time, and file ID where available); weak evidence asks.
-- **The bin.** Keep the Sprawl-style `$Recycle.Bin` writer as the candidate for recycling without
-  silently deleting permanently. Journal the original volume, exact `$I` and `$R` names, original
-  UTF-16 path and source identity. Restore by that ticket and resolve destination conflicts through
-  the engine. Reconcile the exact owned orphan `$I` only after verifying its payload was restored.
-  Preserve creation and last-write times and report observed directory access-time drift. Check
-  each `IFileOperation` result when using the shell path. S7's locked fixture returned a
-  per-item failure even though the top-level call returned success. Both writers recycled every
-  eligible fixture. The shell's undelete verb restored each exact ticket, including the
-  same-basename pairs in reverse order.
+- **The bin: Windows' engine, not our own writer** (2026-12-20). Recycle with `IFileOperation`
+  in the helper process (`FOFX_RECYCLEONDELETE`, `FOF_NO_UI`, `FOFX_EARLYFAILURE`). Its progress
+  sink refuses any item that Windows would delete permanently instead of recycling
+  (`PreDeleteItem` without `TSF_DELETE_RECYCLE_IF_POSSIBLE` returns `E_ABORT`), so a delete to the
+  bin never silently becomes permanent. Yazi's MIT-licensed Windows bin code (`yazi-fs/src/trash/windows`,
+  read at `cc02615`) does this, and lists, restores and empties the bin through the shell; use it
+  as the starting point, with its licence notice. Read each item's result and new bin item from
+  `PostDeleteItem`: S7's locked fixture returned a per-item failure even though the top-level
+  call returned success. Journal the original volume, UTF-16 path, source identity and the bin
+  item's `$R` name as the ticket. Restore by that ticket and resolve destination conflicts through
+  the engine; reconcile an orphan `$I` only after verifying its payload was restored. Preserve
+  creation and last-write times and report observed directory access-time drift. In S7 the shell
+  path recycled every eligible fixture and its undelete verb restored each exact ticket,
+  including the same-basename pairs in reverse order. The toolkit's `recycle` feature uses the
+  `trash` crate, archived on 2026-12-13; F3 replaces it on Windows.
   [S7 deletion and restore](spikes/s7-bin-pins.md#deletion-and-restore)
 - **Bin policy and recovery.** On a worker, resolve policy and estimate occupancy per volume.
   Budget the batch, refresh the quota check before committing changes and use the explicit
   permanent-delete confirmation in §3.8 when there is no bin. Test disabled or missing settings,
-  full bins, concurrent changes, interruption between the `$I` flush and `$R` rename, and restore
-  collisions on disposable volumes. Recover from the durable journal in a fresh process and
+  full bins, items too large for the bin, concurrent changes, a process kill during recycling,
+  and restore collisions on disposable volumes. Recover from the durable journal in a fresh process and
   test writes through a surviving hard-link name while the deleted name is in the bin.
   [S7 volume policy and follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes)
 - **Tests on the fake file system:** for every operation kind, fail the n-th call for every n and
-  assert: no source is gone unless its copy is whole; no partial file under a real name; the
+  assert: no source is gone unless its copy is whole; no partial file under a real name once
+  recovery has run, and none ever in place of a file that was there; the
   journal describes exactly what was done; undo after any prefix restores the starting tree or
   says precisely what it could not; a resumed job ends where an uninterrupted one would. Then the
   same on real NTFS and a real SMB share with process kills.
@@ -804,7 +825,7 @@ roadmap's rule asks.
 | 8 | Tree view | new | A first, T when stable | M2 |
 | 9 | Shell icons as pixels: per-file (exe, lnk, ico) and, for the option, by extension with an atlas; shell thumbnails. Called in the helper process | F5 (open) | T | M5 |
 | 10 | Window place and moves from the host | W12 (open) | T | M2 |
-| 11 | File operations with undo, including the Sprawl-style bin writer, exact durable tickets, per-volume policy and recovery. [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | F3 (open, XL) | T | M3 |
+| 11 | File operations with undo: parallel `CopyFile2`, the Recycle Bin through `IFileOperation` (replacing `trash` on Windows), exact durable tickets, per-volume policy and recovery. [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | F3 (open, XL) | T | M3 |
 | 12 | Files on the clipboard (`CF_HDROP`, preferred drop effect) | L9 (open) | T | M3 |
 | 13 | Confirm dialog and text prompt models; relative time; Insert key | CS11, CS10, CS3 (open) | T | M3 |
 | 14 | Shell context menu core for several items. Bind and query, read the menu as a tree with icons and lazy submenus, invoke by command ID scoped to the menu session, and forward messages for the native fallback. [S4 F7 follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) | F7 (deferred → wanted) | T. Helper supervision, pipe and merged presentation are A | M5 |
@@ -990,7 +1011,7 @@ tabs; credentials prompts are Windows' own.
 | # | Risk | Mitigation | Retired by |
 |---|---|---|---|
 | 1 | **The default-handler role is unsupported.** The keys are convention; "show in folder" needs a registered shell window; a Windows update can change either. Failure looks like "Windows is broken" | Test before building on it; verify-and-revert at the moment of switching; make mdfile good as a non-default first, so the role is the last milestone, not the foundation; publish the route-by-route result | M6 acceptance informed by [S1](spikes/s1-handler-keys.md) and [S2](spikes/s2-show-in-folder.md) |
-| 2 | **The operation engine can destroy data,** above all in replace, cancel and cross-volume move | Fake-file-system tests with a failure at every step before any UI; `CopyFile2` for the bytes; temporary names; replaced files to the bin; the owner uses it on real data only after the invariants pass | M3's test suite; S7 for the bin |
+| 2 | **The operation engine can destroy data,** above all in replace, cancel and cross-volume move | Fake-file-system tests with a failure at every step before any UI; `CopyFile2` for the bytes; temporary names when replacing, and crash recovery that removes only verified partial copies; replaced files to the bin; the Recycle Bin through Windows' engine, refusing permanent deletion; the owner uses it on real data only after the invariants pass | M3's test suite; S7 for the bin |
 | 3 | **OLE drag and drop inside the toolkit's loop.** A nested system loop can lose a pending paint | Build the tested deferred modal path and cover failed repost after completion, including a full Win32 queue. [S3 recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) | M5 toolkit regression and drag checks |
 | 4 | **The merged context menu.** Lazy and owner-drawn items are harder to read. Shell extensions can stall builds and raise helper memory | Keep built-ins usable, supervise builds and submenus, verify attribution before showing an owner name, and keep the native popup as fallback. Measure successful latency, failures and memory through reuse. [S4 follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) | S4 and M5 F7 checks |
 | 5 | **The service:** a SYSTEM process parsing disk structures; a second binary; file names visible to enrolled users | Opt-in; read-only; restricted token; fuzzing; fixed drives only by default; local pipe with a DACL; plain consent text | S5 |

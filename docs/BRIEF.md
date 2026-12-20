@@ -66,6 +66,7 @@ no web view, no UI framework). It is the same family as mdview (markdown-viewer-
 | Follow-up: Tree view | Owner unsure; the plan's recommendation stands provisionally (open folders remembered per folder), revisit in a build |
 | Follow-up: new window before M6 | A second process with its own queue and undo is fine for pre-1.0 builds |
 | Follow-up: COM before the first frame (2026-12-14) | No OLE or drop-target registration before the first frame. winit's own taskbar `CoInitializeEx`, which nothing outside winit can turn off, is accepted rather than patching winit |
+| Follow-up: file operations (2026-12-20) | Proven outside code where it fits, without cutting features. Copy with Windows' `CopyFile2`, several files at once, new files straight to their real name (a temporary name only when replacing); the Recycle Bin through Windows' own engine. rustyfiles rejected (too new, AI-written). Search stays on Sprawl's code |
 | Remaining defaults | Accepted as recommended: index for enrolled accounts only; Home for the first window and Ctrl+T; no admin-only operations in v1; Windows 11 22H2+; no background instance |
 | Spikes | S1 and S2 (registry) in a VM; S5 (index service) on the real PC; each removed afterwards |
 | Repository | Kaan88/mdfile, **private** |
