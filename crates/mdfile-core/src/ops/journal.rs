@@ -302,39 +302,85 @@ pub struct JournalEntry {
     pub record: Record,
 }
 
-/// Parse journal lines, stopping at the first invalid one (a torn tail fails its
-/// checksum). Returns the valid prefix.
-pub fn parse_lines(lines: &[Vec<u8>]) -> Vec<JournalEntry> {
-    let mut out = Vec::new();
-    for line in lines {
-        let Some(text) = std::str::from_utf8(line).ok() else {
-            break;
-        };
-        let Some(entry) = parse_line(text) else {
-            break;
-        };
-        out.push(entry);
-    }
-    out
+/// Why a journal read stopped where it did. [`JournalEnd::TornTail`] is the
+/// expected end of an interrupted run; [`JournalEnd::UnknownRecord`] means
+/// the journal carries a record kind this build does not know — a newer
+/// build wrote it, and no decision may be made from a prefix that stops
+/// there (review §5: recovery accepts only records it understands).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JournalEnd {
+    Complete,
+    TornTail,
+    UnknownRecord { seq: u64, kind: String },
 }
 
-fn parse_line(line: &str) -> Option<JournalEntry> {
+/// Parse journal lines, stopping at the first invalid one. A checksum
+/// failure or truncated line is a torn tail; a record kind this build does
+/// not know is reported as [`JournalEnd::UnknownRecord`] so callers can
+/// refuse rather than act on a prefix.
+pub fn parse_lines_checked(lines: &[Vec<u8>]) -> (Vec<JournalEntry>, JournalEnd) {
+    let mut out = Vec::new();
+    let mut end = JournalEnd::Complete;
+    for line in lines {
+        let Some(text) = std::str::from_utf8(line).ok() else {
+            end = JournalEnd::TornTail;
+            break;
+        };
+        match parse_line(text) {
+            Ok(entry) => out.push(entry),
+            Err(ParseStop::Torn) => {
+                end = JournalEnd::TornTail;
+                break;
+            }
+            Err(ParseStop::Unknown { seq, kind }) => {
+                end = JournalEnd::UnknownRecord { seq, kind };
+                break;
+            }
+        }
+    }
+    (out, end)
+}
+
+/// The valid prefix of a journal, ignoring why it stopped (the sweeps' tree
+/// checks use this; decision-making code uses [`read_journal_checked`]).
+pub fn parse_lines(lines: &[Vec<u8>]) -> Vec<JournalEntry> {
+    parse_lines_checked(lines).0
+}
+
+/// Why one line could not be parsed.
+enum ParseStop {
+    /// A torn tail or corrupt line: everything from here on is unverifiable.
+    Torn,
+    /// A record kind this build does not know, with a VALID checksum: a
+    /// newer build wrote this journal.
+    Unknown { seq: u64, kind: String },
+}
+
+fn parse_line(line: &str) -> Result<JournalEntry, ParseStop> {
     let line = line.strip_suffix('\n').unwrap_or(line);
     let line = line.strip_suffix('\r').unwrap_or(line);
     let mut parts = line.splitn(4, ' ');
-    let tag = parts.next()?;
+    let tag = parts.next().ok_or(ParseStop::Torn)?;
     if tag != "MDFILE1" {
-        return None;
+        return Err(ParseStop::Torn);
     }
-    let seq: u64 = parts.next()?.parse().ok()?;
-    let sum = u64::from_str_radix(parts.next()?, 16).ok()?;
-    let rest = parts.next()?;
-    let (kind, payload) = rest.split_once(' ')?;
+    let seq: u64 = parts
+        .next()
+        .ok_or(ParseStop::Torn)?
+        .parse()
+        .map_err(|_| ParseStop::Torn)?;
+    let sum = u64::from_str_radix(parts.next().ok_or(ParseStop::Torn)?, 16)
+        .map_err(|_| ParseStop::Torn)?;
+    let rest = parts.next().ok_or(ParseStop::Torn)?;
+    let (kind, payload) = rest.split_once(' ').ok_or(ParseStop::Torn)?;
     if checksum(seq, kind, payload) != sum {
-        return None;
+        return Err(ParseStop::Torn);
     }
-    let record = parse_payload(kind, payload)?;
-    Some(JournalEntry { seq, record })
+    let record = parse_payload(kind, payload).ok_or_else(|| ParseStop::Unknown {
+        seq,
+        kind: kind.to_string(),
+    })?;
+    Ok(JournalEntry { seq, record })
 }
 
 // Minimal JSON field readers for the fixed shapes above. Every record's payload
@@ -381,6 +427,11 @@ fn field_str(payload: &str, key: &str) -> Option<String> {
 }
 
 fn field_u64(payload: &str, key: &str) -> Option<u64> {
+    let text = field_raw(payload, key)?;
+    text.parse().ok()
+}
+
+fn field_i64(payload: &str, key: &str) -> Option<i64> {
     let text = field_raw(payload, key)?;
     text.parse().ok()
 }
@@ -629,6 +680,12 @@ impl JournalWriter {
         self.write_now(fs, &record)
     }
 
+    /// True once a journal write or flush has failed: the runner checks this
+    /// and stops, so no destructive work runs on a dead journal (PLAN §5.4).
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
     /// Flush the pending batch if BATCH_LINES or BATCH_MILLIS says it is due.
     pub fn flush_if_due(&mut self, fs: &mut dyn Fs, now: Instant) -> io::Result<()> {
         let due = match self.oldest_pending {
@@ -699,7 +756,16 @@ impl JournalWriter {
     }
 }
 
-/// Read a journal back and parse its valid prefix.
+/// Read a journal back and parse its valid prefix, reporting why it stopped.
+pub fn read_journal_checked(
+    fs: &mut dyn Fs,
+    path: &Path,
+) -> io::Result<(Vec<JournalEntry>, JournalEnd)> {
+    let lines = fs.journal_read(path)?;
+    Ok(parse_lines_checked(&lines))
+}
+
+/// Read a journal back and parse its valid prefix, ignoring why it stopped.
 pub fn read_journal(fs: &mut dyn Fs, path: &Path) -> io::Result<Vec<JournalEntry>> {
     let lines = fs.journal_read(path)?;
     Ok(parse_lines(&lines))
@@ -713,6 +779,10 @@ pub(crate) fn field_str_public(payload: &str, key: &str) -> Option<String> {
 
 pub(crate) fn field_u64_public(payload: &str, key: &str) -> Option<u64> {
     field_u64(payload, key)
+}
+
+pub(crate) fn field_i64_public(payload: &str, key: &str) -> Option<i64> {
+    field_i64(payload, key)
 }
 
 pub(crate) fn field_bool_public(payload: &str, key: &str) -> Option<bool> {

@@ -27,7 +27,7 @@
 //! the undo journal to carry its own plan record first.
 
 use super::fs::{ContentFingerprint, CopyProgress, Flow, Fs};
-use super::journal::{JournalWriter, Record, read_journal};
+use super::journal::{JournalWriter, Record, read_journal_checked};
 use super::plan::Step;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -136,8 +136,16 @@ pub fn undo(
     undo_journal: &Path,
     now: Instant,
 ) -> Result<UndoOutcome, UndoError> {
-    let entries = read_journal(fs, original_journal)
+    let (entries, end) = read_journal_checked(fs, original_journal)
         .map_err(|error| UndoError::Journal(format_io(original_journal, &error)))?;
+    if let super::journal::JournalEnd::UnknownRecord { seq, kind } = end {
+        return Err(UndoError::MalformedJournal(format!(
+            "{}: record {} has the unknown kind '{}'; a newer build wrote this journal",
+            original_journal.display(),
+            seq,
+            kind
+        )));
+    }
     let mut header_kind = None;
     let mut plan_steps: Vec<Step> = Vec::new();
     let mut steps: Vec<ForwardStep> = Vec::new();
@@ -165,7 +173,7 @@ pub fn undo(
                         steps[index].actual_destination = Some(destination.clone());
                         steps[index].is_move = *verify;
                     }
-                    if let Step::DeleteSource { source } = step {
+                    if let Step::DeleteSource { source, .. } = step {
                         steps[index].source_path = Some(source.clone());
                     }
                 }
@@ -205,7 +213,9 @@ pub fn undo(
             Record::DeleteIntent { step, source, .. } => {
                 // The record carries the DeleteSource step's index, not the
                 // copy's; link them by the source path both name.
-                if let Some(Step::DeleteSource { source: planned }) = plan_steps.get(*step)
+                if let Some(Step::DeleteSource {
+                    source: planned, ..
+                }) = plan_steps.get(*step)
                     && let Some(slot) = steps
                         .iter_mut()
                         .find(|slot| slot.planned_source.as_ref() == Some(planned))
@@ -214,7 +224,9 @@ pub fn undo(
                 }
             }
             Record::SourceDeleted { step } => {
-                if let Some(Step::DeleteSource { source: planned }) = plan_steps.get(*step)
+                if let Some(Step::DeleteSource {
+                    source: planned, ..
+                }) = plan_steps.get(*step)
                     && let Some(slot) = steps
                         .iter_mut()
                         .find(|slot| slot.planned_source.as_ref() == Some(planned))
@@ -302,6 +314,12 @@ pub fn undo(
     };
 
     for action in actions {
+        if writer.failed() {
+            // The undo journal is dead: nothing else runs, exactly as a
+            // forward operation stops (PLAN §5.4).
+            outcome.completed = false;
+            return Err(UndoError::Journal(super::run::JOURNAL_DEAD.to_string()));
+        }
         match execute_action(fs, &action, &mut writer, now) {
             Ok(Some(kept_reason)) => outcome.kept.push(ItemOutcome::Kept {
                 path: action_path(&action),
@@ -364,14 +382,18 @@ fn execute_action(
             }
             match fs.rename_noreplace(from, to) {
                 Ok(()) => {
-                    let _ = writer.write_now(
-                        fs,
-                        &Record::Renamed {
-                            step: 0,
-                            from: from.to_string_lossy().to_string(),
-                            to: to.to_string_lossy().to_string(),
-                        },
-                    );
+                    writer
+                        .write_now(
+                            fs,
+                            &Record::Renamed {
+                                step: 0,
+                                from: from.to_string_lossy().to_string(),
+                                to: to.to_string_lossy().to_string(),
+                            },
+                        )
+                        .map_err(|error| {
+                            super::run::DeleteSourceError::Journal(error.to_string())
+                        })?;
                     Ok(None)
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -385,13 +407,17 @@ fn execute_action(
             Ok(info) if !info.is_dir() => Ok(Some("a file took the folder's name".to_string())),
             Ok(_) => match fs.remove_dir_if_empty(path) {
                 Ok(()) => {
-                    let _ = writer.write_now(
-                        fs,
-                        &Record::DirRemoved {
-                            step: 0,
-                            path: path.to_string_lossy().to_string(),
-                        },
-                    );
+                    writer
+                        .write_now(
+                            fs,
+                            &Record::DirRemoved {
+                                step: 0,
+                                path: path.to_string_lossy().to_string(),
+                            },
+                        )
+                        .map_err(|error| {
+                            super::run::DeleteSourceError::Journal(error.to_string())
+                        })?;
                     Ok(None)
                 }
                 Err(_) => Ok(Some("the folder is not empty".to_string())),
@@ -425,7 +451,11 @@ fn delete_unchanged_copy(
     {
         return Ok(Some("the copy changed since the operation".to_string()));
     }
-    super::run::delete_source_verified(fs, path, 0, writer, now)?;
+    let expected = super::run::VerifiedSource {
+        identity,
+        fingerprint: fingerprint.clone().unwrap_or_default(),
+    };
+    super::run::delete_source_verified(fs, path, 0, Some(&expected), None, writer, now)?;
     Ok(None)
 }
 
@@ -509,8 +539,13 @@ fn move_back(
             )));
         }
     }
-    // Now the copy at the destination goes away, through the verified hold.
-    super::run::delete_source_verified(fs, copy, 0, writer, now)?;
+    // Now the copy at the destination goes away, through the verified hold,
+    // proven to be the file the journal recorded.
+    let expected = super::run::VerifiedSource {
+        identity,
+        fingerprint: fingerprint.clone().unwrap_or_default(),
+    };
+    super::run::delete_source_verified(fs, copy, 0, Some(&expected), identity, writer, now)?;
     Ok(None)
 }
 

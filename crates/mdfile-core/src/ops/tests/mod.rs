@@ -126,6 +126,13 @@ fn fixture_move_cross() -> FakeFs {
     fake
 }
 
+/// A copy whose destination name is already taken, for the keep-both sweeps.
+fn fixture_keep_both() -> FakeFs {
+    let mut fake = fixture_copy();
+    fake.write_file("C:/dst/f1.txt", b"original".to_vec());
+    fake
+}
+
 fn fixture_move_same() -> FakeFs {
     let mut fake = FakeFs::new();
     fake.mount("C:", NTFS, 1_000_000_000);
@@ -697,11 +704,24 @@ fn assert_undo_restores_or_reports(
     );
     if let Some(root) = source_root {
         // A cross-volume move-back is a real copy: the restored files have
-        // fresh identities by nature. Compare what the filesystem can keep:
-        // structure, times, attributes and content.
+        // fresh identities by nature, and folders the move removed are
+        // recreated with fresh times (undo never recorded the originals —
+        // the honest gap in undo.rs). Compare what the filesystem can keep:
+        // structure, attributes, file times and content.
+        let strip = |tree: &[fake::FakePathInfo]| -> Vec<fake::FakePathInfo> {
+            tree.iter()
+                .map(|info| {
+                    let mut copy = info.clone();
+                    if copy.is_dir {
+                        copy.times = Times::default();
+                    }
+                    copy
+                })
+                .collect()
+        };
         assert_eq!(
-            without_identity(&tree_under(&after, root)),
-            without_identity(&tree_under(before, root)),
+            without_identity(&strip(&tree_under(&after, root))),
+            without_identity(&strip(&tree_under(before, root))),
             "the source tree did not return to its starting state after undo"
         );
     }
@@ -1701,238 +1721,5 @@ fn torn_journal_still_undoes_precisely() {
     );
 }
 
-// ---- the sweeps (acceptance gate 1: fail every call in sequence) ----
-
-#[allow(clippy::too_many_arguments)]
-fn fail_sweep(
-    name: &str,
-    fixture: fn() -> FakeFs,
-    request: &Request,
-    decisions: &Decisions,
-    kind: OpKind,
-    dest_root: &str,
-    source_root: Option<&str>,
-    atomic: bool,
-    pre_existing: &[&str],
-) {
-    // The uninterrupted run fixes the call count and the finished tree.
-    let mut probe = fixture();
-    let clean = do_run(&mut probe, request, decisions, &journal(1))
-        .unwrap_or_else(|error| panic!("{name}: the clean run must succeed, got {error:?}"));
-    assert!(clean.completed, "{name}: the clean run must complete");
-    let total_calls = probe.calls();
-    let after_tree = tree_without_journal(&probe.tree());
-
-    for n in 1..=total_calls + 2 {
-        let context = format!("{name} n={n}");
-        let mut fake = fixture();
-        let before = tree_without_journal(&fake.tree());
-        let source_contents = source_root.map(|root| contents_under(&fake, root));
-        fake.fail_at(n);
-        let result = do_run(&mut fake, request, decisions, &journal(1));
-        fake.disarm();
-        match result {
-            Ok(outcome) => {
-                if atomic {
-                    let current = tree_without_journal(&fake.tree());
-                    assert!(
-                        current == before || current == after_tree,
-                        "{context}: only the before or after tree is possible, got\n{current:?}"
-                    );
-                }
-                let journal_failed = outcome
-                    .failed
-                    .iter()
-                    .any(|failed| failed.reason.starts_with("journal:"));
-                match source_root {
-                    Some(root) => {
-                        let expected = source_contents
-                            .as_ref()
-                            .expect("source contents were captured");
-                        assert_move_sources_accounted(
-                            &mut fake,
-                            &before,
-                            expected,
-                            &journal(1),
-                            root,
-                            journal_failed,
-                        );
-                    }
-                    None => assert_sources_intact(&fake, &before, "C:/src"),
-                }
-                assert_journal_describes_outcome(
-                    &mut fake,
-                    &journal(1),
-                    &outcome,
-                    kind,
-                    dest_root,
-                    pre_existing,
-                );
-                assert_undo_restores_or_reports(
-                    &mut fake,
-                    &before,
-                    &journal(1),
-                    &outcome.uncertain,
-                    &journal(2),
-                    dest_root,
-                    source_root,
-                );
-            }
-            Err(RunError::Journal(_)) => {
-                // Destructive work stopped at the journal failure. Whatever
-                // source is gone was fully journalled with its verified copy
-                // on disk; an atomic op shows only the before or after tree.
-                if atomic {
-                    let current = tree_without_journal(&fake.tree());
-                    assert!(
-                        current == before || current == after_tree,
-                        "{context}: only the before or after tree is possible, got\n{current:?}"
-                    );
-                }
-                match source_root {
-                    Some(root) => {
-                        let expected = source_contents
-                            .as_ref()
-                            .expect("source contents were captured");
-                        assert_move_sources_accounted(
-                            &mut fake,
-                            &before,
-                            expected,
-                            &journal(1),
-                            root,
-                            true,
-                        );
-                    }
-                    None => assert_sources_intact(&fake, &before, "C:/src"),
-                }
-                // Holds are deliberately not asserted here: the runner may
-                // return early on a journal failure before releasing them.
-            }
-            Err(RunError::Plan(_)) => {
-                // The injected fault landed in planning itself: nothing was
-                // written, no journal exists, and the tree is exactly as it
-                // started.
-                let current = tree_without_journal(&fake.tree());
-                assert!(
-                    current == before,
-                    "{context}: a planning failure must leave the tree untouched, got\n{current:?}"
-                );
-                assert!(
-                    journal_records(&mut fake, &journal(1)).is_empty(),
-                    "{context}: a planning failure must not leave a journal",
-                );
-            }
-            Err(error) => panic!("{context}: unexpected run error {error:?}"),
-        }
-    }
-}
-
-#[test]
-fn sweep_copy_file() {
-    fail_sweep(
-        "copy_file",
-        fixture_copy,
-        &copy_req(&["C:/src/f1.txt"], "C:/dst"),
-        &skip_decisions(),
-        OpKind::Copy,
-        "C:/dst",
-        None,
-        false,
-        &["C:/dst/sentinel.txt"],
-    );
-}
-
-#[test]
-fn sweep_copy_folder() {
-    fail_sweep(
-        "copy_folder",
-        fixture_copy,
-        &copy_req(&["C:/src/sub"], "C:/dst"),
-        &skip_decisions(),
-        OpKind::Copy,
-        "C:/dst",
-        None,
-        false,
-        &["C:/dst/sentinel.txt"],
-    );
-}
-
-#[test]
-fn sweep_move_cross_volume() {
-    fail_sweep(
-        "move_cross_volume",
-        fixture_move_cross,
-        &move_req(&["C:/src/f2.txt"], "D:/dst"),
-        &skip_decisions(),
-        OpKind::Move,
-        "D:/dst",
-        Some("C:/src"),
-        false,
-        &["D:/dst/sentinel.txt"],
-    );
-}
-
-#[test]
-fn sweep_move_same_volume() {
-    fail_sweep(
-        "move_same_volume",
-        fixture_move_same,
-        &move_req(&["C:/src/f1.txt"], "C:/dst"),
-        &skip_decisions(),
-        OpKind::Move,
-        "C:/dst",
-        Some("C:/src"),
-        true,
-        &[],
-    );
-}
-
-#[test]
-fn sweep_new_folder() {
-    fail_sweep(
-        "new_folder",
-        fixture_copy,
-        &Request::NewFolder {
-            parent: PathBuf::from("C:/dst"),
-            name: "newdir".to_string(),
-        },
-        &skip_decisions(),
-        OpKind::NewFolder,
-        "C:/dst",
-        None,
-        true,
-        &["C:/dst/sentinel.txt"],
-    );
-}
-
-#[test]
-fn sweep_crash_move_cross_volume() {
-    // Like the cross-volume fail sweep, but the n-th call *succeeds* and then
-    // the power goes. A crashed process does not undo; instead the durable
-    // journal must prove every disappearance (a flushed DeleteIntent before
-    // any deletion, read fresh through the crashed fake) and no copy may be
-    // journalled complete whose bytes collapsed.
-    let name = "crash_move_cross_volume";
-    let request = move_req(&["C:/src/f2.txt"], "D:/dst");
-    let decisions = skip_decisions();
-    let mut probe = fixture_move_cross();
-    let clean = do_run(&mut probe, &request, &decisions, &journal(1))
-        .unwrap_or_else(|error| panic!("{name}: the clean run must succeed, got {error:?}"));
-    assert!(clean.completed, "{name}: the clean run must complete");
-    let total_calls = probe.calls();
-
-    for n in 1..=total_calls + 2 {
-        let mut fake = fixture_move_cross();
-        let before = fake.tree();
-        let expected = contents_under(&fake, "C:/src");
-        fake.crash_at(n);
-        let _outcome = do_run(&mut fake, &request, &decisions, &journal(1));
-        assert_move_sources_accounted(&mut fake, &before, &expected, &journal(1), "C:/src", true);
-        assert_crash_complete_copies_sound(&mut fake, &journal(1));
-        assert_eq!(
-            fake.holds_active(),
-            0,
-            "{name} n={n}: the crash released every hold"
-        );
-    }
-}
+pub mod mutations;
+pub mod sweeps;

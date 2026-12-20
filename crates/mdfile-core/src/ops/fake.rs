@@ -135,6 +135,16 @@ enum Arm {
     Crash(usize),
 }
 
+/// A one-shot mid-run mutation: at the counted call, after the call has
+/// completed (either result), the closure runs against the fake. This is how
+/// the acceptance scenarios that need the world to move mid-operation are
+/// driven — a source replaced while its move is in flight, a destination
+/// occupant appearing between the check and the write — without threads.
+struct Mutation {
+    at_call: usize,
+    apply: Box<dyn FnOnce(&mut FakeFs)>,
+}
+
 /// One entry of [`FakeFs::tree`], in path-sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FakePathInfo {
@@ -151,7 +161,6 @@ pub struct FakePathInfo {
 }
 
 /// The in-memory fake file system behind the engine's invariant suite.
-#[derive(Clone, Debug)]
 pub struct FakeFs {
     journals: BTreeMap<String, JournalStore>,
     /// Normalized path (components joined with `/`) to entry.
@@ -162,6 +171,7 @@ pub struct FakeFs {
     holds: Vec<FileIdentity>,
     calls: usize,
     arm: Option<Arm>,
+    mutation: Option<Mutation>,
     /// Armed by [`FakeFs::crash_torn_journal`]; see [`Fs::journal_read`].
     torn_tail: bool,
     next_volume_id: u64,
@@ -183,6 +193,7 @@ impl FakeFs {
             holds: Vec::new(),
             calls: 0,
             arm: None,
+            mutation: None,
             torn_tail: false,
             next_volume_id: 1,
         }
@@ -276,11 +287,14 @@ impl FakeFs {
     }
     /// Replace a file's content, keeping its identity; the new content is
     /// durable. Panics when the path is absent or a directory (fixture misuse).
+    /// Replace a file's content, keeping its identity; the new content is
+    /// durable. A path that no longer exists (the operation already deleted
+    /// it) is left alone. Panics on a directory.
     pub fn overwrite_file(&mut self, path: &str, contents: Vec<u8>) {
-        let node = self
-            .nodes
-            .get_mut(&self.fixture_key(path))
-            .unwrap_or_else(|| panic!("fake fixture: {path:?} vanished"));
+        let Some(key) = self.resolve_norm(&fixture_norm(path)) else {
+            return;
+        };
+        let node = self.nodes.get_mut(&key).expect("fake fixture: vanished");
         if node.is_dir {
             panic!("fake fixture: {path:?} is a directory");
         }
@@ -354,10 +368,64 @@ impl FakeFs {
             None => panic!("fake fixture: no journal at {path:?}"),
         }
     }
+    /// Arm a one-shot mid-run mutation: when trait call `at_call` completes
+    /// (either result), `apply` runs against the fake. This drives the
+    /// acceptance scenarios where the world moves while the operation is in
+    /// flight — a source swapped between its copy and its deletion, a parent
+    /// exchanged for a fresh directory — on one thread. Fixture helper; the
+    /// closure runs outside the fault and counter machinery.
+    pub fn mutate_at<F: FnOnce(&mut FakeFs) + 'static>(&mut self, at_call: usize, apply: F) {
+        self.mutation = Some(Mutation {
+            at_call,
+            apply: Box::new(apply),
+        });
+    }
+
+    /// Replace a path's file with a NEW inode carrying `contents` (a new
+    /// identity, durable): the model of a different file taking the name.
+    /// A path that no longer exists (the operation already deleted it) is
+    /// left alone: there is nothing to swap. Panics on a directory.
+    pub fn replace_file(&mut self, path: &str, contents: Vec<u8>) {
+        let Some(key) = self.resolve_norm(&fixture_norm(path)) else {
+            return;
+        };
+        if self.nodes.get(&key).is_some_and(|node| node.is_dir) {
+            panic!("fake fixture: {path:?} is a directory");
+        }
+        let volume = volume_of_key(&key).to_string();
+        let identity = self.alloc_identity(&volume);
+        let node = self.nodes.get_mut(&key).expect("fake fixture: vanished");
+        node.identity = identity;
+        node.content = contents.clone();
+        node.durable = Some(contents);
+    }
+
+    /// Exchange a directory for a fresh one with a NEW identity (the model
+    /// of a destination parent swapped for another folder, review §6 gate
+    /// 16). Children do not survive the swap. Panics on fixture misuse.
+    pub fn reidentity_dir(&mut self, path: &str) {
+        let key = self.fixture_key(path);
+        let prefix = format!("{key}/");
+        let mut subtree = vec![key.clone()];
+        subtree.extend(
+            self.nodes
+                .range(prefix.clone()..)
+                .take_while(|(child, _)| child.starts_with(prefix.as_str()))
+                .map(|(child, _)| child.clone()),
+        );
+        for child in subtree {
+            self.nodes.remove(&child);
+        }
+        let volume = volume_of_key(&key).to_string();
+        let identity = self.alloc_identity(&volume);
+        self.nodes.insert(key, Node::dir(identity));
+    }
+
     /// Take back an armed fault (crash or failure). Post-run helpers call this
     /// so a fault the run never reached cannot fire inside a helper.
     pub fn disarm(&mut self) {
         self.arm = None;
+        self.mutation = None;
     }
     /// Arm a one-shot crash at trait call `call`: the counted call executes
     /// normally, then [`FakeFs::crash`] runs immediately (own errors included).
@@ -458,10 +526,22 @@ impl FakeFs {
     /// work, a Crash runs after it (even on the work's own error).
     fn guarded<T>(&mut self, op: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
         self.calls += 1;
-        if !matches!(&self.arm, Some(Arm::Fail(n)) if *n == self.calls)
+        let mutation = self
+            .mutation
+            .take_if(|m| m.at_call == self.calls)
+            .map(|m| m.apply);
+        if mutation.is_none()
+            && !matches!(&self.arm, Some(Arm::Fail(n)) if *n == self.calls)
             && !matches!(&self.arm, Some(Arm::Crash(n)) if *n == self.calls)
         {
             return op(self);
+        }
+        if let Some(apply) = mutation {
+            // The call runs first (either result); the world then moves.
+            let out = op(self);
+            let apply = apply;
+            apply(self);
+            return out;
         }
         let arm = self.arm.take();
         if matches!(arm, Some(Arm::Fail(_))) {
@@ -611,6 +691,9 @@ impl FakeFs {
             .nodes
             .range(prefix.clone()..)
             .take_while(|(child, _)| child.starts_with(&prefix))
+            // Direct children only: a descendant's remainder carries a
+            // separator and belongs to a deeper directory.
+            .filter(|(child, _)| !child[prefix.len()..].contains('/'))
             .map(|(child, _)| DirEntry {
                 name: child[prefix.len()..].to_string(),
                 info: self.info_of(child),

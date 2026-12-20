@@ -7,16 +7,27 @@
 //! The plan is written and flushed before anything runs. Ordinary copy
 //! completions are batched (BATCH_LINES / BATCH_MILLIS); every other record is
 //! written durably at its own boundary, and no destructive step runs before
-//! its `DeleteIntent` line is flushed. A journal write or flush failure
-//! returns [`RunError::Journal`] and stops destructive work immediately.
+//! its `DeleteIntent` line is flushed. A journal write or flush failure fails
+//! the writer, and the runner stops at the next boundary — nothing
+//! destructive runs on a dead journal.
 //!
 //! # Execution-time revalidation (review §6)
 //!
 //! Planning cannot prevent a directory being exchanged for a junction while a
-//! conflict dialog is open, so every step re-checks the source's existence and
-//! recorded identity, every `CreateDir` re-checks its planned parent identity,
-//! and every destination is re-checked against the caller's conflict decision
-//! at the moment the decision is carried out (PLAN §3.8).
+//! conflict dialog is open, so every step re-checks its destination parent
+//! against the identity recorded at planning (or, for parents this plan
+//! created, against the folder the engine itself made), every step re-checks
+//! the source's existence and recorded identity, and every destination is
+//! re-checked against the caller's conflict decision at the moment the
+//! decision is carried out (PLAN §3.8).
+//!
+//! # What a verified deletion proves
+//!
+//! A moved source is deleted only through [`delete_source_verified`], which
+//! takes the identity and content fingerprint the copy was VERIFIED against:
+//! the hold's identity must still be that file, and the source's content must
+//! still match what was verified, or the deletion is refused and the source
+//! stays (gates 9 and 10 of the review's acceptance table).
 //!
 //! # Cancellation
 //!
@@ -43,15 +54,22 @@
 //! (later M3 slice), no replace flow (a `Replace` decision is refused), and
 //! the time-based batch flush is inert within one `execute` call because the
 //! caller supplies a single `Instant` — the job queue drives time in a later
-//! slice.
+//! slice. The source is not held during the copy itself; the verified
+//! fingerprint comparison at the deletion boundary detects changes in that
+//! window, and holding the source across the whole copy is the real
+//! adapter's job (review §1's full shape).
 
 use super::fs::{CopyProgress, FileIdentity, Flow, Fs, Times};
 use super::journal::{JournalWriter, Record};
 use super::plan::{Conflict, ConflictChoice, Decisions, Plan, PlanError, Planner, Request, Step};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// The message every journal failure after the first carries: the writer is
+/// dead and destructive work has stopped (PLAN §5.4).
+pub(super) const JOURNAL_DEAD: &str = "the journal failed; destructive work stopped";
 
 /// How the caller stops a job. Checked between steps and at every copy
 /// progress report.
@@ -128,6 +146,15 @@ pub enum DeleteSourceError {
     Failed(String),
 }
 
+/// The identity and content a move's copy was verified against: the deletion
+/// of that source must prove it is deleting exactly this file (review §6,
+/// gate 10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedSource {
+    pub identity: Option<FileIdentity>,
+    pub fingerprint: Vec<u8>,
+}
+
 /// The engine: plans and runs operations over one [`Fs`].
 pub struct Engine<'a> {
     fs: &'a mut dyn Fs,
@@ -160,6 +187,12 @@ impl<'a> Engine<'a> {
         // Step positions whose paired copy failed or was skipped: their
         // `DeleteSource` must never run.
         let mut dropped_deletions = BTreeSet::new();
+        // The source identity and content each move's copy was verified
+        // against, keyed by the paired `DeleteSource` position (review §6).
+        let mut verified_sources: BTreeMap<usize, VerifiedSource> = BTreeMap::new();
+        // Directories this run created, by path: a parent the plan did not
+        // know revalidates against the folder the engine itself made.
+        let mut created_dirs: BTreeMap<PathBuf, FileIdentity> = BTreeMap::new();
 
         // The ask is answered before anything runs (PLAN §3.8); conflicts
         // without a decision skip, the safe default.
@@ -184,6 +217,11 @@ impl<'a> Engine<'a> {
             if dropped_deletions.contains(&position) {
                 continue;
             }
+            if journal.failed() {
+                // A journal write or flush failed on an earlier step:
+                // nothing destructive runs on a dead journal (PLAN §5.4).
+                return Err(RunError::Journal(JOURNAL_DEAD.to_string()));
+            }
             if control.flow() == Flow::Cancel {
                 journal
                     .write_now(
@@ -204,11 +242,24 @@ impl<'a> Engine<'a> {
                 Step::CreateDir {
                     path,
                     parent_identity,
-                } => self.run_create_dir(index, path, *parent_identity, &mut journal, &mut outcome),
+                } => self.run_create_dir(
+                    index,
+                    path,
+                    *parent_identity,
+                    plan.kind,
+                    decisions,
+                    &mut steps,
+                    position,
+                    &mut created_dirs,
+                    &mut journal,
+                    &mut outcome,
+                    now,
+                ),
                 Step::CopyFile {
                     source,
                     source_identity,
                     destination,
+                    parent_identity,
                     verify,
                     ..
                 } => self.run_copy_file(
@@ -216,11 +267,14 @@ impl<'a> Engine<'a> {
                     source,
                     *source_identity,
                     destination,
+                    *parent_identity,
                     *verify,
                     decisions,
                     &mut steps,
                     position,
                     &mut dropped_deletions,
+                    &created_dirs,
+                    &mut verified_sources,
                     &mut journal,
                     &mut outcome,
                     now,
@@ -230,22 +284,37 @@ impl<'a> Engine<'a> {
                     from,
                     source_identity,
                     to,
+                    parent_identity,
                 } => self.run_rename(
                     index,
                     from,
                     *source_identity,
                     to,
+                    *parent_identity,
                     decisions,
                     &mut steps,
                     position,
+                    &created_dirs,
                     &mut journal,
                     &mut outcome,
                 ),
                 Step::ApplyDirTimes { path, times } => {
                     self.run_apply_dir_times(index, path, *times, &mut journal, &mut outcome, now);
                 }
-                Step::DeleteSource { source } => {
-                    match delete_source_verified(self.fs, source, index, &mut journal, now) {
+                Step::DeleteSource {
+                    source,
+                    source_identity,
+                } => {
+                    let expected = verified_sources.remove(&position);
+                    match delete_source_verified(
+                        self.fs,
+                        source,
+                        index,
+                        expected.as_ref(),
+                        *source_identity,
+                        &mut journal,
+                        now,
+                    ) {
                         Ok(true) => outcome.deleted_sources += 1,
                         Ok(false) => outcome.sources_left.push(source.clone()),
                         Err(DeleteSourceError::Failed(what)) => {
@@ -324,48 +393,152 @@ impl<'a> Engine<'a> {
 // ---- one step's runner helpers -------------------------------------------------
 
 impl<'a> Engine<'a> {
+    /// Revalidate a destination parent (review §6): against the planned
+    /// identity, or — for a parent this plan created — against the folder
+    /// the engine itself made.
+    fn check_dest_parent(
+        &mut self,
+        parent: Option<&Path>,
+        planned: Option<FileIdentity>,
+        created_dirs: &BTreeMap<PathBuf, FileIdentity>,
+    ) -> Result<(), String> {
+        let Some(parent) = parent else {
+            return Ok(());
+        };
+        let info = match self.fs.stat(parent) {
+            Ok(info) => info,
+            Err(error) => return Err(format!("the destination parent is gone: {error}")),
+        };
+        if !info.is_dir() {
+            return Err("the destination parent is not a folder".to_string());
+        }
+        let actual = info.identity;
+        if let Some(expected) = planned
+            && actual.is_some_and(|identity| identity != expected)
+        {
+            return Err("the destination parent changed during the operation".to_string());
+        }
+        if planned.is_none()
+            && let Some(made) = created_dirs.get(parent)
+            && actual.is_some_and(|identity| identity != *made)
+        {
+            return Err("the destination parent changed during the operation".to_string());
+        }
+        Ok(())
+    }
+
+    /// The execution-time conflict decision for a name that turned out to be
+    /// taken: skip, refuse, or keep both (which retargets the remaining
+    /// steps). `Ok(Some(new_destination))` carries the keep-both name.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_taken_destination(
+        &mut self,
+        destination: &Path,
+        decisions: &Decisions,
+        steps: &mut [(usize, Step)],
+        position: usize,
+        journal: &mut JournalWriter,
+        step_index: usize,
+        outcome: &mut Outcome,
+    ) -> Result<Option<PathBuf>, ()> {
+        match decisions
+            .for_destination(destination)
+            .unwrap_or(ConflictChoice::Skip)
+        {
+            ConflictChoice::Replace => {
+                // The plan pre-pass already refuses Replace; reaching this
+                // point means the destination appeared mid-run.
+                outcome.failed.push(Failed {
+                    path: destination.to_path_buf(),
+                    reason: "replace needs the M3 replace flow".to_string(),
+                });
+                Err(())
+            }
+            ConflictChoice::Skip => {
+                outcome.skipped.push(Skipped {
+                    path: destination.to_path_buf(),
+                    reason: "destination name taken; skipped by decision".to_string(),
+                });
+                Err(())
+            }
+            ConflictChoice::KeepBoth => match keep_both_destination(self.fs, destination) {
+                Some(new_destination) => {
+                    // Journal the retarget under the documented convention
+                    // before anything is written at the new name.
+                    if let Err(error) = journal.write_now(
+                        self.fs,
+                        &Record::Renamed {
+                            step: step_index,
+                            from: destination.to_string_lossy().to_string(),
+                            to: new_destination.to_string_lossy().to_string(),
+                        },
+                    ) {
+                        fail_journal(outcome, destination, error);
+                        return Err(());
+                    }
+                    retarget_remaining(steps, position, destination, &new_destination);
+                    // Keep-both is a satisfied decision, not a skip: the item
+                    // ran, at the fresh name the caller asked for.
+                    Ok(Some(new_destination))
+                }
+                None => {
+                    outcome.failed.push(Failed {
+                        path: destination.to_path_buf(),
+                        reason: "no free name for keep-both".to_string(),
+                    });
+                    Err(())
+                }
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_create_dir(
         &mut self,
         index: usize,
         path: &Path,
         parent_identity: Option<FileIdentity>,
+        kind: super::OpKind,
+        decisions: &Decisions,
+        steps: &mut [(usize, Step)],
+        position: usize,
+        created_dirs: &mut BTreeMap<PathBuf, FileIdentity>,
         journal: &mut JournalWriter,
         outcome: &mut Outcome,
+        now: Instant,
     ) {
-        // Revalidate the parent (review §6). A None planned identity means
-        // this plan creates the parent itself, so whatever is there now is
-        // the engine's own work or a merged folder.
-        let parent_state = path.parent().map(|parent| self.fs.stat(parent));
-        match parent_state {
-            Some(Err(error)) => {
-                outcome.failed.push(Failed {
-                    path: path.to_path_buf(),
-                    reason: format!("the destination parent is gone: {error}"),
-                });
-                return;
-            }
-            Some(Ok(parent_info)) => {
-                if let (Some(planned), Some(actual)) = (parent_identity, parent_info.identity)
-                    && planned != actual
-                {
-                    outcome.failed.push(Failed {
-                        path: path.to_path_buf(),
-                        reason: "the destination parent changed during the operation".to_string(),
-                    });
-                    return;
-                }
-            }
-            None => {}
+        // Revalidate the parent (review §6).
+        if let Err(reason) = self.check_dest_parent(path.parent(), parent_identity, created_dirs) {
+            outcome.failed.push(Failed {
+                path: path.to_path_buf(),
+                reason,
+            });
+            return;
         }
-        match self.fs.create_dir(path) {
-            Ok(_) => {
+        // A new folder that is asked for by name but taken: the decision
+        // applies at the moment it is carried out (PLAN §3.8).
+        let mut path = path.to_path_buf();
+        if kind == super::OpKind::NewFolder && self.fs.stat(&path).is_ok() {
+            match self.resolve_taken_destination(
+                &path, decisions, steps, position, journal, index, outcome,
+            ) {
+                Ok(Some(new_path)) => path = new_path,
+                Ok(None) => {}
+                Err(()) => return,
+            }
+        }
+        match self.fs.create_dir(&path) {
+            Ok(identity) => {
+                // The engine remembers its own folders, so children created
+                // under them can revalidate their parent later (review §6).
+                created_dirs.insert(path.clone(), identity);
                 if let Err(error) = journal.append(
                     self.fs,
                     Record::FolderCreated {
                         step: index,
                         path: path.to_string_lossy().to_string(),
                     },
-                    fake_now(),
+                    now,
                 ) {
                     // The directory exists but its record is not durable:
                     // stop destructive work (PLAN §5.4). The failed writer
@@ -379,13 +552,49 @@ impl<'a> Engine<'a> {
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                match self.fs.stat(path) {
-                    Ok(info) if info.is_dir() => {}
-                    _ => {
-                        outcome.failed.push(Failed {
-                            path: path.to_path_buf(),
-                            reason: "a file took the folder's name".to_string(),
-                        });
+                let existing_is_dir = self
+                    .fs
+                    .stat(&path)
+                    .map(|info| info.is_dir())
+                    .unwrap_or(false);
+                // A copy or move merging into an existing folder is not a
+                // new folder; anything else at the planned name goes through
+                // the decision, whatever kind asked for the folder (H2).
+                if existing_is_dir && kind != super::OpKind::NewFolder {
+                    // Silent merge (PLAN §3.8: folders merge without a
+                    // question unless a file and a folder share a name).
+                } else {
+                    match self.resolve_taken_destination(
+                        &path, decisions, steps, position, journal, index, outcome,
+                    ) {
+                        Ok(Some(new_path)) => {
+                            if let Ok(new_identity) = self.fs.create_dir(&new_path) {
+                                created_dirs.insert(new_path.clone(), new_identity);
+                                if let Err(error) = journal.append(
+                                    self.fs,
+                                    Record::FolderCreated {
+                                        step: index,
+                                        path: new_path.to_string_lossy().to_string(),
+                                    },
+                                    now,
+                                ) {
+                                    outcome.failed.push(Failed {
+                                        path: new_path,
+                                        reason: format!("journal: {error}"),
+                                    });
+                                } else {
+                                    outcome.created_dirs += 1;
+                                }
+                            } else {
+                                outcome.failed.push(Failed {
+                                    path: new_path,
+                                    reason: "the keep-both name was taken during the operation"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(()) => {}
                     }
                 }
             }
@@ -405,18 +614,28 @@ impl<'a> Engine<'a> {
         source: &Path,
         source_identity: Option<FileIdentity>,
         destination: &Path,
+        parent_identity: Option<FileIdentity>,
         verify: bool,
         decisions: &Decisions,
         steps: &mut [(usize, Step)],
         position: usize,
         dropped_deletions: &mut BTreeSet<usize>,
+        created_dirs: &BTreeMap<PathBuf, FileIdentity>,
+        verified_sources: &mut BTreeMap<usize, VerifiedSource>,
         journal: &mut JournalWriter,
         outcome: &mut Outcome,
         now: Instant,
         control: &mut dyn JobControl,
     ) {
-        // Revalidate the source (review §6).
-        match self.fs.stat(source) {
+        // Revalidate the destination parent and the source (review §6).
+        if let Err(reason) =
+            self.check_dest_parent(destination.parent(), parent_identity, created_dirs)
+        {
+            fail_item(outcome, destination, &reason);
+            drop_paired_delete(steps, position, dropped_deletions);
+            return;
+        }
+        let verified_source_identity = match self.fs.stat(source) {
             Err(_) => {
                 fail_item(
                     outcome,
@@ -434,63 +653,32 @@ impl<'a> Engine<'a> {
                     drop_paired_delete(steps, position, dropped_deletions);
                     return;
                 }
+                info.identity
             }
-        }
+        };
 
         // The destination is checked again at the moment the decision is
         // carried out (PLAN §3.8).
         let mut destination = destination.to_path_buf();
         if self.fs.stat(&destination).is_ok() {
-            match decisions
-                .for_destination(&destination)
-                .unwrap_or(ConflictChoice::Skip)
-            {
-                ConflictChoice::Replace => {
-                    // The plan pre-pass already refuses Replace; reaching this
-                    // point means the destination appeared mid-run.
-                    outcome.failed.push(Failed {
-                        path: destination.clone(),
-                        reason: "replace needs the M3 replace flow".to_string(),
-                    });
+            match self.resolve_taken_destination(
+                &destination,
+                decisions,
+                steps,
+                position,
+                journal,
+                index,
+                outcome,
+            ) {
+                Ok(Some(new_destination)) => destination = new_destination,
+                Ok(None) => {
                     drop_paired_delete(steps, position, dropped_deletions);
                     return;
                 }
-                ConflictChoice::Skip => {
-                    outcome.skipped.push(Skipped {
-                        path: destination.clone(),
-                        reason: "destination name taken; skipped by decision".to_string(),
-                    });
+                Err(()) => {
                     drop_paired_delete(steps, position, dropped_deletions);
                     return;
                 }
-                ConflictChoice::KeepBoth => match keep_both_destination(self.fs, &destination) {
-                    Some(new_destination) => {
-                        // Journal the retarget under the documented
-                        // convention before copying.
-                        if let Err(error) = journal.write_now(
-                            self.fs,
-                            &Record::Renamed {
-                                step: index,
-                                from: destination.to_string_lossy().to_string(),
-                                to: new_destination.to_string_lossy().to_string(),
-                            },
-                        ) {
-                            fail_journal(outcome, &destination, error);
-                            drop_paired_delete(steps, position, dropped_deletions);
-                            return;
-                        }
-                        retarget_remaining(steps, position, &destination, &new_destination);
-                        destination = new_destination;
-                    }
-                    None => {
-                        outcome.failed.push(Failed {
-                            path: destination.clone(),
-                            reason: "no free name for keep-both".to_string(),
-                        });
-                        drop_paired_delete(steps, position, dropped_deletions);
-                        return;
-                    }
-                },
             }
         }
 
@@ -609,7 +797,9 @@ impl<'a> Engine<'a> {
 
         // A move's copy is flushed and confirmed against the source before
         // anything may delete that source (review §5's order: copy completed
-        // → destination flushed and verified → permission recorded).
+        // → destination flushed and verified → permission recorded). The
+        // verified identity and content are carried to the deletion, which
+        // must prove it is deleting exactly this file (gate 10).
         if verify {
             if let Err(error) = self.fs.flush(&destination) {
                 outcome.failed.push(Failed {
@@ -620,12 +810,23 @@ impl<'a> Engine<'a> {
                 drop_paired_delete(steps, position, dropped_deletions);
                 return;
             }
-            match self.fs.fingerprint(source) {
+            let source_digest = self.fs.fingerprint(source);
+            match source_digest {
                 Ok(source_digest) if source_digest == fingerprint => {
                     if let Err(error) =
                         journal.append(self.fs, Record::Verified { step: index }, now)
                     {
                         fail_journal(outcome, &destination, error);
+                        return;
+                    }
+                    if let Some(delete_position) = paired_delete_position(steps, position) {
+                        verified_sources.insert(
+                            delete_position,
+                            VerifiedSource {
+                                identity: verified_source_identity,
+                                fingerprint: source_digest.0,
+                            },
+                        );
                     }
                 }
                 Ok(_) => {
@@ -655,12 +856,19 @@ impl<'a> Engine<'a> {
         from: &Path,
         source_identity: Option<FileIdentity>,
         to: &Path,
+        parent_identity: Option<FileIdentity>,
         decisions: &Decisions,
         steps: &mut [(usize, Step)],
         position: usize,
+        created_dirs: &BTreeMap<PathBuf, FileIdentity>,
         journal: &mut JournalWriter,
         outcome: &mut Outcome,
     ) {
+        // The shared directory is the rename's destination parent (review §6).
+        if let Err(reason) = self.check_dest_parent(to.parent(), parent_identity, created_dirs) {
+            fail_item(outcome, to, &reason);
+            return;
+        }
         match self.fs.stat(from) {
             Err(_) => {
                 fail_item(outcome, to, "the source disappeared since planning");
@@ -683,38 +891,15 @@ impl<'a> Engine<'a> {
                 .zip(source_identity)
                 .is_some_and(|(existing, planned)| existing == planned);
             if !same_entry {
-                match decisions
-                    .for_destination(to)
-                    .unwrap_or(ConflictChoice::Skip)
-                {
-                    ConflictChoice::Replace => {
-                        outcome.failed.push(Failed {
-                            path: to.to_path_buf(),
-                            reason: "replace needs the M3 replace flow".to_string(),
-                        });
+                match self.resolve_taken_destination(
+                    to, decisions, steps, position, journal, index, outcome,
+                ) {
+                    Ok(Some(new_to)) => {
+                        self.run_rename_commit(index, from, &new_to, journal, outcome);
                         return;
                     }
-                    ConflictChoice::Skip => {
-                        outcome.skipped.push(Skipped {
-                            path: to.to_path_buf(),
-                            reason: "destination name taken; skipped by decision".to_string(),
-                        });
-                        return;
-                    }
-                    ConflictChoice::KeepBoth => match keep_both_destination(self.fs, to) {
-                        Some(new_to) => {
-                            retarget_remaining(steps, position, to, &new_to);
-                            self.run_rename_commit(index, from, &new_to, journal, outcome);
-                            return;
-                        }
-                        None => {
-                            outcome.failed.push(Failed {
-                                path: to.to_path_buf(),
-                                reason: "no free name for keep-both".to_string(),
-                            });
-                            return;
-                        }
-                    },
+                    Ok(None) => return,
+                    Err(()) => return,
                 }
             }
         }
@@ -792,16 +977,24 @@ impl<'a> Engine<'a> {
     }
 }
 
-/// The destructive primitive, shared with undo: hold the source, fingerprint
-/// it, journal `DeleteIntent` (written and flushed), re-fingerprint to prove
-/// the source did not change, delete through the verified hold, and journal
-/// `SourceDeleted`. Every failure keeps the source and releases the hold.
+/// The destructive primitive, shared with undo: hold the source, prove it is
+/// still the file that was planned and verified (identity, then content),
+/// journal `DeleteIntent` carrying the verified fingerprint (written and
+/// flushed), re-fingerprint to prove the held file did not change, delete
+/// through the verified hold, and journal `SourceDeleted`. Every failure
+/// keeps the source and releases the hold.
+///
+/// `expected` is what the copy was verified against; the runner supplies it
+/// for every move, and undo supplies the journal's recorded values. Without
+/// it (nothing was verified) the content read after the stand stands in.
 ///
 /// Returns `Ok(true)` when the source was deleted.
 pub(super) fn delete_source_verified(
     fs: &mut dyn Fs,
     source: &Path,
     step: usize,
+    expected: Option<&VerifiedSource>,
+    planned_identity: Option<FileIdentity>,
     journal: &mut JournalWriter,
     _now: Instant,
 ) -> Result<bool, DeleteSourceError> {
@@ -813,14 +1006,46 @@ pub(super) fn delete_source_verified(
             )));
         }
     };
-    let expected = match fs.fingerprint(source) {
-        Ok(expected) => expected,
+    // The name must still be the file this operation planned to move: a
+    // different file that took it in the meantime cannot be deleted through
+    // this hold (gate 10).
+    if let Some(planned) = planned_identity
+        && hold.identity != planned
+    {
+        fs.release_hold(hold);
+        return Err(DeleteSourceError::Failed(
+            "the source is no longer the file this operation planned to move".to_string(),
+        ));
+    }
+    if let Some(verified) = expected
+        && let Some(verified_identity) = verified.identity
+        && hold.identity != verified_identity
+    {
+        fs.release_hold(hold);
+        return Err(DeleteSourceError::Failed(
+            "the source is no longer the file its copy was verified against".to_string(),
+        ));
+    }
+    let fresh = match fs.fingerprint(source) {
+        Ok(fresh) => fresh,
         Err(error) => {
             fs.release_hold(hold);
             return Err(DeleteSourceError::Failed(format!(
                 "the source could not be read: {error}"
             )));
         }
+    };
+    // The content must still be what the verified copy holds: a source that
+    // changed after its copy was verified keeps its place (gate 9).
+    let journalled_fingerprint = match expected {
+        Some(verified) if verified.fingerprint != fresh.0 => {
+            fs.release_hold(hold);
+            return Err(DeleteSourceError::Failed(
+                "the source changed after its copy was verified".to_string(),
+            ));
+        }
+        Some(verified) => verified.fingerprint.clone(),
+        None => fresh.0.clone(),
     };
     // The irreversible boundary: the flushed intent comes first (PLAN §5.4).
     if let Err(error) = journal.write_now(
@@ -829,14 +1054,14 @@ pub(super) fn delete_source_verified(
             step,
             source: source.to_string_lossy().to_string(),
             identity: hold.identity,
-            fingerprint: expected.0.clone(),
+            fingerprint: journalled_fingerprint.clone(),
         },
     ) {
         fs.release_hold(hold);
         return Err(DeleteSourceError::Journal(error.to_string()));
     }
-    // The source is checked again: a different file that took its name cannot
-    // be deleted, and a changed source keeps its place.
+    // The source is checked once more under the hold: nothing between the
+    // intent and the removal may change what the intent describes.
     let current = match fs.fingerprint(source) {
         Ok(current) => current,
         Err(error) => {
@@ -846,7 +1071,7 @@ pub(super) fn delete_source_verified(
             )));
         }
     };
-    if current != expected {
+    if current.0 != journalled_fingerprint {
         fs.release_hold(hold);
         return Err(DeleteSourceError::Failed(
             "the source changed during the operation".to_string(),
@@ -933,25 +1158,27 @@ fn prune_skipped(steps: &mut Vec<(usize, Step)>, conflict: &Conflict, outcome: &
     }
 }
 
-/// Drop the paired `DeleteSource` that follows a failed or skipped copy, so a
-/// source whose copy did not complete is never deleted.
-fn drop_paired_delete(steps: &[(usize, Step)], position: usize, dropped: &mut BTreeSet<usize>) {
+/// The paired `DeleteSource` that follows a copy, if any.
+fn paired_delete_position(steps: &[(usize, Step)], position: usize) -> Option<usize> {
     let source = match &steps[position].1 {
         Step::CopyFile { source, .. } => source.clone(),
-        _ => return,
+        _ => return None,
     };
     for (offset, (_, step)) in steps.iter().enumerate().skip(position + 1) {
         match step {
-            Step::DeleteSource { .. } if step.primary_path() == source => {
-                dropped.insert(offset);
-                return;
-            }
-            Step::CopyFile { source: other, .. } if *other != source => {
-                // The paired deletion never came; stop scanning.
-                return;
-            }
+            Step::DeleteSource { .. } if step.primary_path() == source => return Some(offset),
+            Step::CopyFile { source: other, .. } if *other != source => return None,
             _ => {}
         }
+    }
+    None
+}
+
+/// Drop the paired `DeleteSource` that follows a failed or skipped copy, so a
+/// source whose copy did not complete is never deleted.
+fn drop_paired_delete(steps: &[(usize, Step)], position: usize, dropped: &mut BTreeSet<usize>) {
+    if let Some(offset) = paired_delete_position(steps, position) {
+        dropped.insert(offset);
     }
 }
 
@@ -965,6 +1192,7 @@ fn retarget_remaining(steps: &mut [(usize, Step)], position: usize, old: &Path, 
 
 /// Compute the keep-both destination against the live filesystem
 /// ("name (2).ext"; a dotfile's leading dot is not an extension separator).
+/// A candidate must not push the name past the component limit (PLAN §5.4).
 fn keep_both_destination(fs: &mut dyn Fs, destination: &Path) -> Option<PathBuf> {
     let name = destination.file_name()?.to_str()?;
     let dir = destination.parent()?;
@@ -977,6 +1205,10 @@ fn keep_both_destination(fs: &mut dyn Fs, destination: &Path) -> Option<PathBuf>
         if let Some(extension) = extension {
             candidate.push('.');
             candidate.push_str(extension);
+        }
+        if candidate.encode_utf16().count() > super::plan::MAX_NAME_CHARS {
+            // This suffix does not fit and longer ones are longer still.
+            return None;
         }
         let candidate = dir.join(candidate);
         if fs.stat(&candidate).is_err() {
@@ -1009,12 +1241,4 @@ fn fail_journal(outcome: &mut Outcome, path: &Path, error: io::Error) {
         path: path.to_path_buf(),
         reason: format!("journal: {error}"),
     });
-}
-
-/// `JournalWriter::append` needs an `Instant` for its batch clock; the runner
-/// supplies the caller's instant everywhere. `run_create_dir` does not carry
-/// one, and its records are written durably anyway, so the clock value is
-/// irrelevant there.
-fn fake_now() -> Instant {
-    Instant::now()
 }

@@ -83,27 +83,37 @@ pub enum Step {
     },
     /// Copy one file to a destination on another volume. `verify` is true for a
     /// move: the runner confirms the flushed copy against the unchanged source
-    /// before the source may be deleted.
+    /// before the source may be deleted. `parent_identity` is the destination
+    /// parent as planned, revalidated at execution (review §6).
     CopyFile {
         source: PathBuf,
         source_identity: Option<FileIdentity>,
         destination: PathBuf,
+        parent_identity: Option<FileIdentity>,
         size: u64,
         verify: bool,
     },
     /// Rename without replacing (a same-volume move, or a rename request). A
     /// case-only rename through an intermediate name is two of these; both are
-    /// journalled (PLAN §5.4).
+    /// journalled (PLAN §5.4). `parent_identity` is the shared directory as
+    /// planned.
     Rename {
         from: PathBuf,
         source_identity: Option<FileIdentity>,
         to: PathBuf,
+        parent_identity: Option<FileIdentity>,
     },
     /// Apply a directory's recorded times after its contents are in place.
     ApplyDirTimes { path: PathBuf, times: Times },
-    /// Delete one moved file source: hold it, confirm it did not change,
-    /// journal the permission and flush, then delete through the verified hold.
-    DeleteSource { source: PathBuf },
+    /// Delete one moved file source: hold it, confirm it is still the file the
+    /// copy was verified against (identity and content), journal the
+    /// permission and flush, then delete through the verified hold. The
+    /// planned identity rides on the step; the runner supplies the verified
+    /// fingerprint at execution time.
+    DeleteSource {
+        source: PathBuf,
+        source_identity: Option<FileIdentity>,
+    },
     /// Remove a directory once everything planned has left it and it is empty.
     /// A child that appeared during the move survives.
     RemoveDirIfEmpty { path: PathBuf },
@@ -119,7 +129,7 @@ impl Step {
             | Step::RemoveDirIfEmpty { path } => path,
             Step::CopyFile { destination, .. } => destination,
             Step::Rename { to, .. } => to,
-            Step::DeleteSource { source } => source,
+            Step::DeleteSource { source, .. } => source,
         }
     }
 
@@ -127,7 +137,9 @@ impl Step {
     /// deletions and folder removals).
     pub fn source_side_path(&self) -> Option<&Path> {
         match self {
-            Step::DeleteSource { source } | Step::RemoveDirIfEmpty { path: source } => Some(source),
+            Step::DeleteSource { source, .. } | Step::RemoveDirIfEmpty { path: source } => {
+                Some(source)
+            }
             _ => None,
         }
     }
@@ -186,13 +198,15 @@ impl Step {
                 source,
                 source_identity,
                 destination,
+                parent_identity,
                 size,
                 verify,
             } => format!(
-                "{{\"t\":\"cp\",\"src\":{},\"srcid\":{},\"dst\":{},\"size\":{},\"verify\":{}}}",
+                "{{\"t\":\"cp\",\"src\":{},\"srcid\":{},\"dst\":{},\"dstparent\":{},\"size\":{},\"verify\":{}}}",
                 json_path(source)?,
                 identity_field(*source_identity),
                 json_path(destination)?,
+                identity_field(*parent_identity),
                 size,
                 verify
             ),
@@ -200,11 +214,13 @@ impl Step {
                 from,
                 source_identity,
                 to,
+                parent_identity,
             } => format!(
-                "{{\"t\":\"rn\",\"from\":{},\"srcid\":{},\"to\":{}}}",
+                "{{\"t\":\"rn\",\"from\":{},\"srcid\":{},\"to\":{},\"dstparent\":{}}}",
                 json_path(from)?,
                 identity_field(*source_identity),
-                json_path(to)?
+                json_path(to)?,
+                identity_field(*parent_identity)
             ),
             Step::ApplyDirTimes { path, times } => format!(
                 "{{\"t\":\"mt\",\"path\":{},\"created\":{},\"modified\":{}}}",
@@ -212,8 +228,15 @@ impl Step {
                 times.created,
                 times.modified
             ),
-            Step::DeleteSource { source } => {
-                format!("{{\"t\":\"del\",\"src\":{}}}", json_path(source)?)
+            Step::DeleteSource {
+                source,
+                source_identity,
+            } => {
+                format!(
+                    "{{\"t\":\"del\",\"src\":{},\"srcid\":{}}}",
+                    json_path(source)?,
+                    identity_field(*source_identity)
+                )
             }
             Step::RemoveDirIfEmpty { path } => {
                 format!("{{\"t\":\"rmdir\",\"path\":{}}}", json_path(path)?)
@@ -234,6 +257,7 @@ impl Step {
                 source: path("src")?,
                 source_identity: super::journal::field_identity_public(json, "srcid"),
                 destination: path("dst")?,
+                parent_identity: super::journal::field_identity_public(json, "dstparent"),
                 size: super::journal::field_u64_public(json, "size")?,
                 verify: super::journal::field_bool_public(json, "verify")?,
             }),
@@ -241,18 +265,18 @@ impl Step {
                 from: path("from")?,
                 source_identity: super::journal::field_identity_public(json, "srcid"),
                 to: path("to")?,
+                parent_identity: super::journal::field_identity_public(json, "dstparent"),
             }),
             "mt" => Some(Step::ApplyDirTimes {
                 path: path("path")?,
                 times: Times {
-                    created: i64::try_from(super::journal::field_u64_public(json, "created")?)
-                        .ok()?,
-                    modified: i64::try_from(super::journal::field_u64_public(json, "modified")?)
-                        .ok()?,
+                    created: super::journal::field_i64_public(json, "created")?,
+                    modified: super::journal::field_i64_public(json, "modified")?,
                 },
             }),
             "del" => Some(Step::DeleteSource {
                 source: path("src")?,
+                source_identity: super::journal::field_identity_public(json, "srcid"),
             }),
             "rmdir" => Some(Step::RemoveDirIfEmpty {
                 path: path("path")?,
@@ -536,11 +560,12 @@ impl<'a> Planner<'a> {
             io::ErrorKind::NotFound => PlanError::RenameTargetMissing(path.to_path_buf()),
             _ => PlanError::Io(error.to_string()),
         })?;
-        if new_name.chars().count() > MAX_NAME_CHARS {
+        if name_units(new_name) > MAX_NAME_CHARS {
             return Err(PlanError::NameTooLong(path.to_path_buf()));
         }
         let dir =
             parent_of(path).ok_or_else(|| PlanError::RenameTargetMissing(path.to_path_buf()))?;
+        let parent_identity = self.fs.stat(dir).ok().and_then(|info| info.identity);
         let old_name = leaf_name(path)?;
         if old_name == new_name {
             return Err(PlanError::RenameNameUnchanged);
@@ -571,7 +596,12 @@ impl<'a> Planner<'a> {
             // journalled (PLAN §5.4).
             let mut attempt = 2u32;
             let intermediate = loop {
-                let candidate = dir.join(format!("{old_name} (renaming {attempt})"));
+                let candidate_name = format!("{old_name} (renaming {attempt})");
+                // A suffix must never push a name past the component limit
+                // (PLAN §5.4); longer attempts are longer still.
+                if name_units(&candidate_name) > MAX_NAME_CHARS {
+                    return Err(PlanError::NameTooLong(path.to_path_buf()));
+                }
                 if attempt > MAX_SUFFIX_ATTEMPTS {
                     return Err(PlanError::Io(format!(
                         "no free intermediate name for the case-only rename of {}",
@@ -579,6 +609,7 @@ impl<'a> Planner<'a> {
                     )));
                 }
                 attempt += 1;
+                let candidate = dir.join(&candidate_name);
                 if self.fs.stat(&candidate).is_err() {
                     break candidate;
                 }
@@ -587,17 +618,20 @@ impl<'a> Planner<'a> {
                 from: path.to_path_buf(),
                 source_identity: info.identity,
                 to: intermediate.clone(),
+                parent_identity,
             });
             steps.push(Step::Rename {
                 from: intermediate,
                 source_identity: info.identity,
                 to: target,
+                parent_identity,
             });
         } else {
             steps.push(Step::Rename {
                 from: path.to_path_buf(),
                 source_identity: info.identity,
                 to: target,
+                parent_identity,
             });
         }
         Ok(Plan {
@@ -620,7 +654,7 @@ impl<'a> Planner<'a> {
         if !parent_info.is_dir() {
             return Err(PlanError::NewFolderParentMissing(parent.to_path_buf()));
         }
-        if name.chars().count() > MAX_NAME_CHARS {
+        if name_units(name) > MAX_NAME_CHARS {
             return Err(PlanError::NameTooLong(parent.to_path_buf()));
         }
         let target = parent.join(name);
@@ -713,7 +747,7 @@ impl<'a> Planner<'a> {
                 _ => PlanError::Io(error.to_string()),
             })?;
             let name = leaf_name(source)?;
-            if name.chars().count() > MAX_NAME_CHARS {
+            if name_units(&name) > MAX_NAME_CHARS {
                 return Err(PlanError::NameTooLong(source.clone()));
             }
             let target = destination_dir.join(&name);
@@ -770,11 +804,15 @@ impl<'a> Planner<'a> {
             if source_info.is_dir() {
                 if same_volume {
                     // A same-volume move of a folder is one rename; its
-                    // children come along implicitly.
+                    // children come along implicitly — so they must be
+                    // covered first, or a nested selection would be moved
+                    // twice (review §6: deduplicate overlapping selections).
+                    self.cover_subtree(source, &mut covered)?;
                     steps.push(Step::Rename {
                         from: source.clone(),
                         source_identity: Some(source_identity),
                         to: target.clone(),
+                        parent_identity: dest_info.identity,
                     });
                     record_conflict_if_taken(
                         self.fs,
@@ -821,6 +859,7 @@ impl<'a> Planner<'a> {
                         from: source.clone(),
                         source_identity: Some(source_identity),
                         to: target.clone(),
+                        parent_identity: dest_info.identity,
                     });
                 } else {
                     total_bytes += source_info.size + source_info.alt_stream_bytes;
@@ -828,12 +867,14 @@ impl<'a> Planner<'a> {
                         source: source.clone(),
                         source_identity: Some(source_identity),
                         destination: target.clone(),
+                        parent_identity: dest_info.identity,
                         size: source_info.size,
                         verify: mode.is_move(),
                     });
                     if mode.is_move() {
                         steps.push(Step::DeleteSource {
                             source: source.clone(),
+                            source_identity: Some(source_identity),
                         });
                     }
                 }
@@ -849,8 +890,9 @@ impl<'a> Planner<'a> {
             }
         }
 
-        // Free space against the logical total (only the copy side needs it).
-        if mode.is_copy() && total_bytes > dest_volume.free_bytes {
+        // Free space against the logical total — for a move as well: the
+        // copy side must fit (an estimate; execution failures keep sources).
+        if total_bytes > dest_volume.free_bytes {
             return Err(PlanError::NotEnoughSpace {
                 needed: total_bytes,
                 free: dest_volume.free_bytes,
@@ -891,6 +933,9 @@ impl<'a> Planner<'a> {
         covered.entry(source_dir_identity).or_insert(cover_root);
         // A folder target taken by a file is the one folder question folders
         // can hit; folders otherwise merge without a question (PLAN §3.8).
+        // The steps are planned regardless: a Skip decision prunes them in
+        // the runner's pre-pass, and KeepBoth retargets the whole subtree to
+        // a fresh name at execution time.
         if let Ok(existing) = self.fs.stat(target_dir)
             && !existing.is_dir()
         {
@@ -902,7 +947,6 @@ impl<'a> Planner<'a> {
                 incoming_size: source_info_size(self.fs, source_dir)?,
                 incoming_is_dir: true,
             });
-            return Ok(());
         }
         // The parent's planned identity: known when it already exists (a
         // merged destination folder), unknown when this plan creates it.
@@ -917,7 +961,20 @@ impl<'a> Planner<'a> {
         // Times are applied after contents — but only to folders this plan
         // creates. A merged destination folder keeps its own times (an undo
         // could not restore what it never recorded).
-        let merged = self.fs.stat(target_dir).is_ok();
+        let merged = self
+            .fs
+            .stat(target_dir)
+            .map(|info| info.is_dir())
+            .unwrap_or(false);
+        // A child's destination parent is this target directory itself: its
+        // planned identity when the folder already existed (a merge), and
+        // unknown when this plan creates it (the runner revalidates against
+        // the folder it created, review §6).
+        let child_parent_identity = if merged {
+            self.fs.stat(target_dir).ok().and_then(|info| info.identity)
+        } else {
+            None
+        };
         let entries: Vec<DirEntry> = self.fs.read_dir(source_dir)?;
         for entry in entries {
             let child_source = source_dir.join(&entry.name);
@@ -925,7 +982,7 @@ impl<'a> Planner<'a> {
             if !is_lossless_path(&child_target) {
                 return Err(PlanError::NameNotRepresentable(child_target));
             }
-            if entry.name.chars().count() > MAX_NAME_CHARS {
+            if name_units(&entry.name) > MAX_NAME_CHARS {
                 return Err(PlanError::NameTooLong(child_source));
             }
             let Some(child_identity) = entry.info.identity else {
@@ -942,7 +999,13 @@ impl<'a> Planner<'a> {
                 });
                 continue;
             }
-            if covered.contains_key(&child_identity) {
+            if let Some(parent) = covered.get(&child_identity) {
+                refused.push(RefusedItem {
+                    path: child_source.clone(),
+                    refusal: Refusal::CoveredBySelectedParent {
+                        parent: parent.clone(),
+                    },
+                });
                 continue;
             }
             if entry.info.is_dir() {
@@ -983,12 +1046,14 @@ impl<'a> Planner<'a> {
                     source: child_source.clone(),
                     source_identity: Some(child_identity),
                     destination: child_target.clone(),
+                    parent_identity: child_parent_identity,
                     size: entry.info.size,
                     verify: mode.is_move(),
                 });
                 if mode.is_move() {
                     steps.push(Step::DeleteSource {
                         source: child_source.clone(),
+                        source_identity: Some(child_identity),
                     });
                 }
                 report_copy_loss(&entry.info, &dest_volume.caps, mode, &child_source, losses);
@@ -1012,6 +1077,36 @@ impl<'a> Planner<'a> {
             steps.push(Step::RemoveDirIfEmpty {
                 path: source_dir.to_path_buf(),
             });
+        }
+        Ok(())
+    }
+
+    /// Record every identity under `dir` as covered by its outermost selected
+    /// root, without planning any steps — a same-volume folder move renames
+    /// the whole subtree with one step, so a nested selection must be refused
+    /// rather than moved twice (review §6). Reparse directories are covered
+    /// but never traversed (PLAN §5.4).
+    fn cover_subtree(
+        &mut self,
+        dir: &Path,
+        covered: &mut BTreeMap<FileIdentity, PathBuf>,
+    ) -> Result<(), PlanError> {
+        let info = self.fs.stat(dir)?;
+        if let Some(identity) = info.identity {
+            let root = root_of_cover(covered, dir);
+            covered.entry(identity).or_insert(root);
+        }
+        if info.is_dir() && info.reparse.is_none() {
+            let entries = self.fs.read_dir(dir)?;
+            for entry in entries {
+                let child = dir.join(&entry.name);
+                if entry.info.is_dir() {
+                    self.cover_subtree(&child, covered)?;
+                } else if let Some(child_identity) = entry.info.identity {
+                    let root = root_of_cover(covered, dir);
+                    covered.entry(child_identity).or_insert(root);
+                }
+            }
         }
         Ok(())
     }
@@ -1147,6 +1242,11 @@ fn source_info_size(fs: &mut dyn Fs, path: &Path) -> Result<u64, PlanError> {
 
 fn source_info_times(fs: &mut dyn Fs, path: &Path) -> Result<Times, PlanError> {
     Ok(fs.stat(path)?.times)
+}
+
+/// A name's length the way Windows measures it: UTF-16 code units.
+fn name_units(name: &str) -> usize {
+    name.encode_utf16().count()
 }
 
 fn leaf_name(path: &Path) -> Result<String, PlanError> {
