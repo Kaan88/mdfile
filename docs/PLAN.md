@@ -84,7 +84,7 @@ creation and draws file rows.
 | Exe size | ≤ 6 MB, one file, no runtime | Release build; reported with each milestone |
 | Search, warm index | First rows ≤ 50 ms after a keystroke for name, `ext:`, `size:` and `dm:` queries on the owner's drives | Time from keystroke to first displayed rows, record pipe time separately and run the same queries in Everything. [S5 search measurements](spikes/s5-index.md#windows-and-linux-at-3504228-entries) |
 | Index service | In default mode, SCM reports PID 0 after idle exit. Report active memory separately from mdfile. First reply ≤ 2 s with a saved index | Time raw MFT startup, saved-index restart and recovery separately through first reply. Record private commit and peak pagefile usage, and check SCM after idle exit. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14) |
-| Copying files | No slower than `robocopy /MT:16` on the owner's NVMe drives, for 10,000 small files and for files of 1 GB | Wall time from start to the last file, five quiet warm rounds, same and other drive, every copy compared with its source. In the first comparison Explorer's engine took 20–27 s for 10,000 files of 4 KB where `CopyFile2` with 16 copies at once took 0.8–1.0 s. [Copy speed results](spikes/copy-speed.md) |
+| Copying files | No slower than `robocopy /MT:16` on the owner's NVMe drives, for 10,000 small files and for files of 1 GB | The production engine (§5.4 "Measuring"), with completion, flush and confirmation times recorded separately. Wall time from start to the last file, five quiet warm rounds, same and other drive, every copy compared with its source. In the first comparison Explorer's engine took 20–27 s for 10,000 files of 4 KB where `CopyFile2` with 16 copies at once took 0.8–1.0 s. [Copy speed results](spikes/copy-speed.md) |
 | Helper process | Starts on first need (first right-click for menu work). Idle exit after 5 minutes, once helper-owned command windows have closed | Process and command-window lifetime in the test script. [S4 command windows](spikes/s4-menu.md#open-questions-and-plan-proposals) |
 
 S8 Windows baseline, quiet and warm, five starts per size. Times are median / worst of five
@@ -553,7 +553,7 @@ XDG crate; nothing in `mdfile-core` knows Windows types.
 | Watchers (`dirwatch`) | one per shown folder and per expanded branch, not per restored tab | with a listing |
 | Icon thread | decoding and the icon cache only; every shell icon call is made in the helper | after the first frame |
 | Thumbnail workers, 2, low priority | `thumbs` | first grid view |
-| Operation coordinator + one worker per busy device | the F3 engine | first operation |
+| Operation coordinator; per physical device, a bounded set of copy workers (§5.4) | the F3 engine | first operation |
 | Index client | pipe I/O | first search |
 | Volumes | a hidden window for shell change notifications | after the first frame |
 | **Helper process** (`mdfile.exe --shell-host`) | shell menu, per-file icons, shell thumbnails, Quick access, Properties, Open with | first need. Exits after 5 idle minutes once its command windows have closed. [S4 lifetime check](spikes/s4-menu.md#open-questions-and-plan-proposals) |
@@ -604,61 +604,158 @@ rows plus the full count, not 100,000 nodes.
 ### 5.4 The operation engine (F3, in the toolkit)
 
 Built the way the toolkit's `moves` and `runs` are: every disk call behind a trait, the real disk
-as one implementation and a fake that can fail at any step as the other.
+as one implementation and a fake that can fail at any step as the other. **The rule behind every
+step: when mdfile is not sure which version holds the owner's work, it keeps every version and
+says what happened.** Revised on 2026-12-20 after an independent review
+([Astra's file operations review](research/astra-fileops-review-20261220.md)); the owner accepted
+its four trade-offs (BRIEF, "Follow-up: file operation safety").
 
-- **Plan** on a worker: walk the sources, build the steps, find conflicts, check free space,
-  names and path lengths. Nothing is written.
-- **Ask** once (conflicts; "no Recycle Bin on this volume"; "not enough space").
-- **Journal:** write the plan to `%LOCALAPPDATA%\mdfile\ops\<id>.journal` and flush before the
-  first change; append a checksummed line as each step completes.
-- **Run:** same-volume move = a rename that never replaces. Copy = `CopyFile2` with
-  `COPY_FILE_FAIL_IF_EXISTS` (keeps alternate streams, attributes and times; pause and cancel
-  through its callback), straight to the real name (owner, 2026-12-20; Yazi's code and
-  rustyfiles' do the same for new files). Several files at once, sized by the slowest disk involved: one for a
-  spinning disk or a USB stick, two for a network share, up to 8 for a SATA SSD and up to 16 for
-  NVMe. Big files start first, then small ones taken from each folder in turn. Replace = copy to
-  `name.~mdfile-part`, then the existing file goes to the bin (ticket in the journal), then the
-  new one is renamed in, so a failed copy never costs the file that was there. Cross-volume move =
-  copy, verify if asked, delete the source last. Reparse points are acted on as themselves, never
-  followed.
-- **After a crash:** a copy cut off by a crash or power loss can leave one partial file per copy
-  thread under its real name. On the next start, each journalled copy that has no completion
-  line and whose destination did not exist in the plan is checked against the journal (size so
-  far, creation time, file ID) and removed only if it is still the file mdfile was writing;
-  then the job is offered to resume or undo. Cancelling needs none of this: `CopyFile2` deletes
-  its partial file itself.
-- **Finish:** the completed journal is the undo record. Undo runs it backwards through the same
-  engine as a job in the same queue. Before undoing, each item is checked for change since we
-  wrote it (size, time, and file ID where available); weak evidence asks.
-- **The bin: Windows' engine, not our own writer** (2026-12-20). Recycle with `IFileOperation`
-  in the helper process (`FOFX_RECYCLEONDELETE`, `FOF_NO_UI`, `FOFX_EARLYFAILURE`). Its progress
-  sink refuses any item that Windows would delete permanently instead of recycling
-  (`PreDeleteItem` without `TSF_DELETE_RECYCLE_IF_POSSIBLE` returns `E_ABORT`), so a delete to the
-  bin never silently becomes permanent. Yazi's MIT-licensed Windows bin code (`yazi-fs/src/trash/windows`,
-  read at `cc02615`) does this, and lists, restores and empties the bin through the shell; use it
-  as the starting point, with its licence notice. Read each item's result and new bin item from
-  `PostDeleteItem`: S7's locked fixture returned a per-item failure even though the top-level
-  call returned success. Journal the original volume, UTF-16 path, source identity and the bin
-  item's `$R` name as the ticket. Restore by that ticket and resolve destination conflicts through
-  the engine; reconcile an orphan `$I` only after verifying its payload was restored. Preserve
-  creation and last-write times and report observed directory access-time drift. In S7 the shell
-  path recycled every eligible fixture and its undelete verb restored each exact ticket,
-  including the same-basename pairs in reverse order. The toolkit's `recycle` feature uses the
-  `trash` crate, archived on 2026-12-13; F3 replaces it on Windows.
-  [S7 deletion and restore](spikes/s7-bin-pins.md#deletion-and-restore)
-- **Bin policy and recovery.** On a worker, resolve policy and estimate occupancy per volume.
-  Budget the batch, refresh the quota check before committing changes and use the explicit
-  permanent-delete confirmation in §3.8 when there is no bin. Test disabled or missing settings,
-  full bins, items too large for the bin, concurrent changes, a process kill during recycling,
-  and restore collisions on disposable volumes. Recover from the durable journal in a fresh process and
-  test writes through a surviving hard-link name while the deleted name is in the bin.
+- **Plan** on a worker: walk the sources once, reusing what the enumeration already returned
+  (size, attributes, times, reparse tag) instead of asking again per file. Build the steps, find
+  conflicts, check free space, names and path lengths, including a suffix that would push a name
+  past 255 characters. Resolve identities, not path strings: volume and 128-bit file ID of each
+  source, each destination and the nearest existing destination parent, so a copy onto itself or
+  into its own subfolder is refused even through a mapped drive, `subst`, a junction, a hard link
+  or a UNC path. Drop a child already covered by a selected parent. Where identities cannot be
+  compared (some network paths), refuse destructive steps. Check each source's features against
+  the destination's file system (below). Nothing is written.
+- **Ask** once (conflicts; "no Recycle Bin on this volume"; "not enough space"; "this destination
+  cannot keep some of these files' data").
+- **Journal:** `%LOCALAPPDATA%\mdfile\ops\<id>.journal`, append-only, versioned, checksummed lines
+  with sequence numbers, lossless UTF-16 names, opened exclusively by one process. It records
+  transitions, not just completions: the plan; each destination's identity, taken from the
+  destination handle `CopyFile2` passes to its callback when the first stream starts; completed
+  copies; verification; backup names; the intent to delete a source; the deletion itself. Batch
+  ordinary completion lines (start from 64–256 lines or 100–250 ms and measure). Flush the journal
+  before every irreversible step. If a journal write or flush fails, stop destructive work.
+  Unfinished journals are kept regardless of the 30-day history limit. Recovery runs after the
+  first frame, on a worker, and running it twice changes nothing more.
+- **Copy:** `CopyFile2` with `COPY_FILE_FAIL_IF_EXISTS` (keeps alternate streams, extended
+  attributes, file attributes and times, not security descriptors; pause and cancel through its
+  callback), straight to the real name for new files (owner, 2026-12-20; Yazi's code and
+  rustyfiles' do the same). Leave Windows' own optimisations on (ReFS and Dev Drive block cloning,
+  ODX and SMB server-side copy); turn on special flags such as `COPY_FILE_NO_BUFFERING` only after
+  measuring them. Do not use restartable copies on SMB; restart an interrupted file instead.
+  Several files at once, chosen from both ends and the workload, with one budget per physical
+  device shared by all jobs:
+
+  | Storage | Many small files | Large files |
+  |---|---:|---:|
+  | NVMe | 8–16 | 2–4 |
+  | SATA SSD | 4–8 | 2 |
+  | Known external SSD | 2–4 | 1–2 |
+  | Network share | 2, test 4–8 | 1–2 |
+  | Spinning disk, USB stick, unknown | 1 | 1 |
+
+  On SSDs, big files start first, then small ones taken from each folder in turn; spinning disks
+  keep folder order. Parent folders are created before their children; folder attributes and
+  times are applied after their contents. Progress is counted per worker and published 10–20 times
+  a second; the chunk callback does no allocation, formatting, journal write or UI message.
+- **What a copy must keep.** Ordinary files: data, supported times and attributes. Alternate data
+  streams: kept and verified; a move stops if the destination cannot hold them (FAT32, exFAT).
+  EFS-encrypted files: never silently become plain text; the source stays if encryption cannot be
+  kept. Sparse files: `COPY_FILE_ENABLE_SPARSE_COPY` where supported (Windows 11 22H2+), with the
+  expanded size checked otherwise. Hard links: copies are separate files and are never described
+  as keeping the link. Symbolic links: copied as links where supported, otherwise reported.
+  Junctions and unknown reparse points: never traversed automatically; unsupported kinds are
+  skipped and listed. Cloud placeholders (OneDrive): never downloaded by planning, checking or
+  recovery; only an intentional copy of their contents does that. Nothing is discarded silently
+  during a move: say what would be lost and keep the original.
+- **Same-volume move:** a rename that never replaces. A case-only rename is a rename, through a
+  unique intermediate name only where needed, with both steps journalled.
+- **Cross-volume move:** the source is held against changes and deletion while it is copied (an
+  open handle that shares read only), whatever its size. Then the destination is flushed
+  (`FlushFileBuffers`, result checked) and confirmed against a source that did not change; a full
+  content comparison, including streams, is on by default when either end is a network share or
+  removable drive and optional between local drives. The permission to delete is journalled and
+  flushed; the source is checked again and removed through a verified handle, so a different file
+  that took its name cannot be deleted; the removal is journalled. Many verified files can share
+  one flush. Any failed check, lost connection, write error or uncertain device identity keeps
+  the source and reports the move as incomplete. Source folders are removed only when every
+  planned item left them and they are empty; a child that appeared during the move survives.
+- **Replace:** copy the new version to a unique, short, exclusively created temporary name on
+  the destination volume, flush it and verify it. Rename the old file to a private backup name on
+  the same volume (instant, no second copy), rename the new one in without replacing, and only
+  then send the backup to the Recycle Bin. Every transition is journalled first. If another file
+  took the name meanwhile, keep all versions and ask. Never force a replace through a sharing
+  violation. `ReplaceFileW` with a backup is worth testing for ordinary local files, but it can
+  carry over the old file's streams, encryption and security, so it needs its own tests first.
+- **Cancel, pause, crash.** `COPYFILE2_PROGRESS_CANCEL` deletes the partial file;
+  `COPYFILE2_PROGRESS_STOP` and `PAUSE` leave it, and `PAUSE` cannot be combined with
+  `COPY_FILE_RESTARTABLE`. Each in-flight file ends in one recorded state: cancelled, completed,
+  paused or interrupted, including a cancel that arrives on the last callback. After a crash or
+  power loss, each unfinished copy is reconciled with the journal:
+
+  | Recovery finds | Action |
+  |---|---|
+  | Destination absent | Offer to restart |
+  | Destination identity matches the recorded one | Copy again over it (mdfile's own file), then continue |
+  | Destination matches the complete source content | Offer to accept it as done |
+  | A real-name file whose ownership or contents cannot be established | Keep it and report it |
+  | A different file identity | Leave it untouched |
+  | Source missing or changed | Keep the destination; ask |
+
+  A file is never deleted only because its completion line is missing, and its full size never
+  counts as proof that it is complete.
+- **Finish and undo.** The completed journal is the undo record. Undo runs it backwards through
+  the same engine as a job in the same queue. It never removes a file whose current contents
+  cannot be matched to what mdfile wrote (size and time are not enough: use a content
+  fingerprint where one was recorded, else compare with an unchanged source, else ask), and it
+  prefers recoverable removal when unsure. It restores backups and bin tickets without
+  overwriting a file that appeared since.
+- **The bin: Windows' engine, not our own writer** (2026-12-20). Recycle with `IFileOperation` in
+  the helper process (`FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NO_UI | FOFX_EARLYFAILURE`, as
+  Yazi does), in small batches until the callbacks are proven at scale. Its progress sink rejects
+  an item in `PreDeleteItem` when `TSF_DELETE_RECYCLE_IF_POSSIBLE` is not set (Microsoft documents
+  that flag only as "recycle if possible", so this is a guard, not a guarantee), and the item
+  counts as recycled only when `PostDeleteItem` reports success and returns the new bin item. Also
+  check `GetAnyOperationsAborted`, even when `PerformOperations` fails: S7's locked fixture
+  returned a per-item failure although the top-level call succeeded. Uncertain, oversized or
+  unsupported items are refused before submission and offered the separately confirmed permanent
+  delete of §3.8; a failed recycle is never retried as a permanent delete. A helper timeout means
+  "outcome unknown": reconcile before any retry. If a test ever shows a silent permanent delete
+  despite these checks, that configuration is blocked. Yazi's MIT-licensed Windows bin code
+  (`yazi-fs/src/trash/windows`, read at `cc02615`) is the starting point, with its licence notice;
+  it also lists, restores and empties the bin through the shell. Journal the original volume,
+  UTF-16 path, source identity and the bin item's `$R` name as the ticket. Restore by that ticket
+  and resolve destination conflicts through the engine; reconcile an orphan `$I` only after
+  verifying its payload was restored. Preserve creation and last-write times and report observed
+  directory access-time drift. In S7 the shell path recycled every eligible fixture and its
+  undelete verb restored each exact ticket, including the same-basename pairs in reverse order.
+  The toolkit's `recycle` feature uses the `trash` crate, archived on 2026-12-13; F3 replaces it
+  on Windows. [S7 deletion and restore](spikes/s7-bin-pins.md#deletion-and-restore)
+- **Bin policy and recovery.** On a worker, resolve policy and estimate occupancy once per
+  volume; treat both as estimates. Budget the batch, refresh the quota check before committing
+  changes and use the explicit permanent-delete confirmation in §3.8 when there is no bin. Test
+  disabled or missing settings, full bins, items too large for the bin, occupancy changing between
+  planning and running, concurrent changes, a helper killed before and after `PostDeleteItem`,
+  and restore collisions on disposable volumes. Recover from the durable journal in a fresh
+  process and test writes through a surviving hard-link name while the deleted name is in the bin.
   [S7 volume policy and follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes)
-- **Tests on the fake file system:** for every operation kind, fail the n-th call for every n and
-  assert: no source is gone unless its copy is whole; no partial file under a real name once
-  recovery has run, and none ever in place of a file that was there; the
-  journal describes exactly what was done; undo after any prefix restores the starting tree or
-  says precisely what it could not; a resumed job ends where an uninterrupted one would. Then the
-  same on real NTFS and a real SMB share with process kills.
+- **Delete speed.** Measure permanent delete and recycling separately, at 10,000 files, not from
+  S7's single items. Reuse the helper and batch shell calls while keeping per-item results and
+  tickets. Compare recycling a folder as one item with recycling its children. Permanent delete:
+  bounded parallel file deletion, then folders deepest first. Never delete a child that was not in
+  the approved plan.
+- **Invariants, tested first on the fake file system:** for every operation kind, fail the n-th
+  call for every n and assert: no source is gone unless its copy was flushed and confirmed; no
+  uncertain file is silently destroyed, and no incomplete copy is reported as complete; no file is
+  ever lost in place of one that was there; the journal describes exactly what was done; undo
+  after any prefix restores the starting tree or says precisely what it could not; a resumed job
+  ends where an uninterrupted one would. Then on real NTFS, SMB, a USB stick and FAT32/exFAT, with
+  process kills and, separately, power loss in a disposable VM (killing mdfile leaves Windows'
+  cache alive). Each run compares the surviving tree with a saved manifest: names, contents,
+  streams, identities where meaningful, and untouched sentinel files. The 34 release gates are in
+  [the review's acceptance tests](research/astra-fileops-review-20261220.md#4-concrete-m3-acceptance-tests).
+- **Measuring.** The `robocopy /MT:16` target in §1 applies to the production path: planning,
+  conflicts, identity recording, journal writes and progress included. Record three times: when
+  the copy reports success, when the needed file and journal flushes finished, and when content
+  and metadata were confirmed; compare like with like. Cover NVMe, SATA SSD, HDD, USB stick,
+  external SSD and SMB; warm, after reboot and larger than RAM; Defender on (with the off
+  baseline); 1 to 16 copies at once; empty to 32 GB files; one folder, 100 folders, deep trees and
+  100,000 files; empty, partly and fully conflicting and nearly full destinations. Check every
+  file of every timed round outside the timed interval. A faster unsafe copy never makes up for a
+  failed safety test. [Copy speed results](spikes/copy-speed.md)
 
 ### 5.5 Search: the walk by default, an optional on-demand index service
 
@@ -984,7 +1081,7 @@ open. [S3 modal redraw and live retest](spikes/s3-ole.md#modal-redraw-refinement
 
 **Clipboard (L9).** `CF_HDROP` plus the preferred drop effect, both directions. Cut rows are
 dimmed until pasted or the clipboard changes. When mdfile pastes something Explorer cut, mdfile
-moves it and reports the performed effect so Explorer does not also delete the source.
+moves it and reports the performed effect so Explorer does not also delete the source. mdfile reports completion only after the move really finished, and never tells Explorer to delete a whole selection when it moved only part of it.
 
 **Quick access sync.** Enumerate folder rows in Quick access or Home in the shell helper and
 distinguish pins from frequent folders. Bind shell items and invoke the canonical
@@ -1011,7 +1108,7 @@ tabs; credentials prompts are Windows' own.
 | # | Risk | Mitigation | Retired by |
 |---|---|---|---|
 | 1 | **The default-handler role is unsupported.** The keys are convention; "show in folder" needs a registered shell window; a Windows update can change either. Failure looks like "Windows is broken" | Test before building on it; verify-and-revert at the moment of switching; make mdfile good as a non-default first, so the role is the last milestone, not the foundation; publish the route-by-route result | M6 acceptance informed by [S1](spikes/s1-handler-keys.md) and [S2](spikes/s2-show-in-folder.md) |
-| 2 | **The operation engine can destroy data,** above all in replace, cancel and cross-volume move | Fake-file-system tests with a failure at every step before any UI; `CopyFile2` for the bytes; temporary names when replacing, and crash recovery that removes only verified partial copies; replaced files to the bin; the Recycle Bin through Windows' engine, refusing permanent deletion; the owner uses it on real data only after the invariants pass | M3's test suite; S7 for the bin |
+| 2 | **The operation engine can destroy data,** above all in replace, cancel and cross-volume move | Fake-file-system tests with a failure at every step before any UI; `CopyFile2` for the bytes; flushed and confirmed copies before a move deletes its source; a private backup when replacing; crash recovery that keeps any file it cannot prove is its own; the Recycle Bin through Windows' engine with every uncertain item refused; the owner uses it on real data only after the invariants pass | M3's test suite; S7 for the bin |
 | 3 | **OLE drag and drop inside the toolkit's loop.** A nested system loop can lose a pending paint | Build the tested deferred modal path and cover failed repost after completion, including a full Win32 queue. [S3 recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) | M5 toolkit regression and drag checks |
 | 4 | **The merged context menu.** Lazy and owner-drawn items are harder to read. Shell extensions can stall builds and raise helper memory | Keep built-ins usable, supervise builds and submenus, verify attribution before showing an owner name, and keep the native popup as fallback. Measure successful latency, failures and memory through reuse. [S4 follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) | S4 and M5 F7 checks |
 | 5 | **The service:** a SYSTEM process parsing disk structures; a second binary; file names visible to enrolled users | Opt-in; read-only; restricted token; fuzzing; fixed drives only by default; local pipe with a DACL; plain consent text | S5 |
@@ -1039,7 +1136,7 @@ Sizes: S about a week of focused agent work with review, M two to three, L more.
 | **M5** | **The shell** (L) | The helper; the merged context menu with the native popup as fallback; Properties and Open with; embedded icons for programs, shortcuts and .ico files; the "System icons" option; shell thumbnails; OLE drag and drop both ways; Quick access sync; `shell:` paths | mdfile works with other programs as Explorer does and stays lean doing it | Drag matrix (Explorer, desktop, a browser, an editor, a mail client), modal repaint regression, 7-Zip submenu, merge and popup checks, stalled and killed helper, command-window lifetime, helper memory through reuse and pin classification and reread. Repeat builds and submenu fills with real installed extensions. With Properties open, force a build or submenu timeout in the helper that owns the window. Verify that Properties stays open, the old menu commands are disabled, and Retry uses a fresh helper. [S3 modal recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) · [S4 menu follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) · [S7 pin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) |
 | **M6** | **Explorer replacement = 1.0** (M→L overall, including M or about 3 weeks for mdfile's window integration) | Integrate W1b after the L (4–5 weeks) toolkit branch and its Windows checks, started alongside M4 or M5. One shared queue and history, the shared Win+E and pinned taskbar Explorer button setting (new tab / new window), default-handler switch with test and restore, shell-window registration, installer and updater, accessibility pass and two weeks as the owner's default with a log of misrouted opens | The role in the brief | Cross-window queue and undo, handover after closing the receiving window, and later-open failure and recovery. With mdfile open, exercise Win+E and the pinned taskbar Explorer button separately under both choices of their shared setting. Their matching launch fields were observed only on build 26100.1742 under worker-reported input attribution. Keep explicit New window, `--open` and `--select` as separate cases. The M6 acceptance rows below cover the other Windows builds, automatic handoff with zero native Explorer windows, cold selection, revocation, uninstall and moved-exe recovery. [S1 results](spikes/s1-handler-keys.md) · [S2 results](spikes/s2-show-in-folder.md) · [S6 sizing and acceptance](spikes/s6-windows.md#size-and-implementation-order) |
 
-**Where to cut if it runs long:** verify-by-hash and the per-file conflict table can follow M3;
+**Where to cut if it runs long:** optional verify-by-hash for ordinary copies (never the checks before a move deletes its source) and the per-file conflict table can follow M3;
 indexed network shares can follow M4; Quick access sync can fall back to imported pins;
 "show in folder" selection can ship after 1.0 with the folder merely opening. Keep the merged
 menu for 1.0, with mdfile's commands available through shell timeouts and the native popup as
