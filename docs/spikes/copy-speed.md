@@ -30,9 +30,15 @@ Peak private memory per copying process was 2–14 MB.
 - **rustyfiles' speed is parallel `CopyFile2`.** Its engine calls `CopyFile2` on up to 16 files
   at once. Plain `CopyFile2` ×16 matched or beat it in every case, so none of its code is needed.
 - **`CopyFile2` ×16 beat robocopy and FastCopy** in every case measured here.
-- **The temporary name costs 2–3.6× on small files,** most in one folder, where each file
-  becomes a create, a copy and a rename in the same directory. The owner chose real names for
-  new files and the temporary name only for replacing (PLAN §5.4).
+- **The "temp name" column is temporary names and the journal together.** It was 2–3.6× slower
+  on small files, most in one folder, but the harness turned both on at once, so the cost cannot
+  be put on the rename alone, and the chosen design (real names with the journal) was not
+  measured. Correction from the review of 2026-12-20; PLAN §5.4 "Measuring" lists the runs still
+  needed. The owner chose real names for new files and the temporary name only for replacing.
+- **Harness shortcuts** (fine for a first look, not for a production claim): the copy callback
+  only counts; the temp-name variant records a completion line even when a copy fails and turns
+  names into lossy strings; timed rounds check counts and sizes, only the warm-up checks content;
+  the source is read first, so the cache is warm; external programs include their process start.
 
 ## Not measured
 
