@@ -170,6 +170,13 @@ pub struct FakeFs {
     /// Every active hold; duplicates are allowed (separate opens).
     holds: Vec<FileIdentity>,
     calls: usize,
+    /// The call numbers at which `remove_via` ran, so tests can locate the
+    /// destructive boundary of a run.
+    remove_via_calls: Vec<usize>,
+    /// The call numbers of fixture writes a HOLD blocked (the real
+    /// `FILE_SHARE_READ` handle would refuse them). Tests use this to tell a
+    /// blocked mutation from one the operation saw.
+    blocked_writes: Vec<usize>,
     arm: Option<Arm>,
     mutation: Option<Mutation>,
     /// Armed by [`FakeFs::crash_torn_journal`]; see [`Fs::journal_read`].
@@ -192,6 +199,8 @@ impl FakeFs {
             volumes: BTreeMap::new(),
             holds: Vec::new(),
             calls: 0,
+            remove_via_calls: Vec::new(),
+            blocked_writes: Vec::new(),
             arm: None,
             mutation: None,
             torn_tail: false,
@@ -298,6 +307,12 @@ impl FakeFs {
         if node.is_dir {
             panic!("fake fixture: {path:?} is a directory");
         }
+        if self.holds.contains(&node.identity) {
+            // The hold shares read only: the real handle refuses the write
+            // (PLAN §5.4), so the fixture records the block and does nothing.
+            self.blocked_writes.push(self.calls);
+            return;
+        }
         node.content = contents.clone();
         node.durable = Some(contents);
     }
@@ -392,6 +407,15 @@ impl FakeFs {
         if self.nodes.get(&key).is_some_and(|node| node.is_dir) {
             panic!("fake fixture: {path:?} is a directory");
         }
+        let held = self
+            .nodes
+            .get(&key)
+            .is_some_and(|node| self.holds.contains(&node.identity));
+        if held {
+            // The hold shares read only: the swap cannot get through.
+            self.blocked_writes.push(self.calls);
+            return;
+        }
         let volume = volume_of_key(&key).to_string();
         let identity = self.alloc_identity(&volume);
         let node = self.nodes.get_mut(&key).expect("fake fixture: vanished");
@@ -423,6 +447,20 @@ impl FakeFs {
 
     /// Take back an armed fault (crash or failure). Post-run helpers call this
     /// so a fault the run never reached cannot fire inside a helper.
+    /// The call numbers at which [`Fs::remove_via`] ran: the destructive
+    /// boundaries of a run, for tests that must know where the world may
+    /// no longer move.
+    pub fn remove_via_calls(&self) -> &[usize] {
+        &self.remove_via_calls
+    }
+
+    /// The call numbers of fixture writes a hold blocked: the operation
+    /// never saw those contents, exactly as a real sharing handle would
+    /// refuse them.
+    pub fn blocked_writes(&self) -> &[usize] {
+        &self.blocked_writes
+    }
+
     pub fn disarm(&mut self) {
         self.arm = None;
         self.mutation = None;
@@ -866,6 +904,7 @@ impl FakeFs {
         Ok(Hold { identity })
     }
     fn remove_via_impl(&mut self, hold: &Hold) -> io::Result<()> {
+        self.remove_via_calls.push(self.calls);
         // Find the inode by identity: an entry retargeted to another inode stays
         // untouched; the hold, and any other hold on the inode, is released.
         let key = self

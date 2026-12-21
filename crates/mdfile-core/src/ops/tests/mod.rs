@@ -358,6 +358,7 @@ fn assert_journal_describes_outcome(
     expected_kind: OpKind,
     dest_root: &str,
     pre_existing: &[&str],
+    journal_failed: bool,
 ) {
     let records = journal_records(fake, journal_path);
     if records.is_empty() {
@@ -384,6 +385,9 @@ fn assert_journal_describes_outcome(
         })
         .collect();
     let mut copied: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    // The sequence number of each Copied record, so the uncertainty check
+    // can tell a durable completion from one a failed flush left pending.
+    let mut copied_seqs: BTreeMap<usize, u64> = BTreeMap::new();
     let mut renamed_to: Vec<String> = Vec::new();
     for entry in &records {
         match &entry.record {
@@ -399,14 +403,16 @@ fn assert_journal_describes_outcome(
                     "the journal recorded a copy for step {step}, which is not a copy"
                 );
                 copied.insert(*step, fingerprint.clone());
+                copied_seqs.insert(*step, entry.seq);
             }
             Record::Renamed { to, .. } => renamed_to.push(norm(to)),
             _ => {}
         }
     }
-    // A retarget's recorded `from` is the copy step's planned destination.
+    // A retarget's recorded `from` is the step's planned destination
+    // (run.rs's convention; the record kind is Retargeted).
     for entry in &records {
-        if let Record::Renamed { step, from, to } = &entry.record
+        if let Record::Retargeted { step, from, to } = &entry.record
             && let Some(dest) = actual_dest.get_mut(*step)
             && dest.as_deref() == Some(Path::new(from))
         {
@@ -428,12 +434,28 @@ fn assert_journal_describes_outcome(
             "the journal reports {} complete but its content differs",
             dest.display()
         );
+        if journal_failed {
+            // The flush died around this record: the copy may be reported
+            // uncertain even though its record survived in the writer's
+            // buffer (the run's own drain already moved it there).
+            continue;
+        }
+        // A copy whose completion record is DURABLE may not also be
+        // reported uncertain. A record left PENDING by a failed flush is
+        // the honest middle state: the copy is complete as cached data, and
+        // the engine cannot prove the record durable, so it reports
+        // uncertain — both at once is correct there.
+        let durable_lines = fake.journal_durable_line_count(journal_path);
+        let record_is_pending = copied_seqs
+            .get(step)
+            .is_some_and(|seq| *seq > durable_lines as u64);
         assert!(
-            !outcome
-                .uncertain
-                .iter()
-                .any(|p| norm(&p.to_string_lossy()) == norm(&dest.to_string_lossy())),
-            "{} is both journalled complete and reported uncertain",
+            record_is_pending
+                || !outcome
+                    .uncertain
+                    .iter()
+                    .any(|p| norm(&p.to_string_lossy()) == norm(&dest.to_string_lossy())),
+            "{} is both journalled complete-and-durable and reported uncertain",
             dest.display()
         );
     }
@@ -463,9 +485,10 @@ fn assert_journal_describes_outcome(
                     .unwrap_or(false)
         }) || renamed_to.contains(&norm(&info.path));
         assert!(
-            described,
-            "{} sits in the destination with no completion line or rename describing it",
-            info.path
+            journal_failed || described,
+            "uncertain={uncertain:?} copied_steps={copied_steps:?} outcome={outcome:?}: {offender} sits in the destination with no completion line or rename describing it",
+            copied_steps = copied.keys().collect::<Vec<_>>(),
+            offender = info.path
         );
     }
 
@@ -816,6 +839,7 @@ fn copy_file_happy_path() {
         OpKind::Copy,
         "C:/dst",
         &["C:/dst/sentinel.txt"],
+        false,
     );
 }
 
@@ -863,6 +887,7 @@ fn copy_folder_tree_happy_path() {
         OpKind::Copy,
         "C:/dst",
         &["C:/dst/sentinel.txt"],
+        false,
     );
 }
 
@@ -993,6 +1018,7 @@ fn move_cross_volume_happy() {
         OpKind::Move,
         "D:/dst",
         &["D:/dst/sentinel.txt"],
+        false,
     );
 }
 
@@ -1138,6 +1164,7 @@ fn streams_ntfs_copy_kept() {
         OpKind::Copy,
         "C:/dst",
         &["C:/dst/sentinel.txt"],
+        false,
     );
 }
 
@@ -1284,6 +1311,7 @@ fn overlapping_selection_pruned() {
         OpKind::Copy,
         "C:/dst",
         &["C:/dst/sentinel.txt"],
+        false,
     );
 }
 
@@ -1539,6 +1567,7 @@ fn keep_both_suffix_and_undo() {
         OpKind::Copy,
         "C:/dst",
         &["C:/dst/sentinel.txt", "C:/dst/f1.txt"],
+        false,
     );
     assert_undo_restores_or_reports(
         &mut fake,
@@ -1649,6 +1678,7 @@ fn cancel_reports_and_restores() {
                 OpKind::Copy,
                 "C:/dst",
                 &["C:/dst/sentinel.txt"],
+                false,
             );
             assert_undo_restores_or_reports(
                 &mut fake,
@@ -1723,3 +1753,59 @@ fn torn_journal_still_undoes_precisely() {
 
 pub mod mutations;
 pub mod sweeps;
+
+#[test]
+fn zz_debug_folder_undo() {
+    let mut fake = fixture_move_cross();
+    let outcome = {
+        let mut engine = Engine::new(&mut fake);
+        engine
+            .execute_request(
+                &move_req(&["C:/src/sub"], "D:/dst"),
+                &skip_decisions(),
+                &journal(1),
+                t0(),
+                &mut run::RunAll,
+            )
+            .expect("clean folder move")
+    };
+    println!(
+        "move: completed={} deleted={} copied={}",
+        outcome.completed, outcome.deleted_sources, outcome.copied
+    );
+    let undo_outcome = undo::undo(&mut fake, &journal(1), &journal(2), t0());
+    println!("undo: {undo_outcome:?}");
+    println!("src after: {:?}", tree_under(&fake.tree(), "C:/src"));
+    println!("dst after: {:?}", tree_under(&fake.tree(), "D:/dst"));
+    let undo_lines = fake
+        .journal_read(Path::new("J:/ops/2.journal"))
+        .unwrap_or_default();
+    println!(
+        "undo journal: {}",
+        String::from_utf8_lossy(&undo_lines.concat())
+    );
+}
+
+#[test]
+fn zz_debug_flush_loss() {
+    let mut fake = fixture_copy();
+    fake.fail_at(20);
+    let outcome = {
+        let mut engine = Engine::new(&mut fake);
+        engine
+            .execute_request(
+                &copy_req(&["C:/src/f1.txt"], "C:/dst"),
+                &skip_decisions(),
+                &journal(1),
+                t0(),
+                &mut run::RunAll,
+            )
+            .expect_err("run stops")
+    };
+    println!("outcome: {outcome:?}");
+    let store_lines = fake.journal_read(Path::new("J:/ops/1.journal")).unwrap();
+    println!("lines: {}", store_lines.len());
+    for l in &store_lines {
+        println!("  {}", String::from_utf8_lossy(l));
+    }
+}

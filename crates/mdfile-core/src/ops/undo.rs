@@ -150,6 +150,9 @@ pub fn undo(
     let mut plan_steps: Vec<Step> = Vec::new();
     let mut steps: Vec<ForwardStep> = Vec::new();
     let mut actions: Vec<UndoAction> = Vec::new();
+    // Source folders the forward move removed, with the times that rode on
+    // their DirRemoved records: move-back recreates them as they were.
+    let mut dir_times: std::collections::BTreeMap<PathBuf, super::fs::Times> = Default::default();
     // Items decided against at build time (an uncertain-fate move copy that
     // must stay), reported before any action runs.
     let mut pre_kept: Vec<ItemOutcome> = Vec::new();
@@ -190,26 +193,6 @@ pub fn undo(
                     slot.fingerprint = Some(fingerprint.clone());
                 }
             }
-            Record::Renamed { step, from, to } => {
-                // Two meanings: a real rename step, or a keep-both retarget on
-                // a copy step (the convention is documented in run.rs). A
-                // retarget's `from` is the step's planned destination.
-                if let Some(slot) = steps.get_mut(*step) {
-                    if slot.planned_destination.as_deref() == Some(Path::new(from)) {
-                        // A keep-both retarget on a copy step (the convention
-                        // is documented in run.rs); the actual destination
-                        // moves. The record is journalled before the copy.
-                        slot.actual_destination = Some(PathBuf::from(to));
-                    } else if slot.planned_destination.is_none() {
-                        // A rename step: remember by storing it as a pending
-                        // action in forward order (reversed below).
-                        actions.push(UndoAction::RenameBack {
-                            from: PathBuf::from(to),
-                            to: PathBuf::from(from),
-                        });
-                    }
-                }
-            }
             Record::DeleteIntent { step, source, .. } => {
                 // The record carries the DeleteSource step's index, not the
                 // copy's; link them by the source path both name.
@@ -234,11 +217,37 @@ pub fn undo(
                     slot.deleted_source = true;
                 }
             }
+            Record::Retargeted { step, to, .. } => {
+                // A keep-both decision moved the step's planned destination
+                // (run.rs's convention). The step's own record carries the
+                // actual paths; only the copy destination moves here.
+                if let Some(slot) = steps.get_mut(*step) {
+                    slot.actual_destination = Some(PathBuf::from(to));
+                }
+            }
+            Record::Renamed { step, from, to } => {
+                // A real filesystem rename (a same-volume move, a rename
+                // request, or a case-only step): undo renames it back.
+                if let Some(slot) = steps.get_mut(*step)
+                    && slot.planned_destination.is_none()
+                {
+                    actions.push(UndoAction::RenameBack {
+                        from: PathBuf::from(to),
+                        to: PathBuf::from(from),
+                    });
+                }
+            }
             Record::FolderCreated { step, path } => {
                 actions.push(UndoAction::RemoveCreatedDir {
                     path: PathBuf::from(path),
                 });
                 let _ = step;
+            }
+            Record::DirRemoved { path, times, .. } => {
+                // A source folder the forward move emptied and removed: its
+                // times ride on the record, so a move-back can recreate it
+                // as it was (review §4, gate 25's shape).
+                dir_times.insert(PathBuf::from(path), *times);
             }
             _ => {}
         }
@@ -313,16 +322,18 @@ pub fn undo(
         completed: true,
     };
 
-    for action in actions {
+    eprintln!("[undo] actions={} dir_times={:?}", actions.len(), dir_times);
+    for action in &actions {
+        eprintln!("[undo] running {action:?}");
         if writer.failed() {
             // The undo journal is dead: nothing else runs, exactly as a
             // forward operation stops (PLAN §5.4).
             outcome.completed = false;
             return Err(UndoError::Journal(super::run::JOURNAL_DEAD.to_string()));
         }
-        match execute_action(fs, &action, &mut writer, now) {
+        match execute_action(fs, action, &mut writer, now, &dir_times) {
             Ok(Some(kept_reason)) => outcome.kept.push(ItemOutcome::Kept {
-                path: action_path(&action),
+                path: action_path(action),
                 reason: kept_reason,
             }),
             Ok(None) => outcome.restored += 1,
@@ -333,7 +344,7 @@ pub fn undo(
             Err(super::run::DeleteSourceError::Failed(what)) => {
                 outcome.completed = false;
                 outcome.kept.push(ItemOutcome::Kept {
-                    path: action_path(&action),
+                    path: action_path(action),
                     reason: what,
                 });
             }
@@ -344,6 +355,10 @@ pub fn undo(
         outcome.completed = false;
         UndoError::Journal(format_io(undo_journal, &error))
     })?;
+    eprintln!(
+        "[undo] done, restored={} kept={:?}",
+        outcome.restored, outcome.kept
+    );
     Ok(outcome)
 }
 
@@ -363,6 +378,7 @@ fn execute_action(
     action: &UndoAction,
     writer: &mut JournalWriter,
     now: Instant,
+    dir_times: &std::collections::BTreeMap<PathBuf, super::fs::Times>,
 ) -> Result<Option<String>, super::run::DeleteSourceError> {
     match action {
         UndoAction::DeleteCopy {
@@ -375,7 +391,16 @@ fn execute_action(
             source,
             identity,
             fingerprint,
-        } => move_back(fs, copy, source, *identity, fingerprint, writer, now),
+        } => move_back(
+            fs,
+            copy,
+            source,
+            *identity,
+            fingerprint,
+            writer,
+            now,
+            dir_times,
+        ),
         UndoAction::RenameBack { from, to } => {
             if fs.stat(from).is_err() {
                 return Ok(Some("the entry is gone".to_string()));
@@ -413,6 +438,7 @@ fn execute_action(
                             &Record::DirRemoved {
                                 step: 0,
                                 path: path.to_string_lossy().to_string(),
+                                times: Default::default(),
                             },
                         )
                         .map_err(|error| {
@@ -455,13 +481,14 @@ fn delete_unchanged_copy(
         identity,
         fingerprint: fingerprint.clone().unwrap_or_default(),
     };
-    super::run::delete_source_verified(fs, path, 0, Some(&expected), None, writer, now)?;
+    super::run::delete_source_verified(fs, path, 0, &expected, None, writer, now)?;
     Ok(None)
 }
 
 /// Move one verified copy back to its source: copy it there, flush, confirm
 /// the content, then delete the copy through the verified hold. Folders that
 /// vanished are recreated on the way.
+#[allow(clippy::too_many_arguments)]
 fn move_back(
     fs: &mut dyn Fs,
     copy: &Path,
@@ -470,6 +497,7 @@ fn move_back(
     fingerprint: &Option<Vec<u8>>,
     writer: &mut JournalWriter,
     now: Instant,
+    dir_times: &std::collections::BTreeMap<PathBuf, super::fs::Times>,
 ) -> Result<Option<String>, super::run::DeleteSourceError> {
     // The copy must still be ours before anything is written back.
     let copy_info = match fs.stat(copy) {
@@ -509,6 +537,16 @@ fn move_back(
                 dir.display()
             )));
         }
+        // The folder comes back as it was: the forward move's DirRemoved
+        // record carried its times (review §4, gate 25's shape).
+        if let Some(times) = dir_times.get(dir)
+            && let Err(error) = fs.set_dir_times(dir, *times)
+        {
+            return Err(super::run::DeleteSourceError::Failed(format!(
+                "the recreated folder {} could not take its times back: {error}",
+                dir.display()
+            )));
+        }
     }
     match fs.copy_file(copy, source, &mut NoProgress) {
         Ok(()) => {}
@@ -545,7 +583,7 @@ fn move_back(
         identity,
         fingerprint: fingerprint.clone().unwrap_or_default(),
     };
-    super::run::delete_source_verified(fs, copy, 0, Some(&expected), identity, writer, now)?;
+    super::run::delete_source_verified(fs, copy, 0, &expected, identity, writer, now)?;
     Ok(None)
 }
 

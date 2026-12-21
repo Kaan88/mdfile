@@ -40,12 +40,12 @@
 //!
 //! # Keep-both retargeting
 //!
-//! A `KeepBoth` decision renames the destination at execution time. On a
-//! copy step the engine journals a `Renamed` record with the planned
-//! destination as `from` and the actual one as `to` — a `Renamed` record on a
-//! step whose plan step is a `CopyFile` means exactly this retarget, never a
-//! filesystem rename. Rename steps always record their true from and to.
-//! Undo reads both back under these conventions.
+//! A `KeepBoth` decision renames the destination at execution time. The
+//! engine journals a `Retargeted` record with the planned destination as
+//! `from` and the actual one as `to`, before anything is written at the
+//! fresh name. The step's own record (Copied, FolderCreated, Renamed)
+//! carries the actual paths it used. Undo reads the pair back under this
+//! convention.
 //!
 //! # Honest gaps
 //!
@@ -122,12 +122,17 @@ pub struct Outcome {
     pub sources_left: Vec<PathBuf>,
 }
 
-/// Why a run stopped without an [`Outcome`].
+/// Why a run stopped without a completed [`Outcome`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunError {
-    /// A journal write or flush failed: destructive work stopped immediately
-    /// (PLAN §5.4). No `Done` line was written.
+    /// A journal write or flush failed outside the step loop (the journal
+    /// could not even be opened or written): nothing ran.
     Journal(String),
+    /// The journal died mid-run and destructive work stopped at the next
+    /// boundary (PLAN §5.4). The partial outcome carries everything that
+    /// happened before the failure — uncertain files, skips, sources left —
+    /// so the caller can still report them. No `Done` line was written.
+    Stopped(Box<Outcome>),
     /// A conflict decision asked for Replace, which needs the later M3
     /// replace flow; the engine refuses rather than improvise.
     ReplaceUnsupported(PathBuf),
@@ -193,6 +198,10 @@ impl<'a> Engine<'a> {
         // Directories this run created, by path: a parent the plan did not
         // know revalidates against the folder the engine itself made.
         let mut created_dirs: BTreeMap<PathBuf, FileIdentity> = BTreeMap::new();
+        // Copies whose completion record is in the writer's pending buffer —
+        // durable to nobody yet. When a flush fails they become uncertain:
+        // the copy exists, but recovery could never prove it ours.
+        let mut unflushed_copies: Vec<PathBuf> = Vec::new();
 
         // The ask is answered before anything runs (PLAN §3.8); conflicts
         // without a decision skip, the safe default.
@@ -220,7 +229,16 @@ impl<'a> Engine<'a> {
             if journal.failed() {
                 // A journal write or flush failed on an earlier step:
                 // nothing destructive runs on a dead journal (PLAN §5.4).
-                return Err(RunError::Journal(JOURNAL_DEAD.to_string()));
+                // Copies whose completion records were still unflushed are
+                // uncertain from here on — recovery could never prove them
+                // ours — and the partial outcome travels with the error so
+                // the caller can report what happened before the failure.
+                for path in unflushed_copies.drain(..) {
+                    if !outcome.uncertain.contains(&path) {
+                        outcome.uncertain.push(path);
+                    }
+                }
+                return Err(RunError::Stopped(Box::new(outcome)));
             }
             if control.flow() == Flow::Cancel {
                 journal
@@ -275,6 +293,7 @@ impl<'a> Engine<'a> {
                     &mut dropped_deletions,
                     &created_dirs,
                     &mut verified_sources,
+                    &mut unflushed_copies,
                     &mut journal,
                     &mut outcome,
                     now,
@@ -305,12 +324,22 @@ impl<'a> Engine<'a> {
                     source,
                     source_identity,
                 } => {
-                    let expected = verified_sources.remove(&position);
+                    // Fail closed: without the verified identity and
+                    // fingerprint, nothing proves what this deletion would
+                    // consume (review §6).
+                    let Some(expected) = verified_sources.remove(&position) else {
+                        outcome.failed.push(Failed {
+                            path: source.clone(),
+                            reason: "its copy was never verified; the source stays".to_string(),
+                        });
+                        outcome.sources_left.push(source.clone());
+                        continue;
+                    };
                     match delete_source_verified(
                         self.fs,
                         source,
                         index,
-                        expected.as_ref(),
+                        &expected,
                         *source_identity,
                         &mut journal,
                         now,
@@ -325,37 +354,63 @@ impl<'a> Engine<'a> {
                             outcome.sources_left.push(source.clone());
                         }
                         Err(DeleteSourceError::Journal(what)) => {
-                            return Err(RunError::Journal(what));
+                            outcome.failed.push(Failed {
+                                path: source.clone(),
+                                reason: format!("journal: {what}"),
+                            });
+                            return Err(RunError::Stopped(Box::new(outcome)));
                         }
                     }
                 }
-                Step::RemoveDirIfEmpty { path } => match self.fs.remove_dir_if_empty(path) {
-                    Ok(()) => {
-                        journal
-                            .write_now(
-                                self.fs,
-                                &Record::DirRemoved {
-                                    step: index,
-                                    path: path.to_string_lossy().to_string(),
-                                },
-                            )
-                            .map_err(journal_error)?;
-                        outcome.deleted_sources += 1;
+                Step::RemoveDirIfEmpty { path } => {
+                    // The directory's own times ride on the record, so undo
+                    // can recreate a moved source folder as it was (M4).
+                    let times = self.fs.stat(path).map(|info| info.times).ok();
+                    let record = Record::DirRemoved {
+                        step: index,
+                        path: path.to_string_lossy().to_string(),
+                        times: times.unwrap_or_default(),
+                    };
+                    match self.fs.remove_dir_if_empty(path) {
+                        Ok(()) => {
+                            if let Err(_error) = journal.write_now(self.fs, &record) {
+                                // The folder is removed but its record is
+                                // lost: the partial outcome travels with the
+                                // journal failure (PLAN §5.4).
+                                return Err(RunError::Stopped(Box::new(outcome)));
+                            }
+                            outcome.deleted_sources += 1;
+                        }
+                        // A child that appeared during the move survives
+                        // (PLAN §5.4); the folder is reported as left behind.
+                        Err(_) => outcome.sources_left.push(path.clone()),
                     }
-                    // A child that appeared during the move survives
-                    // (PLAN §5.4); the folder is reported as left behind.
-                    Err(_) => outcome.sources_left.push(path.clone()),
-                },
+                }
             }
             if outcome.cancelled {
                 // A cancel arrived mid-copy; the Cancelled record is written,
                 // and the run ends here with no Done-but-completed claim.
-                journal
-                    .write_now(self.fs, &Record::Done { completed: false })
-                    .map_err(journal_error)?;
+                if let Err(_error) = journal.write_now(self.fs, &Record::Done { completed: false })
+                {
+                    return Err(RunError::Stopped(Box::new(outcome)));
+                }
                 return Ok(outcome);
             }
-            journal.flush_if_due(self.fs, now).map_err(journal_error)?;
+            if let Err(_error) = journal.flush_if_due(self.fs, now) {
+                // The flush failed: every batched completion record is
+                // undurable, so those copies turn uncertain. The failure's
+                // text was already recorded on the item that hit it; the
+                // partial outcome carries everything else.
+                for path in unflushed_copies.drain(..) {
+                    if !outcome.uncertain.contains(&path) {
+                        outcome.uncertain.push(path);
+                    }
+                }
+                return Err(RunError::Stopped(Box::new(outcome)));
+            }
+            if journal.pending_len() == 0 {
+                unflushed_copies.clear();
+            }
         }
 
         outcome.completed = outcome.failed.is_empty()
@@ -363,15 +418,37 @@ impl<'a> Engine<'a> {
             && outcome.uncertain.is_empty()
             && outcome.sources_left.is_empty()
             && !outcome.cancelled;
-        journal
-            .write_now(
-                self.fs,
-                &Record::Done {
-                    completed: outcome.completed,
-                },
-            )
-            .map_err(journal_error)?;
-        journal.flush(self.fs).map_err(journal_error)?;
+        if let Err(error) = journal.write_now(
+            self.fs,
+            &Record::Done {
+                completed: outcome.completed,
+            },
+        ) {
+            // The Done line's flush carries the batched completion records;
+            // while they sit unflushed they are uncertain — the journal
+            // cannot prove them ours. A flush that already pushed them to
+            // the device leaves nothing to doubt. The partial outcome
+            // travels with the error.
+            if journal.pending_len() > 0 {
+                for path in unflushed_copies.drain(..) {
+                    if !outcome.uncertain.contains(&path) {
+                        outcome.uncertain.push(path);
+                    }
+                }
+            }
+            let _ = error;
+            return Err(RunError::Stopped(Box::new(outcome)));
+        }
+        if journal.flush(self.fs).is_err() {
+            if journal.pending_len() > 0 {
+                for path in unflushed_copies.drain(..) {
+                    if !outcome.uncertain.contains(&path) {
+                        outcome.uncertain.push(path);
+                    }
+                }
+            }
+            return Err(RunError::Stopped(Box::new(outcome)));
+        }
         Ok(outcome)
     }
 
@@ -418,11 +495,25 @@ impl<'a> Engine<'a> {
         {
             return Err("the destination parent changed during the operation".to_string());
         }
-        if planned.is_none()
-            && let Some(made) = created_dirs.get(parent)
-            && actual.is_some_and(|identity| identity != *made)
-        {
-            return Err("the destination parent changed during the operation".to_string());
+        if planned.is_none() {
+            // The plan creates this parent, so either the engine made it (a
+            // known identity that must still match) or something is wrong:
+            // fail closed rather than write beside an unverified folder.
+            match created_dirs.get(parent) {
+                Some(made) => {
+                    if actual.is_some_and(|identity| identity != *made) {
+                        return Err(
+                            "the destination parent changed during the operation".to_string()
+                        );
+                    }
+                }
+                None => {
+                    return Err(
+                        "the destination parent this plan was to create is not the engine's own folder"
+                            .to_string(),
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -467,7 +558,7 @@ impl<'a> Engine<'a> {
                     // before anything is written at the new name.
                     if let Err(error) = journal.write_now(
                         self.fs,
-                        &Record::Renamed {
+                        &Record::Retargeted {
                             step: step_index,
                             from: destination.to_string_lossy().to_string(),
                             to: new_destination.to_string_lossy().to_string(),
@@ -622,6 +713,7 @@ impl<'a> Engine<'a> {
         dropped_deletions: &mut BTreeSet<usize>,
         created_dirs: &BTreeMap<PathBuf, FileIdentity>,
         verified_sources: &mut BTreeMap<usize, VerifiedSource>,
+        unflushed_copies: &mut Vec<PathBuf>,
         journal: &mut JournalWriter,
         outcome: &mut Outcome,
         now: Instant,
@@ -697,7 +789,21 @@ impl<'a> Engine<'a> {
                 now,
             )
         {
+            // The copy call has already run: the destination may hold a
+            // complete file whose identity was never journalled. It stays,
+            // uncertain and reported, and the paired deletion is dropped.
+            if self.fs.stat(&destination).is_ok() {
+                outcome.uncertain.push(destination.clone());
+                let _ = journal.write_now(
+                    self.fs,
+                    &Record::UncertainFile {
+                        step: index,
+                        path: destination.to_string_lossy().to_string(),
+                    },
+                );
+            }
             fail_journal(outcome, &destination, error);
+            drop_paired_delete(steps, position, dropped_deletions);
             return;
         }
         match copy_result {
@@ -791,9 +897,11 @@ impl<'a> Engine<'a> {
                 path: destination.clone(),
                 reason: format!("journal: {error}"),
             });
+            drop_paired_delete(steps, position, dropped_deletions);
             return;
         }
         outcome.copied += 1;
+        unflushed_copies.push(destination.clone());
 
         // A move's copy is flushed and confirmed against the source before
         // anything may delete that source (review §5's order: copy completed
@@ -993,7 +1101,7 @@ pub(super) fn delete_source_verified(
     fs: &mut dyn Fs,
     source: &Path,
     step: usize,
-    expected: Option<&VerifiedSource>,
+    expected: &VerifiedSource,
     planned_identity: Option<FileIdentity>,
     journal: &mut JournalWriter,
     _now: Instant,
@@ -1017,8 +1125,7 @@ pub(super) fn delete_source_verified(
             "the source is no longer the file this operation planned to move".to_string(),
         ));
     }
-    if let Some(verified) = expected
-        && let Some(verified_identity) = verified.identity
+    if let Some(verified_identity) = expected.identity
         && hold.identity != verified_identity
     {
         fs.release_hold(hold);
@@ -1037,16 +1144,13 @@ pub(super) fn delete_source_verified(
     };
     // The content must still be what the verified copy holds: a source that
     // changed after its copy was verified keeps its place (gate 9).
-    let journalled_fingerprint = match expected {
-        Some(verified) if verified.fingerprint != fresh.0 => {
-            fs.release_hold(hold);
-            return Err(DeleteSourceError::Failed(
-                "the source changed after its copy was verified".to_string(),
-            ));
-        }
-        Some(verified) => verified.fingerprint.clone(),
-        None => fresh.0.clone(),
-    };
+    if expected.fingerprint != fresh.0 {
+        fs.release_hold(hold);
+        return Err(DeleteSourceError::Failed(
+            "the source changed after its copy was verified".to_string(),
+        ));
+    }
+    let journalled_fingerprint = expected.fingerprint.clone();
     // The irreversible boundary: the flushed intent comes first (PLAN §5.4).
     if let Err(error) = journal.write_now(
         fs,

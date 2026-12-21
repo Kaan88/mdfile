@@ -74,12 +74,27 @@ pub enum Record {
         from: String,
         to: String,
     },
+    /// A keep-both decision moved a step's planned destination to a fresh
+    /// name before anything was written there. Not a filesystem rename: the
+    /// step's own record (Copied, FolderCreated, Renamed) carries the actual
+    /// paths it used.
+    Retargeted {
+        step: usize,
+        from: String,
+        to: String,
+    },
     /// A planned directory exists after `create_dir`.
     FolderCreated { step: usize, path: String },
     /// A directory's times were applied after its contents.
     DirTimesApplied { step: usize },
-    /// An empty source (or undo) directory was removed.
-    DirRemoved { step: usize, path: String },
+    /// An empty source (or undo) directory was removed. `times` carries the
+    /// directory's own times, so undo can recreate a moved source folder as
+    /// it was (PLAN §5.4: a source folder is gone: recreate it).
+    DirRemoved {
+        step: usize,
+        path: String,
+        times: super::fs::Times,
+    },
     /// A cancel was requested; the in-flight file ended cancelled.
     Cancelled { step: usize },
     /// One item failed and the job went on (or stopped) without it.
@@ -108,6 +123,7 @@ impl Record {
             Record::DeleteIntent { .. } => "D",
             Record::SourceDeleted { .. } => "X",
             Record::Renamed { .. } => "R",
+            Record::Retargeted { .. } => "G",
             Record::FolderCreated { .. } => "F",
             Record::DirTimesApplied { .. } => "T",
             Record::DirRemoved { .. } => "E",
@@ -231,6 +247,14 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
                 json_string(to)
             ));
         }
+        Record::Retargeted { step, from, to } => {
+            body.push_str(&format!(
+                "{{\"step\":{},\"from\":{},\"to\":{}}}",
+                step,
+                json_string(from),
+                json_string(to)
+            ));
+        }
         Record::FolderCreated { step, path } => {
             body.push_str(&format!(
                 "{{\"step\":{},\"path\":{}}}",
@@ -241,11 +265,13 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
         Record::DirTimesApplied { step } => {
             body.push_str(&format!("{{\"step\":{}}}", step));
         }
-        Record::DirRemoved { step, path } => {
+        Record::DirRemoved { step, path, times } => {
             body.push_str(&format!(
-                "{{\"step\":{},\"path\":{}}}",
+                "{{\"step\":{},\"path\":{},\"created\":{},\"modified\":{}}}",
                 step,
-                json_string(path)
+                json_string(path),
+                times.created,
+                times.modified
             ));
         }
         Record::Cancelled { step } => {
@@ -543,6 +569,11 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
             from: field_str(payload, "from")?,
             to: field_str(payload, "to")?,
         }),
+        "G" => Some(Record::Retargeted {
+            step: field_usize(payload, "step")?,
+            from: field_str(payload, "from")?,
+            to: field_str(payload, "to")?,
+        }),
         "F" => Some(Record::FolderCreated {
             step: field_usize(payload, "step")?,
             path: field_str(payload, "path")?,
@@ -553,6 +584,10 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
         "E" => Some(Record::DirRemoved {
             step: field_usize(payload, "step")?,
             path: field_str(payload, "path")?,
+            times: super::fs::Times {
+                created: field_i64(payload, "created")?,
+                modified: field_i64(payload, "modified")?,
+            },
         }),
         "K" => Some(Record::Cancelled {
             step: field_usize(payload, "step")?,
@@ -686,6 +721,13 @@ impl JournalWriter {
         self.failed
     }
 
+    /// How many batched records sit unflushed. A runner uses this to tell
+    /// whether the copies it recorded since the last successful flush are
+    /// durable: when a flush fails, everything still pending is.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Flush the pending batch if BATCH_LINES or BATCH_MILLIS says it is due.
     pub fn flush_if_due(&mut self, fs: &mut dyn Fs, now: Instant) -> io::Result<()> {
         let due = match self.oldest_pending {
@@ -709,8 +751,15 @@ impl JournalWriter {
             return Ok(());
         }
         self.oldest_pending = None;
-        for line in std::mem::take(&mut self.pending) {
-            if let Err(error) = fs.journal_append(&self.path, &line) {
+        let mut lines = std::mem::take(&mut self.pending);
+        for (offset, line) in lines.iter().enumerate() {
+            if let Err(error) = fs.journal_append(&self.path, line) {
+                // The un-written lines (this one included) go back to the
+                // pending buffer: the copies they describe are already on
+                // disk, and the journal must keep describing what was done
+                // even through a failed flush (PLAN §5.4).
+                self.pending = lines.split_off(offset);
+
                 self.failed = true;
                 return Err(error);
             }

@@ -19,6 +19,14 @@ fn swapped_source_is_never_deleted() {
         .unwrap_or_else(|error| panic!("{name}: the clean run must succeed, got {error:?}"));
     assert!(clean.completed);
     let total_calls = probe.calls();
+    // The destructive boundary: the call at which the source was removed.
+    // A swap landing before the deletion call must find the file still at
+    // the source; at the deletion call the mutation fires after the removal,
+    // and only a later swap may find it gone.
+    let delete_boundary = *probe
+        .remove_via_calls()
+        .last()
+        .expect("the clean run deletes its source");
 
     for k in 1..=total_calls + 2 {
         let context = format!("{name} k={k}");
@@ -26,43 +34,36 @@ fn swapped_source_is_never_deleted() {
         fake.mutate_at(k, |fs| {
             fs.replace_file("C:/src/f2.txt", b"swapped".to_vec());
         });
-        let outcome = do_run(&mut fake, &request, &decisions, &journal(1));
-        match outcome {
-            Ok(outcome) if outcome.completed => {
-                // The swap landed either before planning (the whole operation
-                // consistently moved the swapped file) or after the deletion
-                // (the moved copy is the verified original). Both are sound:
-                // a swap seen mid-move refuses the deletion instead.
-                let moved = contents_at(&fake, "D:/dst/f2.txt");
-                assert!(
-                    moved == b"beta".to_vec() || moved == b"swapped".to_vec(),
-                    "{context}: the moved file is neither the original nor a consistently planned swap"
-                );
-                if moved == b"swapped".to_vec() {
-                    assert!(
-                        fake.contents(Path::new("C:/src/f2.txt")).is_none(),
-                        "{context}: a swap the operation moved is gone from the source"
-                    );
-                }
-            }
-            Ok(_outcome) => {
-                // The swap landed inside the operation: the deletion was
-                // refused and the swapped file is still at the source.
+        let _outcome = do_run(&mut fake, &request, &decisions, &journal(1));
+        // THE invariant against the old H1 bug: when a swap landed after
+        // the planner read the source and before the hold, the engine must
+        // refuse the deletion — the swapped file stays at the source. A
+        // swap the hold blocked never reached the operation (moved beta is
+        // the verified original); a swap before planning moved the swapped
+        // file consistently.
+        let source = fake.contents(Path::new("C:/src/f2.txt"));
+        let moved = fake.contents(Path::new("D:/dst/f2.txt"));
+        let swap_blocked = fake.blocked_writes().contains(&k);
+        if source.is_none() {
+            // A late swap (k at or after the removal) finds nothing to swap:
+            // source gone with the verified original moved is the sound shape.
+            assert!(
+                swap_blocked || moved == Some(b"swapped".to_vec()) || k >= delete_boundary,
+                "{context}: the source was deleted without either a blocked swap (moved beta), a consistently planned swap (moved swapped), or a late no-op swap; moved={moved:?}"
+            );
+            if swap_blocked {
                 assert_eq!(
-                    contents_at(&fake, "C:/src/f2.txt"),
-                    b"swapped".to_vec(),
-                    "{context}: the swapped file survives"
+                    moved,
+                    Some(b"beta".to_vec()),
+                    "{context}: a hold-blocked swap leaves the verified original moved"
                 );
             }
-            Err(RunError::Journal(_)) => {
-                // The journal died around the same boundary; the source's
-                // fate is recorded or the file is still there.
-                assert!(
-                    fake.contents(Path::new("C:/src/f2.txt")).is_some(),
-                    "{context}: a journal failure must not consume the swapped file"
-                );
-            }
-            Err(other) => panic!("{context}: unexpected run error {other:?}"),
+        } else {
+            assert_eq!(
+                source,
+                Some(b"swapped".to_vec()),
+                "{context}: the source's content is the swap, never half of two worlds"
+            );
         }
     }
 }
@@ -80,38 +81,46 @@ fn changed_source_is_never_deleted() {
         .unwrap_or_else(|error| panic!("{name}: the clean run must succeed, got {error:?}"));
     assert!(clean.completed);
     let total_calls = probe.calls();
+    let delete_boundary = *probe
+        .remove_via_calls()
+        .last()
+        .expect("the clean run deletes its source");
 
     for k in 1..=total_calls + 2 {
-        let context = format!("{name} k={k}");
+        let context = format!("{name} k={k} (delete_boundary={delete_boundary})");
         let mut fake = fixture_move_cross();
         fake.mutate_at(k, |fs| {
             fs.overwrite_file("C:/src/f2.txt", b"edited in place".to_vec());
         });
-        let outcome = do_run(&mut fake, &request, &decisions, &journal(1));
-        match outcome {
-            Ok(outcome) if outcome.completed => {
-                // A swap that landed before planning moves the edited file
-                // consistently; after the deletion, the verified original.
-                let moved = contents_at(&fake, "D:/dst/f2.txt");
-                assert!(
-                    moved == b"beta".to_vec() || moved == b"edited in place".to_vec(),
-                    "{context}: the moved file is neither the original nor a consistently planned edit"
+        let _outcome = do_run(&mut fake, &request, &decisions, &journal(1));
+        // THE invariant against the old H1 bug: when an edit landed after
+        // the planner read the source and before the hold, the engine must
+        // refuse the deletion — the edited file stays at the source. An
+        // edit the hold blocked never reached the operation (moved beta is
+        // the verified original); an edit before planning moved the edited
+        // file consistently.
+        let source = fake.contents(Path::new("C:/src/f2.txt"));
+        let moved = fake.contents(Path::new("D:/dst/f2.txt"));
+        let edit_blocked = fake.blocked_writes().contains(&k);
+        if source.is_none() {
+            // A late edit (k at or after the removal) finds nothing to edit.
+            assert!(
+                edit_blocked || moved == Some(b"edited in place".to_vec()) || k >= delete_boundary,
+                "{context}: the source was deleted without either a blocked edit (moved beta), a consistently planned edit (moved edited), or a late no-op edit; moved={moved:?}"
+            );
+            if edit_blocked {
+                assert_eq!(
+                    moved,
+                    Some(b"beta".to_vec()),
+                    "{context}: a hold-blocked edit leaves the verified original moved"
                 );
             }
-            Ok(_outcome) => {
-                let source = fake.contents(Path::new("C:/src/f2.txt"));
-                assert!(
-                    source == Some(b"edited in place".to_vec()) || source.is_none(),
-                    "{context}: the edited source survives ({source:?})"
-                );
-            }
-            Err(RunError::Journal(_)) => {
-                assert!(
-                    fake.contents(Path::new("C:/src/f2.txt")).is_some(),
-                    "{context}: a journal failure must not consume the edited source"
-                );
-            }
-            Err(other) => panic!("{context}: unexpected run error {other:?}"),
+        } else {
+            assert_eq!(
+                source,
+                Some(b"edited in place".to_vec()),
+                "{context}: the source's content is the edit, never half of two worlds"
+            );
         }
     }
 }

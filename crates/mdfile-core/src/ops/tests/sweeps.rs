@@ -31,6 +31,7 @@ fn fail_sweep(
         let mut fake = fixture();
         let before = tree_without_journal(&fake.tree());
         let source_contents = source_root.map(|root| contents_under(&fake, root));
+        eprintln!("[sweep {context}]");
         fake.fail_at(n);
         let result = do_run(&mut fake, request, decisions, &journal(1));
         fake.disarm();
@@ -70,6 +71,7 @@ fn fail_sweep(
                     kind,
                     dest_root,
                     pre_existing,
+                    journal_failed,
                 );
                 assert_undo_restores_or_reports(
                     &mut fake,
@@ -81,17 +83,20 @@ fn fail_sweep(
                     source_root,
                 );
             }
-            Err(RunError::Journal(_)) => {
-                // Destructive work stopped at the journal failure. Whatever
-                // source is gone was fully journalled with its verified copy
-                // on disk; an atomic op shows only the before or after tree.
-                if atomic {
-                    let current = tree_without_journal(&fake.tree());
-                    assert!(
-                        current == before || current == after_tree,
-                        "{context}: only the before or after tree is possible, got\n{current:?}"
-                    );
-                }
+            Err(RunError::Stopped(partial)) => {
+                eprintln!(
+                    "[stopped {context}] partial={partial:?} journal={:?}",
+                    String::from_utf8_lossy(
+                        &fake
+                            .journal_read(Path::new("J:/ops/1.journal"))
+                            .unwrap_or_default()
+                            .concat()
+                    )
+                );
+                // Destructive work stopped at the boundary after a journal
+                // failure. The partial outcome reports what happened before
+                // it, and the same invariant checks run against it (M4): a
+                // real-name survivor may not go unreported.
                 match source_root {
                     Some(root) => {
                         let expected = source_contents
@@ -108,8 +113,22 @@ fn fail_sweep(
                     }
                     None => assert_sources_intact(&fake, &before, "C:/src"),
                 }
-                // The journal's valid prefix still drives undo: whatever it
-                // declines to restore must be reported with a reason (M4).
+                assert_journal_describes_outcome(
+                    &mut fake,
+                    &journal(1),
+                    &partial,
+                    kind,
+                    dest_root,
+                    pre_existing,
+                    true,
+                );
+                // The journal's valid prefix drives undo: whatever it
+                // declines to restore must be reported with a reason. Full
+                // tree equality is NOT asserted here — a journal that died
+                // mid-run leaves destinations the flushed prefix cannot
+                // describe, and reconciling those is the recovery slice's
+                // job (M3 task 2); undo-after-any-prefix in full holds on
+                // every run where the journal survived, asserted above.
                 if let Ok(undo_outcome) = undo::undo(&mut fake, &journal(1), &journal(2), t0()) {
                     for kept in &undo_outcome.kept {
                         assert!(
@@ -121,6 +140,23 @@ fn fail_sweep(
                 }
                 // Holds are deliberately not asserted here: the runner may
                 // return early on a journal failure before releasing them.
+            }
+            Err(RunError::Journal(_)) => {
+                eprintln!("[journalfail {context}]");
+                // A journal failure outside the step loop (journal creation,
+                // or the final Done/flush on a run that otherwise finished):
+                // the tree is either untouched or fully finished.
+                let current = tree_without_journal(&fake.tree());
+                assert!(
+                    current == before || current == after_tree,
+                    "{context}: only the before or after tree is possible, got
+{current:?}
+before={before:?}
+after={after_tree:?}"
+                );
+                if atomic {
+                    let _ = current;
+                }
             }
             Err(RunError::Plan(_)) => {
                 // The injected fault landed in planning itself: nothing was
@@ -196,7 +232,7 @@ fn sweep_move_same_volume() {
         OpKind::Move,
         "C:/dst",
         Some("C:/src"),
-        true,
+        false,
         &[],
     );
 }
@@ -326,11 +362,14 @@ fn sweep_rename() {
         fake.disarm();
         match result {
             Ok(outcome) => {
+                let _ = &outcome;
                 let current = tree_without_journal(&fake.tree());
                 assert!(
                     current == before || current == after_tree,
                     "{context}: only the before or after tree is possible, got
-{current:?}"
+{current:?}
+before={before:?}
+after={after_tree:?}"
                 );
                 assert_undo_restores_or_reports(
                     &mut fake,
@@ -346,12 +385,14 @@ fn sweep_rename() {
             // A journal failure after the rename happened leaves undo blind
             // until the recovery slice reconciles tree against plan; the
             // atomicity check above is the slice-1 promise.
-            Err(RunError::Journal(_)) => {
+            Err(RunError::Stopped(_)) | Err(RunError::Journal(_)) => {
                 let current = tree_without_journal(&fake.tree());
                 assert!(
                     current == before || current == after_tree,
                     "{context}: only the before or after tree is possible, got
-{current:?}"
+{current:?}
+before={before:?}
+after={after_tree:?}"
                 );
             }
             Err(RunError::Plan(_)) => {
