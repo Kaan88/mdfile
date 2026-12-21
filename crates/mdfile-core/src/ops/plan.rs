@@ -162,7 +162,10 @@ impl Step {
 
     /// Rewrite destination-side paths that live under `old_prefix` to sit under
     /// `new_prefix` (a keep-both decision that renamed the subtree's root).
-    /// Returns false when the step changed nowhere.
+    /// A rewritten CreateDir/CopyFile/Rename also drops its planned parent
+    /// identity: the fresh parent is this plan's own work, and the runner
+    /// revalidates such parents against the folders it created. Returns
+    /// false when the step changed nowhere.
     pub fn retarget(&mut self, old_prefix: &Path, new_prefix: &Path) -> bool {
         fn swap(path: &mut PathBuf, old_prefix: &Path, new_prefix: &Path) -> bool {
             if !path.starts_with(old_prefix) {
@@ -173,13 +176,40 @@ impl Step {
             true
         }
         match self {
-            Step::CreateDir { path, .. }
-            | Step::ApplyDirTimes { path, .. }
-            | Step::CopyFile {
-                destination: path, ..
+            Step::CreateDir {
+                path,
+                parent_identity,
+            } => {
+                let moved = swap(path, old_prefix, new_prefix);
+                if moved {
+                    *parent_identity = None;
+                }
+                moved
             }
-            | Step::Rename { to: path, .. }
-            | Step::RemoveDirIfEmpty { path } => swap(path, old_prefix, new_prefix),
+            Step::ApplyDirTimes { path, .. } => swap(path, old_prefix, new_prefix),
+            Step::CopyFile {
+                destination,
+                parent_identity,
+                ..
+            } => {
+                let moved = swap(destination, old_prefix, new_prefix);
+                if moved {
+                    *parent_identity = None;
+                }
+                moved
+            }
+            Step::Rename {
+                to,
+                parent_identity,
+                ..
+            } => {
+                let moved = swap(to, old_prefix, new_prefix);
+                if moved {
+                    *parent_identity = None;
+                }
+                moved
+            }
+            Step::RemoveDirIfEmpty { path } => swap(path, old_prefix, new_prefix),
             Step::DeleteSource { .. } => false,
         }
     }

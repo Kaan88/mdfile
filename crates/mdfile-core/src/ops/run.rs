@@ -427,8 +427,10 @@ impl<'a> Engine<'a> {
             // The Done line's flush carries the batched completion records;
             // while they sit unflushed they are uncertain — the journal
             // cannot prove them ours. A flush that already pushed them to
-            // the device leaves nothing to doubt. The partial outcome
-            // travels with the error.
+            // the device leaves nothing to doubt. The run never wrote a
+            // durable Done line, so it is NOT complete however far it got
+            // (M1: a caller must never see completed=true here).
+            outcome.completed = false;
             if journal.pending_len() > 0 {
                 for path in unflushed_copies.drain(..) {
                     if !outcome.uncertain.contains(&path) {
@@ -440,6 +442,7 @@ impl<'a> Engine<'a> {
             return Err(RunError::Stopped(Box::new(outcome)));
         }
         if journal.flush(self.fs).is_err() {
+            outcome.completed = false;
             if journal.pending_len() > 0 {
                 for path in unflushed_copies.drain(..) {
                     if !outcome.uncertain.contains(&path) {
@@ -811,16 +814,15 @@ impl<'a> Engine<'a> {
             Err(_error) if progress.cancelled_seen => {
                 // A cancel, including one that arrived on the last callback:
                 // the implementation deleted the partial file, but the engine
-                // stats instead of assuming.
+                // stats instead of assuming — BEFORE journalling, so a dead
+                // journal cannot skip the survivor check (review §4).
+                let survivor = self.fs.stat(&destination).is_ok();
+                if survivor {
+                    outcome.uncertain.push(destination.clone());
+                }
                 if let Err(error) = journal.write_now(self.fs, &Record::Cancelled { step: index }) {
                     fail_journal(outcome, &destination, error);
-                    return;
-                }
-                if self.fs.stat(&destination).is_ok() {
-                    // A cancel on the last callback can leave a real-name
-                    // file; the engine stats instead of assuming, keeps it,
-                    // and says so (review §4).
-                    outcome.uncertain.push(destination.clone());
+                } else if survivor {
                     let _ = journal.write_now(
                         self.fs,
                         &Record::UncertainFile {

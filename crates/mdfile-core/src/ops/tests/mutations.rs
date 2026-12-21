@@ -250,3 +250,53 @@ fn parent_swapped_between_plan_and_execute_is_refused() {
         "the source subtree is untouched"
     );
 }
+
+/// The round-2 review's H2 follow-up: keep-both on a FOLDER whose target
+/// name a file holds. The copies land under the fresh folder name and undo
+/// removes exactly them, leaving the occupying file alone.
+#[test]
+fn folder_keep_both_suffix_and_undo() {
+    let mut fake = fixture_copy();
+    fake.write_file("C:/dst/sub", b"occupying file".to_vec());
+    let keep_both = Decisions {
+        default: Some(ConflictChoice::KeepBoth),
+        per_destination: Default::default(),
+    };
+    let outcome = do_run(
+        &mut fake,
+        &copy_req(&["C:/src/sub"], "C:/dst"),
+        &keep_both,
+        &journal(1),
+    )
+    .expect("the keep-both folder copy succeeds");
+    assert!(outcome.completed, "{outcome:?}");
+    assert_eq!(
+        contents_at(&fake, "C:/dst/sub (2)/s1.txt"),
+        b"gamma".to_vec(),
+        "the subtree copies under the fresh folder name"
+    );
+    assert_eq!(
+        contents_at(&fake, "C:/dst/sub"),
+        b"occupying file".to_vec(),
+        "the occupying file survives"
+    );
+    let undo_outcome = undo::undo(&mut fake, &journal(1), &journal(2), t0()).expect("undo runs");
+    assert_eq!(
+        undo_outcome.restored, 4,
+        "two copies, the fresh folder and its subfolder"
+    );
+    assert!(
+        fake.contents(Path::new("C:/dst/sub (2)")).is_none(),
+        "the fresh folder is gone after undo"
+    );
+    assert_eq!(
+        contents_at(&fake, "C:/dst/sub"),
+        b"occupying file".to_vec(),
+        "the occupying file still survives"
+    );
+    assert_eq!(
+        contents_at(&fake, "C:/src/sub/s1.txt"),
+        b"gamma".to_vec(),
+        "the source tree is untouched"
+    );
+}

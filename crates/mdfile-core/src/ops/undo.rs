@@ -20,11 +20,11 @@
 //! uses ([`super::run`]'s `delete_source_verified`), so a crash during an
 //! undo leaves the same kind of truthful record as any other operation.
 //!
-//! Known gaps, honestly: directory times applied by a forward move are not
-//! restored (only folders the operation created are removed wholesale, which
-//! restores everything about them); the 30-day history and the Operations
-//! panel are later slices; undoing an undo is not this slice's job — it needs
-//! the undo journal to carry its own plan record first.
+//! Known gaps, honestly: directory times of folders the operation created
+//! are not carried on FolderCreated records (only source folders ride their
+//! DirRemoved times back); the 30-day history and the Operations panel are
+//! later slices; undoing an undo is not this slice's job — it needs the undo
+//! journal to carry its own plan record first.
 
 use super::fs::{ContentFingerprint, CopyProgress, Flow, Fs};
 use super::journal::{JournalWriter, Record, read_journal_checked};
@@ -217,13 +217,29 @@ pub fn undo(
                     slot.deleted_source = true;
                 }
             }
-            Record::Retargeted { step, to, .. } => {
-                // A keep-both decision moved the step's planned destination
-                // (run.rs's convention). The step's own record carries the
-                // actual paths; only the copy destination moves here.
-                if let Some(slot) = steps.get_mut(*step) {
-                    slot.actual_destination = Some(PathBuf::from(to));
+            Record::Retargeted { step, from, to } => {
+                // A keep-both decision moved a step's planned destination to
+                // a fresh name before anything was written there. The
+                // runner rewrote every later step's destination in memory,
+                // but the journal's Plan record keeps the planned paths —
+                // so here the same rewrite is applied to every slot whose
+                // destination lives under the old root, the step's own
+                // destination included. For a folder root this moves all
+                // the children; for a single file, just that file.
+                let from_path = PathBuf::from(from);
+                let to_path = PathBuf::from(to);
+                let rewrite = |dest: &mut Option<PathBuf>| {
+                    if let Some(path) = dest
+                        && let Ok(tail) = path.strip_prefix(&from_path)
+                    {
+                        *path = to_path.join(tail);
+                    }
+                };
+                for slot in steps.iter_mut() {
+                    rewrite(&mut slot.planned_destination);
+                    rewrite(&mut slot.actual_destination);
                 }
+                let _ = step;
             }
             Record::Renamed { step, from, to } => {
                 // A real filesystem rename (a same-volume move, a rename
@@ -322,9 +338,7 @@ pub fn undo(
         completed: true,
     };
 
-    eprintln!("[undo] actions={} dir_times={:?}", actions.len(), dir_times);
     for action in &actions {
-        eprintln!("[undo] running {action:?}");
         if writer.failed() {
             // The undo journal is dead: nothing else runs, exactly as a
             // forward operation stops (PLAN §5.4).
@@ -355,10 +369,6 @@ pub fn undo(
         outcome.completed = false;
         UndoError::Journal(format_io(undo_journal, &error))
     })?;
-    eprintln!(
-        "[undo] done, restored={} kept={:?}",
-        outcome.restored, outcome.kept
-    );
     Ok(outcome)
 }
 
