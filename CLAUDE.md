@@ -11,22 +11,30 @@ For `test.ps1` use a temporary profile/settings,
 `MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, `MDFILE_SKIP_DISCOVERY=1`, Cargo offline.
 See README for the preview.**
 
-**On this branch (`m3/01-ops-fake-core`, 2026-12-21):** M3 task 1 — the F3 operation
-engine's fake-file-system core — lives in `crates/mdfile-core/src/ops/`: the `Fs`
-trait, the fault-injecting `FakeFs`, the journalled executor, the planner, undo, and
-the invariant suite (41 tests; fail the n-th call for every n per operation kind,
-crash durability, undo after any prefix, mutation scenarios for acceptance gates
-9/10/11/16, keep-both folder undo). It covers copy, move (same-volume rename and the
-verified cross-volume flow), rename (case-only) and new folder; replace, the
-Recycle Bin, permanent delete, pause/resume and crash recovery are later M3 tasks
-(PLAN §9 "M3 broken into tasks"). The full gate passes locally: fmt, clippy
-`-D warnings`, 534 tests, 0 failed. Independent GLM-5.4 review: **READY** (round 3;
-rounds 1–2 found 5 HIGH + 12 MEDIUM, all fixed; round 3's three MEDIUMs — outcome
-truth on tail journal failure, folder keep-both undo, cancel survivor check — fixed
-in 9436aba). Do not push or merge without the owner. Known accepted LOWs, recorded
-in the round-3 report: seq-continuity validation, journal_close/end-of-job hold
-release, reading fingerprints through the hold, fabricated Holds, UTF-16 journal
-names (gate 18).
+**On this branch (`m3/02-crash-recovery`, 2026-12-21):** M3 task 2 — crash recovery
+(PLAN §9 task 2; the §5.4 reconciliation table) — lives in `crates/mdfile-core/src/ops/`:
+`recover.rs` classifies a crashed run's journal against the world (ownership by the
+recorded identity; complete-content survivors; uncertain real-name files kept and
+reported; foreign identities untouched; size never proof), and `Engine::resume`
+finishes the job through the engine's ordinary paths (redo over mdfile's own
+hold-proven partial, verified deletions on the journal's flushed intents or freshly
+derived, accepted survivors recorded so undo can account for them, every
+recorded-done step re-recorded into the fresh journal). The fresh journal never
+replaces the crashed one (retention, enforced); cancelled jobs are refused. The
+fake's crash now STOPS the process: every later call fails at the door, so sweeps
+rest on a real power cut. `FaultFs`-style invariant sweeps run resume over every
+crash point of every operation kind with per-cell pinned classes (no-ask cells must
+complete onto the clean tree; ask cells keep their survivors byte-identical).
+Full gate: fmt, clippy `-D warnings`, 593 tests, 0 failed (task 1's 534 + 44
+recovery + fixture-fidelity fixes). Independent GLM-5.4 (low) review: **READY**
+(round 2; round 1 NOT READY with 4 HIGH — retarget-safe resume, journal-path
+refusal, honest crash model, sweep pinning — all fixed in 7656b16). Round 2's
+residual MEDIUMs, accepted as follow-ups, recorded here: (1) the fresh journal
+carries no DestIdentity for re-recorded/accepted copies, so undo on a
+resume-produced journal falls back to content-proof (still hold-gated); (2) the
+sweep pinning lacks a per-kind completion floor and Foreign/SourceChanged path
+snapshots. Plus LOWs: journal-path refusal is lexical, stale doc fragments
+(cleaned). Do not merge without the owner.
 
 ## Read first
 

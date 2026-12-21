@@ -115,9 +115,9 @@ pub struct StepReconciliation {
 /// A flushed `DeleteIntent`, carried to the resume executor verbatim: the
 /// permission to delete one source, proven by the identity and content
 /// fingerprint the copy was verified against. `source` is the path the
-/// intent names (the resume accounting re-records it verbatim);
-/// now; the engine's verified-deletion primitive takes the identity and
-/// fingerprint directly.
+/// intent names (the resume accounting re-records it verbatim into its
+/// fresh journal); the engine's verified-deletion primitive takes the
+/// identity and fingerprint directly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeleteIntentRecord {
     pub source: PathBuf,
@@ -255,6 +255,7 @@ impl core::fmt::Display for RecoverError {
 #[derive(Clone, Default)]
 /// The journal-wide facts `fold_record` fills in: everything that is not
 /// one step's fold.
+#[derive(Debug)]
 struct JournalFacts {
     delete_intents: BTreeMap<usize, DeleteIntentRecord>,
     uncertain: Vec<(PathBuf, String)>,

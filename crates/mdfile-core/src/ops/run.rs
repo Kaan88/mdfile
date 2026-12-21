@@ -503,7 +503,9 @@ impl<'a> Engine<'a> {
         // The retention rule, enforced rather than assumed: a resume that
         // wrote its fresh journal onto the crashed journal it reconciled
         // would forge a second header and plan into the record of what
-        // happened before.
+        // happened before. The comparison is lexical: callers pass the same
+        // form of the path they reconciled (the reconciliation carries it
+        // verbatim from its own journal open).
         if journal_path == reconciliation.journal_path {
             return Err(RunError::Journal(
                 "resume refuses to write onto the crashed journal it reconciled".to_string(),
@@ -774,7 +776,6 @@ impl<'a> Engine<'a> {
                     to: to.clone(),
                 },
             ) {
-                let _ = step;
                 return Err(RunError::Journal(format!("journal: {error}")));
             }
         }
@@ -1341,6 +1342,23 @@ impl<'a> Engine<'a> {
                 return;
             }
         };
+        // A survivor whose source can still answer must still match it:
+        // re-check BEFORE the fresh journal records the acceptance, so a
+        // declined survivor is never described as the job's output.
+        if !verify
+            && self.fs.stat(source).is_ok()
+            && let (Ok(source_fp), Ok(dest_fp)) = (
+                self.fs.fingerprint(source),
+                self.fs.fingerprint(destination),
+            )
+            && source_fp != dest_fp
+        {
+            outcome.failed.push(Failed {
+                path: destination.to_path_buf(),
+                reason: "the survivor no longer matches its source".to_string(),
+            });
+            return;
+        }
         if let Err(error) = journal.write_now(
             self.fs,
             &Record::Copied {
@@ -1356,21 +1374,6 @@ impl<'a> Engine<'a> {
         // Tallies count bytes THIS run moved; an accepted survivor was
         // copied by nobody here, only accounted for.
         if !verify {
-            // A plain copy's acceptance re-checks its source while the
-            // source can still answer: a survivor whose source changed
-            // since reconciliation is the table's ask, not an acceptance.
-            if let Ok(_source_info) = self.fs.stat(source)
-                && let (Ok(source_fp), Ok(dest_fp)) = (
-                    self.fs.fingerprint(source),
-                    self.fs.fingerprint(destination),
-                )
-                && source_fp != dest_fp
-            {
-                outcome.failed.push(Failed {
-                    path: destination.to_path_buf(),
-                    reason: "the survivor no longer matches its source".to_string(),
-                });
-            }
             return;
         }
         // A move's survivor finishes like a verified copy: the source must
