@@ -232,7 +232,13 @@ pub fn undo(
                     if let Some(path) = dest
                         && let Ok(tail) = path.strip_prefix(&from_path)
                     {
-                        *path = to_path.join(tail);
+                        // An empty tail means the path IS the prefix;
+                        // joining it would leave a trailing separator.
+                        *path = if tail.as_os_str().is_empty() {
+                            to_path.clone()
+                        } else {
+                            to_path.join(tail)
+                        };
                     }
                 };
                 for slot in steps.iter_mut() {

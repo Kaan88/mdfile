@@ -1712,6 +1712,7 @@ fn torn_journal_still_undoes_precisely() {
     .expect("the happy move succeeds");
     assert!(outcome.completed);
     fake.crash();
+    fake.disarm(); // the fresh process the crash model simulates
     fake.crash_torn_journal();
     let entries = read_journal(&mut fake, &journal(1)).expect("the torn journal still reads");
     assert!(

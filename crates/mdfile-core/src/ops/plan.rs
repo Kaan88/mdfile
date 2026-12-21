@@ -162,9 +162,12 @@ impl Step {
 
     /// Rewrite destination-side paths that live under `old_prefix` to sit under
     /// `new_prefix` (a keep-both decision that renamed the subtree's root).
-    /// A rewritten CreateDir/CopyFile/Rename also drops its planned parent
-    /// identity: the fresh parent is this plan's own work, and the runner
-    /// revalidates such parents against the folders it created. Returns
+    /// A rewritten step whose PARENT DIRECTORY moved (a child of the renamed
+    /// root) also drops its planned parent identity: the fresh parent is
+    /// this plan's own work, and the runner revalidates such parents against
+    /// the folders it created. A step whose own NAME moved inside the same
+    /// parent keeps its parent identity: the parent is exactly the one the
+    /// plan recorded, and a resumed step revalidates against it. Returns
     /// false when the step changed nowhere.
     pub fn retarget(&mut self, old_prefix: &Path, new_prefix: &Path) -> bool {
         fn swap(path: &mut PathBuf, old_prefix: &Path, new_prefix: &Path) -> bool {
@@ -172,8 +175,16 @@ impl Step {
                 return false;
             }
             let tail = path.strip_prefix(old_prefix).unwrap_or(path).to_path_buf();
-            *path = new_prefix.join(tail);
-            true
+            // The path may BE the prefix (a keep-both rewrote the step's own
+            // destination): joining an empty tail would leave a trailing
+            // separator, and a parent() of that is the file itself.
+            let parent_changed = !tail.as_os_str().is_empty();
+            *path = if parent_changed {
+                new_prefix.join(tail)
+            } else {
+                new_prefix.to_path_buf()
+            };
+            parent_changed
         }
         match self {
             Step::CreateDir {

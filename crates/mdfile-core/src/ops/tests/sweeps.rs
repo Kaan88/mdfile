@@ -277,6 +277,7 @@ fn sweep_crash_move_cross_volume() {
         let expected = contents_under(&fake, "C:/src");
         fake.crash_at(n);
         let _outcome = do_run(&mut fake, &request, &decisions, &journal(1));
+        fake.disarm(); // the fresh process the crash model simulates
         assert_move_sources_accounted(&mut fake, &before, &expected, &journal(1), "C:/src", true);
         assert_crash_complete_copies_sound(&mut fake, &journal(1));
         assert_eq!(
@@ -324,6 +325,7 @@ fn sweep_crash_move_cross_volume_folder() {
         let expected = contents_under(&fake, "C:/src");
         fake.crash_at(n);
         let _outcome = do_run(&mut fake, &request, &decisions, &journal(1));
+        fake.disarm(); // the fresh process the crash model simulates
         assert_move_sources_accounted(&mut fake, &before, &expected, &journal(1), "C:/src", true);
         assert_crash_complete_copies_sound(&mut fake, &journal(1));
         assert_eq!(

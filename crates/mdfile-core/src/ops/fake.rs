@@ -31,6 +31,12 @@
 //! through, so it models lost cached data, not lost metadata; recorded as a
 //! simplification. Free space is derived (see [`FakeFs::mount`]), so its
 //! recomputation from the surviving durable content falls out by construction.
+//! The crash also STOPS the process: from the crashed call on, every later
+//! trait call fails at the door, so the engine under test ends its run the
+//! way a real power cut ends it — no further journal lines, no further
+//! deletions. (Earlier revisions let the run continue past the collapse,
+//! which quietly wrote post-crash records no real crash would produce;
+//! recorded here because several older tests were built on that shape.)
 //!
 //! Determinism: `BTreeMap` everywhere and never a `HashMap`, no threads, no
 //! clock; entries created without an explicit time get
@@ -179,6 +185,10 @@ pub struct FakeFs {
     blocked_writes: Vec<usize>,
     arm: Option<Arm>,
     mutation: Option<Mutation>,
+    /// Set by [`FakeFs::crash`]: the process is dead, and every later call
+    /// fails at the door — a surviving caller's loop ends the way a real
+    /// crash ends a run, instead of carrying on past the power cut.
+    crashed: bool,
     /// Armed by [`FakeFs::crash_torn_journal`]; see [`Fs::journal_read`].
     torn_tail: bool,
     next_volume_id: u64,
@@ -204,6 +214,7 @@ impl FakeFs {
             arm: None,
             mutation: None,
             torn_tail: false,
+            crashed: false,
             next_volume_id: 1,
         }
     }
@@ -471,6 +482,10 @@ impl FakeFs {
     pub fn disarm(&mut self) {
         self.arm = None;
         self.mutation = None;
+        // Disarming stands in for booting the fresh process the crash model
+        // simulates: post-crash introspection (reconcile, resume, the
+        // suite's reads) runs in that new process, where nothing is dead.
+        self.crashed = false;
     }
     /// Arm a one-shot crash at trait call `call`: the counted call executes
     /// normally, then [`FakeFs::crash`] runs immediately (own errors included).
@@ -502,6 +517,10 @@ impl FakeFs {
         }
         self.holds.clear();
         self.torn_tail = false;
+        // The process is dead from here on: every later call fails at the
+        // door (see [`FakeFs::crashed`]). A crash that let the engine keep
+        // journalling and deleting would model a power cut nobody had.
+        self.crashed = true;
     }
     /// Arm the torn-tail flag: [`Fs::journal_read`] then truncates the last
     /// durable line to half its bytes in the returned data (the store keeps
@@ -571,6 +590,13 @@ impl FakeFs {
     /// work, a Crash runs after it (even on the work's own error).
     fn guarded<T>(&mut self, op: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
         self.calls += 1;
+        if self.crashed {
+            // The crash already happened; the caller's process is a dead one
+            // making a call from beyond the power cut. Nothing runs.
+            return Err(io::Error::other(
+                "the process crashed; no call runs after it",
+            ));
+        }
         let mutation = self
             .mutation
             .take_if(|m| m.at_call == self.calls)

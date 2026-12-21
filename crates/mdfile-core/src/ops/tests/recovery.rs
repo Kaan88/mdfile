@@ -40,13 +40,10 @@
 //!    instance allocates fresh ones) and exclude the journal volume, the way
 //!    the existing tests exclude it; file contents are compared byte for
 //!    byte over the relevant roots.
-//! 4. `reconcile`'s unknown-record refusal is not pinned here: no helper
-//!    exists to forge a checksum-valid line of an unknown kind (the checksum
-//!    lives inside `journal.rs`), and hand-building one would fork the
-//!    writer's format. `NoJournal` is pinned.
-//! 5. `resume` takes a plain monotonic tick, not an `Instant`: one
-//!    deterministic constant stands in, which keeps the time-based batch
-//!    flush inert exactly as it is within one `execute` call.
+//! 4. `reconcile`'s unknown-record refusal is pinned over in `recover.rs`'s
+//!    own tests (a hand-built checksum-valid line of an unknown kind); this
+//!    file pins the `NoJournal` refusal.
+//! 5. `resume` takes one `Instant` for the whole run, as `execute` does.
 //! 6. The reconciliation is assumed to cover every planned step under the
 //!    plan's step numbers, and resume is assumed to journal onto the fresh
 //!    journal what it accepted, so undo can reverse it (the survivor test
@@ -246,6 +243,25 @@ fn crash_and_resume_case(
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
+    // The cell's expected class, decided from the reconciliation BEFORE
+    // resume runs: a crash whose verdicts name no ask (uncertain, foreign,
+    // changed source) owes a completed job on the clean tree — the resume
+    // invariant. A cell with an ask must keep those files byte-identical
+    // and report, never claim completion. Pinned per cell so a regression
+    // that quietly turns a clean cell into kept-and-reported (or the
+    // reverse) cannot pass.
+    let kept_before: Vec<(PathBuf, Option<Vec<u8>>)> = uncertain
+        .iter()
+        .map(|path| (path.clone(), fake.contents(path)))
+        .collect();
+    let has_ask = reconciliation.steps.iter().any(|found| {
+        matches!(
+            found.verdict,
+            StepVerdict::Uncertain { .. }
+                | StepVerdict::Foreign
+                | StepVerdict::SourceChanged { .. }
+        )
+    });
     let resume_result = {
         let mut engine = Engine::new(&mut fake);
         let mut progress = ResumeProgress;
@@ -261,6 +277,10 @@ fn crash_and_resume_case(
     let resumed = match resume_result {
         Ok(outcome) => {
             if outcome.completed {
+                assert!(
+                    !has_ask,
+                    "{context}: a resume with an outstanding ask may not claim completion: {outcome:?}"
+                );
                 assert_eq!(
                     comparable(&fake),
                     clean.tree,
@@ -287,6 +307,11 @@ fn crash_and_resume_case(
                 }
             } else {
                 assert!(
+                    has_ask,
+                    "{context}: without a verdict naming an ask, the resume invariant demands \
+                     the completed clean tree: {outcome:?}"
+                );
+                assert!(
                     !(outcome.uncertain.is_empty()
                         && outcome.skipped.is_empty()
                         && outcome.failed.is_empty()
@@ -298,6 +323,10 @@ fn crash_and_resume_case(
         }
         Err(RunError::Stopped(partial)) => {
             assert!(
+                has_ask,
+                "{context}: a stopped resume without an outstanding ask breaks the invariant: {partial:?}"
+            );
+            assert!(
                 !(partial.uncertain.is_empty()
                     && partial.skipped.is_empty()
                     && partial.failed.is_empty()
@@ -308,9 +337,19 @@ fn crash_and_resume_case(
         }
         Err(error) => panic!("{context}: unexpected resume error {error:?}"),
     };
+    // Every survivor the reconciliation named is still there, byte for byte:
+    // recovery keeps, it never consumes.
+    for (path, before) in &kept_before {
+        assert_eq!(
+            &fake.contents(path),
+            before,
+            "{context}: the kept survivor {} changed across the resume",
+            path.display()
+        );
+    }
     for path in &uncertain {
         assert!(
-            fake.contents(path).is_some(),
+            fake.stat(path).is_ok(),
             "{context}: the reconciliation's uncertain survivor {} may not be destroyed",
             path.display()
         );
@@ -1172,9 +1211,104 @@ fn reconcile_refuses_unknown_journal_shape() {
             reconciliation.steps.len()
         ),
     }
-    // The unknown-record refusal is not pinned here: no helper exists to
-    // forge a checksum-valid line of an unknown kind, and hand-building one
-    // would fork the writer's format (see the module's honest gaps).
+    // The unknown-record refusal lives in recover.rs's own tests, which
+    // forge a checksum-valid unknown-kind line without forking the writer's
+    // format.
+}
+
+/// A keep-both decision retargeted the destination, the copy completed at
+/// the fresh name, and then the job crashed. The reconciliation carries the
+/// retargeted steps and the rewrite records; resume must work on the FRESH
+/// name (never re-reading or re-recording the planned one, which the
+/// occupant holds), land on the clean tree, and undo of the fresh journal
+/// must remove exactly the fresh-name copy, leaving the occupant alone.
+#[test]
+fn resume_after_keep_both_retarget_uses_the_fresh_name() {
+    let name = "resume_after_keep_both_retarget";
+    let request = copy_req(&["C:/src/f1.txt"], "C:/dst");
+    let keep_both = Decisions {
+        default: Some(ConflictChoice::KeepBoth),
+        per_destination: Default::default(),
+    };
+    let clean = snapshot_clean(
+        name,
+        fixture_keep_both,
+        &request,
+        &keep_both,
+        &["C:/src", "C:/dst"],
+    );
+    // Plant the world: the retarget journalled, the copy complete at the
+    // fresh name, the completion not recorded, the job not done.
+    let (k, mut fake) = find_crash_world(
+        name,
+        fixture_keep_both,
+        &request,
+        &keep_both,
+        clean.total_calls,
+        &|fake| {
+            let records = journal_records(fake, &journal(1));
+            let retargeted = records
+                .iter()
+                .any(|entry| matches!(&entry.record, Record::Retargeted { .. }));
+            let copied = records
+                .iter()
+                .any(|entry| matches!(&entry.record, Record::Copied { step: 0, .. }));
+            retargeted
+                && copied
+                && !records
+                    .iter()
+                    .any(|entry| matches!(&entry.record, Record::Done { .. }))
+                && fake.contents(Path::new("C:/dst/f1 (2).txt")).is_some()
+        },
+    );
+    let context = format!("{name} k={k}");
+    let reconciliation = reconcile(&mut fake, &journal(1))
+        .unwrap_or_else(|error| panic!("{context}: reconcile failed: {error:?}"));
+    assert!(
+        !reconciliation.retargets.is_empty(),
+        "{context}: the reconciliation carries the rewrite records"
+    );
+    let outcome = {
+        let mut engine = Engine::new(&mut fake);
+        let mut progress = ResumeProgress;
+        engine
+            .resume(
+                &reconciliation,
+                &journal(2),
+                &keep_both,
+                true,
+                resume_now(),
+                &mut progress,
+            )
+            .unwrap_or_else(|error| panic!("{context}: resume failed: {error:?}"))
+    };
+    assert!(
+        outcome.completed,
+        "{context}: the resumed job completes: {outcome:?}"
+    );
+    assert_eq!(
+        comparable(&fake),
+        clean.tree,
+        "{context}: the resumed tree is the clean tree (the fresh name, occupant intact)"
+    );
+    assert_eq!(
+        contents_at(&fake, "C:/dst/f1.txt"),
+        b"original".to_vec(),
+        "{context}: the occupant keeps its bytes"
+    );
+    // Undo of the resumed job removes exactly the fresh-name copy.
+    let undo_outcome = undo::undo(&mut fake, &journal(2), &journal(3), t0())
+        .unwrap_or_else(|error| panic!("{context}: undo failed: {error:?}"));
+    assert_eq!(
+        undo_outcome.restored, 1,
+        "{context}: undo removes the one resumed copy"
+    );
+    assert!(fake.contents(Path::new("C:/dst/f1 (2).txt")).is_none());
+    assert_eq!(
+        contents_at(&fake, "C:/dst/f1.txt"),
+        b"original".to_vec(),
+        "{context}: the occupant still keeps its bytes after undo"
+    );
 }
 
 /// Crash during new-folder creation and during a same-volume rename at
@@ -1240,4 +1374,67 @@ fn no_op_safe_sweep(
             );
         }
     }
+}
+
+#[test]
+fn zz_diag_rename_k9() {
+    let name = "diag_rename_k9";
+    let request = Request::Rename {
+        path: PathBuf::from("C:/src/f1.txt"),
+        new_name: "F1.TXT".to_string(),
+    };
+    let decisions = skip_decisions();
+    let clean = snapshot_clean(name, fixture_move_same, &request, &decisions, &["C:/src"]);
+    let k = 9;
+    let arm = crash_and_resume_case(
+        name,
+        k,
+        fixture_move_same,
+        &request,
+        &decisions,
+        OpKind::Rename,
+        &clean,
+    );
+    println!("plan steps: {:?}", clean_first_plan(&arm));
+    {
+        let mut fake = fixture_move_same();
+        fake.crash_at(9);
+        let _ = do_run(&mut fake, &request, &decisions, &journal(1));
+        let calls = fake.calls();
+        fake.disarm();
+        println!(
+            "DIAG crashed run calls={calls} source_present={:?} inter={:?} final={:?} ren_lines={:?}",
+            fake.contents(Path::new("C:/src/f1.txt")),
+            fake.contents(Path::new("C:/src\\f1.txt (renaming 2)")),
+            fake.contents(Path::new("C:/src\\F1.TXT")),
+            journal_records(&mut fake, &journal(1))
+                .iter()
+                .filter_map(|e| match &e.record {
+                    Record::Renamed { from, to, .. } => Some((from.clone(), to.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    println!(
+        "reconciliation: {:?}",
+        arm.reconciliation.as_ref().map(|r| (
+            r.end.clone(),
+            r.steps
+                .iter()
+                .map(|s| (s.step, s.state.clone(), s.verdict.clone()))
+                .collect::<Vec<_>>(),
+        ))
+    );
+    println!("resumed: {:?}", arm.resumed);
+    for entry in &arm.final_tree {
+        println!("  final: {entry:?}");
+    }
+}
+
+fn clean_first_plan(arm: &CrashResumeArm) -> Vec<String> {
+    arm.reconciliation
+        .as_ref()
+        .map(|r| r.plan.iter().map(|s| format!("{s:?}")).collect())
+        .unwrap_or_default()
 }

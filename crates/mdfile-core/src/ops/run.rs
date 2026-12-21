@@ -49,8 +49,8 @@
 //!
 //! # Honest gaps
 //!
-//! No pause or resume (the in-flight file ends cancelled or failed; PAUSE
-//! comes with the real `CopyFile2` adapter), no parallel device budgets
+//! No pause (the in-flight file ends cancelled or failed; PAUSE comes with
+//! the real `CopyFile2` adapter), no parallel device budgets
 //! (later M3 slice), no replace flow (a `Replace` decision is refused), and
 //! the time-based batch flush is inert within one `execute` call because the
 //! caller supplies a single `Instant` — the job queue drives time in a later
@@ -473,6 +473,12 @@ impl<'a> Engine<'a> {
     /// for complete survivors; declining (or any foreign, uncertain or
     /// changed-source finding) keeps the file and reports it, and the resumed
     /// outcome is then not `completed`.
+    ///
+    /// Resuming a journal whose `Done` line already stands is a pure
+    /// accounting no-op: every step counts as recorded, the fresh journal
+    /// re-describes the finished job, and nothing touches the world. A
+    /// cancelled job is refused — starting the job again is the way back,
+    /// not resume.
     pub fn resume(
         &mut self,
         reconciliation: &Reconciliation,
@@ -482,14 +488,37 @@ impl<'a> Engine<'a> {
         now: Instant,
         control: &mut dyn JobControl,
     ) -> Result<Outcome, RunError> {
-        // The full original step list, at their original indices: the fresh
-        // journal's Plan record and every record's step index stay aligned
-        // with what undo reads back.
+        // The crashed run's OWN steps — every `Retargeted` rewrite applied —
+        // at their original indices. Executing the planned names instead
+        // would fingerprint and re-record names a keep-both decision may
+        // have given to someone else's file; the fresh journal's Plan record
+        // keeps the planned names, with the rewrites re-journalled first.
         let mut steps: Vec<(usize, Step)> =
-            reconciliation.plan.iter().cloned().enumerate().collect();
+            reconciliation.working.iter().cloned().enumerate().collect();
         if steps.len() != reconciliation.steps.len() {
             return Err(RunError::Plan(
                 "the reconciliation does not cover every planned step".to_string(),
+            ));
+        }
+        // The retention rule, enforced rather than assumed: a resume that
+        // wrote its fresh journal onto the crashed journal it reconciled
+        // would forge a second header and plan into the record of what
+        // happened before.
+        if journal_path == reconciliation.journal_path {
+            return Err(RunError::Journal(
+                "resume refuses to write onto the crashed journal it reconciled".to_string(),
+            ));
+        }
+        // A cancelled job ended by the user's decision: resuming it would
+        // run steps the user cancelled. Starting the job again is the way
+        // back, not resume.
+        if reconciliation
+            .steps
+            .iter()
+            .any(|found| found.state == StepState::Cancelled)
+        {
+            return Err(RunError::Plan(
+                "the job was cancelled by request; start it again instead of resuming".to_string(),
             ));
         }
         let kind = reconciliation.kind;
@@ -517,7 +546,14 @@ impl<'a> Engine<'a> {
             let found = &reconciliation.steps[position];
             let action = match step {
                 Step::CreateDir { path, .. } => match (&found.state, &found.verdict) {
-                    (_, StepVerdict::Completed) => {
+                    // Only a journalled `FolderCreated` makes the folder this
+                    // job's own work: re-recording one for a folder the plan
+                    // merely merged into would let undo remove a folder the
+                    // user had before the job. A folder that exists without
+                    // its line (the crash ate the record) simply re-runs the
+                    // create — `AlreadyExists` merges silently, nothing is
+                    // journalled, the folder is nobody's to remove.
+                    (StepState::Completed, StepVerdict::Completed) => {
                         // The folder exists; children revalidate against it.
                         match self.fs.stat(path) {
                             Ok(info) => match info.identity {
@@ -722,11 +758,26 @@ impl<'a> Engine<'a> {
             actions.push(action);
         }
 
-        // The fresh journal carries the full original step list so record
-        // indices stay index-aligned with the plan (what undo reads back).
-        let planned: Vec<Step> = steps.iter().map(|(_, step)| step.clone()).collect();
+        // The fresh journal carries the full PLANNED step list so record
+        // indices stay index-aligned with what undo reads back; the rewrites
+        // are re-journalled first, in journal order, keeping the convention
+        // that a `Retargeted` line precedes any record at the fresh name.
+        let planned: Vec<Step> = reconciliation.plan.clone();
         let mut journal =
             JournalWriter::create(self.fs, journal_path, kind, &planned).map_err(journal_error)?;
+        for (step, from, to) in &reconciliation.retargets {
+            if let Err(error) = journal.write_now(
+                self.fs,
+                &Record::Retargeted {
+                    step: *step,
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+            ) {
+                let _ = step;
+                return Err(RunError::Journal(format!("journal: {error}")));
+            }
+        }
 
         for position in 0..steps.len() {
             if dropped_deletions.contains(&position) {
@@ -778,6 +829,12 @@ impl<'a> Engine<'a> {
                         now,
                     ) {
                         fail_journal(&mut outcome, step.primary_path(), error);
+                    } else {
+                        // The re-recorded completion sits in the writer's
+                        // pending buffer like any copy's: a flush failure
+                        // must turn it uncertain in the partial outcome,
+                        // exactly as execute's copies do.
+                        unflushed_copies.push(step.primary_path().to_path_buf());
                     }
                     // A move's copy counts as done only with its Verified
                     // proof, and the next reconciliation reads this journal
@@ -821,16 +878,21 @@ impl<'a> Engine<'a> {
                     }
                 }
                 (ResumeAction::Recorded, Step::RemoveDirIfEmpty { path }) => {
-                    // The folder is gone; its recorded times lived in the
-                    // crashed journal and are not carried across, so undo of
-                    // THIS journal recreates the folder with default times
-                    // (an honest gap, recorded here).
+                    // The crashed journal's `DirRemoved` record carried the
+                    // folder's own times; they are re-recorded so undo of
+                    // THIS journal can recreate the moved source folder as
+                    // it was. (Times are `None` only when the record itself
+                    // was absent — then the folder was not this job's to
+                    // remove, and no record is written.)
+                    let Some(times) = found_dir_times(reconciliation, index) else {
+                        continue;
+                    };
                     if let Err(error) = journal.append(
                         self.fs,
                         Record::DirRemoved {
                             step: index,
                             path: path.to_string_lossy().to_string(),
-                            times: Times::default(),
+                            times,
                         },
                         now,
                     ) {
@@ -869,7 +931,11 @@ impl<'a> Engine<'a> {
                     },
                     _,
                 ) => {
-                    if *uncertain && !outcome.uncertain.contains(path) {
+                    // An entry is listed among the uncertain files only
+                    // while it still exists: a kept ask about a file that
+                    // is not there is a skipped item, not a surviving one.
+                    if *uncertain && self.fs.stat(path).is_ok() && !outcome.uncertain.contains(path)
+                    {
                         outcome.uncertain.push(path.clone());
                     }
                     outcome.skipped.push(Skipped {
@@ -1287,8 +1353,24 @@ impl<'a> Engine<'a> {
             drop_paired_delete(steps, position, dropped_deletions);
             return;
         }
-        outcome.copied += 1;
+        // Tallies count bytes THIS run moved; an accepted survivor was
+        // copied by nobody here, only accounted for.
         if !verify {
+            // A plain copy's acceptance re-checks its source while the
+            // source can still answer: a survivor whose source changed
+            // since reconciliation is the table's ask, not an acceptance.
+            if let Ok(_source_info) = self.fs.stat(source)
+                && let (Ok(source_fp), Ok(dest_fp)) = (
+                    self.fs.fingerprint(source),
+                    self.fs.fingerprint(destination),
+                )
+                && source_fp != dest_fp
+            {
+                outcome.failed.push(Failed {
+                    path: destination.to_path_buf(),
+                    reason: "the survivor no longer matches its source".to_string(),
+                });
+            }
             return;
         }
         // A move's survivor finishes like a verified copy: the source must
@@ -1651,6 +1733,15 @@ impl<'a> Engine<'a> {
                 if existing_is_dir && kind != super::OpKind::NewFolder {
                     // Silent merge (PLAN §3.8: folders merge without a
                     // question unless a file and a folder share a name).
+                    // The plan's children revalidate their parent against
+                    // the folder the plan meant to create: the merged one
+                    // is the baseline from here on, identity as it stands
+                    // right now.
+                    if let Ok(info) = self.fs.stat(&path)
+                        && let Some(identity) = info.identity
+                    {
+                        created_dirs.insert(path.clone(), identity);
+                    }
                 } else {
                     match self.resolve_taken_destination(
                         &path, decisions, steps, position, journal, index, outcome,
@@ -2280,6 +2371,14 @@ fn drop_paired_delete(steps: &[(usize, Step)], position: usize, dropped: &mut BT
     if let Some(offset) = paired_delete_position(steps, position) {
         dropped.insert(offset);
     }
+}
+
+/// The times a `DirRemoved` record carried for a step, for the accounting.
+fn found_dir_times(reconciliation: &Reconciliation, index: usize) -> Option<Times> {
+    reconciliation
+        .steps
+        .get(index)
+        .and_then(|found| found.dir_times)
 }
 
 /// The paired `CopyFile` that precedes a `DeleteSource`, if any: the mirror
