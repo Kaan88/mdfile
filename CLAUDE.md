@@ -14,13 +14,19 @@ See README for the preview.**
 **On this branch (`m3/01-ops-fake-core`, 2026-12-21):** M3 task 1 — the F3 operation
 engine's fake-file-system core — lives in `crates/mdfile-core/src/ops/`: the `Fs`
 trait, the fault-injecting `FakeFs`, the journalled executor, the planner, undo, and
-the invariant suite (32 tests; fail the n-th call for every n per operation kind,
-crash durability, undo after any prefix). It covers copy, move (same-volume rename
-and the verified cross-volume flow), rename (case-only) and new folder; replace, the
+the invariant suite (41 tests; fail the n-th call for every n per operation kind,
+crash durability, undo after any prefix, mutation scenarios for acceptance gates
+9/10/11/16, keep-both folder undo). It covers copy, move (same-volume rename and the
+verified cross-volume flow), rename (case-only) and new folder; replace, the
 Recycle Bin, permanent delete, pause/resume and crash recovery are later M3 tasks
 (PLAN §9 "M3 broken into tasks"). The full gate passes locally: fmt, clippy
-`-D warnings`, 525 tests, 0 failed. Independent GLM-5.4 review: pending — do not
-push or merge before it says ready.
+`-D warnings`, 534 tests, 0 failed. Independent GLM-5.4 review: **READY** (round 3;
+rounds 1–2 found 5 HIGH + 12 MEDIUM, all fixed; round 3's three MEDIUMs — outcome
+truth on tail journal failure, folder keep-both undo, cancel survivor check — fixed
+in 9436aba). Do not push or merge without the owner. Known accepted LOWs, recorded
+in the round-3 report: seq-continuity validation, journal_close/end-of-job hold
+release, reading fingerprints through the hold, fabricated Holds, UTF-16 journal
+names (gate 18).
 
 ## Read first
 
