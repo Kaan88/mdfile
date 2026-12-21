@@ -11,22 +11,38 @@ For `test.ps1` use a temporary profile/settings,
 `MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, `MDFILE_SKIP_DISCOVERY=1`, Cargo offline.
 See README for the preview.**
 
-**On this branch (`m3/01-ops-fake-core`, 2026-12-21):** M3 task 1 — the F3 operation
-engine's fake-file-system core — lives in `crates/mdfile-core/src/ops/`: the `Fs`
-trait, the fault-injecting `FakeFs`, the journalled executor, the planner, undo, and
-the invariant suite (41 tests; fail the n-th call for every n per operation kind,
-crash durability, undo after any prefix, mutation scenarios for acceptance gates
-9/10/11/16, keep-both folder undo). It covers copy, move (same-volume rename and the
-verified cross-volume flow), rename (case-only) and new folder; replace, the
-Recycle Bin, permanent delete, pause/resume and crash recovery are later M3 tasks
-(PLAN §9 "M3 broken into tasks"). The full gate passes locally: fmt, clippy
-`-D warnings`, 534 tests, 0 failed. Independent GLM-5.4 review: **READY** (round 3;
-rounds 1–2 found 5 HIGH + 12 MEDIUM, all fixed; round 3's three MEDIUMs — outcome
-truth on tail journal failure, folder keep-both undo, cancel survivor check — fixed
-in 9436aba). Do not push or merge without the owner. Known accepted LOWs, recorded
-in the round-3 report: seq-continuity validation, journal_close/end-of-job hold
-release, reading fingerprints through the hold, fabricated Holds, UTF-16 journal
-names (gate 18).
+**On this branch (`m3/03-win-fs-adapter`, 2026-12-21):** M3 task 3 — the real
+Windows adapter over `Fs` — lives in `crates/mdfile-win/src/ops/`: reads.rs
+(stat/read_dir/volume/fingerprint: FileIdInfo identities, BCrypt SHA-256 over the
+primary stream and every named stream, placeholders refused rather than
+downloaded), writes.rs (CopyFile2 with the callback's destination identity before
+any progress and cancel under a catch_unwind guard; identity-keyed holds via
+CreateFileW sharing; remove_via by POSIX disposition with a delete-on-close
+fallback; case-only rename through identity-proven ReplaceIfExists), journal.rs
+(storage behind the same trait), fault.rs (FaultFs — its fail_at provably matches
+the fake's ordinals call-for-call — and the equivalence suite). The SAME
+fail-every-call driver and assertions run against FakeFs AND WinFs (copy on the
+temp volume; cross-volume move onto a second volume; crash legs fake-only for
+task 9). The suite caught two real adapter bugs at integration:
+GetDiskFreeSpaceExW rejects a FILE path and rejects forward separators, so
+volume() queries the path's mount root. Full gate: fmt, clippy `-D warnings`,
+592 tests, 0 failed (55 new in mdfile-win). Independent GLM-5.4 (low) review:
+**NOT READY** — deletion is sound on NTFS (identity-keyed, hold-guarded), but two
+HIGHs break engine guarantees the fake cannot see: (1) `flush` opens
+GENERIC_WRITE, so a copy of a read-only file cannot be flushed and every
+cross-volume move of one fails at the verified-copy boundary; (2) `read_dir`
+reports has_alt_streams=false, so folder plans to FAT32/exFAT drop named streams
+without reporting a Loss. MEDIUMs: reparse guards missing on
+rename_noreplace/set_dir_times/hold/copy_file/fingerprint opens; the real
+cross-volume leg picks any drive letter (needs DRIVE_FIXED + volume-id checks);
+the ported suite lacks the mutation scenarios, rename sweep, undo assertions and
+a streamed fixture; the ordinal proof covers only the copy scenario; volume()
+free-space/drive-type should follow the final path. Eight LOWs (stale comments,
+per-stream progress resets, Sha256 handle leak on error paths, double-hold
+comment, pagination test). Next: fix HIGHs 1-2 + MEDIUMs 3-8, add read-only and
+streamed real fixtures, then re-review. Do not merge without the owner. (Task 2's
+crash-recovery branch, m3/02-crash-recovery, is this branch's base's sibling on
+the main checkout; this branch stacks on m3/01-ops-fake-core at 2e86a03.)
 
 ## Read first
 
