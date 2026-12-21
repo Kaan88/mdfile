@@ -21,17 +21,16 @@
 //! (unique temporary name, private backup, recycle afterwards — a conflict
 //! decision of Replace is refused rather than improvised), the Recycle Bin and
 //! its durable tickets (Windows' engine through the helper, PLAN §5.4), permanent
-//! delete, pause and resume, crash recovery's reconciliation table (a failed run
-//! preserves uncertain files instead, per the owner's 2026-12-20 safety
-//! decisions), the parallel device budgets and the queue. Acceptance gates 18
-//! (unusual UTF-16 names), 26–29 (bin) and the resume invariants are later
-//! slices; gate 1 (fail every filesystem call in sequence) is this slice's
-//! centre.
+//! delete, pause and resume, the parallel device budgets and the queue. Crash
+//! recovery (the §5.4 reconciliation table, `Engine::resume`) is covered by
+//! [`recover`] on the fake; the real adapter, the real-filesystem acceptance
+//! and gates 18 (unusual UTF-16 names) and 26–29 (bin) are later slices.
 
 pub mod fake;
 pub mod fs;
 pub mod journal;
 pub mod plan;
+pub mod recover;
 pub mod run;
 pub mod undo;
 
@@ -47,6 +46,10 @@ pub use journal::{BATCH_LINES, BATCH_MILLIS, FORMAT_VERSION, Record, read_journa
 pub use plan::{
     Conflict, ConflictChoice, Decisions, Loss, MAX_NAME_CHARS, Plan, PlanError, Planner, Refusal,
     RefusedItem, Request, Step,
+};
+pub use recover::{
+    DeleteIntentRecord, Reconciliation, RecoverError, StepReconciliation, StepState, StepVerdict,
+    reconcile,
 };
 pub use run::{Engine, JobControl, Outcome, RunError};
 pub use undo::{ItemOutcome, UndoError, UndoOutcome, undo};

@@ -364,6 +364,13 @@ impl FakeFs {
         }
         let pos = node.streams.partition_point(|(n, _)| n.as_str() < name);
         node.streams.insert(pos, (name.to_string(), bytes));
+        // Fixture state models a PRE-EXISTING world, so what the fixtures
+        // seed is durable by definition — the same rule write_file applies
+        // to primary content. Without this snapshot, every crash sweep
+        // silently truncates the seeded stream on the source at the crash,
+        // and recovery reads a world nobody ever lived in.
+        let streams = node.streams.clone();
+        node.durable_streams = Some(streams);
     }
     // ---- fault injection ----
     /// Arm a one-shot failure at trait call `call`: that call then fails with

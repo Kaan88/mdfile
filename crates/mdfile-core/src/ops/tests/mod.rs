@@ -1752,4 +1752,5 @@ fn torn_journal_still_undoes_precisely() {
 }
 
 pub mod mutations;
+pub mod recovery;
 pub mod sweeps;

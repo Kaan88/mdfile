@@ -62,6 +62,7 @@
 use super::fs::{CopyProgress, FileIdentity, Flow, Fs, Times};
 use super::journal::{JournalWriter, Record};
 use super::plan::{Conflict, ConflictChoice, Decisions, Plan, PlanError, Planner, Request, Step};
+use super::recover::{Reconciliation, StepState, StepVerdict};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -136,7 +137,8 @@ pub enum RunError {
     /// A conflict decision asked for Replace, which needs the later M3
     /// replace flow; the engine refuses rather than improvise.
     ReplaceUnsupported(PathBuf),
-    /// Planning failed before anything was written (execute_request only).
+    /// Planning or reconstruction failed before anything was written
+    /// (execute_request's planning, resume's reconciliation alignment).
     Plan(String),
 }
 
@@ -363,27 +365,13 @@ impl<'a> Engine<'a> {
                     }
                 }
                 Step::RemoveDirIfEmpty { path } => {
-                    // The directory's own times ride on the record, so undo
-                    // can recreate a moved source folder as it was (M4).
-                    let times = self.fs.stat(path).map(|info| info.times).ok();
-                    let record = Record::DirRemoved {
-                        step: index,
-                        path: path.to_string_lossy().to_string(),
-                        times: times.unwrap_or_default(),
-                    };
-                    match self.fs.remove_dir_if_empty(path) {
-                        Ok(()) => {
-                            if let Err(_error) = journal.write_now(self.fs, &record) {
-                                // The folder is removed but its record is
-                                // lost: the partial outcome travels with the
-                                // journal failure (PLAN §5.4).
-                                return Err(RunError::Stopped(Box::new(outcome)));
-                            }
-                            outcome.deleted_sources += 1;
-                        }
-                        // A child that appeared during the move survives
-                        // (PLAN §5.4); the folder is reported as left behind.
-                        Err(_) => outcome.sources_left.push(path.clone()),
+                    if run_remove_dir_if_empty(self.fs, index, path, &mut journal, &mut outcome)
+                        .is_err()
+                    {
+                        // The folder is removed but its record is lost: the
+                        // partial outcome travels with the journal failure
+                        // (PLAN §5.4).
+                        return Err(RunError::Stopped(Box::new(outcome)));
                     }
                 }
             }
@@ -413,46 +401,7 @@ impl<'a> Engine<'a> {
             }
         }
 
-        outcome.completed = outcome.failed.is_empty()
-            && outcome.skipped.is_empty()
-            && outcome.uncertain.is_empty()
-            && outcome.sources_left.is_empty()
-            && !outcome.cancelled;
-        if let Err(error) = journal.write_now(
-            self.fs,
-            &Record::Done {
-                completed: outcome.completed,
-            },
-        ) {
-            // The Done line's flush carries the batched completion records;
-            // while they sit unflushed they are uncertain — the journal
-            // cannot prove them ours. A flush that already pushed them to
-            // the device leaves nothing to doubt. The run never wrote a
-            // durable Done line, so it is NOT complete however far it got
-            // (M1: a caller must never see completed=true here).
-            outcome.completed = false;
-            if journal.pending_len() > 0 {
-                for path in unflushed_copies.drain(..) {
-                    if !outcome.uncertain.contains(&path) {
-                        outcome.uncertain.push(path);
-                    }
-                }
-            }
-            let _ = error;
-            return Err(RunError::Stopped(Box::new(outcome)));
-        }
-        if journal.flush(self.fs).is_err() {
-            outcome.completed = false;
-            if journal.pending_len() > 0 {
-                for path in unflushed_copies.drain(..) {
-                    if !outcome.uncertain.contains(&path) {
-                        outcome.uncertain.push(path);
-                    }
-                }
-            }
-            return Err(RunError::Stopped(Box::new(outcome)));
-        }
-        Ok(outcome)
+        finish_run(self.fs, &mut journal, outcome, &mut unflushed_copies)
     }
 
     /// Convenience: plan and execute in one call. A planning failure comes
@@ -467,6 +416,1051 @@ impl<'a> Engine<'a> {
     ) -> Result<Outcome, RunError> {
         let plan = self.plan(request).map_err(plan_error)?;
         self.execute(&plan, decisions, journal_path, now, control)
+    }
+}
+
+// ---- resuming a crashed job ----------------------------------------------------
+
+/// What resume will do with one planned step, decided from the
+/// reconciliation's verdicts before anything runs.
+enum ResumeAction {
+    /// The crashed journal recorded this step finished: skip it.
+    Recorded,
+    /// Run the step through the engine's ordinary path.
+    Run,
+    /// The destination holds mdfile's own incomplete file (its identity
+    /// matched the recorded `DestIdentity` at reconciliation). Resume proves
+    /// the identity again under a hold, journals the proof, removes the
+    /// partial, then runs the ordinary copy path (PLAN §5.4: "copy again
+    /// over it — mdfile's own file").
+    RunOverOwnPartial { recorded_identity: FileIdentity },
+    /// A complete survivor stands at the destination and the caller accepted
+    /// it as done. The fresh journal records it (so undo can account for it)
+    /// and a move still finishes its source deletion.
+    AcceptSurvivor,
+    /// A survivor this resume keeps and reports: a foreign file, an
+    /// unestablishable one, a changed source, or a survivor the caller
+    /// declined. Never deleted on metadata alone (review §4).
+    KeepReported {
+        path: PathBuf,
+        reason: String,
+        uncertain: bool,
+    },
+    /// A source deletion to re-prove and run: either on its flushed intent's
+    /// records, or — the crash fell between a verified copy and the intent —
+    /// re-proven from disk against the copy that stands.
+    VerifyAndDelete,
+    /// A source deletion this resume keeps and reports.
+    KeepSource { reason: String },
+    /// A copy the crashed journal recorded done, with the live evidence
+    /// re-proven at decision time: resume re-records it into the fresh
+    /// journal so the next reconciliation sees why the step counts as done.
+    RecordedCopy { size: u64, fingerprint: Vec<u8> },
+}
+
+impl<'a> Engine<'a> {
+    /// Resume a crashed job from a
+    /// [`Reconciliation`](super::recover::Reconciliation) of its journal.
+    /// Steps the crashed journal recorded complete stay done; unfinished
+    /// steps re-run through the engine's ordinary paths; the reconciliation's
+    /// survivor classes follow the reconciliation table (PLAN §5.4) and the
+    /// caller's one choice. The work lands in a FRESH journal; the crashed
+    /// journal is never written or deleted by resume — it stays as the record
+    /// of what happened before (unfinished-journal retention), and
+    /// reconciling it again stays honest.
+    ///
+    /// `accept_survivors` answers the table's "offer to accept it as done"
+    /// for complete survivors; declining (or any foreign, uncertain or
+    /// changed-source finding) keeps the file and reports it, and the resumed
+    /// outcome is then not `completed`.
+    pub fn resume(
+        &mut self,
+        reconciliation: &Reconciliation,
+        journal_path: &Path,
+        decisions: &Decisions,
+        accept_survivors: bool,
+        now: Instant,
+        control: &mut dyn JobControl,
+    ) -> Result<Outcome, RunError> {
+        // The full original step list, at their original indices: the fresh
+        // journal's Plan record and every record's step index stay aligned
+        // with what undo reads back.
+        let mut steps: Vec<(usize, Step)> =
+            reconciliation.plan.iter().cloned().enumerate().collect();
+        if steps.len() != reconciliation.steps.len() {
+            return Err(RunError::Plan(
+                "the reconciliation does not cover every planned step".to_string(),
+            ));
+        }
+        let kind = reconciliation.kind;
+        let mut outcome = Outcome::default();
+        // Step positions whose paired copy failed or was kept: their
+        // `DeleteSource` must never run.
+        let mut dropped_deletions = BTreeSet::new();
+        // Move deletions re-run with proof: the crashed journal's flushed
+        // `DeleteIntent` where one stands, else freshly derived from a copy
+        // that still matches its source (review §6's chain, resumed).
+        let mut verified_sources: BTreeMap<usize, VerifiedSource> = BTreeMap::new();
+        // Directories the crashed run recorded creating exist; children
+        // revalidate against them the way execute's children do (review §6).
+        let mut created_dirs: BTreeMap<PathBuf, FileIdentity> = BTreeMap::new();
+        // Copies whose completion record sits in the writer's pending buffer;
+        // a flush failure turns them uncertain, exactly as in execute.
+        let mut unflushed_copies: Vec<PathBuf> = Vec::new();
+
+        // Decide every step's action before anything runs. The decisions read
+        // only the reconciliation and the live tree's cheapest facts; a step
+        // whose paired copy is decided later (deletions) keys off the action
+        // already decided for the copy, which always precedes it.
+        let mut actions: Vec<ResumeAction> = Vec::with_capacity(steps.len());
+        for (position, (index, step)) in steps.iter().enumerate() {
+            let found = &reconciliation.steps[position];
+            let action = match step {
+                Step::CreateDir { path, .. } => match (&found.state, &found.verdict) {
+                    (_, StepVerdict::Completed) => {
+                        // The folder exists; children revalidate against it.
+                        match self.fs.stat(path) {
+                            Ok(info) => match info.identity {
+                                Some(identity) => {
+                                    created_dirs.insert(path.clone(), identity);
+                                    ResumeAction::Recorded
+                                }
+                                // The volume cannot answer for identities:
+                                // re-run the step and let the ordinary path
+                                // report whatever it finds.
+                                None => ResumeAction::Run,
+                            },
+                            // Vanished since reconciliation: create it again.
+                            Err(_) => ResumeAction::Run,
+                        }
+                    }
+                    (_, StepVerdict::Uncertain { reason }) => ResumeAction::KeepReported {
+                        path: path.clone(),
+                        reason: reason.clone(),
+                        uncertain: true,
+                    },
+                    _ => ResumeAction::Run,
+                },
+                Step::ApplyDirTimes { .. } => match found.verdict {
+                    StepVerdict::Completed => ResumeAction::Recorded,
+                    _ => ResumeAction::Run,
+                },
+                Step::CopyFile { destination, .. } => match &found.verdict {
+                    StepVerdict::Completed => {
+                        // Re-prove the live content now so the fresh journal
+                        // can carry it: the next reconciliation of THIS
+                        // journal must see why the step counts as done.
+                        match self.fs.stat(destination).map(|info| {
+                            self.fs.fingerprint(destination).map(|fp| (info.size, fp.0))
+                        }) {
+                            Ok(Ok((size, fingerprint))) => {
+                                ResumeAction::RecordedCopy { size, fingerprint }
+                            }
+                            // The world moved since reconciliation: run the
+                            // copy and let the ordinary path report.
+                            _ => ResumeAction::Run,
+                        }
+                    }
+                    StepVerdict::NotStarted => ResumeAction::Run,
+                    StepVerdict::OursIncomplete => match found.dest_identity {
+                        Some(recorded_identity) => {
+                            ResumeAction::RunOverOwnPartial { recorded_identity }
+                        }
+                        // Fail closed: without the recorded identity there is
+                        // nothing to re-prove ownership against.
+                        None => ResumeAction::KeepReported {
+                            path: destination.clone(),
+                            reason: "the partial's ownership record is missing; kept".to_string(),
+                            uncertain: true,
+                        },
+                    },
+                    StepVerdict::CompleteSurvivor => {
+                        if accept_survivors {
+                            ResumeAction::AcceptSurvivor
+                        } else {
+                            ResumeAction::KeepReported {
+                                path: destination.clone(),
+                                reason: "a complete survivor was declined by decision; kept"
+                                    .to_string(),
+                                uncertain: false,
+                            }
+                        }
+                    }
+                    StepVerdict::Foreign => ResumeAction::KeepReported {
+                        path: destination.clone(),
+                        reason: "the destination is another file's now; kept untouched".to_string(),
+                        uncertain: false,
+                    },
+                    StepVerdict::Uncertain { reason } => ResumeAction::KeepReported {
+                        path: destination.clone(),
+                        reason: reason.clone(),
+                        uncertain: true,
+                    },
+                    StepVerdict::SourceChanged { reason } => ResumeAction::KeepReported {
+                        path: destination.clone(),
+                        reason: reason.clone(),
+                        uncertain: true,
+                    },
+                    StepVerdict::SourceDeletePending => ResumeAction::KeepReported {
+                        path: destination.clone(),
+                        reason: "the step's recorded state is a pending deletion; kept".to_string(),
+                        uncertain: true,
+                    },
+                },
+                Step::Rename { from, to, .. } => match &found.verdict {
+                    StepVerdict::Completed => ResumeAction::Recorded,
+                    StepVerdict::NotStarted => ResumeAction::Run,
+                    StepVerdict::CompleteSurvivor => {
+                        if accept_survivors {
+                            ResumeAction::AcceptSurvivor
+                        } else {
+                            ResumeAction::KeepReported {
+                                path: to.clone(),
+                                reason: "a complete survivor was declined by decision; kept"
+                                    .to_string(),
+                                uncertain: false,
+                            }
+                        }
+                    }
+                    StepVerdict::Foreign => ResumeAction::KeepReported {
+                        path: to.clone(),
+                        reason: "the destination name is another file's now; kept untouched"
+                            .to_string(),
+                        uncertain: false,
+                    },
+                    StepVerdict::Uncertain { reason } => ResumeAction::KeepReported {
+                        path: to.clone(),
+                        reason: reason.clone(),
+                        uncertain: true,
+                    },
+                    StepVerdict::SourceChanged { reason } => ResumeAction::KeepReported {
+                        path: from.clone(),
+                        reason: reason.clone(),
+                        uncertain: true,
+                    },
+                    // Rename steps carry no deletions; these two cannot arise
+                    // from the classifier, and keeping the file is the safe
+                    // reading of any that do.
+                    StepVerdict::SourceDeletePending | StepVerdict::OursIncomplete => {
+                        ResumeAction::KeepReported {
+                            path: to.clone(),
+                            reason: "the rename's state could not be re-established; kept"
+                                .to_string(),
+                            uncertain: true,
+                        }
+                    }
+                },
+                Step::DeleteSource { source, .. } => {
+                    match (&found.state, &found.verdict) {
+                        (_, StepVerdict::Completed) | (StepState::Completed, _) => {
+                            ResumeAction::Recorded
+                        }
+                        (_, StepVerdict::SourceDeletePending) => {
+                            // The crashed journal's own proof: the flushed
+                            // intent carries exactly what the copy was
+                            // verified against.
+                            if let Some(intent) = reconciliation.delete_intents.get(index) {
+                                verified_sources.insert(
+                                    position,
+                                    VerifiedSource {
+                                        identity: Some(intent.identity),
+                                        fingerprint: intent.fingerprint.clone(),
+                                    },
+                                );
+                            }
+                            ResumeAction::VerifyAndDelete
+                        }
+                        (_, StepVerdict::SourceChanged { reason }) => ResumeAction::KeepSource {
+                            reason: reason.clone(),
+                        },
+                        // No intent was flushed: whether the deletion may run
+                        // depends on what happens to its paired copy, which
+                        // was decided at an earlier position.
+                        _ => {
+                            let Some(copy_position) = paired_copy_position(&steps, position) else {
+                                return Err(RunError::Plan(format!(
+                                    "the deletion of {} has no paired copy",
+                                    source.display()
+                                )));
+                            };
+                            match &actions[copy_position] {
+                                ResumeAction::Run
+                                | ResumeAction::RunOverOwnPartial { .. }
+                                | ResumeAction::AcceptSurvivor => {
+                                    // The copy re-runs or is accepted, and
+                                    // re-proves itself; the deletion follows
+                                    // on that fresh proof.
+                                    ResumeAction::VerifyAndDelete
+                                }
+                                // The copy is recorded complete: the crash
+                                // fell between the verified copy and the
+                                // flushed intent, so the proof is re-derived
+                                // from disk at the deletion.
+                                ResumeAction::Recorded | ResumeAction::RecordedCopy { .. } => {
+                                    ResumeAction::VerifyAndDelete
+                                }
+                                ResumeAction::KeepReported { .. } => ResumeAction::KeepSource {
+                                    reason: "its copy did not resume; the source stays".to_string(),
+                                },
+                                // Fail closed on a state a copy step can
+                                // never carry.
+                                ResumeAction::VerifyAndDelete | ResumeAction::KeepSource { .. } => {
+                                    ResumeAction::KeepSource {
+                                        reason: "its copy did not resume; the source stays"
+                                            .to_string(),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Step::RemoveDirIfEmpty { .. } => match found.verdict {
+                    StepVerdict::Completed => ResumeAction::Recorded,
+                    _ => ResumeAction::Run,
+                },
+            };
+            actions.push(action);
+        }
+
+        // The fresh journal carries the full original step list so record
+        // indices stay index-aligned with the plan (what undo reads back).
+        let planned: Vec<Step> = steps.iter().map(|(_, step)| step.clone()).collect();
+        let mut journal =
+            JournalWriter::create(self.fs, journal_path, kind, &planned).map_err(journal_error)?;
+
+        for position in 0..steps.len() {
+            if dropped_deletions.contains(&position) {
+                continue;
+            }
+            if journal.failed() {
+                // Same boundary rule as execute: nothing destructive runs on
+                // a dead journal, and unflushed completions turn uncertain.
+                for path in unflushed_copies.drain(..) {
+                    if !outcome.uncertain.contains(&path) {
+                        outcome.uncertain.push(path);
+                    }
+                }
+                return Err(RunError::Stopped(Box::new(outcome)));
+            }
+            if control.flow() == Flow::Cancel {
+                journal
+                    .write_now(
+                        self.fs,
+                        &Record::Cancelled {
+                            step: steps[position].0,
+                        },
+                    )
+                    .map_err(journal_error)?;
+                journal
+                    .write_now(self.fs, &Record::Done { completed: false })
+                    .map_err(journal_error)?;
+                outcome.cancelled = true;
+                return Ok(outcome);
+            }
+            let (index, step) = steps[position].clone();
+            match (&actions[position], &step) {
+                // A step the crashed journal recorded done: re-record its
+                // completion evidence into the fresh journal, so this
+                // journal describes the whole job's state and the next
+                // reconciliation (and undo) sees why the step counts as
+                // done, not just what this run added.
+                (
+                    ResumeAction::RecordedCopy { size, fingerprint },
+                    Step::CopyFile { verify, .. },
+                ) => {
+                    if let Err(error) = journal.append(
+                        self.fs,
+                        Record::Copied {
+                            step: index,
+                            size: *size,
+                            fingerprint: fingerprint.clone(),
+                        },
+                        now,
+                    ) {
+                        fail_journal(&mut outcome, step.primary_path(), error);
+                    }
+                    // A move's copy counts as done only with its Verified
+                    // proof, and the next reconciliation reads this journal
+                    // by the same rule the crashed one wrote.
+                    if *verify
+                        && let Err(error) =
+                            journal.append(self.fs, Record::Verified { step: index }, now)
+                    {
+                        fail_journal(&mut outcome, step.primary_path(), error);
+                    }
+                }
+                (ResumeAction::Recorded, Step::Rename { from, to, .. }) => {
+                    if let Err(error) = journal.write_now(
+                        self.fs,
+                        &Record::Renamed {
+                            step: index,
+                            from: from.to_string_lossy().to_string(),
+                            to: to.to_string_lossy().to_string(),
+                        },
+                    ) {
+                        fail_journal(&mut outcome, to, error);
+                    }
+                }
+                (ResumeAction::Recorded, Step::CreateDir { path, .. }) => {
+                    if let Err(error) = journal.append(
+                        self.fs,
+                        Record::FolderCreated {
+                            step: index,
+                            path: path.to_string_lossy().to_string(),
+                        },
+                        now,
+                    ) {
+                        fail_journal(&mut outcome, path, error);
+                    }
+                }
+                (ResumeAction::Recorded, Step::ApplyDirTimes { .. }) => {
+                    if let Err(error) =
+                        journal.append(self.fs, Record::DirTimesApplied { step: index }, now)
+                    {
+                        fail_journal(&mut outcome, step.primary_path(), error);
+                    }
+                }
+                (ResumeAction::Recorded, Step::RemoveDirIfEmpty { path }) => {
+                    // The folder is gone; its recorded times lived in the
+                    // crashed journal and are not carried across, so undo of
+                    // THIS journal recreates the folder with default times
+                    // (an honest gap, recorded here).
+                    if let Err(error) = journal.append(
+                        self.fs,
+                        Record::DirRemoved {
+                            step: index,
+                            path: path.to_string_lossy().to_string(),
+                            times: Times::default(),
+                        },
+                        now,
+                    ) {
+                        fail_journal(&mut outcome, path, error);
+                    }
+                }
+                (ResumeAction::Recorded, Step::DeleteSource { source, .. }) => {
+                    // The intent and its proof: without them the next
+                    // reconciliation sees a gone source and no permission,
+                    // and asks.
+                    if let Some(intent) = reconciliation.delete_intents.get(&index)
+                        && let Err(error) = journal.write_now(
+                            self.fs,
+                            &Record::DeleteIntent {
+                                step: index,
+                                source: intent.source.to_string_lossy().to_string(),
+                                identity: intent.identity,
+                                fingerprint: intent.fingerprint.clone(),
+                            },
+                        )
+                    {
+                        fail_journal(&mut outcome, source, error);
+                    }
+                    if let Err(error) =
+                        journal.write_now(self.fs, &Record::SourceDeleted { step: index })
+                    {
+                        fail_journal(&mut outcome, source, error);
+                    }
+                }
+                (ResumeAction::Recorded, _) => {}
+                (
+                    ResumeAction::KeepReported {
+                        path,
+                        reason,
+                        uncertain,
+                    },
+                    _,
+                ) => {
+                    if *uncertain && !outcome.uncertain.contains(path) {
+                        outcome.uncertain.push(path.clone());
+                    }
+                    outcome.skipped.push(Skipped {
+                        path: path.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+                (ResumeAction::KeepSource { reason }, _) => {
+                    outcome.failed.push(Failed {
+                        path: step.primary_path().to_path_buf(),
+                        reason: reason.clone(),
+                    });
+                    outcome.sources_left.push(step.primary_path().to_path_buf());
+                }
+                (
+                    _,
+                    Step::CreateDir {
+                        path,
+                        parent_identity,
+                    },
+                ) => {
+                    self.run_create_dir(
+                        index,
+                        path,
+                        *parent_identity,
+                        kind,
+                        decisions,
+                        &mut steps,
+                        position,
+                        &mut created_dirs,
+                        &mut journal,
+                        &mut outcome,
+                        now,
+                    );
+                }
+                (
+                    ResumeAction::RunOverOwnPartial { recorded_identity },
+                    Step::CopyFile {
+                        source,
+                        source_identity,
+                        destination,
+                        parent_identity,
+                        verify,
+                        ..
+                    },
+                ) => {
+                    // Redoing needs the source: check it BEFORE destroying
+                    // the partial, so a changed world cannot leave less than
+                    // the crash did (gates 9 and 10).
+                    let source_ready = match self.fs.stat(source) {
+                        Err(_) => {
+                            fail_item(
+                                &mut outcome,
+                                destination,
+                                "the source disappeared since planning",
+                            );
+                            false
+                        }
+                        Ok(info) => {
+                            let changed = matches!(
+                                (*source_identity, info.identity),
+                                (Some(planned), Some(actual)) if planned != actual
+                            );
+                            if changed {
+                                fail_item(
+                                    &mut outcome,
+                                    destination,
+                                    "the source changed since planning",
+                                );
+                            }
+                            !changed
+                        }
+                    };
+                    if !source_ready {
+                        drop_paired_delete(&steps, position, &mut dropped_deletions);
+                        continue;
+                    }
+                    match self.remove_own_partial(
+                        destination,
+                        *recorded_identity,
+                        index,
+                        &mut journal,
+                        &mut outcome,
+                    ) {
+                        Ok(()) => self.run_copy_file(
+                            index,
+                            source,
+                            *source_identity,
+                            destination,
+                            *parent_identity,
+                            *verify,
+                            decisions,
+                            &mut steps,
+                            position,
+                            &mut dropped_deletions,
+                            &created_dirs,
+                            &mut verified_sources,
+                            &mut unflushed_copies,
+                            &mut journal,
+                            &mut outcome,
+                            now,
+                            control,
+                        ),
+                        Err(()) => {
+                            drop_paired_delete(&steps, position, &mut dropped_deletions);
+                        }
+                    }
+                }
+                (
+                    ResumeAction::AcceptSurvivor,
+                    Step::CopyFile {
+                        source,
+                        source_identity,
+                        destination,
+                        verify,
+                        ..
+                    },
+                ) => {
+                    self.accept_survivor_copy(
+                        index,
+                        source,
+                        *source_identity,
+                        destination,
+                        *verify,
+                        &steps,
+                        position,
+                        &mut dropped_deletions,
+                        &mut verified_sources,
+                        &mut journal,
+                        &mut outcome,
+                    );
+                }
+                (
+                    ResumeAction::AcceptSurvivor,
+                    Step::Rename {
+                        from,
+                        source_identity,
+                        to,
+                        ..
+                    },
+                ) => {
+                    self.accept_survivor_rename(
+                        index,
+                        from,
+                        *source_identity,
+                        to,
+                        &mut journal,
+                        &mut outcome,
+                    );
+                }
+                (
+                    _,
+                    Step::CopyFile {
+                        source,
+                        source_identity,
+                        destination,
+                        parent_identity,
+                        verify,
+                        ..
+                    },
+                ) => {
+                    self.run_copy_file(
+                        index,
+                        source,
+                        *source_identity,
+                        destination,
+                        *parent_identity,
+                        *verify,
+                        decisions,
+                        &mut steps,
+                        position,
+                        &mut dropped_deletions,
+                        &created_dirs,
+                        &mut verified_sources,
+                        &mut unflushed_copies,
+                        &mut journal,
+                        &mut outcome,
+                        now,
+                        control,
+                    );
+                }
+                (
+                    _,
+                    Step::Rename {
+                        from,
+                        source_identity,
+                        to,
+                        parent_identity,
+                    },
+                ) => {
+                    self.run_rename(
+                        index,
+                        from,
+                        *source_identity,
+                        to,
+                        *parent_identity,
+                        decisions,
+                        &mut steps,
+                        position,
+                        &created_dirs,
+                        &mut journal,
+                        &mut outcome,
+                    );
+                }
+                (_, Step::ApplyDirTimes { path, times }) => {
+                    self.run_apply_dir_times(index, path, *times, &mut journal, &mut outcome, now);
+                }
+                (
+                    _,
+                    Step::DeleteSource {
+                        source,
+                        source_identity,
+                    },
+                ) => {
+                    let expected = match verified_sources.remove(&position) {
+                        Some(expected) => expected,
+                        None => {
+                            // No flushed intent stands: the crash fell
+                            // between the verified copy and the intent. The
+                            // deletion is proven freshly, against the copy
+                            // that stands (gates 9 and 10), or it does not
+                            // happen — fail closed, without proof nothing
+                            // here may be deleted (review §6).
+                            let destination =
+                                paired_copy_position(&steps, position).and_then(|copy_position| {
+                                    match &steps[copy_position].1 {
+                                        Step::CopyFile { destination, .. } => {
+                                            Some(destination.clone())
+                                        }
+                                        _ => None,
+                                    }
+                                });
+                            match self.derive_deletion_proof(
+                                source,
+                                *source_identity,
+                                destination.as_deref(),
+                                &mut outcome,
+                            ) {
+                                Some(proof) => proof,
+                                None => {
+                                    outcome.sources_left.push(source.clone());
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    match delete_source_verified(
+                        self.fs,
+                        source,
+                        index,
+                        &expected,
+                        *source_identity,
+                        &mut journal,
+                        now,
+                    ) {
+                        Ok(true) => outcome.deleted_sources += 1,
+                        Ok(false) => outcome.sources_left.push(source.clone()),
+                        Err(DeleteSourceError::Failed(what)) => {
+                            outcome.failed.push(Failed {
+                                path: source.clone(),
+                                reason: what,
+                            });
+                            outcome.sources_left.push(source.clone());
+                        }
+                        Err(DeleteSourceError::Journal(what)) => {
+                            outcome.failed.push(Failed {
+                                path: source.clone(),
+                                reason: format!("journal: {what}"),
+                            });
+                            return Err(RunError::Stopped(Box::new(outcome)));
+                        }
+                    }
+                }
+                (_, Step::RemoveDirIfEmpty { path }) => {
+                    if run_remove_dir_if_empty(self.fs, index, path, &mut journal, &mut outcome)
+                        .is_err()
+                    {
+                        return Err(RunError::Stopped(Box::new(outcome)));
+                    }
+                }
+            }
+            if outcome.cancelled {
+                // A cancel arrived mid-copy; the Cancelled record is written,
+                // and the run ends here with no Done-but-completed claim.
+                if let Err(_error) = journal.write_now(self.fs, &Record::Done { completed: false })
+                {
+                    return Err(RunError::Stopped(Box::new(outcome)));
+                }
+                return Ok(outcome);
+            }
+            if let Err(_error) = journal.flush_if_due(self.fs, now) {
+                // The flush failed: every batched completion record is
+                // undurable, so those copies turn uncertain.
+                for path in unflushed_copies.drain(..) {
+                    if !outcome.uncertain.contains(&path) {
+                        outcome.uncertain.push(path);
+                    }
+                }
+                return Err(RunError::Stopped(Box::new(outcome)));
+            }
+            if journal.pending_len() == 0 {
+                unflushed_copies.clear();
+            }
+        }
+        finish_run(self.fs, &mut journal, outcome, &mut unflushed_copies)
+    }
+
+    /// Prove the destination is still mdfile's own partial (identity under a
+    /// hold), journal that proof durably, and remove the partial so the
+    /// ordinary copy path can run against the freed name (PLAN §5.4: "copy
+    /// again over it"). The proof line is the fresh journal's record of WHY a
+    /// file the crashed run was writing was allowed to be removed; the copy
+    /// that follows journals its own destination identity, and readers
+    /// folding records in order land on the final one.
+    fn remove_own_partial(
+        &mut self,
+        destination: &Path,
+        recorded_identity: FileIdentity,
+        step: usize,
+        journal: &mut JournalWriter,
+        outcome: &mut Outcome,
+    ) -> Result<(), ()> {
+        let hold = match self.fs.hold(destination) {
+            Ok(hold) => hold,
+            Err(error) => {
+                fail_item(
+                    outcome,
+                    destination,
+                    &format!("the partial copy could not be held: {error}"),
+                );
+                return Err(());
+            }
+        };
+        if hold.identity != recorded_identity {
+            // Someone else's file stands there now: never removed.
+            self.fs.release_hold(hold);
+            outcome.skipped.push(Skipped {
+                path: destination.to_path_buf(),
+                reason: "the destination is no longer mdfile's partial; kept untouched".to_string(),
+            });
+            return Err(());
+        }
+        // The durable proof, flushed before the removal (PLAN §5.4).
+        if let Err(error) = journal.write_now(
+            self.fs,
+            &Record::DestIdentity {
+                step,
+                identity: recorded_identity,
+            },
+        ) {
+            self.fs.release_hold(hold);
+            fail_journal(outcome, destination, error);
+            return Err(());
+        }
+        if let Err(error) = self.fs.remove_via(&hold) {
+            fail_item(
+                outcome,
+                destination,
+                &format!("the partial copy could not be removed: {error}"),
+            );
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// Record an accepted complete survivor: the destination's content
+    /// matched the source at reconciliation, so the fresh journal carries the
+    /// copy as done — with the fingerprint undo uses to prove ownership —
+    /// and a move re-proves its source before finishing the deletion.
+    #[allow(clippy::too_many_arguments)]
+    fn accept_survivor_copy(
+        &mut self,
+        index: usize,
+        source: &Path,
+        planned_source_identity: Option<FileIdentity>,
+        destination: &Path,
+        verify: bool,
+        steps: &[(usize, Step)],
+        position: usize,
+        dropped_deletions: &mut BTreeSet<usize>,
+        verified_sources: &mut BTreeMap<usize, VerifiedSource>,
+        journal: &mut JournalWriter,
+        outcome: &mut Outcome,
+    ) {
+        // The world can move between reconciliation and resume: the survivor
+        // must still stand there, or nothing is accepted.
+        let Ok(info) = self.fs.stat(destination) else {
+            outcome.failed.push(Failed {
+                path: destination.to_path_buf(),
+                reason: "the survivor disappeared since reconciliation".to_string(),
+            });
+            drop_paired_delete(steps, position, dropped_deletions);
+            return;
+        };
+        let fingerprint = match self.fs.fingerprint(destination) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                outcome.failed.push(Failed {
+                    path: destination.to_path_buf(),
+                    reason: format!("the survivor could not be read back: {error}"),
+                });
+                drop_paired_delete(steps, position, dropped_deletions);
+                return;
+            }
+        };
+        if let Err(error) = journal.write_now(
+            self.fs,
+            &Record::Copied {
+                step: index,
+                size: info.size,
+                fingerprint: fingerprint.0.clone(),
+            },
+        ) {
+            fail_journal(outcome, destination, error);
+            drop_paired_delete(steps, position, dropped_deletions);
+            return;
+        }
+        outcome.copied += 1;
+        if !verify {
+            return;
+        }
+        // A move's survivor finishes like a verified copy: the source must
+        // still hold exactly the content the destination proves, or both
+        // stay and the step fails (gates 9 and 10).
+        let source_info = match self.fs.stat(source) {
+            Ok(info) => info,
+            Err(_) => {
+                outcome.failed.push(Failed {
+                    path: source.to_path_buf(),
+                    reason: "the source disappeared since planning".to_string(),
+                });
+                outcome.sources_left.push(source.to_path_buf());
+                drop_paired_delete(steps, position, dropped_deletions);
+                return;
+            }
+        };
+        if let (Some(planned), Some(actual)) = (planned_source_identity, source_info.identity)
+            && planned != actual
+        {
+            outcome.failed.push(Failed {
+                path: source.to_path_buf(),
+                reason: "the source changed since planning".to_string(),
+            });
+            outcome.sources_left.push(source.to_path_buf());
+            drop_paired_delete(steps, position, dropped_deletions);
+            return;
+        }
+        let source_digest = match self.fs.fingerprint(source) {
+            Ok(digest) => digest,
+            Err(error) => {
+                outcome.failed.push(Failed {
+                    path: source.to_path_buf(),
+                    reason: format!("the source could not be read: {error}"),
+                });
+                outcome.sources_left.push(source.to_path_buf());
+                drop_paired_delete(steps, position, dropped_deletions);
+                return;
+            }
+        };
+        if source_digest != fingerprint {
+            outcome.failed.push(Failed {
+                path: source.to_path_buf(),
+                reason: "the survivor no longer matches its source".to_string(),
+            });
+            outcome.sources_left.push(source.to_path_buf());
+            drop_paired_delete(steps, position, dropped_deletions);
+            return;
+        }
+        if let Err(error) = journal.write_now(self.fs, &Record::Verified { step: index }) {
+            fail_journal(outcome, destination, error);
+            drop_paired_delete(steps, position, dropped_deletions);
+            return;
+        }
+        if let Some(delete_position) = paired_delete_position(steps, position) {
+            verified_sources.insert(
+                delete_position,
+                VerifiedSource {
+                    identity: source_info.identity,
+                    fingerprint: source_digest.0,
+                },
+            );
+        }
+    }
+
+    /// Record an accepted rename survivor: `to` already carries the planned
+    /// source's identity (the rename executed, its journal line lost to the
+    /// crash). The fresh journal records the rename so undo can move it back.
+    fn accept_survivor_rename(
+        &mut self,
+        index: usize,
+        from: &Path,
+        planned_source_identity: Option<FileIdentity>,
+        to: &Path,
+        journal: &mut JournalWriter,
+        outcome: &mut Outcome,
+    ) {
+        let actual = self.fs.stat(to).ok().and_then(|info| info.identity);
+        let confirmed = match (actual, planned_source_identity) {
+            (Some(actual), Some(planned)) => actual == planned,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if !confirmed {
+            outcome.failed.push(Failed {
+                path: to.to_path_buf(),
+                reason: "the rename survivor's identity could not be confirmed".to_string(),
+            });
+            return;
+        }
+        if let Err(error) = journal.write_now(
+            self.fs,
+            &Record::Renamed {
+                step: index,
+                from: from.to_string_lossy().to_string(),
+                to: to.to_string_lossy().to_string(),
+            },
+        ) {
+            fail_journal(outcome, to, error);
+            return;
+        }
+        outcome.renamed += 1;
+    }
+
+    /// Re-prove a source deletion from disk when no flushed intent stands:
+    /// the source must still be the planned file, and the copy that stands
+    /// at the destination must still hold its content. `None` means the
+    /// proof failed; the failure is already reported on the item.
+    fn derive_deletion_proof(
+        &mut self,
+        source: &Path,
+        planned_identity: Option<FileIdentity>,
+        destination: Option<&Path>,
+        outcome: &mut Outcome,
+    ) -> Option<VerifiedSource> {
+        let Some(destination) = destination else {
+            outcome.failed.push(Failed {
+                path: source.to_path_buf(),
+                reason: "its copy's destination could not be found".to_string(),
+            });
+            return None;
+        };
+        let source_info = match self.fs.stat(source) {
+            Ok(info) => info,
+            Err(_) => {
+                outcome.failed.push(Failed {
+                    path: source.to_path_buf(),
+                    reason: "the source disappeared since planning".to_string(),
+                });
+                return None;
+            }
+        };
+        if let (Some(planned), Some(actual)) = (planned_identity, source_info.identity)
+            && planned != actual
+        {
+            outcome.failed.push(Failed {
+                path: source.to_path_buf(),
+                reason: "the source changed since planning".to_string(),
+            });
+            return None;
+        }
+        let source_digest = match self.fs.fingerprint(source) {
+            Ok(digest) => digest,
+            Err(error) => {
+                outcome.failed.push(Failed {
+                    path: source.to_path_buf(),
+                    reason: format!("the source could not be read: {error}"),
+                });
+                return None;
+            }
+        };
+        let copy_digest = match self.fs.fingerprint(destination) {
+            Ok(digest) => digest,
+            Err(error) => {
+                outcome.failed.push(Failed {
+                    path: destination.to_path_buf(),
+                    reason: format!("its copy could not be read back: {error}"),
+                });
+                return None;
+            }
+        };
+        if copy_digest != source_digest {
+            outcome.failed.push(Failed {
+                path: source.to_path_buf(),
+                reason: "the source and its copy no longer match".to_string(),
+            });
+            return None;
+        }
+        Some(VerifiedSource {
+            identity: source_info.identity,
+            fingerprint: source_digest.0,
+        })
     }
 }
 
@@ -1285,6 +2279,104 @@ fn paired_delete_position(steps: &[(usize, Step)], position: usize) -> Option<us
 fn drop_paired_delete(steps: &[(usize, Step)], position: usize, dropped: &mut BTreeSet<usize>) {
     if let Some(offset) = paired_delete_position(steps, position) {
         dropped.insert(offset);
+    }
+}
+
+/// The paired `CopyFile` that precedes a `DeleteSource`, if any: the mirror
+/// of [`paired_delete_position`].
+fn paired_copy_position(steps: &[(usize, Step)], position: usize) -> Option<usize> {
+    let source = match &steps[position].1 {
+        Step::DeleteSource { source, .. } => source.clone(),
+        _ => return None,
+    };
+    for offset in (0..position).rev() {
+        match &steps[offset].1 {
+            Step::CopyFile { source: other, .. } if *other == source => return Some(offset),
+            Step::CopyFile { source: other, .. } if *other != source => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The tail execute and resume share: the completed computation, the durable
+/// `Done` line, and the final flush. A failure anywhere here leaves
+/// `completed` false — a caller must never see a completed claim the journal
+/// cannot prove.
+fn finish_run(
+    fs: &mut dyn Fs,
+    journal: &mut JournalWriter,
+    mut outcome: Outcome,
+    unflushed_copies: &mut Vec<PathBuf>,
+) -> Result<Outcome, RunError> {
+    outcome.completed = outcome.failed.is_empty()
+        && outcome.skipped.is_empty()
+        && outcome.uncertain.is_empty()
+        && outcome.sources_left.is_empty()
+        && !outcome.cancelled;
+    if let Err(_error) = journal.write_now(
+        fs,
+        &Record::Done {
+            completed: outcome.completed,
+        },
+    ) {
+        // The Done line's flush carries the batched completion records;
+        // while they sit unflushed they are uncertain. The run never wrote a
+        // durable Done line, so it is NOT complete however far it got.
+        outcome.completed = false;
+        if journal.pending_len() > 0 {
+            for path in unflushed_copies.drain(..) {
+                if !outcome.uncertain.contains(&path) {
+                    outcome.uncertain.push(path);
+                }
+            }
+        }
+        return Err(RunError::Stopped(Box::new(outcome)));
+    }
+    if journal.flush(fs).is_err() {
+        outcome.completed = false;
+        if journal.pending_len() > 0 {
+            for path in unflushed_copies.drain(..) {
+                if !outcome.uncertain.contains(&path) {
+                    outcome.uncertain.push(path);
+                }
+            }
+        }
+        return Err(RunError::Stopped(Box::new(outcome)));
+    }
+    Ok(outcome)
+}
+
+/// One `RemoveDirIfEmpty` step, shared by execute and resume: the directory's
+/// own times ride on the record so undo can recreate a moved source folder as
+/// it was. A child that appeared survives and the folder is reported left
+/// behind (PLAN §5.4). `Err(())` means the removal happened but its record is
+/// lost: the caller stops with the partial outcome (PLAN §5.4).
+fn run_remove_dir_if_empty(
+    fs: &mut dyn Fs,
+    index: usize,
+    path: &Path,
+    journal: &mut JournalWriter,
+    outcome: &mut Outcome,
+) -> Result<(), ()> {
+    let times = fs.stat(path).map(|info| info.times).ok();
+    let record = Record::DirRemoved {
+        step: index,
+        path: path.to_string_lossy().to_string(),
+        times: times.unwrap_or_default(),
+    };
+    match fs.remove_dir_if_empty(path) {
+        Ok(()) => {
+            if let Err(_error) = journal.write_now(fs, &record) {
+                return Err(());
+            }
+            outcome.deleted_sources += 1;
+            Ok(())
+        }
+        Err(_) => {
+            outcome.sources_left.push(path.to_path_buf());
+            Ok(())
+        }
     }
 }
 
