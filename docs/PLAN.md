@@ -378,7 +378,7 @@ across restarts.
 |---|---|---|
 | Rename | Rename back | The old name is taken again: ask |
 | Move | Move back | A source folder is gone: recreate it |
-| Copy | Delete the copies that are still unchanged since we wrote them | Changed copies are kept and listed |
+| Copy | Delete the copies that are still unchanged since we wrote them | Changed copies are kept and listed. So are copies whose original is gone (2026-12-23, the safer reading): each may be the last one |
 | Replace | The replaced file went to the Recycle Bin first; restore it | No bin on that volume: the question said "cannot be undone" and offered Keep both |
 | Delete to the bin | Restore the exact journalled ticket. If the destination is occupied, use the conflict sheet before restoring. [S7 bin results](spikes/s7-bin-pins.md#deletion-and-restore) | The bin was emptied: say so |
 | New folder / file | Delete it if still empty / unchanged | — |
@@ -690,7 +690,7 @@ its four trade-offs (BRIEF, "Follow-up: file operation safety").
   |---|---|
   | Destination absent | Offer to restart |
   | Destination identity matches the recorded one | Copy again over it (mdfile's own file), then continue |
-  | Destination matches the complete source content | Offer to accept it as done |
+  | Destination matches the complete source content | Offer to accept it as done. It is not recorded as mdfile's own, so undo keeps it |
   | A real-name file whose ownership or contents cannot be established | Keep it and report it |
   | A different file identity | Leave it untouched |
   | Source missing or changed | Keep the destination; ask |

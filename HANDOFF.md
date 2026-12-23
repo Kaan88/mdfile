@@ -26,7 +26,7 @@ beyond #39, pushing anything else, and every merge still need the owner's word.
 
 1. Review task 3 again. Its round 1 findings and task 2's two follow-ups are
    fixed on `claude/m3-file-operations-tlzx1e`, and so are the findings of a review
-   of the engine and the adapter together (2026-12-23). The moves between two real
+   of the engine and the adapter together and of a second one (2026-12-23). The moves between two real
    volumes and the FAT checks need volumes of their own. CI attaches them; elsewhere
    `MDFILE_TEST_SECOND_VOLUME` and `MDFILE_TEST_FAT_VOLUME` each name a folder on
    one. Without them those tests print a line that starts with "skipping".
