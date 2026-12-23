@@ -46,6 +46,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GENERIC_READ, LocalFree, MAX_PATH,
@@ -61,6 +62,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
+use windows_sys::Win32::UI::Shell::COPYENGINE_E_ACCESS_DENIED_SRC;
 
 const SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume";
 const POLICIES: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
@@ -170,10 +172,30 @@ impl Bin for WinFs {
                     none.insert(Recycler::Host(host))
                 }
             };
-            recycler.recycle(sent, go_on).map_err(|fault| match fault {
-                HostFault::NotSent(reason) => BinFault::NotSent(reason),
-                HostFault::Unknown { reason, ended } => BinFault::Unknown { reason, ended },
-            })?
+            let mut answers = recycler.recycle(sent.clone(), go_on).map_err(as_fault)?;
+            // See `AGAIN_AFTER`. The items behind it were not reached; the engine sends them.
+            let refused = answers.iter().position(|answer| {
+                answer.state == State::Failed && answer.code == COPYENGINE_E_ACCESS_DENIED_SRC
+            });
+            if let Some(index) = refused.filter(|index| is_folder(&items[*index].path)) {
+                for pause in AGAIN_AFTER {
+                    std::thread::sleep(pause);
+                    if !go_on() {
+                        break;
+                    }
+                    let again = vec![sent[index].clone()];
+                    let answer = recycler.recycle(again, go_on).map_err(as_fault)?;
+                    let Some(answer) = answer.into_iter().next() else {
+                        break;
+                    };
+                    let still = answer.code == COPYENGINE_E_ACCESS_DENIED_SRC;
+                    answers[index] = answer;
+                    if !still {
+                        break;
+                    }
+                }
+            }
+            answers
         };
         let all_done = answers.iter().all(|answer| answer.state == State::Recycled);
         let mut results: Vec<Recycled> = items
@@ -284,6 +306,36 @@ impl Bin for WinFs {
     }
 }
 
+/// Windows often says "access denied" to a folder with a read-only file somewhere in it,
+/// leaves it whole, and takes it when it is asked again (seen on Windows Server 2025).
+/// Without this, no folder with a `.git` in it could be deleted.
+const AGAIN_AFTER: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(300),
+    Duration::from_millis(1_000),
+];
+
+fn as_fault(fault: HostFault) -> BinFault {
+    match fault {
+        HostFault::NotSent(reason) => BinFault::NotSent(reason),
+        HostFault::Unknown { reason, ended } => BinFault::Unknown { reason, ended },
+    }
+}
+
+fn is_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_dir())
+}
+
+/// Whether two paths lead to one folder, whatever names they use for it.
+fn same_folder(one: &Path, other: &Path) -> bool {
+    let identity = |path: &Path| {
+        let handle = open_followed_handle(path).map(HandleGuard).ok()?;
+        identity_of_handle(handle.0)
+    };
+    same_path(&wide(one), &wide(other))
+        || identity(one).is_some_and(|found| identity(other) == Some(found))
+}
+
 impl WinFs {
     /// Turn what Windows said into what is so.
     fn outcome(&mut self, item: &RecycleItem, answer: Answer) -> Recycled {
@@ -323,7 +375,7 @@ impl WinFs {
         let bin = BinFolder::on_volume(&item.path, item.identity.volume)?;
         let in_the_bin = place
             .parent()
-            .is_some_and(|folder| same_path(&wide(folder), &wide(&bin.path)));
+            .is_some_and(|folder| same_folder(folder, &bin.path));
         let payload = place
             .file_name()
             .and_then(OsStr::to_str)
@@ -495,16 +547,14 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().collect()
 }
 
-/// Whether a record names `path` as the place its item was at. For a long path the shell may
-/// have written short names. The folders can still be asked what they are called; the item
-/// is gone, so its own short name is taken as it is. Whoever asks knows the item by its
+/// Whether a record names `path` as the place its item was at. The shell may have written
+/// other names for the folders on the way: long ones for short ones, or the reverse for a
+/// path that is too long for it. They are asked which folder they are. The item is gone, so
+/// its own short name in such a path is taken as it is. Whoever asks knows the item by its
 /// identity or its date as well.
 fn came_from(record: &BinRecord, path: &Path) -> bool {
     if record.came_from(&wide(path)) {
         return true;
-    }
-    if wide(path).len() < MAX_PATH as usize {
-        return false;
     }
     let written = PathBuf::from(OsString::from_wide(&record.original));
     let (Some(folder), Some(name)) = (written.parent(), written.file_name()) else {
@@ -513,14 +563,8 @@ fn came_from(record: &BinRecord, path: &Path) -> bool {
     let same_name = path
         .file_name()
         .is_some_and(|own| same_path(&wide(Path::new(own)), &wide(Path::new(name))));
-    let short = name.as_encoded_bytes().contains(&b'~');
-    (same_name || short)
-        && path.parent().is_some_and(|own| {
-            open_query_handle(folder)
-                .map(HandleGuard)
-                .and_then(|handle| final_path_of(handle.0))
-                .is_ok_and(|real| same_path(&wide(&real), &wide(own)))
-        })
+    let short = wide(path).len() >= MAX_PATH as usize && name.as_encoded_bytes().contains(&b'~');
+    (same_name || short) && path.parent().is_some_and(|own| same_folder(own, folder))
 }
 
 /// `None` when there is no record at all.

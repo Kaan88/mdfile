@@ -474,6 +474,17 @@ fn a_lost_answer_costs_nothing() {
     let before = (manifest(&file), manifest(&folder));
     let mut fs = scripted(|items| {
         let (answers, _) = recycled_here(items.to_vec(), How::Guarded);
+        // Windows wants to be asked again for the tree, which has a read-only file in it.
+        // Its answer to that is lost too.
+        for (item, answer) in items.iter().zip(&answers) {
+            for _ in 0..8 {
+                if answer.state != State::Failed || gone(&PathBuf::from(text_of(&item.path))) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                recycled_here(vec![item.clone()], How::Guarded);
+            }
+        }
         // The first item goes alone and is heard of. The two after it are not.
         if answers.len() == 1 {
             return Ok(answers);
@@ -793,29 +804,65 @@ fn a_folder_goes_whatever_is_in_it() {
         let folder = place.at("folder");
         make(&folder);
         let before = manifest(&folder);
-        let first = deleted(&mut disk(), &[&folder], &place.journal(1));
-        let mut last = (first.completed, 1);
-        if !first.completed {
-            assert_eq!(manifest(&folder), before, "{what}: it stays whole");
-            stayed.push((what, first.failed));
-            // Somebody with a hand in it, like a scanner, would be gone by then.
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let again = deleted(&mut disk(), &[&folder], &place.journal(3));
-            println!("a folder with {what}, a while later: {again:?}");
-            last = (again.completed, 3);
-        }
-        println!("a folder with {what}: went at first: {}", first.completed);
-        if last.0 {
-            let back = undone(
-                &mut disk(),
-                &place.journal(last.1),
-                &place.journal(last.1 + 1),
-            );
+        let started = Instant::now();
+        let outcome = deleted(&mut disk(), &[&folder], &place.journal(1));
+        println!(
+            "a folder with {what}: {} in {:?}",
+            outcome.completed,
+            started.elapsed()
+        );
+        if outcome.completed {
+            let back = undone(&mut disk(), &place.journal(1), &place.journal(2));
             assert!(back.completed, "{what}: {back:?}");
+        } else {
+            stayed.push((what, outcome.failed));
         }
+        // It went as a whole or stays as a whole.
         assert_eq!(manifest(&folder), before, "{what}");
     }
     assert!(stayed.is_empty(), "{stayed:#?}");
+}
+
+/// Windows says no to a folder with a read-only file in it, and yes when it is asked again.
+/// This finds out when, with nothing of ours in between, and that each no leaves it whole.
+#[test]
+fn a_folder_with_a_read_only_file_is_taken_when_windows_is_asked_again() {
+    use std::time::Duration;
+    for (n, (what, wait, pause)) in [
+        ("at once, then at once", 0, 0),
+        ("at once, then every half second", 0, 500),
+        ("after two seconds, then at once", 2_000, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let place = Place::new(&format!("asked_{n}"));
+        let file = place.write("folder/a.txt", "a");
+        settle(&file, 1_600_000_000, FILE_ATTRIBUTE_READONLY);
+        let folder = place.at("folder");
+        let sent = item(&folder);
+        let asked = Item {
+            path: wide(&folder)[..wide(&folder).len() - 1].to_vec(),
+            volume: sent.identity.volume.0,
+            file: sent.identity.file,
+        };
+        std::thread::sleep(Duration::from_millis(wait));
+        let mut refusals = 0;
+        for _ in 0..8 {
+            let before = manifest(&folder);
+            let (answers, _) = recycled_here(vec![asked.clone()], How::Guarded);
+            if answers[0].state == State::Recycled {
+                break;
+            }
+            assert_eq!(manifest(&folder), before);
+            refusals += 1;
+            std::thread::sleep(Duration::from_millis(pause));
+        }
+        println!("asked {what}: refused {refusals} times");
+        let (at_place, ticket) = whereabouts(&sent);
+        place.retrieve(&[sent]);
+        assert!(!at_place && ticket.is_some(), "{what}");
+    }
 }
 
 /// A folder with thousands of files goes as one, and the wait for it hears that it moves.
@@ -860,6 +907,12 @@ fn without_the_flag_a_saved_page_takes_its_folder_along() {
     let found: Vec<bool> = items.iter().map(|item| whereabouts(item).0).collect();
     println!("connected: {results:?}; at their places, page and folder: {found:?}");
     place.retrieve(&items);
+    // The page is reported, and of the folder nobody hears.
+    assert_eq!(found, [false, false]);
+}
+
+fn text_of(path: &[u16]) -> String {
+    String::from_utf16(path).expect("the tests' names are text")
 }
 
 fn sized(place: &Place, name: &str, bytes: u64) -> RecycleItem {

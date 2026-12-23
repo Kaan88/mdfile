@@ -145,6 +145,10 @@ fn perform(apartment: &Apartment, items: &[Item], shell: Rc<Shell>) -> Vec<Answe
                 .path()
                 .filter(|found| is_name_of(found, &item.path))
                 .ok_or_else(|| not_sent(State::Misread, 0))?;
+            #[cfg(test)]
+            if !same_path(&named, &item.path) {
+                println!("the shell calls it {}", String::from_utf16_lossy(&named));
+            }
             let sink = Sink::new(Some(Target::new(item, named, &room)), &shell);
             // SAFETY: a live sink; the operation keeps a reference of its own.
             unsafe { operation.delete(&shell_item, sink.0) }.map_err(failed)?;
