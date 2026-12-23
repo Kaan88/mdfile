@@ -331,14 +331,19 @@ enum Whereabouts {
     Unclear(String),
 }
 
-/// Whether the volume that `path` is on now is the one it was on. `Err` says what else is
-/// the case; until it is back, nobody can tell what became of an item there.
-fn on_its_drive(fs: &mut dyn Fs, path: &Path, volume: VolumeId) -> Result<(), String> {
+/// Whether the volume that `path` is on now is the one it was on, or any, where that is not
+/// known. `Err` says what else is the case; until it is back, nobody can tell what became of
+/// an item there.
+pub(super) fn on_its_drive(
+    fs: &mut dyn Fs,
+    path: &Path,
+    volume: Option<VolumeId>,
+) -> Result<(), String> {
     let mut at = path;
     while let Some(folder) = parent_of(at) {
         at = folder;
         match fs.volume(at) {
-            Ok(there) if there.id == volume => return Ok(()),
+            Ok(there) if volume.is_none_or(|volume| there.id == volume) => return Ok(()),
             Ok(_) => return Err("another drive has its drive's letter now".to_string()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.to_string()),
@@ -394,7 +399,7 @@ pub(super) fn classify(
         let why = match fs.stat(source) {
             Ok(info) if info.identity == Some(identity) => return (StepVerdict::NotStarted, None),
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.to_string()),
-            _ => on_its_drive(fs, source, identity.volume),
+            _ => on_its_drive(fs, source, Some(identity.volume)),
         };
         let verdict = match why {
             Ok(()) => StepVerdict::SourceChanged {
@@ -467,6 +472,7 @@ pub(super) fn send_backups(
     now: Instant,
 ) -> Outcome {
     let mut run = Run::new(fs, journal, Outcome::default(), steps, queue, blocked, now);
+    run.unchanged_only = true;
     match run.drain(&mut RunAll) {
         // The journal failed, and says so itself.
         Err(RunError::Stopped(outcome)) => *outcome,
@@ -573,6 +579,8 @@ struct Run<'a> {
     proven: BTreeSet<VolumeId>,
     /// The caller said stop while a batch was on its way.
     cancelled: bool,
+    /// Only what is still as it was planned goes: nobody chose these items to be deleted.
+    unchanged_only: bool,
     now: Instant,
 }
 
@@ -595,6 +603,7 @@ impl<'a> Run<'a> {
             blocked,
             proven: BTreeSet::new(),
             cancelled: false,
+            unchanged_only: false,
             now,
         }
     }
@@ -668,7 +677,8 @@ impl<'a> Run<'a> {
             let Step::Recycle {
                 source,
                 source_identity,
-                ..
+                size,
+                modified,
             } = &self.steps[index]
             else {
                 self.queue.pop_front();
@@ -703,7 +713,7 @@ impl<'a> Run<'a> {
                     continue;
                 }
                 other => {
-                    let why = match on_its_drive(self.fs, source, volume) {
+                    let why = match on_its_drive(self.fs, source, Some(volume)) {
                         Err(why) => why,
                         Ok(()) if other.is_ok() => "something else has its name now".to_string(),
                         Ok(()) => "it is no longer there".to_string(),
@@ -712,6 +722,13 @@ impl<'a> Run<'a> {
                     continue;
                 }
             };
+            if self.unchanged_only
+                && (Some(info.times.modified) != *modified
+                    || info.size.saturating_add(info.alt_stream_bytes) != *size)
+            {
+                self.keep(index, "it was changed after it was replaced");
+                continue;
+            }
             // Hours can lie between the plan and this, and days before a resume.
             let room = match bin {
                 Some((of, room)) if of == volume => Ok(room),

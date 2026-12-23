@@ -78,15 +78,15 @@
 
 use super::fs::{
     Attrs, CREATION_DATE_LOST, ContentFingerprint, CopyProgress, FileIdentity, FileInfo, Flow, Fs,
-    Hold, JournalLine, Times, VolumeId, creation_date_lost, folder_info_lost, metadata_kept,
-    metadata_lost, same_file, same_time,
+    Hold, JournalLine, Patience, Times, VolumeId, creation_date_lost, folder_info_lost,
+    metadata_kept, metadata_lost, same_file, same_time,
 };
 use super::journal::{JournalWriter, Record, hand_over};
 use super::plan::{
     Conflict, ConflictChoice, Decisions, Loss, Plan, PlanError, Planner, Refusal, Request, Step,
     retarget_from,
 };
-use super::recover::{Reconciliation, StepState, StepVerdict};
+use super::recover::{Reconciliation, StepReconciliation, StepState, StepVerdict};
 use super::replace::{Swap, Swaps};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -395,6 +395,7 @@ impl<'a> Engine<'a> {
                 ConflictChoice::KeepBoth => taken.push(Record::NameTaken {
                     path: conflict.destination.to_string_lossy().to_string(),
                     identity: conflict.existing_identity,
+                    seen: Some((conflict.existing_size, conflict.existing_modified)),
                 }),
             }
         }
@@ -677,8 +678,12 @@ impl<'a> Engine<'a> {
     }
 
     /// Before a run says it is done: the replacements it did not get to are taken back, and what
-    /// has been replaced goes to the bin. `from` is the first step that has not run. Nobody goes
-    /// on with a cancelled job, so this is not left for later.
+    /// has been replaced goes to the bin. `from` is the first step that has not run.
+    ///
+    /// Nobody goes on with a cancelled job, so a cut in here is final: a resume refuses that
+    /// job, and what is left stays where it is, old files in their backups and a copy at its
+    /// temporary name. A look at the journal names both ([`Reconciliation::set_aside`] and
+    /// [`Reconciliation::temporaries`]), and an undo brings the old files back.
     fn wind_down(
         &mut self,
         steps: &[(usize, Step)],
@@ -1289,9 +1294,10 @@ impl<'a> Engine<'a> {
             reconciliation
                 .taken
                 .iter()
-                .map(|(path, identity)| Record::NameTaken {
+                .map(|(path, taken)| Record::NameTaken {
                     path: path.to_string_lossy().to_string(),
-                    identity: *identity,
+                    identity: taken.identity,
+                    seen: taken.seen,
                 }),
         );
         self.fs
@@ -1797,9 +1803,26 @@ impl<'a> Engine<'a> {
         for (index, step) in found.working.iter().enumerate() {
             let state = &found.steps[index];
             match step {
-                Step::Replace { .. } => {
-                    if state.verdict == StepVerdict::Completed {
-                        self.swaps.finished_before(index);
+                Step::Replace { temporary, .. } => {
+                    if let (StepVerdict::Completed, Some(name)) =
+                        (&state.verdict, &state.swap.placed)
+                    {
+                        self.swaps.finished_before(index, name.clone());
+                    }
+                    // Its source is gone by now, so the copy at the temporary name is all
+                    // that there is of it.
+                    let deleted = |step: &StepReconciliation| {
+                        matches!(
+                            &found.working[step.step],
+                            Step::DeleteSource { source, .. }
+                                if source == new_file_of(&found.working[index])
+                        ) && step.verdict == StepVerdict::Completed
+                    };
+                    if let Some(temporary) = temporary
+                        && let Some(content) = &found.steps[index - 1].proven
+                        && found.steps[index..].iter().any(deleted)
+                    {
+                        self.swaps.left_alone(temporary, content);
                     }
                     if super::replace::in_backup(self.fs, step) {
                         self.swaps.found_aside(index, step);
@@ -1814,7 +1837,10 @@ impl<'a> Engine<'a> {
                         let Step::Replace { old, .. } = &found.working[swap] else {
                             return None;
                         };
-                        self.swaps.is_done(swap).then(|| old.path.clone())
+                        // Only what was put aside can have left its backup.
+                        let facts = &found.steps[swap].swap;
+                        let gone = facts.aside && facts.replaces(&found.working[swap]);
+                        gone.then(|| old.path.clone())
                     });
                     match &state.verdict {
                         StepVerdict::CompleteSurvivor => outcome.recycled += 1,
@@ -3310,7 +3336,8 @@ impl<'a> Engine<'a> {
                     to, decisions, steps, position, journal, index, outcome,
                 ) {
                     Ok(Some(new_to)) => {
-                        self.run_rename_commit(index, from, &new_to, journal, outcome);
+                        let durable = settles(steps, position);
+                        self.run_rename_commit(index, from, &new_to, durable, journal, outcome);
                         return;
                     }
                     Ok(None) => return,
@@ -3318,7 +3345,8 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        self.run_rename_commit(index, from, to, journal, outcome);
+        let durable = settles(steps, position);
+        self.run_rename_commit(index, from, to, durable, journal, outcome);
     }
 
     fn run_rename_commit(
@@ -3326,10 +3354,16 @@ impl<'a> Engine<'a> {
         index: usize,
         from: &Path,
         to: &Path,
+        durable: bool,
         journal: &mut JournalWriter,
         outcome: &mut Outcome,
     ) {
-        match self.fs.rename_noreplace(from, to) {
+        let renamed = if durable {
+            self.fs.rename_durably(from, to, Patience::None)
+        } else {
+            self.fs.rename_noreplace(from, to)
+        };
+        match renamed {
             Ok(()) => {
                 if let Err(error) = journal.write_now(
                     self.fs,
@@ -3761,6 +3795,24 @@ fn paired_delete_position(steps: &[(usize, Step)], position: usize) -> Option<us
         }
     }
     None
+}
+
+/// Whether the rename at `position` has to be on the device when it is done: the last one
+/// before a folder is removed or the job ends. A volume that keeps its order has those before it
+/// written by then as well, and a job of many small renames does not wait for each.
+fn settles(steps: &[(usize, Step)], position: usize) -> bool {
+    let next = steps[position + 1..]
+        .iter()
+        .find(|(_, step)| matches!(step, Step::Rename { .. } | Step::RemoveDirIfEmpty { .. }));
+    !matches!(next, Some((_, Step::Rename { .. })))
+}
+
+/// The file whose content a [`Step::Replace`] brings.
+fn new_file_of(step: &Step) -> &Path {
+    match step {
+        Step::Replace { source, .. } => source,
+        other => other.primary_path(),
+    }
 }
 
 /// The step that dates the folder made at `position`: planned only for a folder the plan is

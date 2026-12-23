@@ -127,6 +127,9 @@ pub enum Record {
     NameTaken {
         path: String,
         identity: Option<FileIdentity>,
+        /// Its size and modified date, so that a later "replace" is about this file as the
+        /// owner was shown it. Older journals do not say.
+        seen: Option<(u64, i64)>,
     },
     /// Written ahead of the plan: the owner's answer for every taken name that has none of
     /// its own is to keep both files.
@@ -423,11 +426,18 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
                 optional_identity(*identity)
             ));
         }
-        Record::NameTaken { path, identity } => {
+        Record::NameTaken {
+            path,
+            identity,
+            seen,
+        } => {
+            let seen =
+                seen.map(|(size, modified)| format!(",\"size\":{size},\"modified\":{modified}"));
             body.push_str(&format!(
-                "{{\"path\":{},\"identity\":{}}}",
+                "{{\"path\":{},\"identity\":{}{}}}",
                 json_string(path),
-                optional_identity(*identity)
+                optional_identity(*identity),
+                seen.unwrap_or_default()
             ));
         }
         Record::KeepsBoth => body.push_str("{}"),
@@ -842,6 +852,7 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
         "N" => Some(Record::NameTaken {
             path: field_str(payload, "path")?,
             identity: field_optional_identity(payload, "identity")?,
+            seen: field_u64(payload, "size").zip(field_i64(payload, "modified")),
         }),
         "Q" => Some(Record::KeepsBoth),
         "=" => Some(Record::Answered {

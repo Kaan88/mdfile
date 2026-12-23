@@ -27,12 +27,12 @@
 //!   the old one stays too, and the reason says where it is.
 //!
 //! Known gaps: the new file has the access rights of the folder, not those of the file it
-//! replaces. Between the two renames the name is free for a moment. The file system's own
-//! order of writes decides whether a rename survives a power cut, and either way both files
-//! do.
+//! replaces. Between the two renames the name is free for a moment. The renames are asked to
+//! reach the device ([`Fs::rename_durably`]) and a resume looks at the disk again, but nobody
+//! has cut the power to try it.
 
 use super::bin::{BinTicket, RecycleItem};
-use super::fs::{FileIdentity, FileInfo, Fs, VolumeId, same_time};
+use super::fs::{FileIdentity, FileInfo, Fs, Patience, VolumeId, same_time};
 use super::journal::{JournalWriter, Record};
 use super::plan::{
     Conflict, ConflictChoice, Decisions, MAX_NAME_CHARS, MAX_SUFFIX_ATTEMPTS, NotRecyclable,
@@ -91,6 +91,8 @@ struct Planning<'a> {
     seed: String,
     /// The names the plan uses, as most volumes compare them.
     used: BTreeSet<String>,
+    /// The files it copies or moves. One that is on its way does not give way to another.
+    sources: BTreeSet<String>,
     /// What this job replaces already. Two files cannot both take one file's place.
     replaced: BTreeSet<String>,
     /// For the plan's end: one for every backup that may go to a bin.
@@ -106,11 +108,18 @@ impl<'a> Planning<'a> {
     fn new<'s>(
         fs: &'a mut dyn Fs,
         journal_path: &Path,
-        steps: impl Iterator<Item = &'s Step>,
+        steps: impl Iterator<Item = &'s Step> + Clone,
     ) -> Self {
+        let source_of = |step: &Step| match step {
+            Step::CopyFile { source, .. } | Step::Rename { from: source, .. } => {
+                Some(folded(source))
+            }
+            _ => None,
+        };
         Planning {
             fs,
             seed: journal_path.to_string_lossy().to_string(),
+            sources: steps.clone().filter_map(source_of).collect(),
             used: steps.map(|step| folded(step.primary_path())).collect(),
             replaced: BTreeSet::new(),
             to_the_bin: Vec::new(),
@@ -152,6 +161,9 @@ impl<'a> Planning<'a> {
         }
         if !shown(&info) {
             return Err(CHANGED.to_string());
+        }
+        if self.sources.contains(&folded(destination)) {
+            return Err("the file with its name is one of those chosen".to_string());
         }
         if self.replaced.contains(&folded(destination)) {
             return Err(
@@ -270,8 +282,11 @@ pub(super) fn choose(
     steps: Vec<Step>,
 ) -> (Vec<Step>, Vec<Skipped>) {
     let mut refused = Vec::new();
-    // Two folders have merged by now, unless a link is one of them.
-    let mut unlike: BTreeMap<&Path, &str> = BTreeMap::new();
+    // Two folders have merged by now, unless a link is one of them. What comes from
+    // somewhere is known by that: another item may be to have the same name, and has its own
+    // answer. The folders that are to be made are known by their names alone.
+    let mut unlike: BTreeMap<&Path, &'static str> = BTreeMap::new();
+    let mut unlike_folders: BTreeMap<&Path, &'static str> = BTreeMap::new();
     let mut files: BTreeMap<&Path, &Conflict> = BTreeMap::new();
     for conflict in chosen {
         let why = match (conflict.incoming_is_dir, conflict.existing_is_dir) {
@@ -283,18 +298,25 @@ pub(super) fn choose(
             (false, true) => "a folder has its name, and a file does not replace a folder",
             (true, true) => "one of the two folders is a link, so they are not merged",
         };
-        unlike.insert(&conflict.destination, why);
+        if conflict.incoming_is_dir {
+            unlike_folders.insert(&conflict.destination, why);
+        }
         unlike.insert(&conflict.source, why);
     }
-    let covering = |path: &Path| path.ancestors().find_map(|path| unlike.get(path).copied());
+    let covering = |unlike: &BTreeMap<&Path, &'static str>, path: &Path| {
+        path.ancestors().find_map(|path| unlike.get(path).copied())
+    };
     let mut planning = Planning::new(fs, journal_path, steps.iter());
     let mut out = Vec::with_capacity(steps.len() + 2 * files.len());
     // Sources that stay after all.
     let mut stay: BTreeSet<PathBuf> = BTreeSet::new();
     for step in steps {
-        let why = match step.source_side_path() {
-            Some(source) => covering(source),
-            None => covering(step.primary_path()),
+        let why = match (&step, step.source_side_path()) {
+            (Step::CopyFile { source, .. } | Step::Rename { from: source, .. }, _) => {
+                covering(&unlike, source)
+            }
+            (_, Some(source)) => covering(&unlike, source),
+            _ => covering(&unlike_folders, step.primary_path()),
         };
         if let Some(why) = why {
             if matches!(step, Step::CopyFile { .. } | Step::Rename { .. }) {
@@ -358,8 +380,11 @@ pub(super) struct Swaps {
     proven: BTreeMap<PathBuf, (Vec<u8>, VerifiedCopy)>,
     /// By the step that replaces them.
     aside: BTreeMap<usize, Aside>,
-    /// The steps whose new file has its name.
-    done: BTreeSet<usize>,
+    /// The names of the new files that have one, by the step that gave it.
+    done: BTreeMap<usize, PathBuf>,
+    /// Copies at a temporary name whose sources a run before this one has deleted: what was in
+    /// them when it did.
+    alone: BTreeMap<PathBuf, Vec<u8>>,
     /// The step that sends a backup to the bin, by the one that makes it.
     bins: BTreeMap<usize, usize>,
     /// The other way round.
@@ -436,7 +461,9 @@ impl Swaps {
         let Step::Replace { old, backup, .. } = step else {
             return;
         };
-        let reason = if self.bins.contains_key(&index) {
+        let reason = if self.kept_beside(index, step) {
+            "both files were to be kept, and it could not have its name back"
+        } else if self.bins.contains_key(&index) {
             "it has not gone to the Recycle Bin"
         } else {
             "the Recycle Bin takes nothing from this drive"
@@ -456,11 +483,23 @@ impl Swaps {
     }
 
     pub(super) fn is_done(&self, index: usize) -> bool {
-        self.done.contains(&index)
+        self.done.contains_key(&index)
     }
 
-    pub(super) fn finished_before(&mut self, index: usize) {
-        self.done.insert(index);
+    pub(super) fn finished_before(&mut self, index: usize, name: PathBuf) {
+        self.done.insert(index, name);
+    }
+
+    /// Whether the new file got a name beside the old one's, which nothing is replaced by.
+    fn kept_beside(&self, index: usize, step: &Step) -> bool {
+        self.done
+            .get(&index)
+            .is_some_and(|name| !takes_the_place(step, name))
+    }
+
+    /// The copy at `temporary` is all there is of its source, and holds `content`.
+    pub(super) fn left_alone(&mut self, temporary: &Path, content: &[u8]) {
+        self.alone.insert(temporary.to_path_buf(), content.to_vec());
     }
 
     /// The end of a run: list the backups that are still there, and speak of the files that
@@ -484,6 +523,34 @@ impl Swaps {
         for loss in outcome.losses.iter_mut() {
             loss.path = self.named(&loss.path).to_path_buf();
         }
+    }
+}
+
+/// Whether a new file called `name` is where the old one of `step` was. The step's own
+/// destination is another name once both files are to be kept.
+fn takes_the_place(step: &Step, name: &Path) -> bool {
+    matches!(step, Step::Replace { old, .. } if folded(&old.path) == folded(name))
+}
+
+/// Whether nothing is at `path` any more, and not only out of reach with its drive. `volume` is
+/// that, where it is known.
+pub(super) fn is_gone(fs: &mut dyn Fs, path: &Path, volume: Option<VolumeId>) -> bool {
+    matches!(fs.stat(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        && super::recycle::on_its_drive(fs, path, volume).is_ok()
+}
+
+/// The volume a replacement happens on.
+pub(super) fn volume_of(step: &Step) -> Option<VolumeId> {
+    match step {
+        Step::Replace {
+            old,
+            parent_identity,
+            ..
+        } => old
+            .identity
+            .or(*parent_identity)
+            .map(|identity| identity.volume),
+        _ => None,
     }
 }
 
@@ -555,8 +622,8 @@ impl Swap<'_> {
             return None;
         }
         let mut target = destination.clone();
-        if keep_both {
-            // The owner has thought better of it since a run was cut.
+        if keep_both || !takes_the_place(self.step, destination) {
+            // The owner has thought better of it since a run was cut, or before that one.
             self.give_back();
             if self.fs.stat(destination).is_ok() {
                 target = self.keep_both(destination)?;
@@ -588,7 +655,11 @@ impl Swap<'_> {
             fail_journal(self.outcome, destination, error);
             return None;
         }
-        if let Err(error) = self.fs.rename_noreplace(incoming, &target) {
+        // On the device when it returns: the source and the old file may go after this.
+        let renamed = self
+            .fs
+            .rename_durably(incoming, &target, Patience::ForAMoment);
+        if let Err(error) = renamed {
             let reason = match error.kind() {
                 io::ErrorKind::AlreadyExists => TAKEN.to_string(),
                 _ => format!("the new file could not take its name: {error}"),
@@ -596,8 +667,11 @@ impl Swap<'_> {
             fail_item(self.outcome, destination, &reason);
             return None;
         }
-        self.swaps.done.insert(self.index);
-        if self.swaps.aside.contains_key(&self.index) {
+        self.swaps.done.insert(self.index, target.clone());
+        // An old file whose name could not be given back is not replaced by one beside it.
+        if self.swaps.aside.contains_key(&self.index)
+            && !self.swaps.kept_beside(self.index, self.step)
+        {
             self.outcome.replaced += 1;
         }
         if temporary.is_none() {
@@ -628,6 +702,14 @@ impl Swap<'_> {
             Some(_) => return Err("the new copy changed before it could take its name".into()),
             None => self.fs.fingerprint(temporary).map_err(read)?.0,
         };
+        // Its source went when this copy was shown to hold all of it.
+        if let Some(held) = self.swaps.alone.get(temporary) {
+            return if *held == content {
+                Ok(())
+            } else {
+                Err("the new copy changed after its source was deleted".to_string())
+            };
+        }
         let original = self
             .fs
             .fingerprint(source)
@@ -658,7 +740,10 @@ impl Swap<'_> {
             fail_journal(self.outcome, destination, error);
             return false;
         }
-        match self.fs.rename_noreplace(destination, backup) {
+        let renamed = self
+            .fs
+            .rename_durably(destination, backup, Patience::ForAMoment);
+        match renamed {
             Ok(()) => {}
             // It is gone, so nothing is replaced.
             Err(error)
@@ -721,11 +806,12 @@ impl Swap<'_> {
         else {
             return;
         };
-        self.swaps.proven.remove(temporary);
-        let cleared = match self.journal.failed() {
-            true => self.fs.stat(temporary).is_err(),
-            false => self.clear(source, temporary),
-        };
+        if self.swaps.proven.remove(temporary).is_some() {
+            // This run made it, and it is not a copy that anyone has.
+            self.outcome.copied = self.outcome.copied.saturating_sub(1);
+        }
+        let cleared = !self.journal.failed() && self.clear(source, temporary)
+            || is_gone(self.fs, temporary, volume_of(self.step));
         if !cleared && !self.outcome.uncertain.contains(temporary) {
             self.outcome.uncertain.push(temporary.clone());
             let record = Record::UncertainFile {
@@ -739,7 +825,7 @@ impl Swap<'_> {
 
     fn clear(&mut self, source: &Path, temporary: &Path) -> bool {
         let Some(hold) = hold_temporary(self.fs, source, temporary) else {
-            return self.fs.stat(temporary).is_err();
+            return false;
         };
         // The proof that it was the job's to remove goes first, as for any partial copy.
         let noted = match hold.identity {
@@ -767,9 +853,10 @@ impl Swap<'_> {
         if self.journal.failed() || !self.swaps.aside.contains_key(&self.index) {
             return;
         }
-        let back = self
-            .moving(backup, &old.path)
-            .and_then(|()| self.fs.rename_noreplace(backup, &old.path));
+        let back = self.moving(backup, &old.path).and_then(|()| {
+            self.fs
+                .rename_durably(backup, &old.path, Patience::ForAMoment)
+        });
         match back {
             Ok(()) => {
                 self.swaps.aside.remove(&self.index);
@@ -834,29 +921,41 @@ pub(super) fn send_backups(
     blocked: &BTreeSet<VolumeId>,
     now: Instant,
 ) {
-    let queue: VecDeque<usize> = swaps
-        .aside
-        .keys()
-        .filter(|swap| swaps.is_done(**swap))
-        .filter_map(|swap| swaps.bins.get(swap).copied())
-        .collect();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for (swap, aside) in &mut swaps.aside {
+        let (Some(name), Some(bin)) = (swaps.done.get(swap), swaps.bins.get(swap)) else {
+            continue;
+        };
+        if !takes_the_place(&steps[*swap], name) {
+            continue;
+        }
+        // Whatever the journal says, the old file goes only while there is a new one.
+        if fs.stat(name).is_ok() {
+            queue.push_back(*bin);
+        } else {
+            aside.reason = "the file that replaced it is not there any more".to_string();
+        }
+    }
     if queue.is_empty() || journal.failed() {
         return;
     }
-    let sent = super::recycle::send_backups(fs, journal, steps, queue, blocked.clone(), now);
+    let sent =
+        super::recycle::send_backups(fs, journal, steps, queue.clone(), blocked.clone(), now);
     outcome.recycled += sent.recycled;
     outcome.untrusted_bins.extend(sent.untrusted_bins);
     for (swap, bin) in &swaps.bins {
-        let Some(aside) = swaps
-            .aside
-            .get_mut(swap)
-            .filter(|_| swaps.done.contains(swap))
-        else {
+        let Some(aside) = swaps.aside.get_mut(swap).filter(|_| queue.contains(bin)) else {
             continue;
         };
         let source = steps[*bin].primary_path();
         let failed = sent.failed.iter().find(|failed| failed.path == source);
-        if fs.stat(&aside.backup).is_ok() {
+        let there = match fs.stat(&aside.backup) {
+            Ok(_) => true,
+            Err(_) if is_gone(fs, &aside.backup, volume_of(&steps[*swap])) => false,
+            // Nobody can tell from here. The bin took it unless it says otherwise.
+            Err(_) => failed.is_some() || journal.failed(),
+        };
+        if there {
             if let Some(failed) = failed {
                 aside.reason = failed.reason.clone();
             }
@@ -919,31 +1018,63 @@ impl SwapFacts {
         else {
             return;
         };
-        self.aside |= fs.stat(backup).is_ok_and(|info| is_it(&info, old));
-        let (None, Some(name)) = (&self.placed, &self.placing) else {
-            return;
-        };
         let incoming = temporary.as_deref().unwrap_or(source);
-        let left =
-            matches!(fs.stat(incoming), Err(error) if error.kind() == io::ErrorKind::NotFound);
-        let Ok(there) = fs.stat(name) else {
-            return;
-        };
         let moved = if temporary.is_some() {
             copy.0
         } else {
             *source_identity
         };
-        let arrived = match (moved, there.identity) {
-            (Some(moved), Some(there)) => moved == there,
-            (None, None) => copy
-                .1
-                .is_some_and(|content| fs.fingerprint(name).is_ok_and(|found| found.0 == content)),
-            _ => false,
+        let arrived = |fs: &mut dyn Fs, name: &Path| {
+            let Ok(there) = fs.stat(name) else {
+                return false;
+            };
+            match (moved, there.identity) {
+                (Some(moved), Some(there)) => moved == there,
+                (None, None) => copy.1.is_some_and(|content| {
+                    fs.fingerprint(name).is_ok_and(|found| found.0 == content)
+                }),
+                _ => false,
+            }
         };
-        if left && arrived {
-            self.placed = Some(name.clone());
+        match (&self.placed, &self.placing) {
+            // A power cut can take the rename back, whatever the journal says of it. Then the
+            // new file has the name again that it came from. When it is nowhere, someone has
+            // done something with it since.
+            (Some(name), _) => {
+                let back = match (fs.stat(incoming), moved) {
+                    (Ok(info), Some(moved)) => info.identity == Some(moved),
+                    // Nothing but the job uses that name, and a move takes its source along.
+                    (Ok(_), None) => true,
+                    (Err(_), _) => false,
+                };
+                if back && !arrived(fs, name) {
+                    self.placed = None;
+                }
+            }
+            (None, Some(name)) => {
+                let left = matches!(
+                    fs.stat(incoming),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound
+                );
+                if left && arrived(fs, name) {
+                    self.placed = Some(name.clone());
+                }
+            }
+            (None, None) => {}
         }
+        // The same for the old file. Where the new one has its name, it is not that one.
+        let taken = self.replaces(step);
+        if fs.stat(backup).is_ok_and(|info| is_it(&info, old)) {
+            self.aside = true;
+        } else if !taken && fs.stat(&old.path).is_ok_and(|info| is_it(&info, old)) {
+            self.aside = false;
+        }
+    }
+
+    /// Whether the new file has the old one's place, and not a name beside it.
+    pub(super) fn replaces(&self, step: &Step) -> bool {
+        let name = self.placed.as_ref();
+        name.is_some_and(|name| takes_the_place(step, name))
     }
 }
 
@@ -1050,8 +1181,10 @@ pub(super) fn reopen(
         {
             continue;
         }
-        let planned = found.taken.get(name).copied().flatten();
-        let shown = |info: &FileInfo| planned.is_none() || info.identity == planned;
+        // The answer is about what had the name when the owner was asked, unchanged. Where
+        // nobody noted what that was, this may be any file.
+        let asked = found.taken.get(name).copied();
+        let shown = |info: &FileInfo| asked.is_some_and(|asked| asked.is_still(info));
         match planning.replace(step, &shown) {
             Ok(steps) => {
                 instead.insert(index, steps);

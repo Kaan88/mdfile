@@ -47,15 +47,16 @@
 
 use super::bin::BinTicket;
 use super::fs::{
-    Attrs, ContentFingerprint, FileIdentity, FileInfo, Fs, Reparse, Times, folder_info_lost,
-    same_file, same_time,
+    Attrs, ContentFingerprint, FileIdentity, FileInfo, Fs, Patience, Reparse, Times, VolumeId,
+    folder_info_lost, same_file, same_time,
 };
 use super::journal::{
     JournalWriter, Record, Standing, hand_over, read_journal, read_journal_checked, standing,
     takeovers,
 };
 use super::plan::{Loss, Replaced, Step, retarget_from};
-use super::replace::{OldFile, SwapFacts, Swaps, find_old, hold_temporary};
+use super::recover::Taken;
+use super::replace::{OldFile, SwapFacts, Swaps, find_old, hold_temporary, is_gone, volume_of};
 use super::run::{DeleteSourceError, RunAll, RunProgress};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -179,7 +180,11 @@ enum UndoAction {
         identity: Option<FileIdentity>,
     },
     /// Remove a copy that never got further than its temporary name.
-    ClearTemporary { path: PathBuf, source: PathBuf },
+    ClearTemporary {
+        path: PathBuf,
+        source: PathBuf,
+        volume: Option<VolumeId>,
+    },
     /// Take a new file away and bring back the one it replaced.
     Unreplace(Box<Unreplace>),
 }
@@ -331,7 +336,7 @@ pub fn undo(
     // get to record.
     let mut working: Vec<Step> = Vec::new();
     let mut done_recorded = false;
-    let mut taken: BTreeMap<PathBuf, Option<FileIdentity>> = BTreeMap::new();
+    let mut taken: BTreeMap<PathBuf, Taken> = BTreeMap::new();
     let mut swaps: BTreeMap<usize, SwapFacts> = BTreeMap::new();
     let mut tickets: BTreeMap<usize, BinTicket> = BTreeMap::new();
 
@@ -490,8 +495,13 @@ pub fn undo(
                     slot.recorded = true;
                 }
             }
-            Record::NameTaken { path, identity } => {
-                taken.insert(PathBuf::from(path), *identity);
+            Record::NameTaken {
+                path,
+                identity,
+                seen,
+            } => {
+                let (identity, seen) = (*identity, *seen);
+                taken.insert(PathBuf::from(path), Taken { identity, seen });
             }
             Record::UncertainFile { step, .. } => {
                 if let Some(slot) = steps.get_mut(*step) {
@@ -547,6 +557,14 @@ pub fn undo(
                 if let Step::CopyFile { destination, .. } = &mut working[copy] {
                     *destination = name.clone();
                 }
+            }
+            // What is left of a moved file, when its rename was lost: its source was let go, and
+            // it went.
+            None if slot.deleted_source
+                || slot.source_path.is_some()
+                    && matches!(step, Step::Replace { source, .. } if is_gone(fs, source, None)) =>
+            {
+                steps[copy].deleted_source = true;
             }
             // It goes by itself; see `ClearTemporary`.
             None => {
@@ -631,11 +649,13 @@ pub fn undo(
             continue;
         };
         let new = match (&facts.placed, temporary) {
-            (None, Some(temporary)) => fs.stat(temporary).is_ok().then(|| {
-                UndoAction::ClearTemporary {
+            (None, Some(temporary)) => new_file_actions.remove(&index).or_else(|| {
+                let gone = is_gone(fs, temporary, volume_of(&step));
+                (!gone).then(|| UndoAction::ClearTemporary {
                     path: temporary.clone(),
                     source: source.clone(),
-                }
+                    volume: volume_of(&step),
+                })
             }),
             (None, None) => None,
             (Some(name), None) => Some(UndoAction::RenameBack {
@@ -650,7 +670,8 @@ pub fn undo(
                 Some(actions.remove(position))
             }),
         };
-        if new.is_none() && !facts.aside {
+        let ticket = sent_by.get(&index).and_then(|sent| tickets.get(sent));
+        if new.is_none() && !facts.aside && ticket.is_none() {
             continue;
         }
         actions.push(UndoAction::Unreplace(Box::new(Unreplace {
@@ -788,7 +809,7 @@ fn find_unrecorded(
     fs: &mut dyn Fs,
     working: &[Step],
     steps: &[ForwardStep],
-    taken: &BTreeMap<PathBuf, Option<FileIdentity>>,
+    taken: &BTreeMap<PathBuf, Taken>,
     kind: super::OpKind,
     done_recorded: bool,
 ) -> Unrecorded {
@@ -822,7 +843,7 @@ fn find_unrecorded(
                 let recorded_identity = slot.destination_identity;
                 if recorded_identity.is_none()
                     && info.identity.is_some()
-                    && taken.get(destination) == Some(&info.identity)
+                    && taken.get(destination).map(|taken| taken.identity) == Some(info.identity)
                 {
                     // The owner's file, there since before the job.
                     continue;
@@ -1133,7 +1154,11 @@ impl Undoing<'_> {
                 let undone = self.rename_back(from, to, *identity);
                 self.refill(to, undone)
             }
-            UndoAction::ClearTemporary { path, source } => self.clear_temporary(path, source),
+            UndoAction::ClearTemporary {
+                path,
+                source,
+                volume,
+            } => self.clear_temporary(path, source, *volume),
             UndoAction::Unreplace(item) => self.unreplace(item).map(|_| None),
             UndoAction::RemoveCreatedDir { path, identity } => {
                 self.remove_created_dir(path, *identity)
@@ -1157,10 +1182,12 @@ impl Undoing<'_> {
 
     /// Remove a copy from its temporary name, where nobody has worked in it and its source
     /// holds everything in it.
-    fn clear_temporary(&mut self, path: &Path, source: &Path) -> Undone {
+    fn clear_temporary(&mut self, path: &Path, source: &Path, volume: Option<VolumeId>) -> Undone {
         let Some(hold) = hold_temporary(self.fs, source, path) else {
-            return if self.fs.stat(path).is_err() {
+            return if is_gone(self.fs, path, volume) {
                 Ok(None)
+            } else if self.fs.stat(path).is_err() {
+                keep("the unfinished copy cannot be looked at, so it stays if it is there")
             } else {
                 keep(
                     "this unfinished copy holds something its source does not, or its source is \
@@ -1239,7 +1266,8 @@ impl Undoing<'_> {
                         }
                         OldFile::Lost(why) => format!("; the file it replaced is {why}"),
                     };
-                    self.stays(place, format!("{reason}{old}"));
+                    let name = item.facts.placed.clone();
+                    self.stays(name.as_deref().unwrap_or(place), format!("{reason}{old}"));
                     return Ok(false);
                 }
             }
@@ -1247,9 +1275,7 @@ impl Undoing<'_> {
         match item.find_old(self.fs) {
             OldFile::InPlace => {
                 // The bin lists the file as long as its own record of it is there.
-                if let Some((index, _, Some(ticket))) = &item.sent
-                    && back
-                {
+                if let Some((index, _, Some(ticket))) = &item.sent {
                     self.put_back(*index, ticket, place)?;
                 }
                 return Ok(whole);
@@ -1273,7 +1299,10 @@ impl Undoing<'_> {
                     from: from.clone(),
                     to: to.clone(),
                 })?;
-                if let Err(error) = self.fs.rename_noreplace(&item.backup, place) {
+                let back = self
+                    .fs
+                    .rename_durably(&item.backup, place, Patience::ForAMoment);
+                if let Err(error) = back {
                     let why = match error.kind() {
                         io::ErrorKind::AlreadyExists => "something else has its name now".into(),
                         _ => format!("it could not be given its name back: {error}"),
@@ -1334,9 +1363,9 @@ impl Undoing<'_> {
     fn rename_back(&mut self, from: &Path, to: &Path, identity: Option<FileIdentity>) -> Undone {
         let looked = self.fs.stat(from);
         let Ok(info) = looked else {
-            let back = self.earlier.cut
-                && identity.is_some()
-                && self.fs.stat(to).is_ok_and(|info| info.identity == identity);
+            // An undo that was cut did it, or a power cut took the rename itself back.
+            let back =
+                identity.is_some() && self.fs.stat(to).is_ok_and(|info| info.identity == identity);
             return if back {
                 Ok(None)
             } else {
@@ -1349,7 +1378,7 @@ impl Undoing<'_> {
             return keep("a different file took the renamed one's name");
         }
         self.recreate_parents(to)?;
-        match self.fs.rename_noreplace(from, to) {
+        match self.fs.rename_durably(from, to, Patience::None) {
             Ok(()) => {
                 self.write(&Record::Renamed {
                     step: 0,

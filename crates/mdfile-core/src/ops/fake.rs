@@ -38,6 +38,15 @@
 //! which quietly wrote post-crash records no real crash would produce;
 //! recorded here because several older tests were built on that shape.)
 //!
+//! Which names the crash finds is another matter. By default every rename, creation and
+//! removal has reached the device. [`FakeFs::lose_renames`] takes that away: each volume then
+//! keeps its own order, as NTFS does with its log, and a crash takes back the renames it had
+//! not written yet, newest first, with everything that happened on that volume after the
+//! first one taken back. A flush of an entry writes all of its volume up to the last thing
+//! done to that entry, and [`Fs::rename_durably`] all up to itself, unless
+//! [`LostRenames::even_durable`] says that the drive does not heed that. Volumes know nothing of
+//! each other: a journal line, or a deletion on another drive, stays.
+//!
 //! [`FakeFs::kill_at`] ends the process without cutting the power: everything
 //! written stays visible, and so do journal lines appended but never flushed, yet
 //! none of it is durable. A later [`FakeFs::crash`] still takes it away, which is how
@@ -64,7 +73,7 @@ use std::path::{Component, Path, PathBuf};
 use super::bin::{Bin, BinFault, BinRoom, BinState, BinTicket, RecycleItem, Recycled};
 use super::fs::{
     Attrs, ContentFingerprint, CopyProgress, DirEntry, FileIdentity, FileInfo, Flow, Fs, Hold,
-    JournalLine, Reparse, Times, VolumeCaps, VolumeId, VolumeInfo,
+    JournalLine, Patience, Reparse, Times, VolumeCaps, VolumeId, VolumeInfo,
 };
 
 /// The chunk size of one copy progress step, exactly as the spec fixes it.
@@ -201,6 +210,25 @@ struct FakeBin {
     on: bool,
 }
 
+/// The renames a power cut takes back; see [`FakeFs::lose_renames`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LostRenames {
+    /// How many on each volume, from the newest back.
+    pub newest: usize,
+    /// Those of [`Fs::rename_durably`] as well, on a drive that only says it has written
+    /// them. A flush it does heed.
+    pub even_durable: bool,
+}
+
+/// A rename that its volume has not written yet.
+struct Unwritten {
+    root: String,
+    /// What was renamed.
+    entry: FileIdentity,
+    /// The volume as it was before.
+    before: BTreeMap<String, Node>,
+}
+
 /// A drive that [`FakeFs::unplug`] took away.
 #[derive(Debug)]
 pub struct Unplugged {
@@ -288,6 +316,11 @@ pub struct FakeFs {
     /// fails at the door — a surviving caller's loop ends the way a real
     /// crash ends a run, instead of carrying on past the power cut.
     crashed: bool,
+    /// See [`FakeFs::lose_renames`].
+    lose_renames: Option<LostRenames>,
+    /// Only kept while that is set, in the order they happened.
+    unwritten: Vec<Unwritten>,
+    patient_renames: usize,
     /// See [`FakeFs::lose_attrs_on_copy`].
     lost_on_copy: BTreeMap<String, Attrs>,
     /// See [`FakeFs::report_loss_on_copy`].
@@ -347,6 +380,9 @@ impl FakeFs {
             next_payload: 1,
             batches: Vec::new(),
             crashed: false,
+            lose_renames: None,
+            unwritten: Vec::new(),
+            patient_renames: 0,
             next_volume_id: 1,
         }
     }
@@ -684,6 +720,7 @@ impl FakeFs {
         let payload = format!("$R{:06}{extension}", self.next_payload);
         self.next_payload += 1;
         let identity = self.nodes[key].identity;
+        self.before_rename(key);
         self.move_subtree(key, &format!("{root}/{BIN}/{payload}"));
         if let Some((parent, _)) = split_last(key) {
             self.touch(parent);
@@ -850,9 +887,74 @@ impl FakeFs {
         self.holds.clear();
         self.crashed = true;
     }
+    /// Let every power cut from here on take back renames; see the module documentation.
+    pub fn lose_renames(&mut self, which: LostRenames) {
+        self.lose_renames = Some(which);
+    }
+    /// Note that the entry at `key` is about to be renamed.
+    fn before_rename(&mut self, key: &str) {
+        if self.lose_renames.is_none() {
+            return;
+        }
+        let root = volume_of_key(key).to_string();
+        let on_it = |other: &&String| volume_of_key(other) == root;
+        let before = self.nodes.iter().filter(|(other, _)| on_it(other));
+        self.unwritten.push(Unwritten {
+            before: before
+                .map(|(key, node)| (key.clone(), node.clone()))
+                .collect(),
+            entry: self.nodes[key].identity,
+            root,
+        });
+    }
+    /// The volume at `root` writes everything up to the last thing done to `entry`.
+    fn written(&mut self, root: &str, entry: FileIdentity) {
+        let last = self.unwritten.iter().rposition(|rename| {
+            let new_since = || rename.before.values().all(|node| node.identity != entry);
+            rename.root == root && (rename.entry == entry || new_since())
+        });
+        if let Some(last) = last {
+            let mut at = 0;
+            self.unwritten.retain(|rename| {
+                at += 1;
+                rename.root != root || at > last + 1
+            });
+        }
+    }
+    /// Take back what the volumes had not written.
+    fn forget_unwritten(&mut self) {
+        let Some(lost) = self.lose_renames else {
+            return;
+        };
+        let unwritten = std::mem::take(&mut self.unwritten);
+        let roots: BTreeSet<String> = unwritten.iter().map(|one| one.root.clone()).collect();
+        for root in roots {
+            let mut on_it = unwritten.iter().filter(|one| one.root == root).rev();
+            let Some(first) = on_it.by_ref().take(lost.newest).last() else {
+                continue;
+            };
+            // Content has its own way to the device.
+            let now: BTreeMap<FileIdentity, Node> = self
+                .nodes
+                .iter()
+                .filter(|(key, _)| volume_of_key(key) == root)
+                .map(|(_, node)| (node.identity, node.clone()))
+                .collect();
+            self.nodes.retain(|key, _| volume_of_key(key) != root);
+            for (key, node) in &first.before {
+                let mut node = node.clone();
+                if let Some(now) = now.get(&node.identity) {
+                    node.durable = now.durable.clone();
+                    node.durable_streams = now.durable_streams.clone();
+                }
+                self.nodes.insert(key.clone(), node);
+            }
+        }
+    }
     /// Model power loss; see the module documentation for the full model. The journal's
     /// tail is intact unless [`FakeFs::crash_torn_journal`] follows.
     pub fn crash(&mut self) {
+        self.forget_unwritten();
         for node in self.nodes.values_mut() {
             if node.is_dir {
                 continue;
@@ -904,6 +1006,10 @@ impl FakeFs {
     /// How many counted [`Fs`] trait calls have been made so far.
     pub fn calls(&self) -> usize {
         self.calls
+    }
+    /// How many renames were ready to wait for a program that has the file open.
+    pub fn patient_renames(&self) -> usize {
+        self.patient_renames
     }
     /// How often a journal was pushed to the device.
     pub fn journal_flushes(&self) -> usize {
@@ -1402,6 +1508,7 @@ impl FakeFs {
         if to_key.starts_with(&format!("{from_key}/")) {
             return Err(io::Error::other("cannot rename a directory into itself"));
         }
+        self.before_rename(&from_key);
         self.move_subtree(&from_key, &to_key);
         if let Some((from_parent, _)) = split_last(&from_key) {
             self.touch(from_parent);
@@ -1409,16 +1516,30 @@ impl FakeFs {
         self.touch(&to_parent_key);
         Ok(())
     }
+    /// A rename that is on the device when it returns, with all before it on its volume.
+    fn rename_durably_impl(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.rename_noreplace_impl(from, to)?;
+        let key = self.resolve(to).ok_or_else(not_found)?;
+        let entry = self.nodes[&key].identity;
+        if !self.lose_renames.is_some_and(|lost| lost.even_durable) {
+            self.written(volume_of_key(&key), entry);
+        }
+        Ok(())
+    }
     fn flush_impl(&mut self, path: &Path) -> io::Result<()> {
         let key = self.resolve(path).ok_or_else(not_found)?;
-        let node = self.nodes.get_mut(&key).ok_or_else(not_found)?;
-        // A flush on a directory is a harmless no-op: nothing dirty to push.
-        if node.is_dir {
+        let node = &self.nodes[&key];
+        let (is_dir, entry) = (node.is_dir, node.identity);
+        // A directory has no content of its own to push.
+        if is_dir {
+            self.written(volume_of_key(&key), entry);
             return Ok(());
         }
-        if self.holds.iter().any(|h| h.identity == node.identity) {
+        if self.is_held(entry) {
             return Err(io::Error::other("file is held"));
         }
+        self.written(volume_of_key(&key), entry);
+        let node = self.nodes.get_mut(&key).ok_or_else(not_found)?;
         node.durable = Some(node.content.clone());
         node.durable_streams = Some(node.streams.clone());
         Ok(())
@@ -1854,6 +1975,11 @@ impl Fs for FakeFs {
     }
     fn rename_noreplace(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         self.guarded(|fs| fs.rename_noreplace_impl(from, to))
+    }
+    /// Nobody here is done with a file in a moment, so there is nothing to wait for.
+    fn rename_durably(&mut self, from: &Path, to: &Path, patience: Patience) -> io::Result<()> {
+        self.patient_renames += usize::from(patience == Patience::ForAMoment);
+        self.guarded(|fs| fs.rename_durably_impl(from, to))
     }
     fn flush(&mut self, path: &Path) -> io::Result<()> {
         self.guarded(|fs| fs.flush_impl(path))

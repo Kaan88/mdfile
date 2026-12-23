@@ -8,7 +8,7 @@
 //! - [`reads`]: `stat`, `read_dir`, `volume`, `final_path`, `fingerprint` — the read surface
 //!   planning, rechecks and verification use.
 //! - [`writes`]: `create_dir`, `copy_file` (`CopyFile2` with its callback),
-//!   `rename_noreplace`, `flush`, `hold`/`remove_via`/`release_hold`,
+//!   `rename_noreplace`, `rename_durably`, `flush`, `hold`/`remove_via`/`release_hold`,
 //!   `remove_dir_if_empty`, `set_dir_info`.
 //! - [`journal`]: the journal file's own storage behind the same trait, so a
 //!   fault can hit the journal and the disk alike.
@@ -208,6 +208,14 @@ impl mdfile_core::ops::Fs for WinFs {
         to: &std::path::Path,
     ) -> std::io::Result<()> {
         self.rename_noreplace_impl(from, to)
+    }
+    fn rename_durably(
+        &mut self,
+        from: &std::path::Path,
+        to: &std::path::Path,
+        patience: mdfile_core::ops::Patience,
+    ) -> std::io::Result<()> {
+        self.rename_durably_impl(from, to, patience)
     }
     fn flush(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         self.flush_impl(path)

@@ -51,10 +51,10 @@
 
 use super::OpKind;
 use super::bin::BinTicket;
-use super::fs::{Attrs, FileIdentity, Fs, TIME_TOLERANCE_SECS, Times, same_file};
+use super::fs::{Attrs, FileIdentity, FileInfo, Fs, TIME_TOLERANCE_SECS, Times, same_file};
 use super::journal::{JournalEnd, Record, Standing, read_journal_checked, standing, takeovers};
 use super::plan::{ConflictChoice, Loss, Step, retarget_from};
-use super::replace::{SwapFacts, Swaps, in_backup};
+use super::replace::{SwapFacts, Swaps, in_backup, is_gone, volume_of};
 use super::run::Skipped;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -169,6 +169,21 @@ pub struct DeleteIntentRecord {
     pub fingerprint: Vec<u8>,
 }
 
+/// What had a name that was taken when the job was planned; see [`Record::NameTaken`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Taken {
+    pub identity: Option<FileIdentity>,
+    /// Its size and modified date. `None` where an older version wrote the journal.
+    pub seen: Option<(u64, i64)>,
+}
+
+impl Taken {
+    /// Whether `info` shows that very file, unchanged.
+    pub(super) fn is_still(&self, info: &FileInfo) -> bool {
+        info.identity == self.identity && self.seen == Some((info.size, info.times.modified))
+    }
+}
+
 /// The whole reconciliation of one crashed run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reconciliation {
@@ -195,7 +210,7 @@ pub struct Reconciliation {
     pub losses: Vec<Loss>,
     /// The names that were taken at planning time and both files were to be kept, with
     /// what had them.
-    pub taken: BTreeMap<PathBuf, Option<FileIdentity>>,
+    pub taken: BTreeMap<PathBuf, Taken>,
     /// Every other name that turns out to be taken was to be answered the same way
     /// ([`Record::KeepsBoth`]).
     pub keeps_both: bool,
@@ -234,9 +249,11 @@ pub struct Reconciliation {
     pub handed_over: BTreeMap<usize, bool>,
     /// Old files that a replacement has put aside and that are in their backups still: where
     /// each one was, and where it is. A resume sends those whose new file is in place to the
-    /// bin, and goes on with the others.
+    /// bin, and goes on with the others. A cancelled job has no resume: there they stay until
+    /// the job is undone or the owner deletes them.
     pub set_aside: Vec<(PathBuf, PathBuf)>,
-    /// New files at the temporary names they were copied to. A resume uses or removes them.
+    /// New files at the temporary names they were copied to. A resume uses or removes them,
+    /// and an undo removes them; a cancelled job has only the latter.
     pub temporaries: Vec<PathBuf>,
 }
 
@@ -390,7 +407,7 @@ struct JournalFacts {
     refused: Vec<Skipped>,
     skipped: Vec<Skipped>,
     losses: Vec<Loss>,
-    taken: BTreeMap<PathBuf, Option<FileIdentity>>,
+    taken: BTreeMap<PathBuf, Taken>,
     keeps_both: bool,
     answers: BTreeMap<PathBuf, ConflictChoice>,
 }
@@ -583,7 +600,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
         }
         if fs.stat(temporary).is_ok() {
             temporaries.push(temporary.clone());
-        } else {
+        } else if is_gone(fs, temporary, volume_of(&step)) {
             journal_facts
                 .uncertain
                 .retain(|(path, _)| path != temporary);
@@ -592,6 +609,23 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
         if let (Some(name), Step::CopyFile { destination, .. }) = (placed, &mut working[index - 1])
         {
             *destination = name;
+        }
+    }
+
+    // The journal says that a rename was done as soon as it was. Its volume may never have
+    // written it down, and then the power went.
+    let mut taken_back = working.iter().enumerate().any(|(index, step)| {
+        matches!(step, Step::Replace { .. })
+            && folds[index].renamed
+            && folds[index].swap.placed.is_none()
+    });
+    for index in 0..working.len() {
+        if matches!(working[index], Step::Rename { .. })
+            && folds[index].renamed
+            && !rename_stands(fs, &working, &folds, index)
+        {
+            folds[index].renamed = false;
+            taken_back = true;
         }
     }
 
@@ -662,7 +696,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
                     && fold.ticket.is_none()
                     && swaps
                         .sent_by(index)
-                        .is_some_and(|swap| folds[swap].swap.placed.is_none()) =>
+                        .is_some_and(|swap| !folds[swap].swap.replaces(&working[swap])) =>
             {
                 StepVerdict::NotStarted
             }
@@ -681,6 +715,8 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
                 tickets.extend(ticket.map(|ticket| (index, ticket)));
                 verdict
             }
+            // What was in it is back, so the folder is.
+            Step::RemoveDirIfEmpty { path, .. } if taken_back => classify_remove_dir(fs, path),
             _ if state == StepState::Completed => StepVerdict::Completed,
             // The name was taken before this step's turn, and both files are to be kept:
             // it would have noted a name of its own before it wrote anything.
@@ -936,8 +972,14 @@ fn fold_record(
             journal_facts.done_recorded = true;
             journal_facts.done_completed = *completed;
         }
-        Record::NameTaken { path, identity } => {
-            journal_facts.taken.insert(path.into(), *identity);
+        Record::NameTaken {
+            path,
+            identity,
+            seen,
+        } => {
+            let (identity, seen) = (*identity, *seen);
+            let taken = Taken { identity, seen };
+            journal_facts.taken.insert(path.into(), taken);
         }
         Record::KeepsBoth => journal_facts.keeps_both = true,
         Record::Answered { path, keep_both } => {
@@ -1017,18 +1059,48 @@ fn rename_predecessor_done(steps: &[Step], folds: &[StepFold], index: usize) -> 
     None
 }
 
+/// Whether the disk still shows a rename that the journal calls done. It does not when the
+/// entry is back at its old name, and in doubt the journal is right.
+fn rename_stands(fs: &mut dyn Fs, steps: &[Step], folds: &[StepFold], index: usize) -> bool {
+    let Step::Rename {
+        from,
+        source_identity,
+        to,
+        ..
+    } = &steps[index]
+    else {
+        return true;
+    };
+    // The first half of a change of capitals is behind an entry that has the second.
+    let on_from_here = (index + 1..steps.len()).find(|later| {
+        folds[*later].renamed && matches!(&steps[*later], Step::Rename { from, .. } if from == to)
+    });
+    if on_from_here.is_some_and(|later| rename_stands(fs, steps, folds, later)) {
+        return true;
+    }
+    let is_it = |info: &FileInfo| source_identity.is_none() || info.identity == *source_identity;
+    if fs.stat(to).is_ok_and(|info| is_it(&info)) {
+        // Most volumes find it by its old capitals too.
+        let spelled = fs.final_path(to).ok();
+        let spelled = spelled.as_deref().and_then(Path::file_name);
+        let folded = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
+        return !spelled
+            .zip(to.file_name())
+            .is_some_and(|(spelled, wanted)| {
+                spelled != wanted && folded(spelled) == folded(wanted)
+            });
+    }
+    !fs.stat(from).is_ok_and(|info| is_it(&info))
+}
+
 /// Whether what has the name at `path` is what had it when the job was planned.
-fn stands_as_planned(
-    fs: &mut dyn Fs,
-    path: &Path,
-    taken: &BTreeMap<PathBuf, Option<FileIdentity>>,
-) -> bool {
-    let Some(planned) = taken.get(path) else {
+fn stands_as_planned(fs: &mut dyn Fs, path: &Path, taken: &BTreeMap<PathBuf, Taken>) -> bool {
+    let Some(planned) = taken.get(path).map(|taken| taken.identity) else {
         return false;
     };
     // Without identities the name has to do.
     fs.stat(path)
-        .is_ok_and(|info| planned.is_none() || info.identity.is_none() || info.identity == *planned)
+        .is_ok_and(|info| planned.is_none() || info.identity.is_none() || info.identity == planned)
 }
 
 /// The verdict on a step whose name another file had before it could begin: the owner's,
@@ -1036,7 +1108,7 @@ fn stands_as_planned(
 fn before_its_turn(
     fs: &mut dyn Fs,
     step: &Step,
-    taken: &BTreeMap<PathBuf, Option<FileIdentity>>,
+    taken: &BTreeMap<PathBuf, Taken>,
     by_an_earlier_step: bool,
 ) -> Option<StepVerdict> {
     let path = step.primary_path();

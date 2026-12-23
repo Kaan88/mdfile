@@ -3,13 +3,14 @@
 //! place, in a backup that is named, or in the bin with a ticket.
 
 use super::*;
+use fake::LostRenames;
 
-const OLD_1: &[u8] = b"the old f1";
+pub(super) const OLD_1: &[u8] = b"the old f1";
 const OLD_S1: &[u8] = b"the old s1, longer";
 
 /// Destinations with an `f1.txt` and a `sub` with an `s1.txt` in them: `C:` and `D:` have a
 /// bin, `E:` has none, and `N:` is a FAT32 stick. All of the content is told apart by itself.
-fn fixture() -> FakeFs {
+pub(super) fn fixture() -> FakeFs {
     let mut fake = fixture_move_cross();
     fake.mount("E:", NTFS, 1_000_000_000);
     fake.mount("N:", FAT32, 1_000_000_000);
@@ -29,19 +30,19 @@ fn fixture() -> FakeFs {
     fake
 }
 
-fn replace() -> Decisions {
+pub(super) fn replace() -> Decisions {
     choice_decisions(ConflictChoice::Replace)
 }
 
-struct Scenario {
-    name: &'static str,
-    request: Request,
+pub(super) struct Scenario {
+    pub(super) name: &'static str,
+    pub(super) request: Request,
     /// How many files are replaced, and how many of those go to a bin.
-    replaced: usize,
+    pub(super) replaced: usize,
     recycled: usize,
 }
 
-fn scenarios() -> Vec<Scenario> {
+pub(super) fn scenarios() -> Vec<Scenario> {
     let scenario = |name, request, replaced, recycled| Scenario {
         name,
         request,
@@ -60,7 +61,7 @@ fn scenarios() -> Vec<Scenario> {
     ]
 }
 
-fn run(fake: &mut FakeFs, request: &Request, n: usize) -> Outcome {
+pub(super) fn run(fake: &mut FakeFs, request: &Request, n: usize) -> Outcome {
     do_run(fake, request, &replace(), &journal(n)).expect("the run ends by itself")
 }
 
@@ -69,7 +70,7 @@ fn exists(fake: &FakeFs, path: &str) -> bool {
 }
 
 /// Every file outside the journals and the bins' own records.
-fn files(fake: &FakeFs) -> BTreeMap<String, Vec<u8>> {
+pub(super) fn files(fake: &FakeFs) -> BTreeMap<String, Vec<u8>> {
     ["C:", "D:", "E:", "N:"]
         .iter()
         .flat_map(|root| contents_under(fake, root))
@@ -78,7 +79,7 @@ fn files(fake: &FakeFs) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// The names under which files are in `folder`, sorted.
-fn names(fake: &FakeFs, folder: &str) -> Vec<String> {
+pub(super) fn names(fake: &FakeFs, folder: &str) -> Vec<String> {
     fake.tree()
         .iter()
         .filter_map(|info| info.path.strip_prefix(&format!("{folder}/")))
@@ -97,17 +98,17 @@ fn quiet(fake: &FakeFs) -> Vec<fake::FakePathInfo> {
 }
 
 /// The tree as [`quiet`] shows it, and every file's content.
-type Snapshot = (Vec<fake::FakePathInfo>, BTreeMap<String, Vec<u8>>);
+pub(super) type Snapshot = (Vec<fake::FakePathInfo>, BTreeMap<String, Vec<u8>>);
 
-fn snapshot(fake: &FakeFs) -> Snapshot {
+pub(super) fn snapshot(fake: &FakeFs) -> Snapshot {
     (quiet(fake), files(fake))
 }
 
-fn assert_same(fake: &FakeFs, wanted: &FakeFs, context: &str) {
+pub(super) fn assert_same(fake: &FakeFs, wanted: &FakeFs, context: &str) {
     assert_as_before(fake, &snapshot(wanted), context);
 }
 
-fn assert_as_before(fake: &FakeFs, (then, contents): &Snapshot, context: &str) {
+pub(super) fn assert_as_before(fake: &FakeFs, (then, contents): &Snapshot, context: &str) {
     let now = quiet(fake);
     let only = |some: &[fake::FakePathInfo], others: &[fake::FakePathInfo]| {
         let odd = some.iter().filter(|info| !others.contains(info));
@@ -123,7 +124,7 @@ fn assert_as_before(fake: &FakeFs, (then, contents): &Snapshot, context: &str) {
 
 /// Everything the owner had is somewhere, on the device, and not under a name that only mdfile
 /// knows.
-fn assert_all_there(fake: &mut FakeFs, context: &str) {
+pub(super) fn assert_all_there(fake: &mut FakeFs, context: &str) {
     fake.crash();
     fake.disarm();
     let now = files(fake);
@@ -249,6 +250,8 @@ fn every_rename_is_on_the_device_before_it_happens() {
 enum Break {
     Fail,
     Power,
+    /// The power goes, and takes back as many renames on each volume as had not been written.
+    Renames(usize),
     Process,
     MidCopy,
 }
@@ -258,12 +261,26 @@ fn for_every_break(check: impl Fn(&Scenario, FakeFs, Option<Result<Outcome, RunE
     for scenario in scenarios() {
         let mut probe = fixture();
         run(&mut probe, &scenario.request, 1);
-        for kind in [Break::Fail, Break::Power, Break::Process, Break::MidCopy] {
+        for kind in [
+            Break::Fail,
+            Break::Power,
+            Break::Renames(1),
+            Break::Renames(usize::MAX),
+            Break::Process,
+            Break::MidCopy,
+        ] {
             for n in 1..=probe.calls() + 1 {
                 let mut fake = fixture();
                 match kind {
                     Break::Fail => fake.fail_at(n),
                     Break::Power => fake.crash_at(n),
+                    Break::Renames(newest) => {
+                        fake.lose_renames(LostRenames {
+                            newest,
+                            even_durable: false,
+                        });
+                        fake.crash_at(n);
+                    }
                     Break::Process => fake.kill_at(n),
                     Break::MidCopy => fake.kill_mid_copy_at(n),
                 }
@@ -320,7 +337,12 @@ fn a_broken_run_loses_nothing_and_says_what_is_left() {
     });
 }
 
-fn resumed(fake: &mut FakeFs, from: usize, to: usize, decisions: &Decisions) -> Option<Outcome> {
+pub(super) fn resumed(
+    fake: &mut FakeFs,
+    from: usize,
+    to: usize,
+    decisions: &Decisions,
+) -> Option<Outcome> {
     let found = match recover::reconcile(fake, &journal(from)) {
         Ok(found) => found,
         Err(recover::RecoverError::NoJournal) => return None,
@@ -434,7 +456,7 @@ fn a_cut_run_resumes_to_what_the_whole_run_makes() {
 }
 
 /// Whether a source may be gone without a line that says so.
-fn cut_in_a_deletion(fake: &mut FakeFs, journal_path: &Path) -> bool {
+pub(super) fn cut_in_a_deletion(fake: &mut FakeFs, journal_path: &Path) -> bool {
     let records = journal_records(fake, journal_path);
     let gone = |wanted: usize| {
         records
@@ -537,6 +559,13 @@ fn an_undo_broken_anywhere_is_finished_by_another_one() {
         for (kind, arm) in [
             ("fails", FakeFs::fail_at as fn(&mut FakeFs, usize)),
             ("power", FakeFs::crash_at),
+            ("power and renames", |fake, n| {
+                fake.lose_renames(LostRenames {
+                    newest: usize::MAX,
+                    even_durable: false,
+                });
+                fake.crash_at(n);
+            }),
             ("process", FakeFs::kill_at),
         ] {
             for n in begin + 1..=probe.calls() {
@@ -562,7 +591,7 @@ fn an_undo_broken_anywhere_is_finished_by_another_one() {
 // ---- what stands in the way --------------------------------------------------------
 
 /// Run a planned job after `change` has been at work on the disk.
-fn run_after(
+pub(super) fn run_after(
     fake: &mut FakeFs,
     request: &Request,
     change: impl FnOnce(&mut FakeFs),
@@ -577,7 +606,7 @@ fn run_after(
 }
 
 /// Both ways to bring a new `f1.txt` to `D:/dst`, and the one on a single volume.
-fn single_requests() -> Vec<Request> {
+pub(super) fn single_requests() -> Vec<Request> {
     vec![
         copy_req(&["C:/src/f1.txt"], "D:/dst"),
         move_req(&["C:/src/f1.txt"], "D:/dst"),
@@ -585,7 +614,7 @@ fn single_requests() -> Vec<Request> {
     ]
 }
 
-fn target_of(request: &Request) -> String {
+pub(super) fn target_of(request: &Request) -> String {
     let (Request::Copy {
         destination_dir, ..
     }
@@ -662,6 +691,9 @@ fn a_target_that_changes_during_the_run_survives() {
     ];
     for request in single_requests() {
         let mut probe = fixture();
+        Engine::new(&mut probe).plan(&request).unwrap();
+        let asked = probe.calls();
+        let mut probe = fixture();
         run(&mut probe, &request, 1);
         for (name, content, change) in changes {
             let mut seen = 0;
@@ -683,8 +715,9 @@ fn a_target_that_changes_during_the_run_survives() {
                 }
                 seen += 1;
                 let outcome = ended.unwrap_or_else(|error| panic!("{context}: {error:?}"));
-                // An edit just before the file is asked about is part of what is replaced.
-                if outcome.replaced == 0 {
+                // An edit before the file is asked about is part of what is replaced.
+                if name == "put there" || n >= asked {
+                    assert_eq!(outcome.replaced, 0, "{context}: {outcome:?}");
                     assert!(!outcome.completed, "{context}: {outcome:?}");
                     assert_eq!(contents_at(&fake, &target), content, "{context}");
                     assert_eq!(contents_at(&fake, "C:/src/f1.txt"), b"alpha", "{context}");
@@ -886,6 +919,7 @@ fn a_file_in_use_is_left_alone() {
         assert_eq!(outcome.replaced, 0, "{outcome:?}");
         assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
         assert!(outcome.failed[0].reason.contains("in use"), "{outcome:?}");
+        assert_eq!(outcome.copied + outcome.renamed, 0, "{outcome:?}");
         assert_eq!(files(&fake), files(&fixture()), "{request:?}");
 
         // The new file or the backup, from any moment on.
@@ -1263,7 +1297,7 @@ fn an_old_file_comes_back_when_the_new_one_was_removed_by_hand() {
 
 // ---- answers that come later -----------------------------------------------------------
 
-fn per_destination(answers: &[(&str, ConflictChoice)]) -> Decisions {
+pub(super) fn per_destination(answers: &[(&str, ConflictChoice)]) -> Decisions {
     Decisions {
         per_destination: answers
             .iter()
@@ -1273,13 +1307,13 @@ fn per_destination(answers: &[(&str, ConflictChoice)]) -> Decisions {
     }
 }
 
-fn keeping_both() -> Decisions {
+pub(super) fn keeping_both() -> Decisions {
     choice_decisions(ConflictChoice::KeepBoth)
 }
 
 /// The world after `request` with `decisions` was cut at its call `n`, and what a whole run
 /// makes with `now` instead.
-fn cut_world(request: &Request, decisions: &Decisions, n: usize) -> FakeFs {
+pub(super) fn cut_world(request: &Request, decisions: &Decisions, n: usize) -> FakeFs {
     let mut fake = fixture();
     fake.kill_at(n);
     let _ = do_run(&mut fake, request, decisions, &journal(1));
@@ -1287,7 +1321,7 @@ fn cut_world(request: &Request, decisions: &Decisions, n: usize) -> FakeFs {
     fake
 }
 
-fn calls_of(request: &Request, decisions: &Decisions) -> usize {
+pub(super) fn calls_of(request: &Request, decisions: &Decisions) -> usize {
     let mut probe = fixture();
     do_run(&mut probe, request, decisions, &journal(1)).expect("the clean run finishes");
     probe.calls()

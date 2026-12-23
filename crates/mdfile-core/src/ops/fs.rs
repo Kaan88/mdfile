@@ -378,6 +378,16 @@ pub trait CopyProgress {
     }
 }
 
+/// What a rename does about another program that has the file open. It is never forced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Patience {
+    /// It fails at once.
+    None,
+    /// It is given a moment: a virus scanner opens a file as soon as it is written, and is
+    /// done with it soon.
+    ForAMoment,
+}
+
 /// Every disk call the operation engine makes (PLAN §5.4: "every disk call behind
 /// a trait, the real disk as one implementation and a fake that can fail at any
 /// step as the other").
@@ -441,7 +451,14 @@ pub trait Fs {
     /// Rename without replacing (`FILE_RENAME_INFO` without `ReplaceIfExists`).
     /// A target name that any entry already occupies errors with `AlreadyExists`,
     /// except a case-only rename of the same entry on an insensitive volume.
+    ///
+    /// The volume writes it to the device in its own time: a power cut can still take it
+    /// back, long after a journal elsewhere said that it was done.
     fn rename_noreplace(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+
+    /// The same, and the new name is on the device before this returns. For a rename that
+    /// something rests on: the end of a source or of an old file.
+    fn rename_durably(&mut self, from: &Path, to: &Path, patience: Patience) -> io::Result<()>;
 
     /// Push a file's cached contents to the device; the result is checked
     /// (`FlushFileBuffers`). Ordinary copies do not call this.

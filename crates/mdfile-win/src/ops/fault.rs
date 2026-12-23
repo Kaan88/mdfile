@@ -78,7 +78,7 @@ use std::path::{Path, PathBuf};
 
 use mdfile_core::ops::{
     Attrs, Bin, BinFault, BinRoom, BinTicket, ContentFingerprint, CopyProgress, DirEntry,
-    FileIdentity, FileInfo, Fs, Hold, RecycleItem, Recycled, Times, VolumeInfo,
+    FileIdentity, FileInfo, Fs, Hold, Patience, RecycleItem, Recycled, Times, VolumeInfo,
 };
 
 /// The one-shot fault an arm holds; only one arm is active at a time, and
@@ -255,6 +255,10 @@ impl Fs for FaultFs<'_> {
 
     fn rename_noreplace(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         self.guarded(|inner| inner.rename_noreplace(from, to))
+    }
+
+    fn rename_durably(&mut self, from: &Path, to: &Path, patience: Patience) -> io::Result<()> {
+        self.guarded(|inner| inner.rename_durably(from, to, patience))
     }
 
     fn flush(&mut self, path: &Path) -> io::Result<()> {
@@ -543,6 +547,14 @@ mod tests {
                 "a rename from one volume to another"
             );
             self.inner.rename_noreplace(from, to)
+        }
+        fn rename_durably(&mut self, from: &Path, to: &Path, patience: Patience) -> io::Result<()> {
+            assert_eq!(
+                self.is_apart(from),
+                self.is_apart(to),
+                "a rename from one volume to another"
+            );
+            self.inner.rename_durably(from, to, patience)
         }
         fn flush(&mut self, path: &Path) -> io::Result<()> {
             self.inner.flush(path)

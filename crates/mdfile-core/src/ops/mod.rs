@@ -38,11 +38,11 @@ pub mod undo;
 mod tests;
 
 pub use bin::{Bin, BinFault, BinRoom, BinState, BinTicket, MAX_BATCH, RecycleItem, Recycled};
-pub use fake::{BinTrouble, FakeFs, Unplugged};
+pub use fake::{BinTrouble, FakeFs, LostRenames, Unplugged};
 pub use fs::{
     Attrs, ContentFingerprint, CopyProgress, DirEntry, FAT32, FileIdentity, FileInfo, Flow, Fs,
-    Hold, JournalLine, NTFS, OPAQUE_SHARE, Reparse, SMB_SHARE, Times, VolumeCaps, VolumeId,
-    VolumeInfo,
+    Hold, JournalLine, NTFS, OPAQUE_SHARE, Patience, Reparse, SMB_SHARE, Times, VolumeCaps,
+    VolumeId, VolumeInfo,
 };
 pub use journal::{BATCH_LINES, BATCH_MILLIS, FORMAT_VERSION, Record, read_journal};
 pub use plan::{
@@ -51,7 +51,7 @@ pub use plan::{
 };
 pub use recover::{
     DeleteIntentRecord, Reconciliation, RecoverError, StepReconciliation, StepState, StepVerdict,
-    reconcile,
+    Taken, reconcile,
 };
 pub use run::{Backup, Engine, JobControl, Outcome, RunError};
 pub use undo::{ItemOutcome, UndoError, UndoOutcome, undo};
