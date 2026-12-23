@@ -42,6 +42,8 @@ pub enum HostFault {
 pub struct ShellHost {
     program: PathBuf,
     answer_within: Duration,
+    /// For the tests: this many requests get the usual time first.
+    patient_for: u32,
     running: Option<Running>,
     next_id: u32,
 }
@@ -75,6 +77,7 @@ impl ShellHost {
         Ok(ShellHost {
             program,
             answer_within: ANSWER_WITHIN,
+            patient_for: 0,
             running: None,
             next_id: 1,
         })
@@ -87,27 +90,45 @@ impl ShellHost {
         self
     }
 
+    /// Give the first `requests` the usual time all the same.
+    #[doc(hidden)]
+    pub fn patient_for(mut self, requests: u32) -> ShellHost {
+        self.patient_for = requests;
+        self
+    }
+
     /// The helper's process, if there is one now.
     #[doc(hidden)]
     pub fn process(&self) -> Option<u32> {
         self.running.as_ref().map(|running| running.child.id())
     }
 
-    /// Have the items recycled. The answers are in the items' order, one for each.
-    pub(crate) fn recycle(&mut self, items: Vec<Item>) -> Result<Vec<Answer>, HostFault> {
+    /// Have the items recycled. The answers are in the items' order, one for each. Once
+    /// `go_on` says no, the helper begins with no more of them.
+    pub(crate) fn recycle(
+        &mut self,
+        items: Vec<Item>,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<Answer>, HostFault> {
         let not_sent = |error: io::Error| HostFault::NotSent(error.to_string());
+        let quiet = match self.patient_for.checked_sub(1) {
+            Some(left) => {
+                self.patient_for = left;
+                ANSWER_WITHIN
+            }
+            None => self.answer_within,
+        };
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let count = items.len();
         let request = Message::Recycle { id, items }
             .to_bytes()
             .map_err(not_sent)?;
-        // Well before the helper's own time is up, or the request could cross its end.
-        if self
-            .running
-            .as_ref()
-            .is_some_and(|running| running.last_used.elapsed() > IDLE / 2)
-        {
+        // Well before the helper's own time is up, or the request could cross its end. One
+        // that has said something since, if only that it ended, is not asked again either.
+        if self.running.as_ref().is_some_and(|running| {
+            running.last_used.elapsed() > IDLE / 2 || running.answers.try_recv().is_ok()
+        }) {
             self.end();
         }
         let running = match self.running.take() {
@@ -120,7 +141,15 @@ impl ShellHost {
             self.end();
             return Err(HostFault::NotSent("the helper had ended".to_string()));
         }
-        match wait_for_answer(&running.answers, id, count, self.answer_within) {
+        let stop = Message::Stop { id }.to_bytes().map_err(not_sent)?;
+        let mut stop = Some(stop);
+        let mut waiting = || {
+            if stop.is_some() && !go_on() {
+                // If the helper is gone, the wait finds that out.
+                let _ = stop.take().map(|stop| running.requests.send(stop));
+            }
+        };
+        match wait_for_answer(&running.answers, id, count, quiet, &mut waiting) {
             Ok(answers) => {
                 running.last_used = Instant::now();
                 Ok(answers)
@@ -169,34 +198,33 @@ impl Running {
             let _ = child.kill();
             return Err(error);
         }
-        // Reading and writing pipes cannot be given up on, so they have a thread, which
+        // Reading and writing pipes cannot be given up on, so each has a thread, which
         // ends when the helper does.
         let (requests, to_send) = mpsc::channel::<Vec<u8>>();
         let (answer, answers) = mpsc::channel();
-        let talk = move || {
+        let write = move || {
             use std::io::Write;
-            let read = |output: &mut _| match Message::read(output) {
-                Ok(Some(message)) => Ok(message),
-                Ok(None) => Err(io::ErrorKind::UnexpectedEof.into()),
-                Err(error) => Err(error),
-            };
-            let mut next = read(&mut output);
+            for request in to_send {
+                if input
+                    .write_all(&request)
+                    .and_then(|()| input.flush())
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        };
+        let listen = move || {
             loop {
+                let next = match Message::read(&mut output) {
+                    Ok(Some(message)) => Ok(message),
+                    Ok(None) => Err(io::ErrorKind::UnexpectedEof.into()),
+                    Err(error) => Err(error),
+                };
                 let last = next.is_err();
-                // More follows on this one without another request.
-                let working = matches!(next, Ok(Message::Working { .. }));
                 if answer.send(next).is_err() || last {
                     return;
                 }
-                let sent = if working {
-                    Ok(())
-                } else {
-                    let Ok(request) = to_send.recv() else {
-                        return;
-                    };
-                    input.write_all(&request).and_then(|()| input.flush())
-                };
-                next = sent.and_then(|()| read(&mut output));
             }
         };
         let running = Running {
@@ -206,9 +234,10 @@ impl Running {
             answers,
             last_used: Instant::now(),
         };
-        let started = std::thread::Builder::new()
-            .name("mdfile-shell-host".into())
-            .spawn(talk)
+        let thread = || std::thread::Builder::new().name("mdfile-shell-host".into());
+        let started = thread()
+            .spawn(write)
+            .and_then(|_| thread().spawn(listen))
             .and_then(|_| match running.answers.recv_timeout(START_WITHIN) {
                 Ok(Ok(Message::Ready { process })) if process == running.child.id() => Ok(()),
                 Ok(Ok(_)) => Err(io::Error::other("the helper said something else")),
@@ -300,7 +329,7 @@ mod tests {
             file: 1,
         };
         assert!(matches!(
-            host.recycle(vec![item]),
+            host.recycle(vec![item], &mut || true),
             Err(HostFault::NotSent(_))
         ));
         assert_eq!(host.process(), None);

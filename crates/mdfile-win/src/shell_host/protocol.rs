@@ -13,7 +13,7 @@
 use mdfile_core::ops::bin::MAX_BATCH;
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Both sides are the same program, so there is one version and no negotiation. It
 /// differs only when the program was replaced under a running mdfile.
@@ -21,6 +21,9 @@ pub const VERSION: u16 = 1;
 
 /// The longest path Windows knows, in UTF-16 units.
 pub const MAX_PATH_UNITS: usize = 32_767;
+
+/// How often somebody who waits for an answer looks up.
+pub const LOOK_EVERY: Duration = Duration::from_millis(100);
 
 /// The longest body: a full batch of the longest paths.
 pub const MAX_BODY: usize = 16 + MAX_BATCH * (32 + 2 * MAX_PATH_UNITS);
@@ -54,6 +57,14 @@ pub enum State {
     NotReached = 6,
     /// Windows' answers do not say what became of it.
     Unclear = 7,
+    /// Right before its turn it did not fit in the bin any more.
+    NoRoom = 8,
+    /// Right before its turn it could not be measured, or was of a kind that does not go.
+    Unchecked = 9,
+    /// Another program had it open so that it could still grow.
+    InUse = 10,
+    /// The shell reads its path as another one.
+    Misread = 11,
 }
 
 impl State {
@@ -66,6 +77,10 @@ impl State {
             State::Strayed,
             State::NotReached,
             State::Unclear,
+            State::NoRoom,
+            State::Unchecked,
+            State::InUse,
+            State::Misread,
         ]
         .into_iter()
         .find(|state| *state as u8 == byte)
@@ -91,6 +106,9 @@ pub enum Message {
     Recycled { id: u32, answers: Vec<Answer> },
     /// The request with this number is not done, and Windows is getting on with it.
     Working { id: u32 },
+    /// Do not begin with any more items of the request with this number. It is answered as
+    /// usual. The only message that may come while a request is being worked on.
+    Stop { id: u32 },
 }
 
 impl Message {
@@ -125,6 +143,10 @@ impl Message {
             Message::Working { id } => {
                 body.extend(id.to_le_bytes());
                 4
+            }
+            Message::Stop { id } => {
+                body.extend(id.to_le_bytes());
+                5
             }
         };
         debug_assert!(body.len() <= MAX_BODY);
@@ -198,6 +220,9 @@ impl Message {
             4 => Message::Working {
                 id: u32::from_le_bytes(body.take()?),
             },
+            5 => Message::Stop {
+                id: u32::from_le_bytes(body.take()?),
+            },
             _ => return Err(malformed("no such message")),
         };
         if !body.0.is_empty() {
@@ -209,16 +234,25 @@ impl Message {
 
 /// The parent's wait for the answer to request `id`, which asked about `count` items. It may
 /// take as long as it needs, but the helper has to say something every `quiet`. An error
-/// says why there is no answer; the helper may still have acted on the request.
+/// says why there is no answer; the helper may still have acted on the request. `waiting`
+/// is called every [`LOOK_EVERY`] in the meantime.
 pub fn wait_for_answer(
     answers: &Receiver<io::Result<Message>>,
     id: u32,
     count: usize,
     quiet: Duration,
+    waiting: &mut dyn FnMut(),
 ) -> Result<Vec<Answer>, String> {
+    let mut heard = Instant::now();
     loop {
-        return match answers.recv_timeout(quiet) {
-            Ok(Ok(Message::Working { id: of })) if of == id => continue,
+        waiting();
+        let left = quiet.saturating_sub(heard.elapsed());
+        return match answers.recv_timeout(left.min(LOOK_EVERY)) {
+            Ok(Ok(Message::Working { id: of })) if of == id => {
+                heard = Instant::now();
+                continue;
+            }
+            Err(RecvTimeoutError::Timeout) if heard.elapsed() < quiet => continue,
             Ok(Ok(Message::Recycled { id: to, answers })) if to == id && answers.len() == count => {
                 Ok(answers)
             }
@@ -324,6 +358,7 @@ mod tests {
                 ],
             },
             Message::Working { id: 8 },
+            Message::Stop { id: 9 },
         ]
     }
 
@@ -400,7 +435,10 @@ mod tests {
             }
             send.send(Ok(done)).expect("heard");
         });
-        assert_eq!(wait_for_answer(&receive, 7, 1, QUIET), Ok(expected));
+        let mut looks = 0;
+        let answer = wait_for_answer(&receive, 7, 1, QUIET, &mut || looks += 1);
+        assert_eq!(answer, Ok(expected));
+        assert!(looks > 12, "{looks}");
         helper.join().expect("it ends");
 
         let said = |messages: Vec<io::Result<Message>>| {
@@ -409,7 +447,7 @@ mod tests {
                 send.send(message).expect("the other end is here");
             }
             let short = Duration::from_millis(1);
-            let answer = wait_for_answer(&receive, 7, 1, short);
+            let answer = wait_for_answer(&receive, 7, 1, short, &mut || {});
             drop(send);
             answer
         };

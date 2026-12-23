@@ -1,12 +1,15 @@
 //! The helper's own side: check who is asking, then answer one request at a time.
 
 use super::protocol::Message;
+use super::recycle::{How, Shell};
 use super::{IDLE, recycle};
+use crate::ops::WinFs;
 use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::os::windows::io::FromRawHandle;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Console::{
@@ -23,6 +26,9 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 const NOT_ASKED: i32 = 2;
 /// The conversation broke off.
 const BROKEN: i32 = 3;
+
+/// No request has this number.
+const NONE: u64 = u64::MAX;
 
 /// How often the parent hears that Windows is getting on with a batch.
 const SAY_EVERY: Duration = Duration::from_secs(1);
@@ -61,12 +67,19 @@ pub(super) fn serve() -> i32 {
         SetDllDirectoryW([0u16].as_ptr());
     }
     // The apartment of a request must not sit in a blocking read, so another thread reads.
+    // It also takes the one message that may come while a request is worked on.
     let (send, requests) = mpsc::channel();
+    let stopped = Arc::new(AtomicU64::new(NONE));
+    let stop = Arc::clone(&stopped);
     let reader = std::thread::Builder::new()
         .name("mdfile-shell-requests".into())
         .spawn(move || {
             loop {
                 let message = Message::read(&mut input);
+                if let Ok(Some(Message::Stop { id })) = message {
+                    stop.store(u64::from(id), Ordering::Release);
+                    continue;
+                }
                 let last = !matches!(message, Ok(Some(_)));
                 if send.send(message).is_err() || last {
                     return;
@@ -79,6 +92,8 @@ pub(super) fn serve() -> i32 {
     // Everything on this thread writes here: the answers, and what comes before them.
     let output = Rc::new(RefCell::new(output));
     let say = |message: &Message| message.write(&mut *output.borrow_mut());
+    // It reads the bins, and keeps what their records said from one batch to the next.
+    let disk = Rc::new(RefCell::new(WinFs::new()));
     if reader.is_err() || say(&ready).is_err() {
         return BROKEN;
     }
@@ -93,7 +108,14 @@ pub(super) fn serve() -> i32 {
                         let _ = Message::Working { id }.write(&mut *to.borrow_mut());
                     }
                 };
-                let answers = recycle::recycle(&items, Rc::new(moving));
+                let stopped = Arc::clone(&stopped);
+                let shell = Shell {
+                    disk: Rc::clone(&disk),
+                    moving: Box::new(moving),
+                    go_on: Box::new(move || stopped.load(Ordering::Acquire) != u64::from(id)),
+                    how: How::Guarded,
+                };
+                let answers = recycle::recycle(&items, shell);
                 if say(&Message::Recycled { id, answers }).is_err() {
                     return BROKEN;
                 }

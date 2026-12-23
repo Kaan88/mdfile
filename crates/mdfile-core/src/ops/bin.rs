@@ -92,8 +92,16 @@ pub trait Bin: Fs {
 
     /// Send up to [`MAX_BATCH`] items of one volume, in order, with one result each. The
     /// first one that fails, or that leaves no item in the bin, ends the batch as far as
-    /// Windows heeds that. Nothing is ever deleted for good on purpose.
-    fn recycle(&mut self, items: &[RecycleItem]) -> Result<Vec<Recycled>, BinFault>;
+    /// Windows heeds that. Nothing is ever deleted for good on purpose: right before each
+    /// item its identity, its size and the bin's room are looked at once more.
+    ///
+    /// `go_on` is asked now and then. Once it says no, the items whose turn has not come
+    /// are [`Recycled::NotReached`]; the one Windows is at is finished.
+    fn recycle(
+        &mut self,
+        items: &[RecycleItem],
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<Recycled>, BinFault>;
 
     /// Look through the bin for an item that was sent and never heard of again: the one
     /// with this identity that the bin says came from this path. Read-only. An error when

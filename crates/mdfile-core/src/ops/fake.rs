@@ -1195,7 +1195,11 @@ impl FakeFs {
     fn final_path_impl(&mut self, path: &Path) -> io::Result<PathBuf> {
         self.resolve(path)
             .and_then(|key| self.follow(key))
-            .map(PathBuf::from)
+            // As Windows says it: a drive's root ends in a separator, and names join to it.
+            .map(|key| match key.strip_suffix(':') {
+                Some(_) => PathBuf::from(format!("{key}/")),
+                None => PathBuf::from(key),
+            })
             .ok_or_else(not_found)
     }
     fn fingerprint_impl(&mut self, path: &Path) -> io::Result<ContentFingerprint> {
@@ -1575,7 +1579,11 @@ impl FakeFs {
             state,
         })
     }
-    fn recycle_impl(&mut self, items: &[RecycleItem]) -> Result<Vec<Recycled>, BinFault> {
+    fn recycle_impl(
+        &mut self,
+        items: &[RecycleItem],
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<Recycled>, BinFault> {
         self.batches.push(items.len());
         let half = items.len().div_ceil(2);
         let mut results = Vec::new();
@@ -1589,6 +1597,10 @@ impl FakeFs {
                     .iter()
                     .any(|result| !matches!(result, Recycled::Done(_)))
             {
+                results.push(Recycled::NotReached);
+                continue;
+            }
+            if !go_on() {
                 results.push(Recycled::NotReached);
                 continue;
             }
@@ -1750,10 +1762,14 @@ impl Bin for FakeFs {
     fn bin_room(&mut self, path: &Path) -> io::Result<BinRoom> {
         self.guarded(|fs| fs.bin_room_impl(path))
     }
-    fn recycle(&mut self, items: &[RecycleItem]) -> Result<Vec<Recycled>, BinFault> {
+    fn recycle(
+        &mut self,
+        items: &[RecycleItem],
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<Recycled>, BinFault> {
         let mut answer = None;
         let sent = self.guarded(|fs| {
-            answer = Some(fs.recycle_impl(items));
+            answer = Some(fs.recycle_impl(items, go_on));
             Ok(())
         });
         // An injected failure hits before anything is sent.

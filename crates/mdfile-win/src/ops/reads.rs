@@ -681,7 +681,7 @@ pub(crate) fn open_query_handle(path: &Path) -> io::Result<HANDLE> {
 }
 
 /// Open where `path` leads, links followed, for attribute queries only.
-fn open_followed_handle(path: &Path) -> io::Result<HANDLE> {
+pub(super) fn open_followed_handle(path: &Path) -> io::Result<HANDLE> {
     let wide = to_wide(path);
     // SAFETY: `wide` is NUL-terminated UTF-16; the security descriptor and
     // template arguments are null because none are needed.
@@ -842,7 +842,7 @@ fn without_verbatim_prefix(wide: &[u16]) -> PathBuf {
 }
 
 /// Where an open handle really is, links, `subst` and mapped drives resolved.
-pub(super) fn final_path_of(handle: HANDLE) -> io::Result<PathBuf> {
+pub(crate) fn final_path_of(handle: HANDLE) -> io::Result<PathBuf> {
     let mut error = None;
     // A normalized name needs rights on every parent; the opened name does not. A
     // volume mounted nowhere has no DOS name at all.

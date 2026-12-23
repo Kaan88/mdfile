@@ -2,24 +2,27 @@
 //! gates 26 to 29 on a real disk, and who the helper listens to.
 //!
 //! Every item is one the test made, in a folder of its own, and leaves the bin again by
-//! the test's own tickets. The settings that some tests change are those of the volume
-//! that `MDFILE_TEST_SECOND_VOLUME` names, which is there for that; they are put back.
+//! the test's own tickets. Some tests change the bin's settings on a volume made for that;
+//! `spare_volume.rs` sees to it that it is no other.
 #![cfg(windows)]
 
 use mdfile_core::ops::recover::reconcile;
-use mdfile_core::ops::run::RunAll;
+use mdfile_core::ops::run::{JobControl, RunAll};
 use mdfile_core::ops::{
-    Bin, BinState, BinTicket, Decisions, Engine, Fs, NotRecyclable, Outcome, Plan, Record,
+    Bin, BinState, BinTicket, Decisions, Engine, Flow, Fs, NotRecyclable, Outcome, Plan, Record,
     RecycleItem, Recycled, Refusal, Request, UndoOutcome, read_journal, undo,
 };
 use mdfile_win::ops::WinFs;
 use mdfile_win::shell_host::protocol::{Item, Message};
 use mdfile_win::shell_host::{ARGUMENT, ShellHost};
+use spare_volume::SpareVolume;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+#[path = "../../mdfile-win/src/ops/spare_volume.rs"]
+mod spare_volume;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_mdfile");
 
@@ -50,7 +53,10 @@ impl Place {
     }
 
     fn write(&self, name: &str, content: &[u8]) -> PathBuf {
-        let path = self.path.join(name);
+        // A `/` in the name would stay one in the path, and Windows writes no such paths.
+        let path = name
+            .split('/')
+            .fold(self.path.clone(), |path, name| path.join(name));
         std::fs::create_dir_all(path.parent().expect("a folder")).expect("make the folder");
         std::fs::write(&path, content).expect("write a file");
         path
@@ -66,6 +72,14 @@ impl Place {
         let mut fs = WinFs::new();
         if fs.restore(ticket, &to).is_ok() {
             let _ = fs.clear_record(ticket);
+        }
+    }
+
+    fn retrieve(&self, items: &[RecycleItem]) {
+        for item in items {
+            if let Ok(Some(ticket)) = WinFs::new().find_recycled(item) {
+                self.take_out(&ticket);
+            }
         }
     }
 }
@@ -118,6 +132,10 @@ fn item(path: &Path) -> RecycleItem {
         path: path.to_path_buf(),
         identity: info.identity.expect("this volume has identities"),
     }
+}
+
+fn send(fs: &mut WinFs, items: &[RecycleItem]) -> Vec<Recycled> {
+    fs.recycle(items, &mut || true).expect("Windows answers")
 }
 
 /// Whether the item is at its place, and its ticket if it is in the bin.
@@ -180,29 +198,52 @@ fn one_helper_does_every_batch_and_ends_with_its_owner() {
 /// twice, and undo brings everything back.
 #[test]
 fn a_helper_ended_at_any_moment_loses_nothing() {
-    let mut cut_in_the_middle = 0;
-    for millis in [0, 1, 2, 5, 10, 15, 20, 30, 40, 60, 80, 120, 200, 400] {
-        let place = Place::temp(&format!("cut_{millis}"));
-        let paths: Vec<PathBuf> = (0..16)
+    // The first item goes alone and gets the time it needs. The 16 after it do not.
+    const SENT: usize = 17;
+    let files = |place: &Place| -> Vec<PathBuf> {
+        (0..SENT)
             .map(|n| place.write(&format!("{n}/same.txt"), format!("file {n}").as_bytes()))
-            .collect();
+            .collect()
+    };
+    // How long the 16 take here, to cut inside that time.
+    let whole = {
+        let place = Place::temp("uncut");
+        let items: Vec<RecycleItem> = files(&place).iter().map(|path| item(path)).collect();
+        let mut fs = disk();
+        send(&mut fs, &items[..1]);
+        let started = Instant::now();
+        send(&mut fs, &items[1..]);
+        let whole = started.elapsed();
+        place.retrieve(&items);
+        whole
+    };
+    println!("16 items take {whole:?}");
+    let mut cut_in_the_middle = 0;
+    for round in 0..60 {
+        // Every part of the time once, and then more until a cut fell between two items.
+        if round > 12 && cut_in_the_middle > 0 {
+            break;
+        }
+        let within = whole * (round % 13) / 12;
+        let place = Place::temp(&format!("cut_{round}"));
+        let paths = files(&place);
         let items: Vec<RecycleItem> = paths.iter().map(|path| item(path)).collect();
-        let host = helper().answer_within(Duration::from_millis(millis));
+        let host = helper().answer_within(within).patient_for(1);
         let mut fs = WinFs::with_shell_host(host);
         let outcome = deleted(&mut fs, &paths, &place.journal(1));
         let found: Vec<_> = items.iter().map(whereabouts).collect();
         for (item, (at_place, ticket)) in items.iter().zip(&found) {
             assert!(
                 *at_place != ticket.is_some(),
-                "{millis} ms: {} is at its place: {at_place}, in the bin: {ticket:?}",
+                "{within:?}: {} is at its place: {at_place}, in the bin: {ticket:?}",
                 item.path.display()
             );
         }
         let in_bin = found.iter().filter(|(_, ticket)| ticket.is_some()).count();
-        cut_in_the_middle += usize::from(in_bin > 0 && in_bin < items.len());
-        println!("ended after {millis} ms: {in_bin} of 16 were in the bin");
-        assert_eq!(outcome.recycled, in_bin, "{millis} ms: {outcome:?}");
-        assert!(outcome.uncertain.is_empty(), "{millis} ms: {outcome:?}");
+        cut_in_the_middle += usize::from(in_bin > 1 && in_bin < SENT);
+        println!("ended after {within:?}: {in_bin} of {SENT} were in the bin");
+        assert_eq!(outcome.recycled, in_bin, "{within:?}: {outcome:?}");
+        assert!(outcome.uncertain.is_empty(), "{within:?}: {outcome:?}");
         drop(fs);
 
         // Another process goes on with it, and a third takes it back.
@@ -218,15 +259,96 @@ fn a_helper_ended_at_any_moment_loses_nothing() {
                 &mut RunAll,
             )
             .expect("the resume runs");
-        assert!(outcome.completed, "{millis} ms: {outcome:?}");
+        drop(fs);
+        assert!(outcome.completed, "{within:?}: {outcome:?}");
         assert!(paths.iter().all(|path| !path.exists()));
         let back = undone(&mut disk(), &place.journal(2), &place.journal(3));
-        assert!(back.completed, "{millis} ms: {back:?}");
+        assert!(back.completed, "{within:?}: {back:?}");
         for (n, path) in paths.iter().enumerate() {
             assert_eq!(std::fs::read(path).unwrap(), format!("file {n}").as_bytes());
         }
     }
     println!("{cut_in_the_middle} runs were cut between two items");
+    assert!(cut_in_the_middle > 0, "no cut fell between two items");
+}
+
+/// A cancel reaches the helper while it works: what it is at is finished, and the rest of
+/// the batch stays.
+#[test]
+fn a_cancel_stops_the_helper_between_two_items() {
+    struct Cancel(usize);
+    impl JobControl for Cancel {
+        fn flow(&mut self) -> Flow {
+            self.0 = self.0.saturating_sub(1);
+            if self.0 == 0 {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+    }
+    let place = Place::temp("cancel");
+    let paths: Vec<PathBuf> = (0..17)
+        .map(|n| place.write(&format!("{n}.txt"), format!("file {n}").as_bytes()))
+        .collect();
+    let items: Vec<RecycleItem> = paths.iter().map(|path| item(path)).collect();
+    // The second batch has just been asked for: before it, once for each batch and once or
+    // more while the first one was waited for.
+    let mut asked = 0;
+    let outcome = loop {
+        asked += 1;
+        let mut fs = disk();
+        let outcome = Engine::new(&mut fs)
+            .execute_request(
+                &request(&paths),
+                &Decisions::default(),
+                &place.journal(asked),
+                Instant::now(),
+                &mut Cancel(asked + 2),
+            )
+            .expect("a cancel is no error");
+        println!(
+            "cancelled at look {}: {} of 17 went",
+            asked + 2,
+            outcome.recycled
+        );
+        assert!(outcome.failed.is_empty(), "{outcome:?}");
+        assert!(outcome.uncertain.is_empty(), "{outcome:?}");
+        let found: Vec<_> = items.iter().map(whereabouts).collect();
+        assert!(
+            found
+                .iter()
+                .all(|(there, ticket)| *there != ticket.is_some())
+        );
+        let in_bin = found.iter().filter(|(_, ticket)| ticket.is_some()).count();
+        assert_eq!(outcome.recycled, in_bin);
+        if in_bin > 0 {
+            drop(fs);
+            let back = undone(
+                &mut disk(),
+                &place.journal(asked),
+                &place.journal(100 + asked),
+            );
+            assert!(back.completed, "{back:?}");
+        }
+        if outcome.recycled >= 1 || asked == 9 {
+            break outcome;
+        }
+    };
+    assert!(outcome.cancelled && outcome.recycled < 17, "{outcome:?}");
+}
+
+#[test]
+fn a_long_path_goes_through_the_helper_and_comes_back() {
+    let place = Place::temp("long");
+    let deep = format!("{0}/{0}/{0}/long.txt", "n".repeat(90));
+    let long = place.write(&deep, b"a long path");
+    let outcome = deleted(&mut disk(), std::slice::from_ref(&long), &place.journal(1));
+    println!("a long path: {outcome:?}");
+    assert!(outcome.completed, "{outcome:?}");
+    let back = undone(&mut disk(), &place.journal(1), &place.journal(2));
+    assert!(back.completed, "{back:?}");
+    assert_eq!(std::fs::read(&long).unwrap(), b"a long path");
 }
 
 // ---- who the helper listens to ---------------------------------------------------------
@@ -341,90 +463,13 @@ fn the_helpers_argument_is_no_option_of_the_program() {
 
 // ---- the bin's settings, on the volume made for these tests ------------------------------
 
-/// One at a time: they change the settings of one volume.
-static SETTINGS: Mutex<()> = Mutex::new(());
-
-/// The bin's settings of one volume, as they were when this was made.
-struct Settings {
-    key: String,
-    before: [(&'static str, Option<u32>); 2],
-}
-
-impl Settings {
-    fn of(folder: &Path) -> Settings {
-        let drive = folder.to_str().expect("text").get(..3).expect("a drive");
-        let output = Command::new("mountvol")
-            .args([drive, "/L"])
-            .output()
-            .expect("mountvol runs");
-        let name = String::from_utf8_lossy(&output.stdout).into_owned();
-        let guid = name
-            .find('{')
-            .zip(name.find('}'))
-            .map(|(from, to)| name[from..=to].to_string())
-            .unwrap_or_else(|| panic!("{drive} has no volume name: {name}"));
-        let mut settings = Settings {
-            key: format!(
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}"
-            ),
-            before: [("NukeOnDelete", None), ("MaxCapacity", None)],
-        };
-        settings.before = settings.before.map(|(name, _)| (name, settings.get(name)));
-        settings
-    }
-
-    fn get(&self, name: &str) -> Option<u32> {
-        let output = Command::new("reg")
-            .args(["query", &self.key, "/v", name])
-            .output()
-            .expect("reg runs");
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        let (_, number) = text.rsplit_once("0x")?;
-        u32::from_str_radix(number.trim(), 16).ok()
-    }
-
-    fn set(&self, name: &str, value: Option<u32>) {
-        let number = value.unwrap_or(0).to_string();
-        let done = match value {
-            Some(_) => Command::new("reg")
-                .args(["add", &self.key, "/v", name, "/t", "REG_DWORD", "/d"])
-                .args([&number, "/f"])
-                .output(),
-            None if self.get(name).is_none() => return,
-            None => Command::new("reg")
-                .args(["delete", &self.key, "/v", name, "/f"])
-                .output(),
-        };
-        let done = done.expect("reg runs");
-        assert!(done.status.success(), "{name}: {done:?}");
-        assert_eq!(self.get(name), value);
-    }
-}
-
-impl Drop for Settings {
-    fn drop(&mut self) {
-        for (name, value) in self.before {
-            self.set(name, value);
-        }
-    }
-}
-
-/// The volume to change, if there is one that may be.
-fn spare_volume(what: &str) -> Option<PathBuf> {
-    let named = std::env::var_os("MDFILE_TEST_SECOND_VOLUME").map(PathBuf::from);
-    if named.is_none() {
-        eprintln!("skipping {what}: MDFILE_TEST_SECOND_VOLUME names no volume");
-    }
-    named
-}
-
 /// Hand items to Windows with none of the engine's checks before it, as if every estimate
 /// had been wrong. Only the helper's guard is left. Each item has to be at its place or in
 /// the bin afterwards; what is in the bin is taken out again.
 fn send_unchecked(place: &Place, paths: &[PathBuf], what: &str) {
     let items: Vec<RecycleItem> = paths.iter().map(|path| item(path)).collect();
     let mut fs = disk();
-    let results = fs.recycle(&items).expect("Windows answers");
+    let results = send(&mut fs, &items);
     println!("{what}: {results:?}");
     for (item, result) in items.iter().zip(&results) {
         let (at_place, ticket) = whereabouts(item);
@@ -460,16 +505,14 @@ fn refusals(fs: &mut WinFs, items: &[PathBuf]) -> Vec<NotRecyclable> {
 
 #[test]
 fn nothing_is_deleted_for_good_where_the_bin_is_off() {
-    let Some(volume) = spare_volume("a bin that is off") else {
+    let Some(volume) = SpareVolume::take("a bin that is off") else {
         return;
     };
-    let _one = SETTINGS.lock().unwrap_or_else(|error| error.into_inner());
-    let settings = Settings::of(&volume);
-    let place = Place::new(&volume, "off");
+    let place = Place::new(&volume.folder, "off");
     let file = place.write("f.txt", b"stays");
     place.write("folder/f.txt", b"stays");
     let items = [file, place.path.join("folder")];
-    settings.set("NukeOnDelete", Some(1));
+    volume.set("NukeOnDelete", Some(1));
     assert_eq!(
         refusals(&mut disk(), &items),
         [NotRecyclable::BinOff, NotRecyclable::BinOff]
@@ -484,14 +527,12 @@ fn nothing_is_deleted_for_good_where_the_bin_is_off() {
 
 #[test]
 fn nothing_is_deleted_for_good_when_the_bin_is_too_small() {
-    let Some(volume) = spare_volume("a bin that is too small") else {
+    let Some(volume) = SpareVolume::take("a bin that is too small") else {
         return;
     };
-    let _one = SETTINGS.lock().unwrap_or_else(|error| error.into_inner());
-    let settings = Settings::of(&volume);
-    let place = Place::new(&volume, "small");
-    settings.set("NukeOnDelete", Some(0));
-    settings.set("MaxCapacity", Some(2));
+    let place = Place::new(&volume.folder, "small");
+    volume.set("NukeOnDelete", Some(0));
+    volume.set("MaxCapacity", Some(2));
     let large = place.write("large.bin", &vec![1; 3 << 20]);
     assert!(matches!(
         refusals(&mut disk(), std::slice::from_ref(&large))[..],
@@ -521,109 +562,66 @@ fn nothing_is_deleted_for_good_when_the_bin_is_too_small() {
     let back = undone(&mut disk(), &place.journal(1), &place.journal(2));
     assert!(back.completed, "{back:?}");
 
-    // Sent all the same, the last one makes Windows choose. Both of the others are this
-    // test's own, so whatever it does to them is only reported.
+    // Sent all the same: the helper looks for itself, and what is in the bin stays there.
     let mut fs = disk();
     let items: Vec<RecycleItem> = parts.iter().map(|path| item(path)).collect();
-    let mut last = Vec::new();
-    for item in &items {
-        last = fs.recycle(std::slice::from_ref(item)).expect("an answer");
-    }
-    let found: Vec<_> = items.iter().map(whereabouts).collect();
-    println!("a full bin: {last:?}");
-    for (item, (at_place, ticket)) in items.iter().zip(&found) {
-        println!(
-            "a full bin: {} is at its place: {at_place}, in the bin: {}",
-            item.path.display(),
-            ticket.is_some()
-        );
-    }
-    assert!(
-        found[2].0 != found[2].1.is_some(),
-        "the one just sent is safe"
-    );
-    for ticket in found.into_iter().filter_map(|(_, ticket)| ticket) {
-        place.take_out(&ticket);
-    }
-}
-
-/// The second volume, mounted in a folder of its own for a while.
-struct Mounted(PathBuf);
-
-impl Mounted {
-    fn new(volume: &Path) -> Option<Mounted> {
-        let drive = volume.to_str().expect("text").get(..3).expect("a drive");
-        let name = Command::new("mountvol").args([drive, "/L"]).output();
-        let name = String::from_utf8_lossy(&name.expect("mountvol runs").stdout).into_owned();
-        let folder = std::env::temp_dir().join(format!("mdfile_mounted_{}", std::process::id()));
-        std::fs::create_dir(&folder).expect("an empty folder");
-        let folder = WinFs::new().final_path(&folder).expect("its real path");
-        let done = Command::new("mountvol")
-            .arg(&folder)
-            .arg(name.trim())
-            .output()
-            .expect("mountvol runs");
-        if !done.status.success() {
-            // It takes an administrator.
-            eprintln!("skipping a volume in a folder: {done:?}");
-            let _ = std::fs::remove_dir(&folder);
-            return None;
-        }
-        Some(Mounted(folder))
-    }
-}
-
-impl Drop for Mounted {
-    fn drop(&mut self) {
-        let _ = Command::new("mountvol").arg(&self.0).arg("/D").output();
-        // Only an empty folder goes this way, and none that still leads to the volume.
-        let _ = std::fs::remove_dir(&self.0);
-    }
+    let results: Vec<Recycled> = items
+        .iter()
+        .flat_map(|item| send(&mut fs, std::slice::from_ref(item)))
+        .collect();
+    println!("a full bin: {results:?}");
+    let found: Vec<bool> = items.iter().map(|item| whereabouts(item).0).collect();
+    place.retrieve(&items);
+    assert_eq!(found, [false, false, true]);
+    assert!(matches!(results[2], Recycled::Refused(_)));
 }
 
 /// A volume that has no letter where the item is has its bin all the same.
 #[test]
 fn a_volume_mounted_in_a_folder_has_a_bin() {
-    let Some(volume) = spare_volume("a volume in a folder") else {
+    let Some(volume) = SpareVolume::take("a volume in a folder") else {
         return;
     };
-    let _one = SETTINGS.lock().unwrap_or_else(|error| error.into_inner());
-    let place = Place::new(&volume, "mounted");
-    let direct = place.write("f.txt", b"by the letter");
-    let Some(mounted) = Mounted::new(&volume) else {
+    let Some(mounted) = volume.in_a_folder() else {
         return;
     };
-    let mut path = mounted.0.clone();
-    path.extend(direct.components().skip(2));
-    assert_eq!(item(&path).identity, item(&direct).identity);
+    let place = Place::new(&mounted.work(), "mounted");
+    assert!(
+        place
+            .path
+            .starts_with(std::env::temp_dir().ancestors().last().expect("a root")),
+        "{} is no path on the volume it is mounted in",
+        place.path.display()
+    );
+    let path = place.write("f.txt", b"without a letter");
     let mut fs = disk();
-    let by_folder = fs.bin_room(&path).expect("the bin answers");
-    assert_eq!(by_folder, fs.bin_room(&direct).expect("the bin answers"));
-    assert!(matches!(by_folder.state, BinState::Open { .. }));
+    let room = fs.bin_room(&path).expect("the bin answers");
+    assert!(matches!(room.state, BinState::Open { .. }), "{room:?}");
+    assert_eq!(room.volume, item(&path).identity.volume);
 
-    // What Windows makes of the path is not known: it has to end in one place or the other.
+    // It ends in one place or the other, and the outcome says which.
     let sent = item(&path);
     let outcome = deleted(&mut fs, std::slice::from_ref(&path), &place.journal(1));
     let (at_place, ticket) = whereabouts(&sent);
     println!("a volume in a folder: at its place: {at_place}, in the bin: {ticket:?}, {outcome:?}");
     assert!(at_place != ticket.is_some());
-    if let Some(ticket) = ticket {
-        fs.restore(&ticket, &path).expect("back again");
-        let _ = fs.clear_record(&ticket);
+    assert_eq!(outcome.recycled, usize::from(ticket.is_some()));
+    assert!(outcome.uncertain.is_empty());
+    if !at_place {
+        let back = undone(&mut disk(), &place.journal(1), &place.journal(2));
+        assert!(back.completed, "{back:?}");
     }
-    assert_eq!(std::fs::read(&direct).unwrap(), b"by the letter");
+    assert_eq!(std::fs::read(&path).unwrap(), b"without a letter");
 }
 
 #[test]
 fn a_volume_whose_bin_was_never_set_up_works() {
-    let Some(volume) = spare_volume("a bin without settings") else {
+    let Some(volume) = SpareVolume::take("a bin without settings") else {
         return;
     };
-    let _one = SETTINGS.lock().unwrap_or_else(|error| error.into_inner());
-    let settings = Settings::of(&volume);
-    settings.set("NukeOnDelete", None);
-    settings.set("MaxCapacity", None);
-    let place = Place::new(&volume, "unset");
+    volume.set("NukeOnDelete", None);
+    volume.set("MaxCapacity", None);
+    let place = Place::new(&volume.folder, "unset");
     let file = place.write("f.txt", b"on the other volume");
     send_unchecked(&place, std::slice::from_ref(&file), "no settings");
     let file = place.write("f.txt", b"once more");

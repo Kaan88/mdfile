@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::ops::plan::NotRecyclable;
+use std::collections::BTreeSet;
 
 const ROOM: u64 = 10_000;
 
@@ -204,7 +205,8 @@ fn intents_reach_the_device_before_windows_hears_of_the_items() {
         .collect();
     let at = |wanted: &dyn Fn(&Record) -> bool| records.iter().position(wanted).expect("a record");
     for step in 0..4 {
-        let intent = at(&|record| *record == Record::RecycleIntent { step });
+        let intent =
+            at(&|record| matches!(record, Record::RecycleIntent { step: s, .. } if *s == step));
         let done = at(&|record| matches!(record, Record::Recycled { step: s, .. } if *s == step));
         assert!(intent < done, "{records:?}");
     }
@@ -223,7 +225,7 @@ fn intents_reach_the_device_before_windows_hears_of_the_items() {
     let kept = journal_records(&mut probe, &journal(1));
     assert!(
         kept.iter()
-            .any(|entry| entry.record == Record::RecycleIntent { step: 0 }),
+            .any(|entry| matches!(entry.record, Record::RecycleIntent { step: 0, .. })),
         "{kept:?}"
     );
     assert!(tickets(&mut probe, 1).is_empty());
@@ -609,30 +611,31 @@ fn a_refused_item_stays_and_the_ones_behind_it_go() {
     assert_eq!(back.restored, 39);
 }
 
+/// What Windows is at is finished; the rest of its batch stays, and is not called failed.
 #[test]
-fn a_cancel_ends_the_run_between_two_batches() {
-    let mut fake = fixture();
-    let names: Vec<String> = (0..20).map(|n| format!("C:/many/{n:02}.txt")).collect();
-    for name in &names {
-        fake.write_file(name, name.clone().into_bytes());
+fn a_cancel_ends_the_run_between_two_items() {
+    // It is asked once before each batch, of one item and of 16, and before every item.
+    for (from, recycled) in [(1, 0), (2, 0), (3, 1), (4, 1), (5, 2), (12, 9)] {
+        let mut fake = fixture();
+        let names = many(&mut fake, 20);
+        let mut control = CancelAfter { from, seen: 0 };
+        let outcome = Engine::new(&mut fake)
+            .execute_request(
+                &request_for(&names),
+                &Decisions::default(),
+                &journal(1),
+                t0(),
+                &mut control,
+            )
+            .expect("a cancel is no error");
+        assert!(outcome.cancelled && !outcome.completed, "from {from}");
+        assert_eq!(outcome.recycled, recycled, "from {from}");
+        assert_eq!(outcome.failed, [], "from {from}");
+        assert!(names[recycled..].iter().all(|name| exists(&fake, name)));
+        let back = undone(&mut fake, 1, 2);
+        assert!(back.completed, "{back:?}");
+        assert_eq!(back.restored, recycled);
     }
-    let request = recycle_req(&names.iter().map(String::as_str).collect::<Vec<_>>());
-    let mut control = CancelAfter { from: 3, seen: 0 };
-    let outcome = Engine::new(&mut fake)
-        .execute_request(
-            &request,
-            &Decisions::default(),
-            &journal(1),
-            t0(),
-            &mut control,
-        )
-        .expect("a cancel is no error");
-    assert!(outcome.cancelled && !outcome.completed);
-    assert_eq!(outcome.recycled, 17);
-    assert!(exists(&fake, &names[17]));
-    let back = undone(&mut fake, 1, 2);
-    assert!(back.completed, "{back:?}");
-    assert_eq!(back.restored, 17);
 }
 
 #[test]
@@ -852,14 +855,22 @@ fn tickets_survive_the_journal() {
         modified: Some(-5),
     }];
     let records = [
-        Record::RecycleIntent { step: 0 },
+        Record::RecycleIntent {
+            step: 0,
+            modified: Some(-7),
+        },
+        Record::RecycleIntent {
+            step: 0,
+            modified: None,
+        },
         Record::Recycled {
             step: 0,
             ticket: ticket.clone(),
         },
         Record::RecycleUnknown {
             step: 0,
-            reason: "no \"answer\"".to_string(),
+            reason: "no \"ended\":true".to_string(),
+            ended: false,
         },
         Record::Restored {
             ticket: bin::BinTicket {
@@ -1142,8 +1153,11 @@ fn a_drive_pulled_at_any_moment_costs_nothing() {
         }
         fake.plug_in(drive);
         assert_all_kept(&fake, &start(), &context);
-        if result.is_err() {
-            continue;
+        match result {
+            Err(_) => continue,
+            // Pulled before the plan had seen anything: there is no job.
+            Ok(outcome) if outcome.refused.len() == 4 => continue,
+            Ok(_) => {}
         }
         let outcome = resumed(&mut fake, 1, 2);
         assert_eq!(outcome.failed, [], "{context}");
@@ -1285,4 +1299,229 @@ fn a_resume_that_was_cut_leaves_one_journal_that_counts() {
         assert_same(&fake, &fixture(), &context);
     }
     assert!(dead > 0, "no cut fell between the two journals");
+}
+
+// ---- what the second review of 2026-12-23 found ---------------------------------------
+
+fn run_plan(fake: &mut FakeFs, plan: &Plan, decisions: &Decisions, n: usize) -> Outcome {
+    Engine::new(fake)
+        .execute(plan, decisions, &journal(n), t0(), &mut run::RunAll)
+        .expect("the run ends by itself")
+}
+
+/// Windows deletes what does not fit for good. Close to the limit is not close enough.
+#[test]
+fn an_item_that_just_fits_is_not_sent() {
+    let sized = |size: u64| {
+        let mut fake = fixture();
+        fake.empty_bin("C:");
+        fake.write_file("C:/x.bin", vec![1; size as usize]);
+        refusals(&mut fake, &["C:/x.bin"]).pop()
+    };
+    let margin = ROOM / 64;
+    assert_eq!(sized(ROOM - margin), None);
+    for size in [ROOM - margin + 1, ROOM] {
+        assert_eq!(
+            sized(size),
+            Some((
+                "C:/x.bin".to_string(),
+                Refusal::NotRecyclable(NotRecyclable::NoRoom {
+                    size,
+                    room: ROOM - margin
+                })
+            ))
+        );
+    }
+}
+
+/// Work on the file between the plan and the delete was the owner's own, and an undo that
+/// brings it back has nothing to report.
+#[test]
+fn an_edit_before_the_delete_is_not_one_after_it() {
+    for cut in [false, true] {
+        let mut fake = fixture();
+        let plan = Engine::new(&mut fake)
+            .plan(&recycle_req(&["C:/src/f1.txt"]))
+            .expect("planning works");
+        fake.overwrite_file("C:/src/f1.txt", b"edited in time".to_vec());
+        if cut {
+            // The answer is lost, and a resume carries the ticket over.
+            fake.bin_does("C:/src/f1.txt", BinTrouble::HangsAfter);
+        }
+        let outcome = run_plan(&mut fake, &plan, &Decisions::default(), 1);
+        assert_eq!(outcome.recycled, 1, "{outcome:?}");
+        let last = if cut {
+            assert!(resumed(&mut fake, 1, 2).completed);
+            2
+        } else {
+            1
+        };
+        let back = undone(&mut fake, last, 3);
+        assert_eq!(back.losses, [], "cut: {cut}");
+        assert!(back.completed, "cut: {cut}: {back:?}");
+        assert_eq!(contents_at(&fake, "C:/src/f1.txt"), b"edited in time");
+    }
+}
+
+/// An item that was never sent is not "missing" because its drive is away for a while. The
+/// owner may move it by hand before the next look, and the others still go.
+#[test]
+fn a_resume_without_the_drive_holds_nothing_against_its_bin() {
+    let mut fake = fixture();
+    fake.write_file("D:/near.txt", b"near".to_vec());
+    let request = recycle_req(&["D:/far.txt", "D:/near.txt"]);
+    let call = (1..100)
+        .find(|n| {
+            let mut probe = fixture();
+            probe.write_file("D:/near.txt", b"near".to_vec());
+            probe.kill_at(*n);
+            let _ = send(&mut probe, &request, 1);
+            probe.disarm();
+            read_journal(&mut probe, &journal(1)).is_ok_and(|entries| entries.len() > 1)
+        })
+        .expect("a plan and nothing more");
+    fake.kill_at(call);
+    let _ = send(&mut fake, &request, 1);
+    fake.disarm();
+    let drive = fake.unplug("D:");
+    let away = resumed(&mut fake, 1, 2);
+    assert_eq!(away.failed.len(), 2, "{away:?}");
+    assert_eq!(away.uncertain, Vec::<PathBuf>::new());
+    assert!(away.untrusted_bins.is_empty());
+    fake.plug_in(drive);
+    fake.create_dir("D:/elsewhere");
+    fake.rename_noreplace(Path::new("D:/far.txt"), Path::new("D:/elsewhere/far.txt"))
+        .expect("the owner moves it");
+    let outcome = resumed(&mut fake, 2, 3);
+    assert_eq!(outcome.recycled, 1, "{outcome:?}");
+    assert_eq!(outcome.uncertain, Vec::<PathBuf>::new());
+    assert!(exists(&fake, "D:/elsewhere/far.txt") && !exists(&fake, "D:/near.txt"));
+}
+
+/// The helper has the item and cannot be ended: that it is at its place now settles nothing.
+#[test]
+fn an_undo_does_not_vouch_for_what_the_helper_still_has() {
+    let mut fake = fixture();
+    fake.bin_does("C:/src/f1.txt", BinTrouble::Lingers);
+    sent(&mut fake, &recycle_req(&["C:/src/f1.txt"]), 1);
+    let back = undone(&mut fake, 1, 2);
+    assert!(!back.completed, "{back:?}");
+    assert!(back.kept_reasons()[0].1.contains("may still go"));
+    // It went after all, and the next undo brings it back.
+    fake.late_recycle("C:/src/f1.txt");
+    let back = undone(&mut fake, 1, 3);
+    assert!(back.completed, "{back:?}");
+    assert_same(&fake, &fixture(), "after the second undo");
+}
+
+/// Handed over, no answer, and at its place: it never left, or the owner put it back. A
+/// resume sends it, so whoever offers the resume can name it first.
+#[test]
+fn what_a_resume_would_send_a_second_time_is_named() {
+    let mut fake = fixture();
+    fake.bin_does("C:/src/sub", BinTrouble::HangsAfter);
+    sent(&mut fake, &everything(), 1);
+    let named = |fake: &mut FakeFs| {
+        let found = recover::reconcile(fake, &journal(1)).expect("the journal reads");
+        let named: Vec<PathBuf> = found
+            .sent_before()
+            .iter()
+            .map(|p| p.to_path_buf())
+            .collect();
+        named
+    };
+    // The engine looked itself and wrote down what it saw.
+    assert_eq!(named(&mut fake), Vec::<PathBuf>::new());
+
+    let mut fake = fixture();
+    let call = (1..200)
+        .find(|n| {
+            let mut probe = fixture();
+            probe.kill_at(*n);
+            let _ = send(&mut probe, &recycle_req(&["C:/src/f1.txt"]), 1);
+            !exists(&probe, "C:/src/f1.txt")
+        })
+        .expect("the call to the bin");
+    fake.kill_at(call);
+    let _ = send(&mut fake, &recycle_req(&["C:/src/f1.txt"]), 1);
+    fake.disarm();
+    assert_eq!(named(&mut fake), Vec::<PathBuf>::new(), "it is in the bin");
+    let (name, _) = fake
+        .in_the_bin("C:")
+        .into_iter()
+        .find(|(_, from)| norm(from) == "C:/src/f1.txt")
+        .expect("it is in the bin");
+    fake.rename_noreplace(
+        Path::new(&format!("C:/$Recycle.Bin/{name}")),
+        Path::new("C:/src/f1.txt"),
+    )
+    .expect("the owner restores it");
+    assert_eq!(named(&mut fake), [PathBuf::from("C:/src/f1.txt")]);
+}
+
+#[test]
+fn one_item_that_is_gone_or_unreadable_does_not_hold_up_the_others() {
+    let mut fake = fixture();
+    let items = ["C:/src/nothing.txt", "Q:/no drive.txt", "C:/src/f1.txt"];
+    let outcome = sent(&mut fake, &recycle_req(&items), 1);
+    assert_eq!(outcome.recycled, 1);
+    assert_eq!(outcome.refused.len(), 2, "{outcome:?}");
+    for (refused, path) in outcome.refused.iter().zip(items) {
+        assert_eq!(refused.path, PathBuf::from(path));
+        assert!(refused.reason.contains("no longer there"), "{refused:?}");
+    }
+    assert!(!outcome.completed);
+    // Every read while planning fails once: that item is refused, and the other one goes.
+    let request = recycle_req(&["C:/src/f1.txt", "D:/far.txt"]);
+    let mut probe = fixture();
+    Engine::new(&mut probe).plan(&request).expect("a plan");
+    let mut refused = 0;
+    for n in 1..=probe.calls() {
+        let mut fake = fixture();
+        fake.fail_at(n);
+        let outcome = sent(&mut fake, &request, 1);
+        assert_eq!(outcome.recycled + outcome.refused.len(), 2, "n={n}");
+        assert!(outcome.recycled > 0, "n={n}: {outcome:?}");
+        refused += outcome.refused.len();
+    }
+    assert!(refused >= 6, "{refused} of {}", probe.calls());
+}
+
+/// A bin that lost sight of one item gets none from the next job either.
+#[test]
+fn the_next_job_knows_which_bin_not_to_trust() {
+    let mut fake = fixture();
+    fake.bin_does("C:/src/f1.txt", BinTrouble::Destroys);
+    let first = sent(&mut fake, &recycle_req(&["C:/src/f1.txt"]), 1);
+    let volume = info_of(&fake.tree(), "C:/src/sub")
+        .identity
+        .expect("an identity")
+        .volume;
+    assert_eq!(first.untrusted_bins, BTreeSet::from([volume]));
+    let plan = Engine::new(&mut fake)
+        .plan(&recycle_req(&["C:/src/sub", "D:/far.txt"]))
+        .expect("planning works");
+    let mut decisions = Decisions {
+        untrusted_bins: first.untrusted_bins,
+        ..Decisions::default()
+    };
+    let second = run_plan(&mut fake, &plan, &decisions, 2);
+    assert_eq!(second.recycled, 1, "{second:?}");
+    assert!(exists(&fake, "C:/src/sub") && !exists(&fake, "D:/far.txt"));
+    // A resume holds to it too, until the owner says otherwise.
+    let found = recover::reconcile(&mut fake, &journal(2)).expect("the journal reads");
+    let mut resume = |decisions: &Decisions, n| {
+        Engine::new(&mut fake)
+            .resume(
+                &found,
+                &journal(n),
+                decisions,
+                false,
+                t0(),
+                &mut run::RunAll,
+            )
+            .expect("the resume runs")
+    };
+    decisions.trust_bin_again = true;
+    assert_eq!(resume(&decisions, 3).recycled, 1);
 }

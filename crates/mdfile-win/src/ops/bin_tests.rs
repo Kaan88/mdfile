@@ -7,12 +7,14 @@
 //! opened to be changed, and nothing here empties it.
 
 use super::WinFs;
-use super::bin::{Recycler, folder_of};
+use super::bin::{Recycler, folder_of, recycled_here};
 use super::fault::FaultFs;
+use super::spare_volume::SpareVolume;
 use super::testing::{Root, junction, seed_source_tree, settle, wide};
 use crate::bin_record::{BinRecord, record_name};
 use crate::shell_host::HostFault;
 use crate::shell_host::protocol::{Answer, Item, State};
+use crate::shell_host::recycle::How;
 use mdfile_core::ops::bin::{Bin, BinFault, BinState, BinTicket, RecycleItem, Recycled};
 use mdfile_core::ops::recover::{StepVerdict, reconcile};
 use mdfile_core::ops::run::RunAll;
@@ -33,13 +35,19 @@ struct Place {
 
 impl Place {
     fn new(tag: &str) -> Place {
-        let root = Root::temp(&format!("bin_{tag}"));
+        Place::on(&std::env::temp_dir(), tag)
+    }
+
+    fn on(folder: &Path, tag: &str) -> Place {
+        let root = Root::new(folder, &format!("bin_{tag}"));
         std::fs::create_dir(root.path.join("journals")).expect("a folder for journals");
         Place { root }
     }
 
+    /// A `/` in the name would stay one in the path, and Windows writes no such paths.
     fn at(&self, name: &str) -> PathBuf {
-        self.root.path.join(name)
+        name.split('/')
+            .fold(self.root.path.clone(), |path, name| path.join(name))
     }
 
     fn write(&self, name: &str, content: &str) -> PathBuf {
@@ -66,6 +74,22 @@ impl Place {
     }
 }
 
+impl Place {
+    /// Take these out of the bin again if they are in it, whatever the journals say.
+    fn retrieve(&self, items: &[RecycleItem]) {
+        let mut fs = WinFs::new();
+        for (index, item) in items.iter().enumerate() {
+            if let Ok(Some(ticket)) = fs.find_recycled(item)
+                && fs
+                    .restore(&ticket, &self.at(&format!("out {index}")))
+                    .is_ok()
+            {
+                let _ = fs.clear_record(&ticket);
+            }
+        }
+    }
+}
+
 impl Drop for Place {
     fn drop(&mut self) {
         let mut fs = WinFs::new();
@@ -82,9 +106,20 @@ impl Drop for Place {
 
 /// The disk, with Windows asked from a thread of this process.
 fn disk() -> WinFs {
+    disk_with(How::Guarded)
+}
+
+fn disk_with(how: How) -> WinFs {
     let mut fs = WinFs::new();
-    fs.recycler = Some(Recycler::Here);
+    fs.recycler = Some(Recycler::Here(how));
     fs
+}
+
+/// Hand items to Windows without the engine.
+fn handed(how: How, items: &[RecycleItem]) -> Vec<Recycled> {
+    disk_with(how)
+        .recycle(items, &mut || true)
+        .expect("an answer")
 }
 
 fn scripted(answer: impl FnMut(&[Item]) -> Result<Vec<Answer>, HostFault> + 'static) -> WinFs {
@@ -225,6 +260,21 @@ fn an_item_with_a_long_path_goes_and_comes_back() {
     assert!(wide(&long).len() > 280);
     let before = manifest(&long);
     let outcome = deleted(&mut disk(), &[&long], &place.journal(1));
+    // Whichever way it went, it is in one of the two places.
+    let sent = RecycleItem {
+        path: long.clone(),
+        identity: before[&long].0.identity.expect("an identity"),
+    };
+    let (at_place, ticket) = whereabouts(&sent);
+    println!("a long path: {outcome:?}; at its place: {at_place}, in the bin: {ticket:?}");
+    assert!(at_place != ticket.is_some());
+    if let Some(ticket) = ticket {
+        let record = record_name(&ticket.payload).expect("a payload's name");
+        let record = std::fs::read(folder_of(&long).join(record)).expect("a record");
+        let record = BinRecord::parse(&record).expect("a whole record");
+        let original = String::from_utf16_lossy(&record.original);
+        println!("a long path: the record says {original}");
+    }
     assert!(outcome.completed, "{outcome:?}");
     let back = undone(&mut disk(), &place.journal(1), &place.journal(2));
     assert!(back.completed, "{back:?}");
@@ -287,7 +337,7 @@ fn a_file_that_took_the_name_is_not_recycled() {
     let file = place.write("f.txt", "the new one");
     let mut other = item(&file);
     other.identity.file ^= 1;
-    let results = disk().recycle(&[other]).expect("an answer");
+    let results = handed(How::Guarded, &[other]);
     assert!(
         matches!(&results[..], [Recycled::Refused(_)]),
         "{results:?}"
@@ -304,9 +354,7 @@ fn an_unfit_name_ends_the_batch_and_nothing_is_guessed() {
         path: place.at("dotted."),
         ..item(&last)
     };
-    let results = disk()
-        .recycle(&[item(&first), dotted, item(&last)])
-        .expect("an answer");
+    let results = handed(How::Guarded, &[item(&first), dotted, item(&last)]);
     let [
         Recycled::Done(ticket),
         Recycled::Refused(_),
@@ -400,7 +448,7 @@ fn a_claim_that_the_disk_does_not_bear_out_is_no_ticket() {
                 place: claimed.clone(),
             }])
         });
-        let results = fs.recycle(&[item(&file)]).expect("an answer");
+        let results = fs.recycle(&[item(&file)], &mut || true).expect("an answer");
         assert!(
             matches!(&results[..], [Recycled::Unknown(_)]),
             "{results:?}"
@@ -425,12 +473,7 @@ fn a_lost_answer_costs_nothing() {
     seed_source_tree(&folder);
     let before = (manifest(&file), manifest(&folder));
     let mut fs = scripted(|items| {
-        let items = items.to_vec();
-        let answers = std::thread::spawn(move || {
-            crate::shell_host::recycle::recycle(&items, std::rc::Rc::new(|| {}))
-        })
-        .join()
-        .expect("it runs");
+        let (answers, _) = recycled_here(items.to_vec(), How::Guarded);
         // The first item goes alone and is heard of. The two after it are not.
         if answers.len() == 1 {
             return Ok(answers);
@@ -451,25 +494,30 @@ fn a_lost_answer_costs_nothing() {
 /// The same with this process gone too: only the journal's intents are left.
 #[test]
 fn a_new_process_finds_what_the_old_one_never_heard_of() {
-    let place = Place::new("fresh");
-    // It goes alone, before the two that this is about.
-    let first = place.write("first.txt", "first");
-    let one = place.write("one/same.txt", "one");
-    let two = place.write("two/same.txt", "two");
     // The process dies after its n-th call. The first one that leaves the items gone is the
     // call to the bin: it was made, and its answer is the last thing nobody wrote down.
-    let cut = (1..60)
-        .map(|n| {
-            let journal = place.at("journals").join(format!("cut {n}.journal"));
+    // Every round has files of its own.
+    let (place, one, two) = (1..80)
+        .find_map(|n| {
+            let place = Place::new(&format!("fresh_{n}"));
+            // It goes alone, before the two that this is about.
+            let first = place.write("first.txt", "first");
+            let one = place.write("one/same.txt", "one");
+            let two = place.write("two/same.txt", "two");
+            let items = [item(&first), item(&one), item(&two)];
             let mut fs = disk();
             let mut fault = FaultFs::new(&mut fs);
             fault.crash_at(n);
-            let _ = delete(&mut fault, &[&first, &one, &two], &journal);
-            journal
+            let _ = delete(&mut fault, &[&first, &one, &two], &place.journal(1));
+            if gone(&one) {
+                return Some((place, one, two));
+            }
+            place.retrieve(&items);
+            None
         })
-        .find(|_| gone(&one))
         .expect("the bin is called");
     assert!(gone(&two));
+    let cut = place.journal(1);
 
     let mut fs = disk();
     let found = reconcile(&mut fs, &cut).expect("the journal reads");
@@ -694,5 +742,277 @@ fn a_batch_over_the_limit_is_not_sent() {
     let file = place.write("f.txt", "x");
     let mut fs = scripted(|_| panic!("nothing is to be sent"));
     let items = vec![item(&file); mdfile_core::ops::MAX_BATCH + 1];
-    assert!(matches!(fs.recycle(&items), Err(BinFault::NotSent(_))));
+    assert!(matches!(
+        fs.recycle(&items, &mut || true),
+        Err(BinFault::NotSent(_))
+    ));
+}
+
+// ---- what Windows itself does ------------------------------------------------------------
+
+/// One thing after another that a folder can have in it, so that a refusal has a name.
+#[test]
+fn a_folder_goes_whatever_is_in_it() {
+    type Make = fn(&Path);
+    let cases: [(&str, Make); 9] = [
+        ("dates", |folder| {
+            settle(&folder.join("a.txt"), 1_600_000_000, 0)
+        }),
+        ("a read-only file", |folder| {
+            settle(
+                &folder.join("a.txt"),
+                1_600_000_000,
+                FILE_ATTRIBUTE_READONLY,
+            );
+        }),
+        ("a read-only folder", |folder| {
+            settle(&folder.join("in"), 1_600_000_000, FILE_ATTRIBUTE_READONLY);
+        }),
+        ("a hidden folder", |folder| {
+            settle(&folder.join("in"), 1_600_000_000, FILE_ATTRIBUTE_HIDDEN);
+        }),
+        ("a stream", |folder| {
+            std::fs::write(folder.join("a.txt:extra"), "more").expect("a stream");
+        }),
+        ("a stream further in", |folder| {
+            std::fs::write(folder.join("in").join("b.txt:extra"), "more").expect("a stream");
+        }),
+        ("an empty folder", |folder| {
+            std::fs::create_dir(folder.join("empty")).expect("a folder");
+        }),
+        ("a junction", |folder| {
+            junction(&folder.join("link"), &std::env::temp_dir());
+        }),
+        ("all the fixture has", |folder| seed_source_tree(folder)),
+    ];
+    let mut stayed = Vec::new();
+    for (n, (what, make)) in cases.into_iter().enumerate() {
+        let place = Place::new(&format!("has_{n}"));
+        place.write("folder/a.txt", "a");
+        place.write("folder/in/b.txt", "b");
+        let folder = place.at("folder");
+        make(&folder);
+        let before = manifest(&folder);
+        let first = deleted(&mut disk(), &[&folder], &place.journal(1));
+        let mut last = (first.completed, 1);
+        if !first.completed {
+            assert_eq!(manifest(&folder), before, "{what}: it stays whole");
+            stayed.push((what, first.failed));
+            // Somebody with a hand in it, like a scanner, would be gone by then.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let again = deleted(&mut disk(), &[&folder], &place.journal(3));
+            println!("a folder with {what}, a while later: {again:?}");
+            last = (again.completed, 3);
+        }
+        println!("a folder with {what}: went at first: {}", first.completed);
+        if last.0 {
+            let back = undone(
+                &mut disk(),
+                &place.journal(last.1),
+                &place.journal(last.1 + 1),
+            );
+            assert!(back.completed, "{what}: {back:?}");
+        }
+        assert_eq!(manifest(&folder), before, "{what}");
+    }
+    assert!(stayed.is_empty(), "{stayed:#?}");
+}
+
+/// A folder with thousands of files goes as one, and the wait for it hears that it moves.
+#[test]
+fn a_large_folder_goes_and_is_heard_of_meanwhile() {
+    let place = Place::new("large");
+    for folder in 0..40 {
+        for file in 0..100 {
+            place.write(&format!("folder/{folder}/{file}.txt"), "x");
+        }
+    }
+    let folder = place.at("folder");
+    let sent = item(&folder);
+    let asked = Item {
+        path: wide(&folder)[..wide(&folder).len() - 1].to_vec(),
+        volume: sent.identity.volume.0,
+        file: sent.identity.file,
+    };
+    let started = Instant::now();
+    let (answers, moves) = recycled_here(vec![asked], How::Guarded);
+    println!(
+        "4,000 files in 40 folders: {:?}, {moves} signs of life in {:?}",
+        answers[0].state,
+        started.elapsed()
+    );
+    let (at_place, ticket) = whereabouts(&sent);
+    assert!(!at_place && ticket.is_some());
+    place.retrieve(&[sent]);
+    // One for each folder that was measured, at the least.
+    assert!(moves >= 41, "{moves}");
+}
+
+/// The control for `a_saved_page_and_its_folder_go_one_by_one`: without the flag Windows
+/// ties the two together.
+#[test]
+fn without_the_flag_a_saved_page_takes_its_folder_along() {
+    let place = Place::new("tied");
+    let page = place.write("page.htm", "<img src=\"page_files/a.txt\">");
+    place.write("page_files/a.txt", "a picture");
+    let items = [item(&page), item(&place.at("page_files"))];
+    let results = handed(How::Connected, &items[..1]);
+    let found: Vec<bool> = items.iter().map(|item| whereabouts(item).0).collect();
+    println!("connected: {results:?}; at their places, page and folder: {found:?}");
+    place.retrieve(&items);
+}
+
+fn sized(place: &Place, name: &str, bytes: u64) -> RecycleItem {
+    item(&place.write(name, &"x".repeat(bytes as usize)))
+}
+
+const MB: u64 = 1 << 20;
+
+/// What the guard in the helper is for. Windows says that it will recycle the item, deletes
+/// it for good because it is larger than the bin, and reports success. The error that the
+/// helper answers with keeps the next one from going the same way.
+#[test]
+fn windows_deletes_what_is_larger_than_the_bin_and_stops_when_told() {
+    let Some(volume) = SpareVolume::take("what Windows does with an oversized item") else {
+        return;
+    };
+    volume.set("NukeOnDelete", Some(0));
+    volume.set("MaxCapacity", Some(2));
+    let place = Place::on(&volume.folder, "oversized");
+    let items = [
+        sized(&place, "small 0.bin", 10),
+        sized(&place, "large.bin", 3 * MB),
+        sized(&place, "small 1.bin", 10),
+        sized(&place, "small 2.bin", 10),
+    ];
+    let results = handed(How::Unmeasured, &items);
+    let found: Vec<_> = items
+        .iter()
+        .map(|item| {
+            let (at_place, ticket) = whereabouts(item);
+            (at_place, ticket.is_some())
+        })
+        .collect();
+    println!("small, oversized, small, small, unmeasured: {results:?}");
+    println!("at its place, in the bin: {found:?}");
+    place.retrieve(&items);
+    assert_eq!(found[0], (false, true), "the bin works");
+    assert_eq!(
+        found[1],
+        (false, false),
+        "Windows has learned to say so in advance"
+    );
+    assert!(matches!(results[1], Recycled::Unknown(_)), "{results:?}");
+    assert_eq!(found[2..], [(true, false), (true, false)], "it went on");
+
+    // With the guard nothing of the kind happens, and the ones after it are only not reached.
+    let items = [
+        sized(&place, "small 3.bin", 10),
+        sized(&place, "large 2.bin", 3 * MB),
+        sized(&place, "small 4.bin", 10),
+    ];
+    let results = handed(How::Guarded, &items);
+    let found: Vec<_> = items.iter().map(|item| whereabouts(item).0).collect();
+    place.retrieve(&items);
+    assert_eq!(found, [false, true, true], "{results:?}");
+    assert!(matches!(results[1], Recycled::Refused(_)), "{results:?}");
+}
+
+/// Where Windows draws the line, and that ours is well before it.
+#[test]
+fn nothing_that_mdfile_lets_through_is_over_windows_limit() {
+    let Some(volume) = SpareVolume::take("how large an item the bin takes") else {
+        return;
+    };
+    volume.set("NukeOnDelete", Some(0));
+    volume.set("MaxCapacity", Some(2));
+    let place = Place::on(&volume.folder, "limit");
+    let ours = 2 * MB - 2 * MB / 64;
+    for size in [
+        ours,
+        2 * MB - 4096,
+        2 * MB - 1,
+        2 * MB,
+        2 * MB + 1,
+        2 * MB + 4096,
+    ] {
+        let one = sized(&place, "one.bin", size);
+        let results = handed(How::Unmeasured, std::slice::from_ref(&one));
+        let (at_place, ticket) = whereabouts(&one);
+        println!(
+            "{size} bytes, a bin of 2 MB: at its place: {at_place}, in the bin: {}, {results:?}",
+            ticket.is_some()
+        );
+        if size == ours {
+            assert!(ticket.is_some(), "the largest that mdfile sends");
+        }
+        place.retrieve(&[one]);
+        // The same size with the guard: it goes to the bin or it stays.
+        let one = sized(&place, "one.bin", size);
+        let results = handed(How::Guarded, std::slice::from_ref(&one));
+        let (at_place, ticket) = whereabouts(&one);
+        assert!(at_place != ticket.is_some(), "{size}: {results:?}");
+        assert_eq!(ticket.is_some(), size == ours, "{size}: {results:?}");
+        place.retrieve(&[one]);
+        let _ = std::fs::remove_file(place.at("one.bin"));
+    }
+}
+
+/// What Windows does with what is in a full bin. Every item is this test's own.
+#[test]
+fn what_windows_does_when_the_bin_is_full() {
+    let Some(volume) = SpareVolume::take("a full bin") else {
+        return;
+    };
+    volume.set("NukeOnDelete", Some(0));
+    volume.set("MaxCapacity", Some(2));
+    let place = Place::on(&volume.folder, "full");
+    let items: Vec<RecycleItem> = (0..4)
+        .map(|n| sized(&place, &format!("part {n}.bin"), 900 << 10))
+        .collect();
+    for item in &items {
+        let results = handed(How::Unmeasured, std::slice::from_ref(item));
+        let in_bin: Vec<bool> = items
+            .iter()
+            .map(|item| whereabouts(item).1.is_some())
+            .collect();
+        println!("900 KB more into a bin of 2 MB: {results:?}; in the bin: {in_bin:?}");
+    }
+    // Emptying takes Windows a moment, if it does.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let (at_place, ticket) = whereabouts(&items[3]);
+    let left: Vec<bool> = items
+        .iter()
+        .map(|item| whereabouts(item).1.is_some())
+        .collect();
+    println!("a while later, in the bin: {left:?}");
+    place.retrieve(&items);
+    assert!(at_place != ticket.is_some(), "the one just sent is safe");
+}
+
+/// A file that somebody is writing to could outgrow the bin on its way there.
+#[test]
+fn a_file_that_is_being_written_stays() {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let place = Place::new("written");
+    let file = place.write("log.txt", "so far");
+    let writer = std::fs::OpenOptions::new()
+        .append(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(&file)
+        .expect("a writer that lets others delete");
+    let outcome = deleted(&mut disk(), &[&file], &place.journal(1));
+    assert_eq!(outcome.recycled, 0, "{outcome:?}");
+    assert_eq!(outcome.failed[0].reason, "another program has it open");
+    assert!(!gone(&file));
+    drop(writer);
+    // A reader is no trouble.
+    let reader = std::fs::File::open(&file).expect("a reader");
+    let outcome = deleted(&mut disk(), &[&file], &place.journal(2));
+    assert!(outcome.completed, "{outcome:?}");
+    drop(reader);
+    let back = undone(&mut disk(), &place.journal(2), &place.journal(3));
+    assert!(back.completed, "{back:?}");
 }

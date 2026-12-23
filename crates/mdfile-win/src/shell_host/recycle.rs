@@ -9,9 +9,15 @@
 //! one whose answer went missing.
 //!
 //! With these flags Windows asks nothing, and deletes for good what it cannot recycle.
-//! `PreDeleteItem` is where it says so in advance. That is a guard and no guarantee, so
-//! `PostDeleteItem` ends the whole operation as soon as an item went and nothing came into
-//! the bin: whatever did that must not get the next one.
+//! `PreDeleteItem` is where it says so in advance, but not always: an item larger than its
+//! bin comes with the flag that promises to recycle it, and is then deleted (seen on
+//! Windows Server 2025, 2026-12-23). So the item is measured against the bin right there,
+//! by the engine's own rules ([`Room`]), and a file is held against writers until Windows
+//! is done with it. `PostDeleteItem` ends the whole operation as soon as an item went and
+//! nothing came into the bin: whatever did that must not get the next one.
+//!
+//! For a long path the shell may answer with short names in it. The disk then says what
+//! they stand for.
 //!
 //! Windows also ties a saved web page to its folder of pictures and deletes the two
 //! together. mdfile deletes what was selected and says what it deleted, so that is off.
@@ -22,14 +28,25 @@ use super::com::{
 };
 use super::protocol::{Answer, Item, State};
 use crate::bin_record::same_path;
-use crate::ops::reads::{HandleGuard, identity_of_handle, open_query_handle};
-use mdfile_core::ops::fs::{FileIdentity, VolumeId};
+use crate::ops::WinFs;
+use crate::ops::reads::{HandleGuard, final_path_of, identity_of_handle, open_query_handle};
+use mdfile_core::ops::fs::{FileIdentity, Fs, VolumeId};
+use mdfile_core::ops::plan::NotRecyclable;
+use mdfile_core::ops::recycle::Room;
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::fs::File;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use windows_sys::Win32::Foundation::{E_ABORT, E_NOINTERFACE, E_POINTER, S_OK};
+use windows_sys::Win32::Foundation::{
+    E_ABORT, E_NOINTERFACE, E_POINTER, ERROR_SHARING_VIOLATION, GENERIC_READ, S_OK,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+};
 use windows_sys::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NO_UI, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
     TSF_DELETE_RECYCLE_IF_POSSIBLE,
@@ -44,51 +61,99 @@ const FLAGS: u32 = FOFX_RECYCLEONDELETE
     | FOF_NO_CONNECTED_ELEMENTS
     | FOFX_EARLYFAILURE;
 
+/// What the callbacks of one batch work with.
+pub(crate) struct Shell {
+    /// Reads the items and their bin. It keeps what the bin's records said, so the next
+    /// batch gets the same one.
+    pub disk: Rc<RefCell<WinFs>>,
+    /// Called whenever something got further.
+    pub moving: Box<dyn Fn()>,
+    /// Whether to begin with another item.
+    pub go_on: Box<dyn Fn() -> bool>,
+    pub how: How,
+}
+
+/// Which of the guards stand. The tests take some away, on a volume made for that, to see
+/// what Windows does without them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum How {
+    Guarded,
+    /// Nothing is measured before Windows gets it.
+    #[cfg(test)]
+    Unmeasured,
+    /// A saved page takes its folder along.
+    #[cfg(test)]
+    Connected,
+}
+
+impl How {
+    fn flags(self) -> u32 {
+        match self {
+            #[cfg(test)]
+            How::Connected => FLAGS & !FOF_NO_CONNECTED_ELEMENTS,
+            _ => FLAGS,
+        }
+    }
+
+    fn measures(self) -> bool {
+        match self {
+            #[cfg(test)]
+            How::Unmeasured => false,
+            _ => true,
+        }
+    }
+}
+
 /// Send the items to the bin as one operation, and say what became of each. The thread
-/// must not have started COM. `moving` is called whenever Windows says it got further.
-pub(crate) fn recycle(items: &[Item], moving: Rc<dyn Fn()>) -> Vec<Answer> {
+/// must not have started COM.
+pub(crate) fn recycle(items: &[Item], shell: Shell) -> Vec<Answer> {
     // Whatever goes wrong before Windows is asked, no item was touched.
     match Apartment::enter() {
-        Ok(apartment) => perform(&apartment, items, moving),
+        Ok(apartment) => perform(&apartment, items, Rc::new(shell)),
         Err(code) => vec![failed(code); items.len()],
     }
 }
 
 fn failed(code: HRESULT) -> Answer {
+    not_sent(State::Failed, code)
+}
+
+fn not_sent(state: State, code: HRESULT) -> Answer {
     Answer {
-        state: State::Failed,
+        state,
         code,
         place: Vec::new(),
     }
 }
 
-fn perform(apartment: &Apartment, items: &[Item], moving: Rc<dyn Fn()>) -> Vec<Answer> {
-    let operation = match Operation::new(apartment)
-        .and_then(|operation| operation.set_flags(FLAGS).map(|()| operation))
-    {
+fn perform(apartment: &Apartment, items: &[Item], shell: Rc<Shell>) -> Vec<Answer> {
+    let operation = match Operation::new(apartment).and_then(|operation| {
+        let flags = shell.how.flags();
+        operation.set_flags(flags).map(|()| operation)
+    }) {
         Ok(operation) => operation,
         Err(code) => return vec![failed(code); items.len()],
     };
-    let queued: Vec<Result<Sink, HRESULT>> = items
+    // Read once for the batch, and less every item that goes.
+    let room = Rc::new(Cell::new(None));
+    let queued: Vec<Result<Sink, Answer>> = items
         .iter()
         .map(|item| {
-            let shell_item = ShellItem::at(apartment, &item.path)?;
+            let shell_item = ShellItem::at(apartment, &item.path).map_err(failed)?;
             // The shell reads names its own way. What it found must be what was asked for.
-            if !shell_item
+            let named = shell_item
                 .path()
-                .is_some_and(|found| same_path(&found, &item.path))
-            {
-                return Err(E_ABORT);
-            }
-            let sink = Sink::new(Some(item.clone()), None);
+                .filter(|found| is_name_of(found, &item.path))
+                .ok_or_else(|| not_sent(State::Misread, 0))?;
+            let sink = Sink::new(Some(Target::new(item, named, &room)), &shell);
             // SAFETY: a live sink; the operation keeps a reference of its own.
-            unsafe { operation.delete(&shell_item, sink.0)? };
+            unsafe { operation.delete(&shell_item, sink.0) }.map_err(failed)?;
             Ok(sink)
         })
         .collect();
     let performed = if queued.iter().any(Result::is_ok) {
         // Without it a batch has the time it has, and no more.
-        let watcher = Sink::new(None, Some(moving));
+        let watcher = Sink::new(None, &shell);
         // SAFETY: a live sink; the operation keeps a reference of its own.
         let advised = unsafe { operation.advise(watcher.0) };
         let performed = operation.perform();
@@ -104,9 +169,104 @@ fn perform(apartment: &Apartment, items: &[Item], moving: Rc<dyn Fn()>) -> Vec<A
         .into_iter()
         .map(|sink| match sink {
             Ok(sink) => sink.seen().answer(performed, ended_early),
-            Err(code) => failed(code),
+            Err(answer) => answer,
         })
         .collect()
+}
+
+/// Whether `found`, which the shell says, names the entry at `path`, whose names are the
+/// disk's own.
+fn is_name_of(found: &[u16], path: &[u16]) -> bool {
+    same_path(found, path)
+        || open_query_handle(&path_from(found))
+            .map(HandleGuard)
+            .and_then(|handle| final_path_of(handle.0))
+            .is_ok_and(|real| same_path(&real.as_os_str().encode_wide().collect::<Vec<_>>(), path))
+}
+
+fn path_from(units: &[u16]) -> PathBuf {
+    PathBuf::from(OsString::from_wide(units))
+}
+
+/// The item of one sink.
+struct Target {
+    item: Item,
+    /// What the shell calls it. Once it is gone, nobody can look that up any more.
+    named: Vec<u16>,
+    /// What is left in the bin, for the whole batch.
+    room: Rc<Cell<Option<Room>>>,
+    /// The file, held against writers from the last look until Windows is done with it.
+    held: RefCell<Option<File>>,
+}
+
+impl Target {
+    fn new(item: &Item, named: Vec<u16>, room: &Rc<Cell<Option<Room>>>) -> Target {
+        Target {
+            item: item.clone(),
+            named,
+            room: Rc::clone(room),
+            held: RefCell::new(None),
+        }
+    }
+
+    fn is(&self, found: &[u16]) -> bool {
+        same_path(found, &self.item.path) || same_path(found, &self.named)
+    }
+
+    /// The last look: it has to be the file that was asked for, and it has to fit.
+    fn may_go(&self, shell: &Shell) -> Result<(), State> {
+        let path = path_from(&self.item.path);
+        let wanted = FileIdentity {
+            volume: VolumeId(self.item.volume),
+            file: self.item.file,
+        };
+        let disk = &mut *shell.disk.borrow_mut();
+        let still = |disk: &mut WinFs| match disk.stat(&path) {
+            Ok(info) if info.identity == Some(wanted) => Ok(info),
+            Ok(_) => Err(State::Exchanged),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(State::Exchanged),
+            Err(_) => Err(State::Unchecked),
+        };
+        let mut info = still(disk)?;
+        if !shell.how.measures() {
+            return Ok(());
+        }
+        // What goes on in a folder nobody can hold off. The margin in the room is for that.
+        if !info.is_dir() && info.reparse.is_none() {
+            let held = hold(&path)?;
+            if identity_of_handle(held.as_raw_handle()) != Some(wanted) {
+                return Err(State::Exchanged);
+            }
+            *self.held.borrow_mut() = Some(held);
+            info = still(disk)?;
+        }
+        let refused = |why| match why {
+            NotRecyclable::TooLarge { .. } | NotRecyclable::NoRoom { .. } => State::NoRoom,
+            NotRecyclable::BinOff | NotRecyclable::NoBin => State::WouldBePermanent,
+            _ => State::Unchecked,
+        };
+        let mut room = match self.room.get() {
+            Some(room) => room,
+            None => Room::of(disk, &path, wanted.volume).map_err(refused)?,
+        };
+        let taken = room.take(disk, &path, &info, &mut || (shell.moving)());
+        self.room.set(Some(room));
+        taken.map(|_| ()).map_err(refused)
+    }
+}
+
+/// Open a file so that it can be moved and read, and not written to. That fails while
+/// somebody has it open for writing.
+fn hold(path: &Path) -> Result<File, State> {
+    std::fs::OpenOptions::new()
+        .access_mode(GENERIC_READ)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            Some(code) if code == ERROR_SHARING_VIOLATION as i32 => State::InUse,
+            _ => State::Unchecked,
+        })
 }
 
 /// What Windows told one item's sink.
@@ -162,9 +322,9 @@ impl Seen {
 struct SinkObject {
     table: *const ProgressSinkTable,
     references: Cell<u32>,
-    item: Option<Item>,
+    target: Option<Target>,
     seen: RefCell<Seen>,
-    moving: Option<Rc<dyn Fn()>>,
+    shell: Rc<Shell>,
     /// What Windows last said it had done, and of how much.
     progress: Cell<(u32, u32)>,
 }
@@ -173,13 +333,13 @@ struct SinkObject {
 struct Sink(Raw);
 
 impl Sink {
-    fn new(item: Option<Item>, moving: Option<Rc<dyn Fn()>>) -> Sink {
+    fn new(target: Option<Target>, shell: &Rc<Shell>) -> Sink {
         let object = Box::new(SinkObject {
             table: &TABLE,
             references: Cell::new(1),
-            item,
+            target,
             seen: RefCell::default(),
-            moving,
+            shell: Rc::clone(shell),
             progress: Cell::default(),
         });
         Sink(Box::into_raw(object).cast())
@@ -254,22 +414,22 @@ unsafe extern "system" fn release(this: Raw) -> u32 {
 unsafe extern "system" fn pre_delete_item(this: Raw, flags: u32, item: Raw) -> HRESULT {
     // SAFETY: COM passes a live object and a live item.
     let (sink, path) = unsafe { (object(this), path_of(item)) };
-    let Some(wanted) = &sink.item else {
+    let Some(target) = &sink.target else {
         return S_OK;
     };
-    let ours = path.is_some_and(|path| same_path(&path, &wanted.path));
-    let stop = if !ours {
+    let stop = if !path.is_some_and(|path| target.is(&path)) {
         Some(State::Strayed)
+    } else if !(sink.shell.go_on)() {
+        Some(State::NotReached)
     } else if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE as u32 == 0 {
         Some(State::WouldBePermanent)
-    } else if !is_still(wanted) {
-        Some(State::Exchanged)
     } else {
-        None
+        target.may_go(&sink.shell).err()
     };
     let mut seen = sink.seen.borrow_mut();
     match stop {
         Some(why) => {
+            target.held.take();
             seen.stopped.get_or_insert(why);
             E_ABORT
         }
@@ -286,10 +446,13 @@ unsafe extern "system" fn post_delete_item(
 ) -> HRESULT {
     // SAFETY: COM passes a live object, and items that are live or null.
     let (sink, path, place) = unsafe { (object(this), path_of(item), path_of(new_item)) };
-    let Some(wanted) = &sink.item else {
+    let Some(target) = &sink.target else {
         return S_OK;
     };
-    let ours = path.is_none_or(|path| same_path(&path, &wanted.path));
+    let ours = path.is_none_or(|path| target.is(&path));
+    if ours {
+        target.held.take();
+    }
     // It went, and not into the bin; or something went that nobody asked for. An error from
     // here ends the operation before it gets to the next item.
     let went_wrong = result >= 0 && (!ours || place.is_none());
@@ -306,24 +469,10 @@ unsafe extern "system" fn post_delete_item(
 unsafe extern "system" fn update_progress(this: Raw, total: u32, done: u32) -> HRESULT {
     // SAFETY: COM passes a live object.
     let sink = unsafe { object(this) };
-    if sink.progress.replace((total, done)) != (total, done)
-        && let Some(moving) = &sink.moving
-    {
-        moving();
+    if sink.progress.replace((total, done)) != (total, done) {
+        (sink.shell.moving)();
     }
     S_OK
-}
-
-/// Whether the file that was asked for still has its name.
-fn is_still(item: &Item) -> bool {
-    let path = PathBuf::from(OsString::from_wide(&item.path));
-    let wanted = FileIdentity {
-        volume: VolumeId(item.volume),
-        file: item.file,
-    };
-    open_query_handle(&path)
-        .map(HandleGuard)
-        .is_ok_and(|handle| identity_of_handle(handle.0) == Some(wanted))
 }
 
 static TABLE: ProgressSinkTable = ProgressSinkTable {
@@ -445,7 +594,7 @@ mod tests {
 
     #[test]
     fn the_sink_counts_its_references_and_knows_its_interfaces() {
-        let sink = Sink::new(Some(nothing_real()), None);
+        let sink = Sink::new(Some(nothing_real()), &shell(|| {}));
         let mut out = std::ptr::null_mut();
         // SAFETY: the sink is live, and each reference taken here is given back.
         unsafe {
@@ -463,12 +612,22 @@ mod tests {
         assert_eq!(sink.seen().stopped, Some(State::Strayed));
     }
 
-    fn nothing_real() -> Item {
-        Item {
+    fn nothing_real() -> Target {
+        let item = Item {
             path: Vec::new(),
             volume: 0,
             file: 0,
-        }
+        };
+        Target::new(&item, Vec::new(), &Rc::default())
+    }
+
+    fn shell(moving: impl Fn() + 'static) -> Rc<Shell> {
+        Rc::new(Shell {
+            disk: Rc::new(RefCell::new(WinFs::new())),
+            moving: Box::new(moving),
+            go_on: Box::new(|| true),
+            how: How::Guarded,
+        })
     }
 
     /// Success with nothing in the bin was a delete for good. The next item must not follow.
@@ -481,14 +640,14 @@ mod tests {
             (0x0027_000B, E_ABORT),
             (E_ABORT, S_OK),
         ] {
-            let sink = Sink::new(Some(nothing_real()), None);
+            let sink = Sink::new(Some(nothing_real()), &shell(|| {}));
             // SAFETY: a live sink, and no items.
             let returned = unsafe { post_delete_item(sink.0, 0x80, null, result, null) };
             assert_eq!(returned, answer, "{result:#x}");
             assert_eq!(sink.seen().done, Some((result, None)));
         }
         // A second result for one item is one for something else.
-        let sink = Sink::new(Some(nothing_real()), None);
+        let sink = Sink::new(Some(nothing_real()), &shell(|| {}));
         // SAFETY: as above.
         unsafe {
             assert_eq!(post_delete_item(sink.0, 0, null, E_ABORT, null), S_OK);
@@ -501,7 +660,7 @@ mod tests {
     fn only_progress_that_moves_is_passed_on() {
         let count = Rc::new(Cell::new(0));
         let counter = Rc::clone(&count);
-        let sink = Sink::new(None, Some(Rc::new(move || counter.set(counter.get() + 1))));
+        let sink = Sink::new(None, &shell(move || counter.set(counter.get() + 1)));
         let null = std::ptr::null_mut();
         // SAFETY: a live sink, and no items.
         unsafe {

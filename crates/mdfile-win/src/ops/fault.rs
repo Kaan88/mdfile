@@ -326,10 +326,14 @@ impl Bin for FaultFs<'_> {
         self.guarded(|inner| inner.bin().ok_or_else(no_bin)?.bin_room(path))
     }
 
-    fn recycle(&mut self, items: &[RecycleItem]) -> Result<Vec<Recycled>, BinFault> {
+    fn recycle(
+        &mut self,
+        items: &[RecycleItem],
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<Recycled>, BinFault> {
         let mut answer = None;
         let sent = self.guarded(|inner| {
-            answer = Some(inner.bin().ok_or_else(no_bin)?.recycle(items));
+            answer = Some(inner.bin().ok_or_else(no_bin)?.recycle(items, go_on));
             Ok(())
         });
         // Without an answer the inner was never asked.

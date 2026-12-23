@@ -51,6 +51,8 @@ pub mod reads;
 #[cfg(test)]
 mod real_disk;
 #[cfg(test)]
+mod spare_volume;
+#[cfg(test)]
 mod testing;
 pub mod writes;
 

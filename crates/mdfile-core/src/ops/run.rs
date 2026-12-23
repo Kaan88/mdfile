@@ -79,8 +79,8 @@
 
 use super::fs::{
     Attrs, CREATION_DATE_LOST, ContentFingerprint, CopyProgress, FileIdentity, FileInfo, Flow, Fs,
-    Hold, JournalLine, Times, creation_date_lost, folder_info_lost, metadata_kept, metadata_lost,
-    same_file, same_time,
+    Hold, JournalLine, Times, VolumeId, creation_date_lost, folder_info_lost, metadata_kept,
+    metadata_lost, same_file, same_time,
 };
 use super::journal::{JournalWriter, Record, hand_over};
 use super::plan::{
@@ -156,6 +156,10 @@ pub struct Outcome {
     /// Kept and reported, never deleted on metadata alone (review §4). For the Recycle
     /// Bin: items that are neither at their place nor known to be in the bin.
     pub uncertain: Vec<PathBuf>,
+    /// Volumes where a delete to the Recycle Bin lost sight of an item. Whatever took it
+    /// may take the next one, in this job or another: the caller keeps them for
+    /// [`Decisions::untrusted_bins`] until the owner says otherwise.
+    pub untrusted_bins: BTreeSet<VolumeId>,
     /// Sources that planned to move but remain (their verified copies may
     /// exist at the destination).
     pub sources_left: Vec<PathBuf>,
@@ -289,7 +293,8 @@ impl<'a> Engine<'a> {
         control: &mut dyn JobControl,
     ) -> Result<Outcome, RunError> {
         if plan.kind == super::OpKind::Recycle {
-            return super::recycle::execute(self.fs, plan, journal_path, now, control);
+            let bins = &decisions.untrusted_bins;
+            return super::recycle::execute(self.fs, plan, bins, journal_path, now, control);
         }
         let mut steps: Vec<(usize, Step)> = plan.steps.iter().cloned().enumerate().collect();
         let mut outcome = Outcome::default();

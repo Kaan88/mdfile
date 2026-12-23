@@ -26,12 +26,14 @@
 
 use super::WinFs;
 use super::reads::{
-    HandleGuard, final_path_of, identity_of_handle, io_error_from_last_error, open_query_handle,
-    refuse_link, to_wide, volume_root,
+    HandleGuard, final_path_of, identity_of_handle, io_error_from_last_error, open_followed_handle,
+    open_query_handle, refuse_link, to_wide, volume_root,
 };
 use super::writes::{delete_held, io_error_from_win32_write, open_shared, set_rename_info};
 use crate::bin_record::{self, BinRecord, same_path};
 use crate::shell_host::protocol::{Answer, Item, MAX_PATH_UNITS, State};
+#[cfg(test)]
+use crate::shell_host::recycle::How;
 use crate::shell_host::{HostFault, ShellHost};
 use mdfile_core::ops::bin::{
     Bin, BinFault, BinRoom, BinState, BinTicket, MAX_BATCH, RecycleItem, Recycled,
@@ -46,7 +48,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GENERIC_READ, LocalFree,
+    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GENERIC_READ, LocalFree, MAX_PATH,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
@@ -69,7 +71,7 @@ pub(crate) enum Recycler {
     Host(ShellHost),
     /// This process, on a thread of its own: the same code without the pipes.
     #[cfg(test)]
-    Here,
+    Here(How),
     /// Answers without asking Windows.
     #[cfg(test)]
     Scripted(Box<Script>),
@@ -79,22 +81,46 @@ pub(crate) enum Recycler {
 type Script = dyn FnMut(&[Item]) -> Result<Vec<Answer>, HostFault>;
 
 impl Recycler {
-    fn recycle(&mut self, items: Vec<Item>) -> Result<Vec<Answer>, HostFault> {
+    fn recycle(
+        &mut self,
+        items: Vec<Item>,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<Answer>, HostFault> {
         match self {
-            Recycler::Host(host) => host.recycle(items),
+            Recycler::Host(host) => host.recycle(items, go_on),
             #[cfg(test)]
-            Recycler::Here => std::thread::spawn(move || {
-                crate::shell_host::recycle::recycle(&items, std::rc::Rc::new(|| {}))
-            })
-            .join()
-            .map_err(|_| HostFault::Unknown {
-                reason: "it panicked".to_string(),
-                ended: true,
-            }),
+            Recycler::Here(how) => Ok(recycled_here(items, *how).0),
             #[cfg(test)]
             Recycler::Scripted(answer) => answer(&items),
         }
     }
+}
+
+/// Have Windows recycle the items on a thread of this process. Also how often it got
+/// further.
+#[cfg(test)]
+pub(super) fn recycled_here(items: Vec<Item>, how: How) -> (Vec<Answer>, usize) {
+    let work = move || {
+        let moves = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = std::rc::Rc::clone(&moves);
+        let shell = crate::shell_host::recycle::Shell {
+            disk: std::rc::Rc::new(std::cell::RefCell::new(WinFs::new())),
+            moving: Box::new(move || count.set(count.get() + 1)),
+            go_on: Box::new(|| true),
+            how,
+        };
+        let answers = crate::shell_host::recycle::recycle(&items, shell);
+        // For the log, when a test fails or looks into what Windows does.
+        println!("Windows, {how:?}: {}", said(&answers));
+        (answers, moves.get())
+    };
+    std::thread::spawn(work).join().expect("no panic")
+}
+
+#[cfg(test)]
+pub(super) fn said(answers: &[Answer]) -> String {
+    let one = |answer: &Answer| format!("{:?} {:#010x}", answer.state, answer.code);
+    answers.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
 impl Bin for WinFs {
@@ -110,7 +136,11 @@ impl Bin for WinFs {
         })
     }
 
-    fn recycle(&mut self, items: &[RecycleItem]) -> Result<Vec<Recycled>, BinFault> {
+    fn recycle(
+        &mut self,
+        items: &[RecycleItem],
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<Recycled>, BinFault> {
         if items.len() > MAX_BATCH {
             return Err(BinFault::NotSent(
                 "too many items for one batch".to_string(),
@@ -140,7 +170,7 @@ impl Bin for WinFs {
                     none.insert(Recycler::Host(host))
                 }
             };
-            recycler.recycle(sent).map_err(|fault| match fault {
+            recycler.recycle(sent, go_on).map_err(|fault| match fault {
                 HostFault::NotSent(reason) => BinFault::NotSent(reason),
                 HostFault::Unknown { reason, ended } => BinFault::Unknown { reason, ended },
             })?
@@ -179,7 +209,7 @@ impl Bin for WinFs {
             };
             let deleted = match read_record(&bin.path.join(record_name)) {
                 // Another name of the same file: somebody deleted that one.
-                Ok(Some(record)) if !record.came_from(&wide(&item.path)) => continue,
+                Ok(Some(record)) if !came_from(&record, &item.path) => continue,
                 Ok(record) => record.map(|record| record.deleted),
                 Err(error) => return Err(error),
             };
@@ -239,7 +269,7 @@ impl Bin for WinFs {
         };
         refuse_link(record.as_raw_handle())?;
         let says_the_same = parse_record(&mut record)?.is_some_and(|record| {
-            Some(record.deleted) == ticket.deleted && record.came_from(&wide(&ticket.original))
+            Some(record.deleted) == ticket.deleted && came_from(&record, &ticket.original)
         });
         if !says_the_same {
             return Err(io::Error::other("the record is another item's"));
@@ -272,6 +302,17 @@ impl WinFs {
             }
             State::Exchanged => Recycled::Refused("another file has its name now".to_string()),
             State::Strayed => Recycled::Refused("Windows would have taken it apart".to_string()),
+            State::NoRoom => {
+                Recycled::Refused("the Recycle Bin has no room for it any more".to_string())
+            }
+            State::Unchecked => Recycled::Refused(
+                "it could not be checked against the Recycle Bin right before the delete"
+                    .to_string(),
+            ),
+            State::InUse => Recycled::Refused("another program has it open".to_string()),
+            State::Misread => {
+                Recycled::Refused("Windows' shell takes its path for another one".to_string())
+            }
             State::Failed => Recycled::Refused(reason(answer.code)),
         }
     }
@@ -297,7 +338,7 @@ impl WinFs {
         let deleted = read_record(&bin.path.join(record_name))
             .ok()
             .flatten()
-            .filter(|record| record.came_from(&wide(&item.path)))
+            .filter(|record| came_from(record, &item.path))
             .map(|record| record.deleted);
         Ok(BinTicket {
             identity: item.identity,
@@ -424,7 +465,8 @@ impl BinFolder {
         let not_there =
             |error: io::Error| io::Error::other(format!("its drive is not there: {error}"));
         let root = volume_root(path).map_err(not_there)?;
-        let handle = HandleGuard(open_query_handle(&root).map_err(not_there)?);
+        // A volume mounted in a folder is behind that folder, which is a link to it.
+        let handle = HandleGuard(open_followed_handle(&root).map_err(not_there)?);
         if identity_of_handle(handle.0).map(|identity| identity.volume) != Some(meant) {
             return Err(io::Error::other("another drive has its drive's letter now"));
         }
@@ -451,6 +493,34 @@ fn not_a_payload() -> io::Error {
 
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().collect()
+}
+
+/// Whether a record names `path` as the place its item was at. For a long path the shell may
+/// have written short names. The folders can still be asked what they are called; the item
+/// is gone, so its own short name is taken as it is. Whoever asks knows the item by its
+/// identity or its date as well.
+fn came_from(record: &BinRecord, path: &Path) -> bool {
+    if record.came_from(&wide(path)) {
+        return true;
+    }
+    if wide(path).len() < MAX_PATH as usize {
+        return false;
+    }
+    let written = PathBuf::from(OsString::from_wide(&record.original));
+    let (Some(folder), Some(name)) = (written.parent(), written.file_name()) else {
+        return false;
+    };
+    let same_name = path
+        .file_name()
+        .is_some_and(|own| same_path(&wide(Path::new(own)), &wide(Path::new(name))));
+    let short = name.as_encoded_bytes().contains(&b'~');
+    (same_name || short)
+        && path.parent().is_some_and(|own| {
+            open_query_handle(folder)
+                .map(HandleGuard)
+                .and_then(|handle| final_path_of(handle.0))
+                .is_ok_and(|real| same_path(&wide(&real), &wide(own)))
+        })
 }
 
 /// `None` when there is no record at all.
@@ -488,6 +558,10 @@ fn shell_path(path: &Path) -> Option<Vec<u16>> {
     let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
         return None;
     };
+    // `C:name` is in whatever folder is the drive's current one.
+    if !path.has_root() {
+        return None;
+    }
     let mut out: Vec<u16> = vec![u16::from(letter), u16::from(b':')];
     for part in parts {
         match part {
@@ -662,6 +736,7 @@ mod tests {
             r"C:\a\nul.txt",
             r"C:\a:stream",
             r"C:a",
+            r"C:a\b",
             r"\a",
             r"a\b",
             r"\\server\share\a",

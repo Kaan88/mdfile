@@ -168,15 +168,21 @@ pub enum Record {
     UncertainFile { step: usize, path: String },
     /// Written and flushed before an item is handed to Windows for the Recycle Bin. A
     /// step with this line and none of the next three may be anywhere: at its place, or
-    /// in the bin. Recovery looks before anything else happens.
-    RecycleIntent { step: usize },
+    /// in the bin. Recovery looks before anything else happens. `modified` is the file's
+    /// date at that moment: work on it before then was the owner's, and no surprise.
+    RecycleIntent { step: usize, modified: Option<i64> },
     /// The item is in the bin, under this ticket.
     Recycled {
         step: usize,
         ticket: super::bin::BinTicket,
     },
     /// The item is neither at its place nor in the bin, or nobody could look.
-    RecycleUnknown { step: usize, reason: String },
+    /// `ended`: whoever had it is certain to do nothing more to it.
+    RecycleUnknown {
+        step: usize,
+        reason: String,
+        ended: bool,
+    },
     /// An undo took the item with this ticket out of the bin and put it back.
     Restored { ticket: super::bin::BinTicket },
     /// Last line. `completed` is true only when every planned step finished.
@@ -463,17 +469,26 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
                 json_string(path)
             ));
         }
-        Record::RecycleIntent { step } => {
-            body.push_str(&format!("{{\"step\":{}}}", step));
+        Record::RecycleIntent { step, modified } => {
+            body.push_str(&format!("{{\"step\":{step}"));
+            if let Some(modified) = modified {
+                body.push_str(&format!(",\"modified\":{modified}"));
+            }
+            body.push('}');
         }
         Record::Recycled { step, ticket } => {
             body.push_str(&format!("{{\"step\":{},{}}}", step, ticket_fields(ticket)?));
         }
-        Record::RecycleUnknown { step, reason } => {
+        Record::RecycleUnknown {
+            step,
+            reason,
+            ended,
+        } => {
             body.push_str(&format!(
-                "{{\"step\":{},\"reason\":{}}}",
+                "{{\"step\":{},\"reason\":{},\"ended\":{}}}",
                 step,
-                json_string(reason)
+                json_string(reason),
+                ended
             ));
         }
         Record::Restored { ticket } => {
@@ -877,6 +892,7 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
         }),
         "O" => Some(Record::RecycleIntent {
             step: field_usize(payload, "step")?,
+            modified: field_i64(payload, "modified"),
         }),
         "Y" => Some(Record::Recycled {
             step: field_usize(payload, "step")?,
@@ -885,6 +901,7 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
         "?" => Some(Record::RecycleUnknown {
             step: field_usize(payload, "step")?,
             reason: field_str(payload, "reason")?,
+            ended: field_bool(payload, "ended")?,
         }),
         "+" => Some(Record::Restored {
             ticket: field_ticket(payload)?,

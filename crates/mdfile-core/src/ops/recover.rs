@@ -208,6 +208,27 @@ pub struct Reconciliation {
     /// The items that are in the Recycle Bin, by step index: those the journal has a
     /// ticket for, and those this pass found there.
     pub tickets: BTreeMap<usize, BinTicket>,
+    /// The steps whose items were handed over for the Recycle Bin and never heard of
+    /// again; see [`Self::sent_before`]. False: whoever had it may not have ended.
+    pub handed_over: BTreeMap<usize, bool>,
+}
+
+impl Reconciliation {
+    /// Items that are at their place although they were sent to the Recycle Bin before,
+    /// with no answer. A resume sends them again. Most never left; but the owner may also
+    /// have put one back by hand, and nothing on the disk tells the two apart, so a resume
+    /// has to be offered with these named.
+    pub fn sent_before(&self) -> Vec<&Path> {
+        self.handed_over
+            .keys()
+            .filter(|step| {
+                self.steps
+                    .get(**step)
+                    .is_some_and(|found| found.verdict == StepVerdict::NotStarted)
+            })
+            .map(|step| self.working[*step].primary_path())
+            .collect()
+    }
 }
 
 /// Why a journal could not be reconciled.
@@ -365,8 +386,9 @@ struct StepFold {
     delete_intent: Option<DeleteIntentRecord>,
     cancelled: bool,
     failed: Option<String>,
-    /// The item was handed to Windows, and no later line says what came of it.
-    recycle_open: bool,
+    /// The item was handed to Windows, and no later line says what came of it. False
+    /// inside: whoever had it may not have ended.
+    recycle_open: Option<bool>,
     ticket: Option<BinTicket>,
 }
 
@@ -565,7 +587,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
                     fs,
                     source,
                     *source_identity,
-                    fold.recycle_open,
+                    fold.recycle_open.is_some(),
                     &fold.ticket,
                 );
                 tickets.extend(ticket.map(|ticket| (index, ticket)));
@@ -645,6 +667,11 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
         journal_path: journal_path.to_path_buf(),
         delete_intents: journal_facts.delete_intents,
         tickets,
+        handed_over: folds
+            .iter()
+            .enumerate()
+            .filter_map(|(index, fold)| Some((index, fold.recycle_open?)))
+            .collect(),
     })
 }
 
@@ -767,18 +794,26 @@ fn fold_record(
         Record::ItemFailed { step, reason } => {
             if let Some(fold) = folds.get_mut(*step) {
                 fold.failed = Some(reason.clone());
-                fold.recycle_open = false;
+                fold.recycle_open = None;
             }
         }
         // What is not known stays open: the next look may find it.
-        Record::RecycleIntent { step } | Record::RecycleUnknown { step, .. } => {
+        Record::RecycleIntent { step, modified } => {
             if let Some(fold) = folds.get_mut(*step) {
-                fold.recycle_open = true;
+                fold.recycle_open = Some(true);
+            }
+            if let Some(Step::Recycle { modified: seen, .. }) = working.get_mut(*step) {
+                *seen = *modified;
+            }
+        }
+        Record::RecycleUnknown { step, ended, .. } => {
+            if let Some(fold) = folds.get_mut(*step) {
+                fold.recycle_open = Some(*ended);
             }
         }
         Record::Recycled { step, ticket } => {
             if let Some(fold) = folds.get_mut(*step) {
-                fold.recycle_open = false;
+                fold.recycle_open = None;
                 fold.ticket = Some(ticket.clone());
             }
         }
@@ -970,7 +1005,7 @@ fn classify_step(
                 fs,
                 source,
                 *source_identity,
-                fold.recycle_open,
+                fold.recycle_open.is_some(),
                 &fold.ticket,
             )
             .0

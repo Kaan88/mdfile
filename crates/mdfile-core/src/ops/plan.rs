@@ -462,6 +462,8 @@ pub enum NotRecyclable {
     Volume,
     /// In a Recycle Bin already.
     InTheBin,
+    /// Not at its place any more.
+    Gone,
     /// Something needed to answer could not be read.
     Unclear(String),
 }
@@ -487,6 +489,7 @@ impl NotRecyclable {
             }
             NotRecyclable::Volume => "it is a whole drive".to_string(),
             NotRecyclable::InTheBin => "it is in a Recycle Bin already".to_string(),
+            NotRecyclable::Gone => "it is no longer there".to_string(),
             NotRecyclable::Unclear(what) => format!("it is not clear that this can work: {what}"),
         }
     }
@@ -586,6 +589,10 @@ pub struct Decisions {
     /// For a resumed delete to the Recycle Bin: send more to a drive where an item went
     /// missing. Without the owner's word nothing goes there.
     pub trust_bin_again: bool,
+    /// Volumes where an earlier delete to the Recycle Bin lost sight of an item
+    /// ([`Outcome::untrusted_bins`](super::run::Outcome::untrusted_bins)): nothing is sent
+    /// there, unless `trust_bin_again` says so.
+    pub untrusted_bins: std::collections::BTreeSet<VolumeId>,
 }
 
 impl Decisions {
