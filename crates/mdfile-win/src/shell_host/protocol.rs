@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 /// Both sides are the same program, so there is one version and no negotiation. It
 /// differs only when the program was replaced under a running mdfile.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// The longest path Windows knows, in UTF-16 units.
 pub const MAX_PATH_UNITS: usize = 32_767;
@@ -53,7 +53,7 @@ pub enum State {
     Exchanged = 4,
     /// Windows was about to touch something other than the item.
     Strayed = 5,
-    /// Windows never got to it.
+    /// Its turn never came: Windows was not let at it.
     NotReached = 6,
     /// Windows' answers do not say what became of it.
     Unclear = 7,
@@ -65,6 +65,10 @@ pub enum State {
     InUse = 10,
     /// The shell reads its path as another one.
     Misread = 11,
+    /// The shell could not be told about it, so Windows was never asked.
+    NotAsked = 12,
+    /// Windows was let at it, the batch ended, and no word came about it.
+    Interrupted = 13,
 }
 
 impl State {
@@ -81,6 +85,8 @@ impl State {
             State::Unchecked,
             State::InUse,
             State::Misread,
+            State::NotAsked,
+            State::Interrupted,
         ]
         .into_iter()
         .find(|state| *state as u8 == byte)
@@ -90,7 +96,8 @@ impl State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
     pub state: State,
-    /// The HRESULT that goes with it, or 0.
+    /// The HRESULT that goes with it. For an item that was stopped it is a failure, unless
+    /// Windows reported the item as done all the same.
     pub code: i32,
     /// The new item's path in the bin. Only with [`State::Recycled`].
     pub place: Vec<u16>,

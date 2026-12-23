@@ -46,10 +46,16 @@ pub enum Recycled {
     Done(BinTicket),
     /// It was not taken, with the reason. The engine still checks that it is there.
     Refused(String),
-    /// The batch ended before its turn.
+    /// It was stopped before Windows was let at it, with the reason. If it is not at its
+    /// place, somebody else moved it, and the bin has nothing to do with that.
+    Stopped(String),
+    /// The batch ended before its turn. Windows was not let at it either.
     NotReached,
     /// It may be gone, and nothing says where to.
     Unknown(String),
+    /// The others of the batch have their answers, and for this one none came. `ended` is
+    /// that of [`BinFault::Unknown`]. Nothing more is sent after it.
+    NoAnswer { reason: String, ended: bool },
 }
 
 /// Why a whole batch has no answer.

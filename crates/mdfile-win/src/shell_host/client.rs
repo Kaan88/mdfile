@@ -2,7 +2,7 @@
 //! does not answer.
 
 use super::protocol::{Answer, Item, Message, wait_for_answer};
-use super::{ARGUMENT, IDLE};
+use super::{ARGUMENT, HostFault, IDLE};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
@@ -28,15 +28,6 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 /// How long an ended process may take to be gone. A thread that waits for a device in the
 /// kernel goes only when the device answers.
 const GONE_WITHIN: Duration = Duration::from_secs(5);
-
-/// Why there is no answer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HostFault {
-    /// The helper never got the request.
-    NotSent(String),
-    /// It may have acted on it. `ended`: it is certain to do nothing more.
-    Unknown { reason: String, ended: bool },
-}
 
 /// The helper of one owner, started when it is first asked. Dropping this ends it.
 pub struct ShellHost {

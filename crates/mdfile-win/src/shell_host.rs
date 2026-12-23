@@ -13,6 +13,9 @@
 //!
 //! Nothing here runs before the first request, so COM stays out of the start (BRIEF).
 
+// Off Windows only its tests use it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod again;
 pub mod protocol;
 
 #[cfg(windows)]
@@ -25,7 +28,7 @@ pub(crate) mod recycle;
 mod server;
 
 #[cfg(windows)]
-pub use client::{HostFault, ShellHost};
+pub use client::ShellHost;
 
 use std::time::Duration;
 
@@ -34,6 +37,15 @@ pub const ARGUMENT: &str = "--shell-host";
 
 /// How long the helper waits for a request before it ends itself.
 pub const IDLE: Duration = Duration::from_secs(5 * 60);
+
+/// Why there is no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostFault {
+    /// The helper never got the request.
+    NotSent(String),
+    /// It may have acted on it. `ended`: it is certain to do nothing more.
+    Unknown { reason: String, ended: bool },
+}
 
 /// Whether these are the helper's arguments: [`ARGUMENT`] and nothing else.
 pub fn is_requested(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> bool {

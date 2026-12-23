@@ -33,7 +33,8 @@ Replace (`ops/replace.rs`): the new file waits under `~mdfile-*.tmp`, the old on
 `name (replaced xxxxxx).ext`, the new one takes the name, and backups go to the bin at the job's end
 (where there is none they stay and are reported, `Outcome::backups`). `Record::Moving` is flushed
 before each of those renames. A name taken since the plan is never replaced.
-Still open: the queue, permanent delete, the clipboard, wiring (the Recycle Bin too) and real
+Delete to the Recycle Bin is built and headless ([how](docs/M3-RECYCLE.md)); no Windows run of it has
+been green yet. Still open: the queue, permanent delete, the clipboard, wiring (the Recycle Bin too) and real
 SMB/USB/power-loss acceptance (PLAN §9, M3 tasks 4-9).
 
 ## Read first

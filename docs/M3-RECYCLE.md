@@ -13,7 +13,7 @@ started, because the repository's Actions budget was spent (2026-12-23).
 |---|---|
 | `mdfile-core/src/ops/bin.rs` | The `Bin` trait, `BinTicket`, and what an implementation may claim |
 | `mdfile-core/src/ops/recycle.rs` | Planning, running, recovery and undo |
-| `mdfile-core/src/ops/fake.rs` | The fake's bin, and `BinTrouble`: eight ways Windows can misbehave; drives that are pulled or swapped |
+| `mdfile-core/src/ops/fake.rs` | The fake's bin, and `BinTrouble`: ten ways Windows can misbehave; drives that are pulled or swapped |
 | `mdfile-win/src/shell_host.rs`, `shell_host/` | The helper: protocol, both ends, and `IFileOperation` through hand-declared COM |
 | `mdfile-win/src/ops/bin.rs` | `Bin` for `WinFs`: policy, tickets, search, restore, records |
 | `mdfile-win/src/bin_record.rs` | Reads the bin's `$I…` records |
@@ -32,7 +32,8 @@ where there is one.
    already in a bin, a volume without file identities, a name that is not valid Unicode
    (that item only), and anything that could not be read.
 2. **Before each batch** of up to 16 items of one volume: the bin's room, and each item's
-   identity, kind and size as they are now. A folder is measured again. This holds for a
+   identity, kind and size as they are now. A folder is measured again, by its listings: each
+   file with its content or with the space it takes on the disk, whichever is more. This holds for a
    resume too, whatever its journal says. The first item for a volume goes alone, until
    one has reached the bin there.
 3. **Intent.** One `RecycleIntent` line per item with a file's date as it is now, flushed. An
@@ -51,7 +52,9 @@ and the path in the bin's record.
 
 | After | The engine |
 |---|---|
-| Windows failed, or stopped before an item | Sees that it is there. An item the batch did not reach goes again |
+| Windows failed | Sees that the item is there. One the batch did not reach goes again |
+| The helper stopped an item before Windows was let at it, or its turn never came, and it is not at its place | Somebody renamed, moved or saved it anew. Says so, and holds nothing against the bin |
+| A refused folder was asked for again and no answer came | What was said about the others stands. The folder is looked for if the helper has ended, and is unknown otherwise. Nothing more is sent. If the question never got out, the refusal stands |
 | No answer; the helper is known to have ended | Looks for each item, records what it finds, sends nothing more in this run |
 | No answer; the helper would not end | Records the items as unknown without concluding anything, sends nothing more |
 | An item in neither place, or nobody could look | Reports it, records it as unknown, sends nothing more to that volume |
@@ -69,13 +72,17 @@ still has, even if it is at its place. Two things are for whoever calls the engi
   are at their place. A resume sends them again. The owner may have put one back by hand, and
   nothing on the disk tells that apart, so the question has to name them.
 
+`Decisions::trust_bin_again` counts for a new job as for a resumed one.
+
 **If Windows deletes for good all the same.** It does. An item larger than its bin comes to
 `PreDeleteItem` with the flag that promises to recycle it, is deleted for good, and is reported
 as a success (0x00270008) without a new item. The flag was honest only for a bin that is off.
 So the helper asks no flag about size: in `PreDeleteItem` it reads the item and the bin again
 with the engine's own rules (`recycle::Room`), and it holds a file open against writers until
-Windows is done with it. A file somebody has open for writing stays. A folder cannot be held;
-the margin is what stands between it and that. Should something still go that way, the helper's
+Windows is done with it, a cloud service's file on this PC too. A file somebody has open for writing stays. A folder cannot be held;
+the margin is what stands between it and that. This last look opens every entry of a folder,
+because a listing does not say what is in named streams. How Windows counts a folder is not
+known, so mdfile takes the larger number throughout. Should something still go that way, the helper's
 sink answers `PostDeleteItem` with an error, which ends the operation. The next items are not reached. Should
 Windows not heed that, a bin that never worked costs the one item that went ahead, and one
 that stops working in the middle at most the rest of one batch, each reported by name.
@@ -107,9 +114,12 @@ the edit, and the undo reports it.
   files while the next mdfile recovers.
 - 20 s to start, 5 s to be gone after it was ended, and 60 s for a batch without any
   progress. While Windows' progress moves, the helper says so once a second and the 60 s
-  start again, so a very large folder has the time it needs. It ends itself after
+  start again. Our own measuring counts as progress. Windows gives few signs of its own (two in
+  1.6 s for 4,000 files), so a folder with some hundred thousand files may well go 60 s without
+  one. The helper is then ended, the folder is looked for, and the rest of the job stays. It ends itself after
   5 idle minutes.
-- While it works it takes one more message, `Stop`: no further item is begun.
+- While it works it takes one more message, `Stop`: no further item is begun, not even one that
+  has just been measured.
 - `PreDeleteItem` refuses when Windows would not recycle, when the item is not the one
   asked for (so a folder is never taken apart), when another file has the name by then, and
   when it does not fit or cannot be checked. For a path over 260 characters the shell may use
@@ -143,14 +153,14 @@ told apart safely has to be settled first.
 
 ## Tests
 
-- **On the fake** (`ops/tests/recycle.rs`, 47): every call fails, and the power or the
+- **On the fake** (`ops/tests/recycle.rs`, 52): every call fails, and the power or the
   process goes at every call, also in the middle of a batch. After each: nothing lost or
   doubled, every ticket true, resume finishes, undo restores the starting tree. Also each
   `BinTrouble`, a bin that changes at any call, a drive pulled at any call, an undo or a
   resume cut anywhere, items that grew since the plan, hard links, a second item of the same
   name.
 - **Portable**: the protocol cut at every byte and over every limit, the wait for an answer,
-  the bin's records, the argument.
+  asking again for a refused folder, the bin's records, the argument.
 - **Windows, engine on a thread** (`ops/bin_tests.rs`): kinds of items with dates,
   attributes, streams and a junction; a long path; files in use; a saved page and its
   folder, each by itself; a drive that is not there; false claims; a lost
@@ -193,11 +203,19 @@ Written as tests that print what they see, and not run, because the Actions budg
 
 - Whether Windows heeds the error from `PostDeleteItem`: small, oversized and small in one
   batch without the helper's check (`windows_deletes_what_is_larger_than_the_bin_and_stops_when_told`).
-- At which size it starts to delete for good (`nothing_that_mdfile_lets_through_is_over_windows_limit`).
+- At which size it starts to delete for good, for a file
+  (`nothing_that_mdfile_lets_through_is_over_windows_limit`) and for a folder, where it may count
+  the disk space or the streams (`no_folder_that_mdfile_lets_through_is_over_windows_limit`).
+- That `Stop` works inside a batch. The runs so far only cancelled between two
+  (`a_cancel_stops_the_helper_between_two_items`, `a_cancel_while_an_item_is_measured_keeps_it`).
+- How long Windows is silent over a large folder (`a_large_folder_goes_and_is_heard_of_meanwhile`,
+  now 20,000 files, prints when each sign came).
+- What code Windows reports for an item the helper stopped. If it is a success, an item that was
+  also renamed counts as missing, unless another file had its name.
 - What it does to older items when the bin is full (`what_windows_does_when_the_bin_is_full`).
 - How soon a folder with a read-only file is taken when it is asked again
   (`a_folder_with_a_read_only_file_is_taken_when_windows_is_asked_again`), and with it whether
-  the three tries in `ops/bin.rs` are enough.
+  the three tries in `shell_host/again.rs` are enough.
 - An undo to a volume mounted in a folder.
 
 Beyond CI: access rights after a restore, the bin window's refresh after one, OneDrive folders,

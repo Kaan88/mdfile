@@ -317,6 +317,7 @@ impl WinFs {
                     entries.push(DirEntry {
                         name,
                         name_is_approximate,
+                        on_disk: entry.on_disk.max(0) as u64,
                         info: FileInfo {
                             identity,
                             size: entry.size.max(0) as u64,
@@ -523,6 +524,7 @@ struct ListedEntry<'a> {
     name: &'a [u16],
     file: Option<u128>,
     size: i64,
+    on_disk: i64,
     created: i64,
     modified: i64,
     attributes: u32,
@@ -544,6 +546,7 @@ impl<'a> ListedEntry<'a> {
             },
             file: Some(u128::from_le_bytes(entry.FileId.Identifier)),
             size: entry.EndOfFile,
+            on_disk: entry.AllocationSize,
             created: entry.CreationTime,
             modified: entry.LastWriteTime,
             attributes: entry.FileAttributes,
@@ -565,6 +568,7 @@ impl<'a> ListedEntry<'a> {
             },
             file: None,
             size: entry.EndOfFile,
+            on_disk: entry.AllocationSize,
             created: entry.CreationTime,
             modified: entry.LastWriteTime,
             attributes: entry.FileAttributes,

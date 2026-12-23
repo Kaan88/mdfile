@@ -220,6 +220,11 @@ pub enum BinTrouble {
     Destroys,
     /// The same, and Windows does not heed it: the rest of the batch goes that way too.
     DestroysTheRest,
+    /// Right before its turn somebody renames the item, and the helper stops it.
+    FindsItRenamed,
+    /// It says no and is asked again, and that time no answer comes. `ended`: the helper is
+    /// known to be gone, and the item is in the bin. Otherwise the item stays for now.
+    FallsSilent { ended: bool },
     /// It moves the item and says that it failed.
     LiesAboutFailing,
     /// It moves the item and says that it never got to it.
@@ -291,6 +296,8 @@ pub struct FakeFs {
     created_anew: BTreeSet<String>,
     /// See [`FakeFs::set_approximate_name`].
     approximate: BTreeSet<String>,
+    /// See [`FakeFs::takes_on_disk`].
+    on_disk: BTreeMap<String, u64>,
     /// Set while a call armed with [`FakeFs::kill_mid_copy_at`] runs.
     cut_copy: bool,
     /// The volumes with a Recycle Bin, by root.
@@ -333,6 +340,7 @@ impl FakeFs {
             open_elsewhere: BTreeSet::new(),
             read_elsewhere: BTreeSet::new(),
             approximate: BTreeSet::new(),
+            on_disk: BTreeMap::new(),
             cut_copy: false,
             bins: BTreeMap::new(),
             bin_trouble: BTreeMap::new(),
@@ -528,6 +536,11 @@ impl FakeFs {
     pub fn set_approximate_name(&mut self, path: &str) {
         let key = self.fixture_key(path);
         self.approximate.insert(key);
+    }
+    /// Make a listing say that a file takes up this much on the disk.
+    pub fn takes_on_disk(&mut self, path: &str, bytes: u64) {
+        let key = self.fixture_key(path);
+        self.on_disk.insert(key, bytes);
     }
     /// Make copies end without having said which file they wrote to.
     pub fn leave_copies_unnamed(&mut self) {
@@ -1168,6 +1181,7 @@ impl FakeFs {
             .map(|(child, _)| DirEntry {
                 name: child[prefix.len()..].to_string(),
                 name_is_approximate: self.approximate.contains(child),
+                on_disk: self.on_disk.get(child).copied().unwrap_or_default(),
                 info: FileInfo {
                     // Windows cannot list named streams; neither does this.
                     has_alt_streams: false,
@@ -1611,14 +1625,14 @@ impl FakeFs {
                 .resolve(&item.path)
                 .filter(|key| self.nodes[key].identity == item.identity);
             let Some(key) = key else {
-                results.push(Recycled::Refused("it is another item now".to_string()));
+                results.push(Recycled::Stopped("it is another item now".to_string()));
                 continue;
             };
             // Windows would delete these for good; the guard says no in its name.
             let bin = self.bins.get(volume_of_key(&key)).copied();
             let size = self.used_bytes(&key);
             if !bin.is_some_and(|bin| bin.on && size <= bin.capacity) {
-                results.push(Recycled::Refused("it would be permanent".to_string()));
+                results.push(Recycled::Stopped("it would be permanent".to_string()));
                 continue;
             }
             let trouble = normalize(&item.path)
@@ -1637,6 +1651,19 @@ impl FakeFs {
                     self.nodes
                         .retain(|other, _| *other != key && !other.starts_with(&inside));
                     Recycled::Unknown("Windows named no item in the bin".to_string())
+                }
+                Some(BinTrouble::FindsItRenamed) => {
+                    self.move_subtree(&key, &format!("{key}~"));
+                    Recycled::Stopped("another file has its name now".to_string())
+                }
+                Some(BinTrouble::FallsSilent { ended }) => {
+                    if ended {
+                        self.move_to_bin(&key, &item.path);
+                    }
+                    Recycled::NoAnswer {
+                        reason: "Windows stopped answering".to_string(),
+                        ended,
+                    }
                 }
                 Some(BinTrouble::LiesAboutFailing) => {
                     self.move_to_bin(&key, &item.path);
