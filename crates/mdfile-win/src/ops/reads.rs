@@ -2,12 +2,26 @@
 //! `volume` and `fingerprint` — the calls planning, execution rechecks and
 //! verification make (PLAN §5.4), with §5.6's BCrypt SHA-256 fingerprints.
 //!
+//! # Links
+//!
+//! `stat` answers for a link itself, `read_dir` and `fingerprint` refuse one, and
+//! `volume` and `final_path` follow it: a write into a mount point lands on the
+//! volume mounted there. Data handles are opened normally and then compared with
+//! what the name itself is ([`refuse_followed_link`]), because reading through
+//! `FILE_FLAG_OPEN_REPARSE_POINT` can show a filter driver's raw file instead of
+//! its content.
+//!
+//! # Paths
+//!
+//! Absolute paths go to Windows in their verbatim form ([`to_wide`]), so names
+//! longer than 260 characters, names ending in a dot or a space and names like
+//! `aux.txt` mean the file they name and never a neighbour.
+//!
 //! # Honest gaps (task 3's read surface)
 //!
-//! - `read_dir` entries carry no alternate-stream data (`has_alt_streams`
-//!   false, `alt_stream_bytes` 0): `FILE_ID_EXTD_DIR_INFO` cannot report
-//!   streams and review §11 forbids a per-child reopen for the common listing
-//!   case. `stat` is the exact source for stream bytes.
+//! - `read_dir` entries carry no alternate-stream data: `FILE_ID_EXTD_DIR_INFO`
+//!   cannot report it. `stat` does, and the planner asks it where the destination
+//!   would drop streams. A volume that fails to answer reads as "may have streams".
 //! - Fingerprints are BCrypt SHA-256 (§5.6), deliberately a different format
 //!   from the fake's FNV test digest; they are only ever compared against
 //!   fingerprints the same implementation produced (the engine's invariant).
@@ -20,14 +34,9 @@
 //!   refuses destructive steps there (PLAN §5.4).
 //! - Names are UTF-16 and converted lossily; the engine requires
 //!   UTF-8-representable names, the same honest gap the journal records.
-//! - Alternate-stream enumeration is a probe in `stat` (a volume that refuses
-//!   it reports "no streams" instead of failing); in `fingerprint` the same
-//!   enumeration is load-bearing and its failure is an error, because a
-//!   fingerprint that silently skipped streams would lie.
-//! - Every test here runs on the local machine's temp NTFS volume only
-//!   (`std::env::temp_dir`, per-test directories with the pid in the name,
-//!   removed at the end with failures tolerated). SMB, USB and FAT32/exFAT
-//!   legs are task 9's real-filesystem acceptance, never these tests.
+//! - Tests run on the local machine's temp volume, plus a second and a FAT volume
+//!   where `MDFILE_TEST_SECOND_VOLUME` and `MDFILE_TEST_FAT_VOLUME` name one. SMB
+//!   and USB are task 9's real-filesystem acceptance.
 //!
 //! # FINGERPRINT FORMAT — the durable identity of this format (§5.6)
 //!
@@ -35,8 +44,9 @@
 //! sequence:
 //!
 //! 1. the primary stream's full content bytes, unadorned;
-//! 2. for each named alternate stream, in `FILE_STREAM_INFO` enumeration
-//!    order (the primary `::$DATA` entry itself is skipped): the stream's
+//! 2. for each named alternate stream, sorted by its UTF-16 name (volumes may
+//!    enumerate in their own order; the primary `::$DATA` entry is skipped): the
+//!    stream's
 //!    reported name (`:name:$DATA`) as UTF-16LE bytes; two 0x00 bytes, the
 //!    UTF-16 NUL terminator (a stream name can never contain U+0000, so the
 //!    first NUL element ends the name unambiguously); the stream's content
@@ -53,13 +63,16 @@
 //! NOT the fake's FNV test digest (§5.6 vs test cost); fingerprints are never
 //! compared across implementations.
 
+use std::ffi::OsString;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
-use std::path::{Component, Path, Prefix};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES,
-    ERROR_PATH_NOT_FOUND, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_FILE_NOT_FOUND,
+    ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, GENERIC_READ, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, NTSTATUS,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
@@ -67,10 +80,12 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
     FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    FILE_STREAM_INFO, FileAttributeTagInfo, FileBasicInfo, FileIdExtdDirectoryInfo, FileIdInfo,
-    FileStandardInfo, FileStreamInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
-    GetFileInformationByHandleEx, GetVolumeInformationByHandleW, OPEN_EXISTING, ReadFile,
+    FILE_NAME_NORMALIZED, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_STREAM_INFO, FileAttributeTagInfo,
+    FileBasicInfo, FileIdExtdDirectoryInfo, FileIdInfo, FileStandardInfo, FileStreamInfo,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    GetVolumeInformationByHandleW, GetVolumePathNameW, OPEN_EXISTING, ReadFile, VOLUME_NAME_DOS,
+    VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_REMOTE, DRIVE_REMOVABLE};
 
@@ -195,19 +210,7 @@ impl WinFs {
             return Err(io_error_from_last_error());
         }
 
-        let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
-        // SAFETY: as above, for FILE_ATTRIBUTE_TAG_INFO.
-        if unsafe {
-            GetFileInformationByHandleEx(
-                handle,
-                FileAttributeTagInfo,
-                std::ptr::addr_of_mut!(tag).cast(),
-                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(io_error_from_last_error());
-        }
+        let tag = attribute_tag(handle)?;
 
         let mut attrs = attrs_from_windows(basic.FileAttributes);
         if standard.Directory != 0 {
@@ -216,9 +219,9 @@ impl WinFs {
             attrs = attrs.union(Attrs::DIRECTORY);
         }
 
-        // Alternate streams are a probe here: a volume that refuses the
-        // enumeration reports "no streams" rather than failing the stat.
-        let (has_alt_streams, alt_stream_bytes) = stream_summary(handle).unwrap_or((false, 0));
+        // A volume that cannot hold streams reports none. One that fails to say
+        // reads as "may have some": a move then refuses rather than lose them.
+        let (has_alt_streams, alt_stream_bytes) = stream_summary(handle).unwrap_or((true, 0));
 
         Ok(FileInfo {
             identity,
@@ -238,8 +241,8 @@ impl WinFs {
         let wide = to_wide(path);
         // Listing handle: directory-list access plus attribute queries, sharing
         // everything so the listing never blocks the directory's other users.
-        // No FILE_FLAG_OPEN_REPARSE_POINT: children are described by their
-        // enumeration record (which carries the reparse tag), not reopened.
+        // A link is opened as itself and refused below, so a folder swapped for a
+        // junction since planning looked at it is never walked into.
         // SAFETY: `wide` is NUL-terminated UTF-16; the security-attribute and
         // template arguments are null because none are needed.
         let handle = unsafe {
@@ -249,7 +252,7 @@ impl WinFs {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                 std::ptr::null_mut(),
             )
         };
@@ -257,6 +260,9 @@ impl WinFs {
             return Err(io_error_from_last_error());
         }
         let _guard = HandleGuard(handle);
+        if attribute_tag(handle)?.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(link_refused());
+        }
 
         // The children's volume serial comes from the SAME handle: one query
         // for the whole listing (review §11 — metadata in the same call as
@@ -351,7 +357,8 @@ impl WinFs {
     }
 
     pub(super) fn volume_impl(&mut self, path: &Path) -> io::Result<VolumeInfo> {
-        let handle = open_query_handle(path)?;
+        // Links are followed: the volume that matters is where a write lands.
+        let handle = open_followed_handle(path)?;
         let _guard = HandleGuard(handle);
 
         let mut serial: u32 = 0;
@@ -376,20 +383,11 @@ impl WinFs {
             return Err(io_error_from_last_error());
         }
 
-        // GetDiskFreeSpaceExW needs a DIRECTORY: a file path fails with
-        // ERROR_INVALID_NAME (267), and the engine legitimately asks for the
-        // volume a FILE sits on (the move planner's same-volume check).
-        // Free space is a per-volume fact, so query the path's mount root —
-        // which also normalizes the separators (GetDiskFreeSpaceExW rejects
-        // forward slashes where CreateFileW happily converts them). Both
-        // behaviors were found by the equivalence suite's cross-volume leg.
-        let anchor = path
-            .components()
-            .next()
-            .map(|component| component.as_os_str().to_string_lossy().to_string())
-            .unwrap_or_default();
-        let normalized = anchor.replace('/', "\\");
-        let wide = to_wide(Path::new(&normalized));
+        // Free space and drive type are asked of the volume's own root, found from
+        // where the path really is: a drive letter's root, a folder a volume is
+        // mounted in, or a share.
+        let root = volume_root(&final_path_of(handle)?)?;
+        let wide = to_wide(&root);
         let mut free_bytes: u64 = 0;
         let mut total_bytes: u64 = 0;
         let mut total_free: u64 = 0;
@@ -406,14 +404,8 @@ impl WinFs {
             return Err(io_error_from_last_error());
         }
 
-        // The drive type is probed on the path's own root, not guessed.
-        let drive_type = drive_root(path)
-            .map(|root| {
-                let root_wide = to_wide(Path::new(&root));
-                // SAFETY: `root_wide` is NUL-terminated UTF-16.
-                unsafe { GetDriveTypeW(root_wide.as_ptr()) }
-            })
-            .unwrap_or(0); // 0 == DRIVE_UNKNOWN: no derivable root, assume nothing
+        // SAFETY: `wide` is NUL-terminated UTF-16 ending in a separator.
+        let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
 
         // The VolumeId comes from the SAME FileIdInfo probe that decides
         // identity_comparable — one identity source per volume. Deviation,
@@ -445,7 +437,7 @@ impl WinFs {
             // refuses, the planner refuses destructive steps (PLAN §5.4).
             identity_comparable: identity_of_handle(handle).is_some(),
             removable: drive_type == DRIVE_REMOVABLE,
-            network: drive_type == DRIVE_REMOTE || is_unc(path),
+            network: drive_type == DRIVE_REMOTE || is_unc(&root),
         };
 
         Ok(VolumeInfo {
@@ -453,6 +445,11 @@ impl WinFs {
             free_bytes,
             caps,
         })
+    }
+
+    pub(super) fn final_path_impl(&mut self, path: &Path) -> io::Result<PathBuf> {
+        let guard = HandleGuard(open_followed_handle(path)?);
+        final_path_of(guard.0)
     }
 
     pub(super) fn fingerprint_impl(&mut self, path: &Path) -> io::Result<ContentFingerprint> {
@@ -470,10 +467,8 @@ impl WinFs {
         }
 
         let wide = to_wide(path);
-        // Data handle: no FILE_FLAG_OPEN_REPARSE_POINT — a fingerprint digests
-        // content, and a symlink's content is its target's bytes, which is
-        // what a data copy would have kept. Sharing read/write/delete so the
-        // verification read never blocks the file's other users.
+        // Sharing read/write/delete so the verification read never blocks the
+        // file's other users. A link is refused right after.
         // SAFETY: `wide` is NUL-terminated UTF-16; the other arguments are
         // plain values and nulls that need nothing.
         let handle = unsafe {
@@ -491,14 +486,15 @@ impl WinFs {
             return Err(io_error_from_last_error());
         }
         let _guard = HandleGuard(handle);
+        refuse_followed_link(path, handle)?;
 
         let mut hasher = Sha256::new()?;
         // The primary stream is hashed unadorned and first (format spec above).
         hasher.hash_file_to_eof(handle)?;
 
-        // Then every named stream, in enumeration order, name before content.
-        for stream_name in named_stream_names(handle)? {
-            let name_u16: Vec<u16> = stream_name.encode_utf16().collect();
+        // Then every named stream, sorted by name, name before content. The names
+        // stay raw UTF-16: a lossy one would open another stream or none.
+        for name_u16 in named_stream_names(handle)? {
             hasher.hash_bytes(&utf16_le_bytes(&name_u16))?;
             hasher.hash_bytes(&[0x00, 0x00])?; // the documented NUL terminator
             let stream_wide = wide_with_suffix(&wide, &name_u16);
@@ -565,9 +561,179 @@ pub(super) fn open_query_handle(path: &Path) -> io::Result<HANDLE> {
     }
 }
 
-/// UTF-16 with a NUL terminator, the shape every `*W` path argument takes.
+/// Open where `path` leads, links followed, for attribute queries only.
+fn open_followed_handle(path: &Path) -> io::Result<HANDLE> {
+    let wide = to_wide(path);
+    // SAFETY: `wide` is NUL-terminated UTF-16; the security descriptor and
+    // template arguments are null because none are needed.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        Err(io_error_from_last_error())
+    } else {
+        Ok(handle)
+    }
+}
+
+/// An open handle's attributes and reparse tag.
+pub(super) fn attribute_tag(handle: HANDLE) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
+    let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `tag` is a valid out-buffer of exactly the documented size.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            std::ptr::addr_of_mut!(tag).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io_error_from_last_error());
+    }
+    Ok(tag)
+}
+
+/// What every call that must not act through a link answers for one.
+pub(super) fn link_refused() -> io::Error {
+    io::Error::other("this name is a link, which is never followed here")
+}
+
+/// Refuse `handle` when opening `path` went through a link in its last component:
+/// the name must be a plain entry, and the very one the handle holds. Planning has
+/// already refused links; this catches one that took the name since.
+pub(super) fn refuse_followed_link(path: &Path, handle: HANDLE) -> io::Result<()> {
+    let named = HandleGuard(open_query_handle(path)?);
+    if attribute_tag(named.0)?.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(link_refused());
+    }
+    match (identity_of_handle(named.0), identity_of_handle(handle)) {
+        (Some(named), Some(opened)) if named != opened => Err(io::Error::other(
+            "another file took the name while it was being opened",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// UTF-16 with a NUL terminator, the shape every `*W` path argument takes. An
+/// absolute path takes its verbatim form (`\\?\`), which Windows neither cuts at 260
+/// characters nor "corrects": `report.` stays `report.` and is not `report`.
 pub(super) fn to_wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain(Some(0)).collect()
+    let mut wide = verbatim(path).unwrap_or_else(|| path.as_os_str().encode_wide().collect());
+    wide.push(0);
+    wide
+}
+
+/// The verbatim form of an absolute drive or share path; `None` for every other
+/// kind, and for a path with `..` in it, which only the normal form resolves.
+fn verbatim(path: &Path) -> Option<Vec<u16>> {
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return None;
+    };
+    let mut wide: Vec<u16> = Vec::new();
+    match prefix.kind() {
+        Prefix::Disk(letter) => {
+            wide.extend(format!(r"\\?\{}:", letter as char).encode_utf16());
+        }
+        Prefix::UNC(server, share) => {
+            wide.extend(r"\\?\UNC\".encode_utf16());
+            wide.extend(server.encode_wide());
+            wide.push(u16::from(b'\\'));
+            wide.extend(share.encode_wide());
+        }
+        _ => return None,
+    }
+    if components.next() != Some(Component::RootDir) {
+        return None; // `C:name` is relative to the drive's current folder
+    }
+    let root_length = wide.len();
+    for component in components {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        wide.push(u16::from(b'\\'));
+        wide.extend(name.encode_wide());
+    }
+    if wide.len() == root_length {
+        wide.push(u16::from(b'\\'));
+    }
+    Some(wide)
+}
+
+/// A path as people write it, from the verbatim form Windows hands back.
+fn without_verbatim_prefix(wide: &[u16]) -> PathBuf {
+    let path = PathBuf::from(OsString::from_wide(wide));
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path;
+    };
+    let mut plain = match prefix.kind() {
+        Prefix::VerbatimDisk(letter) => OsString::from(format!("{}:\\", letter as char)),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut root = OsString::from(r"\\");
+            root.push(server);
+            root.push(r"\");
+            root.push(share);
+            root.push(r"\");
+            root
+        }
+        _ => return path, // a volume without a letter keeps its GUID form
+    };
+    let rest = components.as_path();
+    plain.push(rest.strip_prefix(r"\").unwrap_or(rest));
+    PathBuf::from(plain)
+}
+
+/// Where an open handle really is, links, `subst` and mapped drives resolved.
+fn final_path_of(handle: HANDLE) -> io::Result<PathBuf> {
+    let mut error = None;
+    // A normalized name needs rights on every parent; the opened name does not. A
+    // volume mounted nowhere has no DOS name at all.
+    for flags in [
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        FILE_NAME_OPENED | VOLUME_NAME_DOS,
+        FILE_NAME_NORMALIZED | VOLUME_NAME_GUID,
+    ] {
+        let mut buffer = vec![0u16; 512];
+        loop {
+            // SAFETY: the buffer is passed with its own length.
+            let length = unsafe {
+                GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, flags)
+            } as usize;
+            if length == 0 {
+                error.get_or_insert_with(io_error_from_last_error);
+                break;
+            }
+            if length < buffer.len() {
+                return Ok(without_verbatim_prefix(&buffer[..length]));
+            }
+            // Too small: the answer was the size it needs, terminator included.
+            buffer.resize(length + 1, 0);
+        }
+    }
+    Err(error.unwrap_or_else(|| io::Error::other("this volume cannot name the path")))
+}
+
+/// The root of the volume a real path is on, ending in a separator.
+fn volume_root(path: &Path) -> io::Result<PathBuf> {
+    let wide = to_wide(path);
+    // The root is a prefix of the path, plus a separator and the terminator.
+    let mut buffer = vec![0u16; wide.len() + 2];
+    // SAFETY: `wide` is NUL-terminated and the buffer is passed with its length.
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) } == 0 {
+        return Err(io_error_from_last_error());
+    }
+    let length = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
+    Ok(without_verbatim_prefix(&buffer[..length]))
 }
 
 /// Close an open handle exactly once, on every path including errors.
@@ -706,9 +872,10 @@ fn is_cloud_tag(tag: u32) -> bool {
 /// new data — a repeat-until-`ERROR_NO_MORE_FILES` loop spins forever, which
 /// the first test run proved the hard way. `ERROR_NO_MORE_FILES` on the first
 /// call (stream-less files, directories on some volumes) means an empty
-/// list. A stream list that does not fit one 64 KiB call is an error: a
-/// fingerprint that silently truncated its stream coverage would lie.
-fn stream_entries(handle: HANDLE) -> io::Result<Vec<(String, u64)>> {
+/// list, and so does a volume that has no such call to answer (FAT, exFAT). A
+/// stream list that does not fit one 64 KiB call is an error: a fingerprint that
+/// silently truncated its stream coverage would lie.
+fn stream_entries(handle: HANDLE) -> io::Result<Vec<(Vec<u16>, u64)>> {
     let mut entries = Vec::new();
     let mut buf = [0u64; ENUM_BUFFER_U64];
     // SAFETY: 64 KiB of 8-byte-aligned storage, exactly the size passed.
@@ -723,10 +890,15 @@ fn stream_entries(handle: HANDLE) -> io::Result<Vec<(String, u64)>> {
     if ok == 0 {
         // SAFETY: immediately after the failed call above.
         let code = unsafe { GetLastError() };
-        if code == ERROR_NO_MORE_FILES {
-            return Ok(entries);
-        }
-        return Err(io_error_from_win32(code));
+        return match code {
+            ERROR_NO_MORE_FILES
+            | ERROR_HANDLE_EOF
+            | ERROR_INVALID_PARAMETER
+            | ERROR_INVALID_FUNCTION
+            | ERROR_NOT_SUPPORTED
+            | ERROR_CALL_NOT_IMPLEMENTED => Ok(entries),
+            _ => Err(io_error_from_win32(code)),
+        };
     }
     let mut offset = 0usize;
     loop {
@@ -749,9 +921,9 @@ fn stream_entries(handle: HANDLE) -> io::Result<Vec<(String, u64)>> {
         };
         let size = entry.StreamSize.max(0) as u64;
         if is_primary_stream(name_u16) {
-            entries.push((String::new(), size)); // the primary stream, unnamed here
+            entries.push((Vec::new(), size)); // the primary stream, unnamed here
         } else {
-            entries.push((String::from_utf16_lossy(name_u16), size));
+            entries.push((name_u16.to_vec(), size));
         }
         if entry.NextEntryOffset == 0 {
             break;
@@ -800,33 +972,16 @@ fn is_primary_stream(name_u16: &[u16]) -> bool {
     name_u16 == PRIMARY
 }
 
-/// Every named alternate stream's reported name (":name:$DATA"), in
-/// enumeration order, skipping the primary `::$DATA` entry (one
-/// `FileStreamInfo` call; see [`stream_entries`]).
-fn named_stream_names(handle: HANDLE) -> io::Result<Vec<String>> {
-    Ok(stream_entries(handle)?
+/// Every named alternate stream's reported name (":name:$DATA"), sorted, without
+/// the primary `::$DATA` entry (one `FileStreamInfo` call; see [`stream_entries`]).
+fn named_stream_names(handle: HANDLE) -> io::Result<Vec<Vec<u16>>> {
+    let mut names: Vec<Vec<u16>> = stream_entries(handle)?
         .into_iter()
-        .filter(|(name, _)| !name.is_empty())
         .map(|(name, _)| name)
-        .collect())
-}
-
-/// The path's drive or UNC root, for `GetDriveTypeW`; `None` where no root
-/// can be derived (device namespaces and the like) and nothing may be assumed.
-fn drive_root(path: &Path) -> Option<String> {
-    match path.components().next() {
-        Some(Component::Prefix(prefix)) => match prefix.kind() {
-            Prefix::Disk(letter) => Some(format!("{}:\\", letter as char)),
-            Prefix::VerbatimDisk(letter) => Some(format!("{}:\\", letter as char)),
-            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => Some(format!(
-                "\\\\{}\\{}\\",
-                server.to_string_lossy(),
-                share.to_string_lossy()
-            )),
-            _ => None,
-        },
-        _ => None,
-    }
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort_unstable();
+    Ok(names)
 }
 
 /// Whether the path itself is a UNC share path (`\\server\share\...`).
@@ -883,6 +1038,12 @@ impl Sha256 {
             },
             "BCryptOpenAlgorithmProvider",
         )?;
+        // Owned from here on, so a failure below still closes it.
+        let mut this = Sha256 {
+            algorithm,
+            hash: std::ptr::null_mut(),
+            _object: Vec::new(),
+        };
         let mut object_length: u32 = 0;
         let mut written: u32 = 0;
         // SAFETY: a valid u32 out-buffer of exactly four bytes, as asked.
@@ -899,16 +1060,15 @@ impl Sha256 {
             },
             "BCryptGetProperty(BCRYPT_OBJECT_LENGTH)",
         )?;
-        let mut object = vec![0u8; object_length as usize];
-        let mut hash: BcryptHandle = std::ptr::null_mut();
+        this._object = vec![0u8; object_length as usize];
         // SAFETY: valid out-handle pointer; the object buffer is passed with
         // its own length; no secret, no flags.
         bcrypt_status(
             unsafe {
                 BCryptCreateHash(
                     algorithm,
-                    &mut hash,
-                    object.as_mut_ptr(),
+                    &mut this.hash,
+                    this._object.as_mut_ptr(),
                     object_length,
                     std::ptr::null(),
                     0,
@@ -917,11 +1077,7 @@ impl Sha256 {
             },
             "BCryptCreateHash",
         )?;
-        Ok(Sha256 {
-            algorithm,
-            hash,
-            _object: object,
-        })
+        Ok(this)
     }
 
     /// Absorb arbitrary bytes (stream names, terminators, length fields).
@@ -981,7 +1137,9 @@ impl Drop for Sha256 {
     fn drop(&mut self) {
         // SAFETY: the hash handle came from BCryptCreateHash and is destroyed
         // exactly once here, on every path.
-        unsafe { BCryptDestroyHash(self.hash) };
+        if !self.hash.is_null() {
+            unsafe { BCryptDestroyHash(self.hash) };
+        }
         // SAFETY: the algorithm handle came from BCryptOpenAlgorithmProvider
         // and is closed exactly once here, on every path.
         unsafe { BCryptCloseAlgorithmProvider(self.algorithm, 0) };

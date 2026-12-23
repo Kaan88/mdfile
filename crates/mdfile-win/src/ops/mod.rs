@@ -5,11 +5,11 @@
 //!
 //! # Layout
 //!
-//! - [`reads`]: `stat`, `read_dir`, `volume`, `fingerprint` — the read surface
+//! - [`reads`]: `stat`, `read_dir`, `volume`, `final_path`, `fingerprint` — the read surface
 //!   planning, rechecks and verification use.
 //! - [`writes`]: `create_dir`, `copy_file` (`CopyFile2` with its callback),
 //!   `rename_noreplace`, `flush`, `hold`/`remove_via`/`release_hold`,
-//!   `remove_dir_if_empty`, `set_dir_times`.
+//!   `remove_dir_if_empty`, `set_dir_info`.
 //! - [`journal`]: the journal file's own storage behind the same trait, so a
 //!   fault can hit the journal and the disk alike.
 //! - [`fault`]: the call-counting wrapper (`fail_at`) that runs the fake's
@@ -33,8 +33,9 @@
 //! - `fault::FaultFs` injects failures and (on the fake) process-crash
 //!   semantics; real process kills against a real volume are task 9's
 //!   real-filesystem acceptance, not this task.
-//! - Tested on the local NTFS system drive's temp space. SMB, USB and
-//!   FAT32/exFAT legs belong to task 9.
+//! - Tested on the local NTFS system drive's temp space, and on a second and a FAT
+//!   volume where `MDFILE_TEST_SECOND_VOLUME` and `MDFILE_TEST_FAT_VOLUME` name one
+//!   (a mounted VHD will do). SMB and real USB sticks belong to task 9.
 
 // Submodule declarations for the partition above. (Added by task 3's reads/
 // journal builder so the mandated `mdfile_win::ops::reads`/`...::journal`
@@ -42,6 +43,10 @@
 pub mod fault;
 pub mod journal;
 pub mod reads;
+#[cfg(test)]
+mod real_disk;
+#[cfg(test)]
+mod testing;
 pub mod writes;
 
 use windows_sys::Win32::Foundation::HANDLE;
@@ -122,6 +127,9 @@ impl mdfile_core::ops::Fs for WinFs {
     fn volume(&mut self, path: &std::path::Path) -> std::io::Result<mdfile_core::ops::VolumeInfo> {
         self.volume_impl(path)
     }
+    fn final_path(&mut self, path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        self.final_path_impl(path)
+    }
     fn fingerprint(
         &mut self,
         path: &std::path::Path,
@@ -133,7 +141,7 @@ impl mdfile_core::ops::Fs for WinFs {
     fn create_dir(
         &mut self,
         path: &std::path::Path,
-    ) -> std::io::Result<mdfile_core::ops::FileIdentity> {
+    ) -> std::io::Result<Option<mdfile_core::ops::FileIdentity>> {
         self.create_dir_impl(path)
     }
     fn copy_file(
@@ -166,12 +174,13 @@ impl mdfile_core::ops::Fs for WinFs {
     fn remove_dir_if_empty(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         self.remove_dir_if_empty_impl(path)
     }
-    fn set_dir_times(
+    fn set_dir_info(
         &mut self,
         path: &std::path::Path,
         times: mdfile_core::ops::Times,
+        attrs: mdfile_core::ops::Attrs,
     ) -> std::io::Result<()> {
-        self.set_dir_times_impl(path, times)
+        self.set_dir_info_impl(path, times, attrs)
     }
 
     // ---- journal storage (journal.rs) ----

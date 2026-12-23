@@ -2,7 +2,7 @@
 //! `create_dir`, `copy_file` (`CopyFile2` with its callback), `rename_noreplace`,
 //! `flush` (checked `FlushFileBuffers`), `hold`/`remove_via`/`release_hold`
 //! (`CreateFileW` handles sharing read only, deletion by identity),
-//! `remove_dir_if_empty` and `set_dir_times` — one `impl Fs for WinFs` block,
+//! `remove_dir_if_empty` and `set_dir_info` — one `impl Fs for WinFs` block,
 //! the partition being ops/mod.rs's module list.
 //!
 //! # The `CopyFile2` contract as implemented
@@ -15,8 +15,8 @@
 //!   `COPYFILE2_CALLBACK_STREAM_PROGRESS` message; the copied/total figures
 //!   ride the `COPYFILE2_CALLBACK_CHUNK_FINISHED` and
 //!   `COPYFILE2_CALLBACK_STREAM_FINISHED` messages. Both are forwarded to
-//!   [`CopyProgress::progress`](mdfile_core::ops::CopyProgress::progress)
-//!   verbatim — the callback does no allocation, no formatting, no journal
+//!   [`CopyProgress::progress`](mdfile_core::ops::CopyProgress::progress), counted
+//!   across all streams — the callback does no allocation, no formatting, no journal
 //!   write, no UI message (the §5.4 house pin).
 //! - The destination's identity is reported BEFORE any progress report (the
 //!   §5.4 pin): the `COPYFILE2_CALLBACK_STREAM_STARTED` message carries the
@@ -42,18 +42,20 @@
 //!
 //! - Security descriptors are not copied: `CopyFile2` does not carry them and
 //!   the `Fs` contract says so.
-//! - POSIX-semantics deletion (`FILE_DISPOSITION_INFO_EX`) needs Windows 10
-//!   1709+; older systems refuse it with `ERROR_INVALID_PARAMETER` or
-//!   `ERROR_INVALID_FUNCTION`. The fallback is plain delete-on-close, whose
-//!   delete lands at the close `remove_via` performs immediately after — the
-//!   name is gone when the call returns, the same visible contract. The
-//!   fallback path is kept explicit, never hidden.
+//! - POSIX-semantics deletion (`FILE_DISPOSITION_INFO_EX`) is an NTFS feature; FAT,
+//!   exFAT and some servers refuse the class. The fallback is plain delete-on-close,
+//!   whose delete lands at the close performed immediately after — the name is gone
+//!   when the call returns, the same visible contract. The fallback path is kept
+//!   explicit, never hidden.
+//! - Creation time is copied where the destination stores one and a failure to do so
+//!   is not reported: the engine's own check covers attributes and the modified date.
 //! - A cross-volume rename is refused with a plain error (`io::Error::other`);
 //!   the engine never plans one, and Windows' `ERROR_NOT_SAME_DEVICE` would
 //!   carry no engine-meaningful kind.
-//! - `flush` opens the file for `GENERIC_WRITE` because `FlushFileBuffers`
-//!   requires write or append access; a readonly file therefore cannot be
-//!   flushed and the open failure is reported honestly rather than swallowed.
+//! - `FlushFileBuffers` needs write access, which Windows refuses on a read-only
+//!   file. `flush` takes the attribute off for as long as the open takes, puts it
+//!   back and then flushes. A power cut inside that instant leaves the copy without
+//!   it, and the engine's attribute check then keeps the source.
 //! - A double hold of one file (the engine never does this) replaces the old
 //!   handle with the new one — one live handle per identity, the newest wins.
 //! - Times are applied with whole-second precision and the Windows-epoch
@@ -67,9 +69,10 @@ use std::path::Path;
 
 use super::WinFs;
 use super::reads::{
-    HandleGuard, identity_of_handle, io_error_from_win32, open_query_handle, to_wide,
+    HandleGuard, attribute_tag, identity_of_handle, io_error_from_win32, link_refused,
+    open_query_handle, refuse_followed_link, to_wide,
 };
-use mdfile_core::ops::{CopyProgress, FileIdentity, Flow, Hold, Times};
+use mdfile_core::ops::{Attrs, CopyProgress, FileIdentity, Flow, Hold, Times};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, ERROR_DIR_NOT_EMPTY,
     ERROR_FILE_EXISTS, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SAME_DEVICE,
@@ -80,12 +83,15 @@ use windows_sys::Win32::Storage::FileSystem::{
     COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_CALLBACK_STREAM_FINISHED,
     COPYFILE2_CALLBACK_STREAM_STARTED, COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_MESSAGE,
     COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, CopyFile2,
-    CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileDispositionInfo, FileDispositionInfoEx,
-    FileRenameInfo, FlushFileBuffers, OPEN_EXISTING, RemoveDirectoryW, SetFileInformationByHandle,
-    SetFileTime,
+    CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo,
+    FileDispositionInfoEx, FileRenameInfo, FlushFileBuffers, GetFileInformationByHandleEx,
+    OPEN_EXISTING, ReOpenFile, SetFileInformationByHandle, SetFileTime,
 };
 use windows_sys::Win32::System::WindowsProgramming::COPY_FILE_FAIL_IF_EXISTS;
 
@@ -147,29 +153,190 @@ fn io_error_from_hresult(hr: i32) -> io::Error {
     }
 }
 
-/// One entry's identity by path: a brief query-only open (reads.rs's
-/// `open_query_handle`, which never traverses a reparse point and never
-/// hydrates a placeholder), then `identity_of_handle` on it, closing on every
-/// path. Errors where the volume cannot answer — `create_dir` and the
-/// case-only rename carve-out need a definite identity, so an unanswerable
-/// query is an honest error there.
-fn identity_at(path: &Path) -> io::Result<FileIdentity> {
-    let guard = HandleGuard(open_query_handle(path)?);
-    identity_of_handle(guard.0)
-        .ok_or_else(|| io::Error::other("the volume cannot answer identity queries for this path"))
-}
-
-/// One Unix whole second as a `FILETIME`: `(unix + epoch gap) * 10^7` ticks,
-/// i128 math, clamped into the unsigned `FILETIME` range (a time before the
+/// One Unix whole second as `FILETIME` ticks: `(unix + epoch gap) * 10^7` ticks,
+/// i128 math, clamped into the range a file keeps (a time before the
 /// Windows epoch is not representable and clamps to zero). The documented
 /// inverse of `reads.rs`'s `filetime_to_unix_seconds`.
-fn unix_seconds_to_filetime(secs: i64) -> FILETIME {
+fn unix_seconds_to_filetime_ticks(secs: i64) -> i64 {
     let ticks = (i128::from(secs) + UNIX_EPOCH_PRECEDES_WINDOWS_EPOCH_SECS) * TICKS_PER_SECOND;
-    let clamped = ticks.clamp(0, i128::from(u64::MAX)) as u64;
-    FILETIME {
-        dwLowDateTime: clamped as u32,
-        dwHighDateTime: (clamped >> 32) as u32,
+    ticks.clamp(0, i128::from(i64::MAX)) as i64
+}
+
+/// An open handle's times and attributes.
+fn basic_info(handle: HANDLE) -> io::Result<FILE_BASIC_INFO> {
+    let mut basic: FILE_BASIC_INFO = unsafe { core::mem::zeroed() };
+    // SAFETY: `basic` is a valid out-buffer of exactly the documented size.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            core::ptr::addr_of_mut!(basic).cast::<c_void>(),
+            core::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io_error_from_last_error_write());
     }
+    Ok(basic)
+}
+
+/// Set times and attributes; a zero field stays as it is.
+fn set_basic_info(handle: HANDLE, basic: &FILE_BASIC_INFO) -> io::Result<()> {
+    // SAFETY: a handle with FILE_WRITE_ATTRIBUTES and a struct of the exact size.
+    if unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileBasicInfo,
+            core::ptr::from_ref(basic).cast::<c_void>(),
+            core::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io_error_from_last_error_write());
+    }
+    Ok(())
+}
+
+/// Set the attributes alone.
+fn set_attributes(handle: HANDLE, attributes: u32) -> io::Result<()> {
+    let mut basic: FILE_BASIC_INFO = unsafe { core::mem::zeroed() };
+    // Zero means "unchanged", so a file left without any says so by name.
+    basic.FileAttributes = if attributes == 0 {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        attributes
+    };
+    set_basic_info(handle, &basic)
+}
+
+/// A read-only attribute taken off for one step. Dropping puts it back; [`Self::put_back`]
+/// does the same and says whether it worked.
+struct ReadOnlyLifted<'a> {
+    handle: &'a HandleGuard,
+    attributes: Option<u32>,
+}
+
+impl<'a> ReadOnlyLifted<'a> {
+    /// `None` when the entry is not read-only. `handle` needs both attribute rights.
+    fn from(handle: &'a HandleGuard) -> io::Result<Option<Self>> {
+        let attributes = basic_info(handle.0)?.FileAttributes;
+        if attributes & FILE_ATTRIBUTE_READONLY == 0 {
+            return Ok(None);
+        }
+        set_attributes(handle.0, attributes & !FILE_ATTRIBUTE_READONLY)?;
+        Ok(Some(ReadOnlyLifted {
+            handle,
+            attributes: Some(attributes),
+        }))
+    }
+
+    fn put_back(mut self) -> io::Result<()> {
+        match self.attributes.take() {
+            Some(attributes) => set_attributes(self.handle.0, attributes),
+            None => Ok(()),
+        }
+    }
+
+    /// The entry is gone; there is nothing to put the attribute back on.
+    fn forget(mut self) {
+        self.attributes = None;
+    }
+}
+
+impl Drop for ReadOnlyLifted<'_> {
+    fn drop(&mut self) {
+        if let Some(attributes) = self.attributes.take() {
+            let _ = set_attributes(self.handle.0, attributes);
+        }
+    }
+}
+
+/// Open one entry with the given rights, sharing everything. `flags` decide whether
+/// a link is opened as itself.
+fn open_shared(path: &Path, access: u32, flags: u32) -> io::Result<HandleGuard> {
+    let name = to_wide(path);
+    // SAFETY: null-terminated UTF-16 buffer outliving the call.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            core::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            core::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io_error_from_last_error_write());
+    }
+    Ok(HandleGuard(handle))
+}
+
+/// Delete the entry an open handle holds, read-only or not. The handle needs DELETE
+/// access, and the caller closes it at once: without POSIX semantics that close is
+/// what takes the name away.
+fn delete_held(handle: HANDLE) -> io::Result<()> {
+    let set_disposition = |class, info: *const c_void, size: usize| {
+        // SAFETY: the caller's live handle, and a stack struct of the exact size.
+        if unsafe { SetFileInformationByHandle(handle, class, info, size as u32) } != 0 {
+            Ok(())
+        } else {
+            // SAFETY: immediately after the failing call.
+            Err(unsafe { GetLastError() })
+        }
+    };
+    // Preferred: the NAME goes at once while this handle stays open, so the removal
+    // is keyed to this exact entry, not to whatever occupies the name afterwards.
+    let posix = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    match set_disposition(
+        FileDispositionInfoEx,
+        core::ptr::addr_of!(posix).cast::<c_void>(),
+        core::mem::size_of::<FILE_DISPOSITION_INFO_EX>(),
+    ) {
+        Ok(()) => return Ok(()),
+        Err(
+            ERROR_INVALID_PARAMETER
+            | ERROR_INVALID_FUNCTION
+            | ERROR_CALL_NOT_IMPLEMENTED
+            | ERROR_NOT_SUPPORTED,
+        ) => {}
+        Err(code) => return Err(io_error_from_win32_write(code)),
+    }
+    // Plain delete-on-close refuses a read-only entry, so the attribute comes off
+    // first, through a second handle to the same entry, and back on if the deletion
+    // is refused all the same.
+    // SAFETY: a live handle; attribute-only access needs no sharing.
+    let reopened = unsafe {
+        ReOpenFile(
+            handle,
+            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    let attributes = (!reopened.is_null() && reopened != INVALID_HANDLE_VALUE)
+        .then_some(reopened)
+        .map(HandleGuard);
+    let lifted = match &attributes {
+        Some(handle) => ReadOnlyLifted::from(handle)?,
+        None => None,
+    };
+    let plain = FILE_DISPOSITION_INFO { DeleteFile: 1u8 };
+    set_disposition(
+        FileDispositionInfo,
+        core::ptr::addr_of!(plain).cast::<c_void>(),
+        core::mem::size_of::<FILE_DISPOSITION_INFO>(),
+    )
+    .map_err(io_error_from_win32_write)?;
+    if let Some(lifted) = lifted {
+        lifted.forget();
+    }
+    Ok(())
 }
 
 /// The per-copy state the `CopyFile2` callback may touch. It lives on the
@@ -182,6 +349,12 @@ struct CopyContext<'a> {
     /// Set when the sink asked for a cancel (or panicked); read after
     /// `CopyFile2` returns, same thread, so a plain bool is enough.
     cancel_requested: bool,
+    /// The file the source name held when the copy was asked for.
+    expected_source: Option<FileIdentity>,
+    /// Set when `CopyFile2` opened a different one: a link, or a file swapped in.
+    source_swapped: bool,
+    /// The destination, once its handle has answered.
+    destination: Option<FileIdentity>,
 }
 
 /// The `CopyFile2` progress routine. Panic guard: a panic in the sink must
@@ -228,27 +401,44 @@ fn dispatch_copy2_message(
         // engine journals no DestIdentity and treats the copy as
         // unestablishable — honest, never guessed.
         COPYFILE2_CALLBACK_STREAM_STARTED => {
-            let destination = unsafe { message.Info.StreamStarted.hDestinationFile };
+            let (source, destination) = unsafe {
+                (
+                    message.Info.StreamStarted.hSourceFile,
+                    message.Info.StreamStarted.hDestinationFile,
+                )
+            };
+            // CopyFile2 follows links. What it opened must be the very file the
+            // caller named, or nothing is copied.
+            if !source.is_null()
+                && let (Some(expected), Some(opened)) =
+                    (context.expected_source, identity_of_handle(source))
+                && expected != opened
+            {
+                context.source_swapped = true;
+                return COPYFILE2_PROGRESS_CANCEL;
+            }
             if !destination.is_null()
                 && let Some(identity) = identity_of_handle(destination)
             {
+                context.destination = Some(identity);
                 context.progress.destination_identity(identity);
             }
         }
         // This SDK header has no COPYFILE2_CALLBACK_STREAM_PROGRESS message;
         // the copied/total figures ride the chunk-finished and stream-finished
-        // messages. They are forwarded verbatim — plain integer reads only.
+        // messages. The totals run across every stream; the per-stream count
+        // starts over at each one.
         COPYFILE2_CALLBACK_CHUNK_FINISHED => {
             let info = unsafe { &message.Info.ChunkFinished };
             context
                 .progress
-                .progress(info.uliStreamBytesTransferred, info.uliTotalFileSize);
+                .progress(info.uliTotalBytesTransferred, info.uliTotalFileSize);
         }
         COPYFILE2_CALLBACK_STREAM_FINISHED => {
             let info = unsafe { &message.Info.StreamFinished };
             context
                 .progress
-                .progress(info.uliStreamBytesTransferred, info.uliTotalFileSize);
+                .progress(info.uliTotalBytesTransferred, info.uliTotalFileSize);
         }
         _ => {}
     }
@@ -260,6 +450,29 @@ fn dispatch_copy2_message(
             COPYFILE2_PROGRESS_CANCEL
         }
     }
+}
+
+/// Give the copy at `destination` the creation time of the open `source`, as long as
+/// the name still holds the file that was just written.
+fn keep_creation_time(source: HANDLE, destination: &Path, written: FileIdentity) -> io::Result<()> {
+    let created = basic_info(source)?.CreationTime;
+    let copy = open_shared(
+        destination,
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    if identity_of_handle(copy.0) != Some(written) {
+        return Err(io::Error::other("another file took the copy's name"));
+    }
+    let created = FILETIME {
+        dwLowDateTime: created as u32,
+        dwHighDateTime: (created >> 32) as u32,
+    };
+    // SAFETY: a handle with FILE_WRITE_ATTRIBUTES; the null times stay as they are.
+    if unsafe { SetFileTime(copy.0, &created, core::ptr::null(), core::ptr::null()) } == 0 {
+        return Err(io_error_from_last_error_write());
+    }
+    Ok(())
 }
 
 /// Write a `FILE_RENAME_INFO` onto `handle`, targeting `to`. The info struct
@@ -320,7 +533,7 @@ fn paths_differ_only_by_case(a: &Path, b: &Path) -> bool {
 
 impl WinFs {
     /// `Fs::create_dir`'s body (mod.rs's trait impl delegates here).
-    pub(super) fn create_dir_impl(&mut self, path: &Path) -> io::Result<FileIdentity> {
+    pub(super) fn create_dir_impl(&mut self, path: &Path) -> io::Result<Option<FileIdentity>> {
         let name = to_wide(path);
         // SAFETY: null-terminated UTF-16 buffer outliving the call; no security
         // attributes. Any existing entry — file or directory — fails with
@@ -328,7 +541,12 @@ impl WinFs {
         if unsafe { CreateDirectoryW(name.as_ptr(), core::ptr::null()) } == 0 {
             return Err(io_error_from_last_error_write());
         }
-        identity_at(path)
+        // The folder is there now, so a volume that cannot identify it (FAT, some
+        // shares) is no failure.
+        Ok(open_query_handle(path)
+            .map(HandleGuard)
+            .ok()
+            .and_then(|guard| identity_of_handle(guard.0)))
     }
 
     /// `Fs::copy_file`'s body (mod.rs's trait impl delegates here).
@@ -338,11 +556,20 @@ impl WinFs {
         destination: &Path,
         progress: &mut dyn CopyProgress,
     ) -> io::Result<()> {
+        // The name itself, held open for its attributes: a link is refused here, and
+        // the copy below must open this very file.
+        let named = HandleGuard(open_query_handle(source)?);
+        if attribute_tag(named.0)?.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(link_refused());
+        }
         let source_name = to_wide(source);
         let destination_name = to_wide(destination);
         let mut context = CopyContext {
             progress,
             cancel_requested: false,
+            expected_source: identity_of_handle(named.0),
+            source_swapped: false,
+            destination: None,
         };
         let parameters = COPYFILE2_EXTENDED_PARAMETERS {
             dwSize: core::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
@@ -360,6 +587,11 @@ impl WinFs {
         // instead of replacing.
         let result =
             unsafe { CopyFile2(source_name.as_ptr(), destination_name.as_ptr(), &parameters) };
+        if context.source_swapped {
+            return Err(io::Error::other(
+                "another file took the source's name; nothing was copied",
+            ));
+        }
         if context.cancel_requested {
             // CopyFile2 deleted the partial destination itself before
             // returning; report an interruption so the engine's cancelled
@@ -369,6 +601,10 @@ impl WinFs {
         if result < 0 {
             return Err(io_error_from_hresult(result));
         }
+        // CopyFile2 keeps the modified date and stamps a new creation time.
+        if let Some(identity) = context.destination {
+            let _ = keep_creation_time(named.0, destination, identity);
+        }
         Ok(())
     }
 
@@ -376,8 +612,9 @@ impl WinFs {
     pub(super) fn rename_noreplace_impl(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         let from_name = to_wide(from);
         // SAFETY: null-terminated UTF-16 buffer outliving the call; DELETE
-        // access is what a rename needs, and FILE_FLAG_BACKUP_SEMANTICS makes
-        // the same open work for directories.
+        // access is what a rename needs, FILE_FLAG_BACKUP_SEMANTICS makes the
+        // same open work for directories, and FILE_FLAG_OPEN_REPARSE_POINT
+        // renames a link itself instead of what it points at.
         let handle = unsafe {
             CreateFileW(
                 from_name.as_ptr(),
@@ -385,7 +622,7 @@ impl WinFs {
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 core::ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                 core::ptr::null_mut(),
             )
         };
@@ -427,27 +664,51 @@ impl WinFs {
     /// `Fs::flush`'s body (mod.rs's trait impl delegates here): a CHECKED
     /// `FlushFileBuffers`, the §5.4 pin.
     pub(super) fn flush_impl(&mut self, path: &Path) -> io::Result<()> {
-        let name = to_wide(path);
-        // SAFETY: null-terminated UTF-16 buffer outliving the call. Sharing
-        // read+write lets concurrent readers and writers through; deletion is
-        // not shared, so a concurrent removal cannot race the flush.
-        let handle = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                core::ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                core::ptr::null_mut(),
-            )
+        // Sharing read+write lets concurrent readers and writers through;
+        // deletion is not shared, so a concurrent removal cannot race the flush.
+        let open_for_write = || {
+            let name = to_wide(path);
+            // SAFETY: null-terminated UTF-16 buffer outliving the call.
+            let handle = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    core::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    core::ptr::null_mut(),
+                )
+            };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err(io_error_from_last_error_write());
+            }
+            Ok(HandleGuard(handle))
         };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            // A readonly file (or an exclusively opened one) cannot be
-            // flushed; that is a real failure the engine reports, honestly.
-            return Err(io_error_from_last_error_write());
-        }
-        let guard = HandleGuard(handle);
+        let guard = match open_for_write() {
+            Ok(guard) => guard,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                // Windows gives no write access to a read-only file, not even for a
+                // flush. An open handle keeps the access it was given, so the
+                // attribute goes back before anything else happens.
+                let attributes = open_shared(
+                    path,
+                    FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                )?;
+                if attribute_tag(attributes.0)?.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(link_refused());
+                }
+                let Some(lifted) = ReadOnlyLifted::from(&attributes)? else {
+                    return Err(error); // denied for another reason
+                };
+                let opened = open_for_write();
+                lifted.put_back()?;
+                opened?
+            }
+            Err(error) => return Err(error),
+        };
+        refuse_followed_link(path, guard.0)?;
         // SAFETY: a valid file handle opened above.
         if unsafe { FlushFileBuffers(guard.0) } == 0 {
             return Err(io_error_from_last_error_write());
@@ -484,6 +745,7 @@ impl WinFs {
             return Err(io_error_from_last_error_write());
         }
         let guard = HandleGuard(handle);
+        refuse_followed_link(path, guard.0)?;
         let identity = identity_of_handle(guard.0).ok_or_else(|| {
             io::Error::other("the volume cannot answer identity queries for the file to hold")
         })?;
@@ -515,64 +777,11 @@ impl WinFs {
             }
         };
 
-        // Preferred: POSIX-semantics deletion — the NAME is removed
-        // immediately while this handle stays open, so the removal is keyed to
-        // this exact file, not to whatever occupies the name afterwards.
-        let posix = FILE_DISPOSITION_INFO_EX {
-            Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-        };
-        // SAFETY: `handle` is the held file's own handle and the info struct a
-        // plain stack value of exactly the class's size.
-        if unsafe {
-            SetFileInformationByHandle(
-                handle,
-                FileDispositionInfoEx,
-                core::ptr::addr_of!(posix).cast::<c_void>(),
-                core::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-            )
-        } != 0
-        {
-            self.close_and_drop_hold(hold.identity);
-            return Ok(());
-        }
-        let error = io_error_from_last_error_write();
-        // Fallback for systems that refuse POSIX semantics (the class needs
-        // Windows 10 1709+): plain delete-on-close. The delete lands when the
-        // handle closes — and remove_via performs that close immediately
-        // below, so the name is gone when this call returns. The fallback is
-        // explicit so its deferred-until-close shape stays visible.
-        let code = match error.raw_os_error() {
-            Some(code) => code as u32,
-            None => 0, // not a Win32 code: never the fallback's shape
-        };
-        if matches!(
-            code,
-            ERROR_INVALID_PARAMETER
-                | ERROR_INVALID_FUNCTION
-                | ERROR_CALL_NOT_IMPLEMENTED
-                | ERROR_NOT_SUPPORTED
-        ) {
-            let plain = FILE_DISPOSITION_INFO { DeleteFile: 1u8 };
-            // SAFETY: as above — the held handle and a stack struct of the
-            // exact class size.
-            if unsafe {
-                SetFileInformationByHandle(
-                    handle,
-                    FileDispositionInfo,
-                    core::ptr::addr_of!(plain).cast::<c_void>(),
-                    core::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-                )
-            } == 0
-            {
-                // The hold stays: the file keeps its name and its guard.
-                return Err(io_error_from_last_error_write());
-            }
-            self.close_and_drop_hold(hold.identity);
-            return Ok(());
-        }
-        // Any other failure (a reader elsewhere without share-delete, a
-        // readonly attribute, and so on): the hold stays.
-        Err(error)
+        // A failure (a reader elsewhere without share-delete, and so on) keeps the
+        // file, its name and its hold.
+        delete_held(handle)?;
+        self.close_and_drop_hold(hold.identity);
+        Ok(())
     }
 
     /// `Fs::release_hold`'s body (mod.rs's trait impl delegates here).
@@ -583,47 +792,62 @@ impl WinFs {
     }
 
     /// `Fs::remove_dir_if_empty`'s body (mod.rs's trait impl delegates here).
+    /// Windows refuses a directory with anything in it, and the child survives.
     pub(super) fn remove_dir_if_empty_impl(&mut self, path: &Path) -> io::Result<()> {
-        let name = to_wide(path);
-        // SAFETY: null-terminated UTF-16 buffer outliving the call. Windows
-        // refuses a non-empty directory with ERROR_DIR_NOT_EMPTY and the
-        // child survives; ERROR_FILE_NOT_FOUND covers an already-gone path.
-        if unsafe { RemoveDirectoryW(name.as_ptr()) } == 0 {
-            return Err(io_error_from_last_error_write());
-        }
-        Ok(())
+        let guard = open_shared(
+            path,
+            DELETE | FILE_READ_ATTRIBUTES,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )?;
+        require_directory(guard.0)?;
+        delete_held(guard.0)
+        // The guard closes here, which completes a deletion without POSIX semantics.
     }
 
-    /// `Fs::set_dir_times`'s body (mod.rs's trait impl delegates here).
-    pub(super) fn set_dir_times_impl(&mut self, path: &Path, times: Times) -> io::Result<()> {
-        let name = to_wide(path);
-        // SAFETY: null-terminated UTF-16 buffer outliving the call.
-        // FILE_WRITE_ATTRIBUTES carries no data access;
-        // FILE_FLAG_BACKUP_SEMANTICS is what makes a directory openable.
-        let handle = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                FILE_WRITE_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                core::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                core::ptr::null_mut(),
-            )
-        };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return Err(io_error_from_last_error_write());
+    /// `Fs::set_dir_info`'s body (mod.rs's trait impl delegates here).
+    pub(super) fn set_dir_info_impl(
+        &mut self,
+        path: &Path,
+        times: Times,
+        attrs: Attrs,
+    ) -> io::Result<()> {
+        let guard = open_shared(
+            path,
+            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )?;
+        require_directory(guard.0)?;
+        let mut basic = basic_info(guard.0)?;
+        for (attr, bit) in [
+            (Attrs::READONLY, FILE_ATTRIBUTE_READONLY),
+            (Attrs::HIDDEN, FILE_ATTRIBUTE_HIDDEN),
+            (Attrs::SYSTEM, FILE_ATTRIBUTE_SYSTEM),
+        ] {
+            if attrs.contains(attr) {
+                basic.FileAttributes |= bit;
+            } else {
+                basic.FileAttributes &= !bit;
+            }
         }
-        let guard = HandleGuard(handle);
-        let created = unix_seconds_to_filetime(times.created);
-        let modified = unix_seconds_to_filetime(times.modified);
-        // SAFETY: a valid directory handle; both FILETIMEs are plain stack
-        // values; the access time stays untouched (null).
-        if unsafe { SetFileTime(guard.0, &created, core::ptr::null(), &modified) } == 0 {
-            return Err(io_error_from_last_error_write());
-        }
-        Ok(())
+        basic.CreationTime = unix_seconds_to_filetime_ticks(times.created);
+        basic.LastWriteTime = unix_seconds_to_filetime_ticks(times.modified);
+        // Zero leaves the other two to Windows.
+        basic.LastAccessTime = 0;
+        basic.ChangeTime = 0;
+        set_basic_info(guard.0, &basic)
     }
+}
+
+/// Refuse a link or a file where a directory of our own is expected.
+fn require_directory(handle: HANDLE) -> io::Result<()> {
+    let attributes = attribute_tag(handle)?.FileAttributes;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(link_refused());
+    }
+    if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(io::Error::from(io::ErrorKind::NotADirectory));
+    }
+    Ok(())
 }
 
 impl WinFs {
@@ -674,7 +898,8 @@ mod tests {
     /// A test-side identity query through its own open, so hold/remove tests
     /// assert against the real file, not the adapter's bookkeeping.
     fn identity_at_path(path: &Path) -> FileIdentity {
-        identity_at(path).expect("test identity query")
+        let guard = HandleGuard(open_query_handle(path).expect("open to identify"));
+        identity_of_handle(guard.0).expect("test identity query")
     }
 
     /// Try to open a path for writing with full sharing. Ok on success (the
@@ -799,7 +1024,7 @@ mod tests {
         let mut fs = WinFs::new();
         let identity = fs.create_dir(&dir).expect("create");
         assert!(dir.is_dir());
-        assert_eq!(identity, identity_at_path(&dir));
+        assert_eq!(identity, Some(identity_at_path(&dir)));
     }
 
     #[test]
@@ -1162,7 +1387,7 @@ mod tests {
     }
 
     #[test]
-    fn set_dir_times_applies_unix_seconds() {
+    fn set_dir_info_applies_times_and_attributes() {
         let fixture = Fixture::new("dir_times");
         let dir = fixture.path().join("when");
         std::fs::create_dir(&dir).unwrap();
@@ -1171,7 +1396,8 @@ mod tests {
             modified: 1_700_012_345,
         };
         let mut fs = WinFs::new();
-        fs.set_dir_times(&dir, times).expect("apply times");
+        fs.set_dir_info(&dir, times, Attrs::HIDDEN.union(Attrs::READONLY))
+            .expect("apply times and attributes");
         let (created, modified) = dir_times(&dir);
         assert!(
             (created - times.created).abs() <= 1,
