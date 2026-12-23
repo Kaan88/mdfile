@@ -108,6 +108,12 @@ fn draw_italic_text(
 }
 
 #[derive(Clone, Copy)]
+struct Lead {
+    tree: Option<TreeLead>,
+    cut: bool,
+}
+
+#[derive(Clone, Copy)]
 struct TreeLead {
     depth: usize,
     expanded: bool,
@@ -313,16 +319,32 @@ impl Details {
         i: usize,
         entry: CompactEntry<'_>,
         focus: bool,
-        tree: Option<TreeLead>,
+        Lead { tree, cut }: Lead,
     ) {
         let s = self.skin;
         let row = self.rows.rect(self.body, i);
         let selected = self.selection();
+        let mut fill = pal.page;
         if selected.contains(i) {
-            p.rbox(row, s.small_radius, pal.on);
+            fill = pal.on;
         } else if self.hovered_row() == Some(i) {
-            p.rbox(row, s.small_radius, s.row_hover[usize::from(pal.dark)]);
+            fill = s.row_hover[usize::from(pal.dark)];
         }
+        if fill != pal.page {
+            p.rbox(row, s.small_radius, fill);
+        }
+        // Mockup 08 draws a cut icon and name at half strength. Laying half of the row's own
+        // colour over them is the same, and leaves the focus outline alone.
+        let fade = |p: &mut Painter, x: f32, right: f32| {
+            if cut && right > x {
+                let edge = 2. * p.px();
+                p.fill_a(
+                    Rect::new(x, row.y + edge, right - x, row.h - 2. * edge),
+                    fill,
+                    0.5,
+                );
+            }
+        };
         if focus && self.keyboard && self.header_focus.is_none() && selected.cursor() == Some(i) {
             p.outline(row, s.small_radius, pal.accent);
         }
@@ -357,6 +379,7 @@ impl Details {
                     ink(pal.text),
                     self.table.cell(row, 0).right() - s.cell_pad - x,
                 );
+                fade(p, icon.x, x + w);
                 self.hits.push((i, icon, Rect::new(x, icon.y, w, icon.h)));
             }
             Some(lead) => {
@@ -402,6 +425,7 @@ impl Details {
                     } else {
                         0.
                     };
+                    fade(p, geo.icon.x, geo.name_x + w);
                     p.restore(name_clip);
                     if let Some(hit_clip) = geo.hit_clip {
                         let icon_hit = intersect_rect(geo.icon, hit_clip);
@@ -555,18 +579,21 @@ impl Details {
         }
         let clip = p.clip(self.body);
         // Rows still arriving in Tree view already sit where they will stay.
-        let lead = self.tree_view().then_some(TreeLead {
+        let tree = self.tree_view().then_some(TreeLead {
             depth: 0,
             expanded: false,
         });
         if let Some(pane) = pane {
+            let marks = self.cut.clone();
+            let cut = marks.as_deref().and_then(|marks| cut_here(marks, pane));
             for i in self.rows.visible() {
                 if let Some(entry) = pane.row(i) {
                     #[cfg(feature = "measure-m1")]
                     if entry.kind == Kind::File {
                         self.painted_files += 1;
                     }
-                    self.paint_entry_row(p, pal, i, entry, focus, lead);
+                    let cut = cut.is_some_and(|names| names.contains(entry.name));
+                    self.paint_entry_row(p, pal, i, entry, focus, Lead { tree, cut });
                 }
             }
         }
@@ -594,6 +621,7 @@ impl Details {
             self.painted_files = 0;
         }
         self.paint_header(p, pal, sort, focus);
+        let marks = self.cut.clone();
         let clip = p.clip(self.body);
         for i in self.rows.visible() {
             match projection.row(i) {
@@ -601,8 +629,12 @@ impl Details {
                     entry,
                     depth,
                     expanded,
+                    directory,
                     ..
                 }) => {
+                    let cut = marks
+                        .as_deref()
+                        .is_some_and(|marks| marks.contains(directory, entry.name));
                     #[cfg(feature = "measure-m1")]
                     if entry.kind == Kind::File {
                         self.painted_files += 1;
@@ -613,7 +645,10 @@ impl Details {
                         i,
                         entry,
                         focus,
-                        Some(TreeLead { depth, expanded }),
+                        Lead {
+                            tree: Some(TreeLead { depth, expanded }),
+                            cut,
+                        },
                     );
                 }
                 Some(treelist::Row::Status { depth, status, .. }) => {

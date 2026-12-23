@@ -447,7 +447,11 @@ impl MdfileApp {
             | CommandId::SelectAll
             | CommandId::SelectNone
             | CommandId::InvertSelection
-            | CommandId::OpenInNewTab => self.active_folder_on_retired_drive(),
+            | CommandId::OpenInNewTab
+            | CommandId::Cut
+            | CommandId::Copy
+            | CommandId::CopyPath
+            | CommandId::CopyName => self.active_folder_on_retired_drive(),
             // WindowState does not expose the closed tab's drive letter directly, so
             // refuse reopening a closed tab while a drive change occurred in this session.
             CommandId::ReopenClosedTab => true,
@@ -500,7 +504,7 @@ impl MdfileApp {
     }
 
     /// Commands name no place on screen, so they do not wait for a paint as clicks do.
-    fn rows_ready(&self) -> Result<(), &'static str> {
+    pub(super) fn rows_ready(&self) -> Result<(), &'static str> {
         self.folder_view_ready()?;
         if self.pane.as_ref().is_some_and(|p| p.row_count() == 0) {
             Err("folder is empty")
@@ -517,7 +521,7 @@ impl MdfileApp {
         self.details.background_folder(self.pane.as_ref()?)
     }
 
-    fn command_availability(&self, id: CommandId) -> Result<(), &'static str> {
+    pub(super) fn command_availability(&self, id: CommandId) -> Result<(), &'static str> {
         let base = match id {
             CommandId::Back => {
                 if self.enabled(Control::Back) {
@@ -630,14 +634,7 @@ impl MdfileApp {
                 }
             }
             CommandId::SelectAll | CommandId::InvertSelection => self.rows_ready(),
-            CommandId::SelectNone => {
-                self.rows_ready()?;
-                if self.details.selection().is_empty() {
-                    Err("nothing selected")
-                } else {
-                    Ok(())
-                }
-            }
+            CommandId::SelectNone => self.selection_ready(),
             CommandId::OpenInNewTab => {
                 self.rows_ready()?;
                 if self.new_tab_folder().is_some() {
@@ -645,6 +642,9 @@ impl MdfileApp {
                 } else {
                     Err("select one folder")
                 }
+            }
+            CommandId::Cut | CommandId::Copy | CommandId::CopyPath | CommandId::CopyName => {
+                self.selection_ready()
             }
             // A setting of the window. A folder that is loading applies it once it is in.
             CommandId::ToggleHidden => Ok(()),
@@ -987,6 +987,11 @@ impl MdfileApp {
                     self.tab_command(cx, TabCommand::Background(folder));
                 }
             }
+            CommandId::Cut | CommandId::Copy | CommandId::CopyPath | CommandId::CopyName => {
+                if let Some(take) = id.take() {
+                    self.take_selection(cx, take);
+                }
+            }
             CommandId::ToggleSidebar => {
                 self.address.blur();
                 self.pages.blur();
@@ -1065,8 +1070,12 @@ impl MdfileApp {
         }
     }
 
-    /// Ctrl+H. It leaves the focus where it is; a text field keeps its keys.
+    /// Commands with a key of their own. They leave the focus where it is; a text field keeps
+    /// its keys.
     pub(super) fn command_key(&mut self, cx: &mut impl InputHost, event: &Event) -> bool {
+        if self.take_key(cx, event) {
+            return true;
+        }
         let Event::Key(k) = event else { return false };
         let ctrl = Mods {
             ctrl: true,

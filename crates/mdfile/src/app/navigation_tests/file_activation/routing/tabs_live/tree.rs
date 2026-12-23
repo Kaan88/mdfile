@@ -1113,3 +1113,35 @@ fn the_palette_offers_tree_and_works_on_its_rows() {
     press(&mut host, &mut app, KeyName::Enter);
     assert!(app.commands.is_open());
 }
+
+#[test]
+fn what_lies_in_a_selected_folder_is_not_copied_a_second_time() {
+    let (fixture, mut app, mut host, calls, _) = start("tree-copy");
+    chevron(&mut host, &mut app, 0, 1);
+    until_rows(
+        &mut host,
+        &mut app,
+        &[
+            "0:alpha+",
+            "1:deep",
+            "1:inner.txt",
+            "0:beta",
+            "0:child",
+            "0:root.txt",
+        ],
+    );
+    let copied = |app: &MdfileApp| {
+        app.details
+            .selected_paths(app.pane.as_ref().unwrap())
+            .unwrap()()
+    };
+    let at = |path: &str| fixture.0.join(path);
+    app.details.select_all();
+    assert_eq!(
+        copied(&app),
+        [at("alpha"), at("beta"), at("child"), at("root.txt")]
+    );
+    host.click(&mut app, 2, 1);
+    assert_eq!(copied(&app), [at("alpha/inner.txt")]);
+    no_launch(app, calls);
+}

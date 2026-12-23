@@ -21,6 +21,7 @@ mod tree_tests;
 mod widths;
 
 use crate::skin::Skin;
+use mdfile_core::clipboard::Marks;
 use mdfile_core::listing::{Column, ListingUpdate, PanePhase, real::RealPaneListing};
 use mdfile_core::{session::View, state::ScrollState};
 use mdshared_ui::{
@@ -33,7 +34,7 @@ use mdshared_ui::{
     select::{Marquee, Selection, TypeAhead},
     table::{HeaderHit, Table},
 };
-use std::time::Instant;
+use std::{collections::HashSet, ffi::OsString, sync::Arc, time::Instant};
 
 const SORT: [Column; 4] = [Column::Name, Column::Modified, Column::Kind, Column::Size];
 
@@ -165,6 +166,8 @@ pub struct Details {
     focus_epoch: u64,
     grid: preview::Preview,
     tree: tree::Tree,
+    /// What is cut to the clipboard, in any folder.
+    cut: Option<Arc<Marks>>,
     preview_count: Option<usize>,
     pointer: (f32, f32),
     keyboard: bool,
@@ -184,7 +187,16 @@ pub struct Details {
     painted_files: usize,
 }
 
+/// The names in the folder on show that are cut.
+fn cut_here<'a>(marks: &'a Marks, pane: &RealPaneListing) -> Option<&'a HashSet<OsString>> {
+    marks.folder(&pane.content_location()?.as_folder()?.to_path_buf())
+}
+
 impl Details {
+    pub fn set_cut(&mut self, marks: Option<&Arc<Marks>>) {
+        self.cut = marks.cloned();
+    }
+
     pub fn composing(&self) -> bool {
         self.composing
     }
@@ -391,6 +403,7 @@ impl Details {
             focus_epoch: 0,
             grid: Default::default(),
             tree: Default::default(),
+            cut: None,
             preview_count: None,
             pointer: (-1., -1.),
             keyboard: false,

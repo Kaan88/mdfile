@@ -1,4 +1,5 @@
 use super::*;
+mod clipboard;
 mod ownership;
 mod page_barrier;
 mod palette;

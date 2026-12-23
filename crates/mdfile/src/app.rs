@@ -37,6 +37,7 @@ use crate::session::Session;
 use crate::sidebar::{self, Places, Sidebar};
 use crate::skin::Skin;
 
+mod clip;
 mod input_host;
 mod pages;
 mod palette_ui;
@@ -61,6 +62,7 @@ pub enum Msg {
     Places,
     Widths,
     Thumbnails,
+    Clipboard,
 }
 
 // Display only. Preserve the extension for long names; isolate directionality
@@ -211,6 +213,7 @@ pub struct MdfileApp {
     listing_wake: ListingWake,
     initial_paint: Option<(Generation, Instant)>,
     files: OpenController,
+    clip: clip::Files,
     select_name: Option<String>,
     select_parent_entry: bool,
     details: Details,
@@ -455,6 +458,7 @@ impl MdfileApp {
             } else {
                 OpenController::system()
             },
+            clip: clip::Files::new(!cfg!(test) && !opts.measuring()),
             select_name: None,
             select_parent_entry: false,
             details: Details::new(skin),
@@ -2112,6 +2116,7 @@ impl MdfileApp {
                     cx.request_redraw(self.details.pane_rect(cx.size()));
                 }
             }
+            Msg::Clipboard => self.poll_clipboard(cx),
             Msg::Listing => self.poll_listing(cx),
             Msg::Tree(wake) => self.poll_tree(cx, Some(wake)),
             Msg::Resident(id) => {
