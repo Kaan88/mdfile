@@ -238,8 +238,14 @@ fn leaving_the_grid_the_folder_or_the_tab_drops_the_picture() {
     let mut t = live("thumbs-leave");
     t.load();
     // Another view.
-    for name in [KeyName::F(1), KeyName::F(2)] {
-        t.host.event(&mut t.app, key(name, Mods::default()));
+    let shortcut = Mods {
+        ctrl: true,
+        shift: true,
+        ..Default::default()
+    };
+    for digit in ['1', '2'] {
+        t.host
+            .event(&mut t.app, key(KeyName::Char(digit), shortcut));
         if t.app.details.grid_view() {
             t.load();
         } else {
