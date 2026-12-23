@@ -103,6 +103,10 @@ fn seed_source(fake: &mut FakeFs) {
             modified: 2_200,
         },
     );
+    // What a content comparison cannot see travels through every sweep too.
+    fake.set_attrs("C:/src/sub", Attrs::HIDDEN);
+    fake.set_attrs("C:/src/sub/deep", Attrs::READONLY);
+    fake.set_attrs("C:/src/sub/s1.txt", Attrs::READONLY);
 }
 
 fn fixture_copy() -> FakeFs {
@@ -726,25 +730,12 @@ fn assert_undo_restores_or_reports(
         kept = undo_outcome.kept
     );
     if let Some(root) = source_root {
-        // A cross-volume move-back is a real copy: the restored files have
-        // fresh identities by nature, and folders the move removed are
-        // recreated with fresh times (undo never recorded the originals —
-        // the honest gap in undo.rs). Compare what the filesystem can keep:
-        // structure, attributes, file times and content.
-        let strip = |tree: &[fake::FakePathInfo]| -> Vec<fake::FakePathInfo> {
-            tree.iter()
-                .map(|info| {
-                    let mut copy = info.clone();
-                    if copy.is_dir {
-                        copy.times = Times::default();
-                    }
-                    copy
-                })
-                .collect()
-        };
+        // A cross-volume move-back is a real copy, so the restored files and
+        // folders have fresh identities by nature. Everything else is as it was:
+        // structure, attributes, times and content, folders included.
         assert_eq!(
-            without_identity(&strip(&tree_under(&after, root))),
-            without_identity(&strip(&tree_under(before, root))),
+            without_identity(&tree_under(&after, root)),
+            without_identity(&tree_under(before, root)),
             "the source tree did not return to its starting state after undo"
         );
     }
@@ -1752,6 +1743,7 @@ fn torn_journal_still_undoes_precisely() {
     );
 }
 
+pub mod links_and_metadata;
 pub mod mutations;
 pub mod recovery;
 pub mod sweeps;

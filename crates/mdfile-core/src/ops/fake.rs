@@ -14,7 +14,7 @@
 //! starting at 1, never reused. Entries live in one `BTreeMap` keyed by the
 //! normalized path (components joined with `/`, stored casing), so children
 //! enumerate sorted by name; on a volume with `case_sensitive_dirs == false`
-//! lookups match names ASCII-case-insensitively (the NTFS default) and the
+//! lookups match names case-insensitively (the NTFS default) and the
 //! stored casing is preserved, on sensitive volumes only exact names match.
 //! Journal stores live outside the tree, keyed by path in their own map.
 //!
@@ -45,7 +45,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use super::fs::{
     Attrs, ContentFingerprint, CopyProgress, DirEntry, FileIdentity, FileInfo, Flow, Fs, Hold,
@@ -70,6 +70,8 @@ struct Node {
     times: Times,
     attrs: Attrs,
     reparse: Option<Reparse>,
+    /// Where a link leads, as a normalized path; see [`FakeFs::set_link`].
+    link_target: Option<String>,
     content: Vec<u8>,
     durable: Option<Vec<u8>>,
     /// Named streams, sorted by name; visible-only like the primary stream.
@@ -87,6 +89,7 @@ impl Node {
             times: DEFAULT_TIMES,
             attrs: Attrs::DIRECTORY,
             reparse: None,
+            link_target: None,
             content: Vec::new(),
             durable: None,
             streams: Vec::new(),
@@ -107,6 +110,7 @@ impl Node {
             times,
             attrs,
             reparse: None,
+            link_target: None,
             content,
             durable,
             streams: Vec::new(),
@@ -175,6 +179,9 @@ pub struct FakeFs {
     volumes: BTreeMap<String, Volume>,
     /// Every active hold; duplicates are allowed (separate opens).
     holds: Vec<FileIdentity>,
+    /// The entry each hold was opened through: deleting through a handle takes that
+    /// name away, not another hard link's.
+    held_through: BTreeMap<FileIdentity, String>,
     calls: usize,
     /// The call numbers at which `remove_via` ran, so tests can locate the
     /// destructive boundary of a run.
@@ -189,6 +196,8 @@ pub struct FakeFs {
     /// fails at the door — a surviving caller's loop ends the way a real
     /// crash ends a run, instead of carrying on past the power cut.
     crashed: bool,
+    /// See [`FakeFs::lose_attrs_on_copy`].
+    lost_on_copy: BTreeMap<String, Attrs>,
     /// Armed by [`FakeFs::crash_torn_journal`]; see [`Fs::journal_read`].
     torn_tail: bool,
     next_volume_id: u64,
@@ -208,12 +217,14 @@ impl FakeFs {
             nodes: BTreeMap::new(),
             volumes: BTreeMap::new(),
             holds: Vec::new(),
+            held_through: BTreeMap::new(),
             calls: 0,
             remove_via_calls: Vec::new(),
             blocked_writes: Vec::new(),
             arm: None,
             mutation: None,
             torn_tail: false,
+            lost_on_copy: BTreeMap::new(),
             crashed: false,
             next_volume_id: 1,
         }
@@ -355,8 +366,32 @@ impl FakeFs {
             .unwrap_or_else(|| panic!("fake fixture: {path:?} vanished"));
         node.reparse = Some(reparse);
     }
-    /// Add one named stream to a file; panics when the path is not a file, the
-    /// volume cannot hold named streams, or the stream name already exists.
+    /// Create a directory link (a junction, say) at `path` leading to `target`: a
+    /// path that goes on past it lands in the target, and so do `read_dir`'s and
+    /// `volume`'s final component on a real system. `stat` answers for the link.
+    pub fn set_link(&mut self, path: &str, reparse: Reparse, target: &str) {
+        self.create_dir(path);
+        let key = self.fixture_key(path);
+        let node = self.nodes.get_mut(&key).expect("fake fixture: vanished");
+        node.reparse = Some(reparse);
+        node.link_target = Some(fixture_norm(target));
+    }
+    /// Give `path` a second name, `link`: another hard link to the same file.
+    /// The fake stores the entries apart, so later writes to one do not show in the
+    /// other; the engine only ever sees that both carry one identity.
+    pub fn hard_link(&mut self, path: &str, link: &str) {
+        let node = self.nodes[&self.fixture_key(path)].clone();
+        let norm = fixture_norm(link);
+        let (parent, name) = split_last(&norm).expect("fake fixture: unusable link");
+        let parent_key = self.fixture_key(parent);
+        self.nodes.insert(format!("{parent_key}/{name}"), node);
+    }
+    /// Make copies onto the volume at `root` arrive without `attrs`, as a share does
+    /// that has nowhere to keep them.
+    pub fn lose_attrs_on_copy(&mut self, root: &str, attrs: Attrs) {
+        self.lost_on_copy.insert(fixture_norm(root), attrs);
+    }
+    /// Add one named stream to a file or folder; panics when the volume cannot hold named streams, or the stream name already exists.
     pub fn add_stream(&mut self, path: &str, name: &str, bytes: Vec<u8>) {
         let key = self.fixture_key(path);
         let named_streams_ok = self.caps_of_key(&key).named_streams;
@@ -364,9 +399,6 @@ impl FakeFs {
             .nodes
             .get_mut(&key)
             .unwrap_or_else(|| panic!("fake fixture: {path:?} vanished"));
-        if node.is_dir {
-            panic!("fake fixture: {path:?} is not a file");
-        }
         if !named_streams_ok {
             panic!("fake fixture: the volume of {path:?} cannot hold named streams");
         }
@@ -655,7 +687,7 @@ impl FakeFs {
             let Some(rest) = key.strip_prefix(prefix.as_str()) else {
                 continue;
             };
-            let hit = !sensitive && rest.eq_ignore_ascii_case(name) || sensitive && rest == name;
+            let hit = rest == name || !sensitive && rest.to_lowercase() == name.to_lowercase();
             if hit {
                 return Some(key.clone());
             }
@@ -670,9 +702,17 @@ impl FakeFs {
         }
         let mut cur = root.to_string();
         for name in rest.split('/').filter(|n| !n.is_empty()) {
-            cur = self.child_key(&cur, name)?;
+            // Everything but the last component is walked through, links too.
+            cur = self.child_key(&self.follow(cur)?, name)?;
         }
         Some(cur)
+    }
+    /// The entry a link leads to, and any other entry itself.
+    fn follow(&self, key: String) -> Option<String> {
+        match self.nodes.get(&key)?.link_target.clone() {
+            Some(target) => self.follow(self.resolve_norm(&target)?),
+            None => Some(key),
+        }
     }
     fn resolve(&self, path: &Path) -> Option<String> {
         self.resolve_norm(&normalize(path)?)
@@ -682,7 +722,7 @@ impl FakeFs {
     fn resolve_parent(&self, path: &Path) -> Option<(String, String)> {
         let norm = normalize(path)?;
         let (parent, name) = split_last(&norm)?;
-        let parent_key = self.resolve_norm(parent)?;
+        let parent_key = self.follow(self.resolve_norm(parent)?)?;
         Some((parent_key, name.to_string()))
     }
     /// The stored key a fixture path resolves to, panicking otherwise.
@@ -753,7 +793,10 @@ impl FakeFs {
         Ok(self.info_of(&key))
     }
     fn read_dir_impl(&mut self, path: &Path) -> io::Result<Vec<DirEntry>> {
-        let key = self.resolve(path).ok_or_else(not_found)?;
+        let key = self
+            .resolve(path)
+            .and_then(|key| self.follow(key))
+            .ok_or_else(not_found)?;
         if !self.nodes.get(&key).is_some_and(|n| n.is_dir) {
             return Err(not_found());
         }
@@ -767,14 +810,22 @@ impl FakeFs {
             .filter(|(child, _)| !child[prefix.len()..].contains('/'))
             .map(|(child, _)| DirEntry {
                 name: child[prefix.len()..].to_string(),
-                info: self.info_of(child),
+                info: FileInfo {
+                    // Windows cannot list named streams; neither does this.
+                    has_alt_streams: false,
+                    alt_stream_bytes: 0,
+                    ..self.info_of(child)
+                },
             })
             .collect();
         Ok(entries)
     }
     fn volume_impl(&mut self, path: &Path) -> io::Result<VolumeInfo> {
-        let norm = normalize(path).ok_or_else(not_found)?;
-        let (root, _) = split_root(&norm);
+        let key = self
+            .resolve(path)
+            .and_then(|key| self.follow(key))
+            .ok_or_else(not_found)?;
+        let (root, _) = split_root(&key);
         let vol = self.volumes.get(root).ok_or_else(not_found)?;
         let free = vol.base_free.saturating_sub(self.used_bytes(root));
         Ok(VolumeInfo {
@@ -783,11 +834,20 @@ impl FakeFs {
             caps: vol.caps,
         })
     }
+    fn final_path_impl(&mut self, path: &Path) -> io::Result<PathBuf> {
+        self.resolve(path)
+            .and_then(|key| self.follow(key))
+            .map(PathBuf::from)
+            .ok_or_else(not_found)
+    }
     fn fingerprint_impl(&mut self, path: &Path) -> io::Result<ContentFingerprint> {
         let key = self.resolve(path).ok_or_else(not_found)?;
         let node = self.nodes.get(&key).expect("fake: resolved key vanished");
         if node.is_dir {
             return Err(io::Error::other("is a directory"));
+        }
+        if node.reparse.is_some() {
+            return Err(io::Error::other("a link has no content of its own"));
         }
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         fnv_bytes(&mut hash, b"F");
@@ -843,6 +903,12 @@ impl FakeFs {
             return Err(already_exists("destination exists"));
         }
         let dest_root = volume_of_key(&parent_key).to_string();
+        let attrs = attrs.without(
+            self.lost_on_copy
+                .get(&dest_root)
+                .copied()
+                .unwrap_or_default(),
+        );
         let identity = self.alloc_identity(&dest_root);
         let dest_key = format!("{parent_key}/{name}");
         self.nodes.insert(
@@ -932,8 +998,13 @@ impl FakeFs {
     }
     fn hold_impl(&mut self, path: &Path) -> io::Result<Hold> {
         let key = self.resolve(path).ok_or_else(not_found)?;
-        let identity = self.nodes[&key].identity;
+        let node = &self.nodes[&key];
+        if node.reparse.is_some() {
+            return Err(io::Error::other("a link is never held"));
+        }
+        let identity = node.identity;
         self.holds.push(identity);
+        self.held_through.insert(identity, key);
         Ok(Hold { identity })
     }
     fn remove_via_impl(&mut self, hold: &Hold) -> io::Result<()> {
@@ -941,10 +1012,19 @@ impl FakeFs {
         // Find the inode by identity: an entry retargeted to another inode stays
         // untouched; the hold, and any other hold on the inode, is released.
         let key = self
-            .nodes
-            .iter()
-            .find(|(_, node)| node.identity == hold.identity)
-            .map(|(k, _)| (*k).clone());
+            .held_through
+            .remove(&hold.identity)
+            .filter(|key| {
+                self.nodes
+                    .get(key)
+                    .is_some_and(|node| node.identity == hold.identity)
+            })
+            .or_else(|| {
+                self.nodes
+                    .iter()
+                    .find(|(_, node)| node.identity == hold.identity)
+                    .map(|(key, _)| key.clone())
+            });
         self.holds.retain(|h| *h != hold.identity);
         let Some(key) = key else {
             return Err(not_found());
@@ -968,6 +1048,9 @@ impl FakeFs {
         if !node.is_dir {
             return Err(not_found());
         }
+        if node.reparse.is_some() {
+            return Err(io::Error::other("a link, not a directory"));
+        }
         if self.holds.contains(&node.identity) {
             return Err(io::Error::other("file is held"));
         }
@@ -981,13 +1064,20 @@ impl FakeFs {
         self.nodes.remove(&key);
         Ok(())
     }
-    fn set_dir_times_impl(&mut self, path: &Path, times: Times) -> io::Result<()> {
+    fn set_dir_info_impl(&mut self, path: &Path, times: Times, attrs: Attrs) -> io::Result<()> {
         let key = self.resolve(path).ok_or_else(not_found)?;
         let node = self.nodes.get_mut(&key).ok_or_else(not_found)?;
         if !node.is_dir {
             return Err(io::Error::other("not a directory"));
         }
+        if node.reparse.is_some() {
+            return Err(io::Error::other("a link, not a directory"));
+        }
         node.times = times;
+        node.attrs = node
+            .attrs
+            .without(Attrs::KEPT_BY_FOLDERS)
+            .union(attrs.only(Attrs::KEPT_BY_FOLDERS));
         Ok(())
     }
     fn journal_open_impl(&mut self, path: &Path) -> io::Result<()> {
@@ -1036,6 +1126,9 @@ impl Fs for FakeFs {
     fn volume(&mut self, path: &Path) -> io::Result<VolumeInfo> {
         self.guarded(|fs| fs.volume_impl(path))
     }
+    fn final_path(&mut self, path: &Path) -> io::Result<PathBuf> {
+        self.guarded(|fs| fs.final_path_impl(path))
+    }
     fn fingerprint(&mut self, path: &Path) -> io::Result<ContentFingerprint> {
         self.guarded(|fs| fs.fingerprint_impl(path))
     }
@@ -1070,8 +1163,8 @@ impl Fs for FakeFs {
     fn remove_dir_if_empty(&mut self, path: &Path) -> io::Result<()> {
         self.guarded(|fs| fs.remove_dir_if_empty_impl(path))
     }
-    fn set_dir_times(&mut self, path: &Path, times: Times) -> io::Result<()> {
-        self.guarded(|fs| fs.set_dir_times_impl(path, times))
+    fn set_dir_info(&mut self, path: &Path, times: Times, attrs: Attrs) -> io::Result<()> {
+        self.guarded(|fs| fs.set_dir_info_impl(path, times, attrs))
     }
     fn journal_open(&mut self, path: &Path) -> io::Result<()> {
         self.guarded(|fs| fs.journal_open_impl(path))

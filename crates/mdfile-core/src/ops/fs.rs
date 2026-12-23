@@ -6,7 +6,7 @@
 //! any step, which is what the invariant suite runs against.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A volume, identified the way Windows identifies one: a serial number, not a letter.
 ///
@@ -135,6 +135,26 @@ impl Attrs {
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
+
+    /// The attributes a folder keeps when it is copied, moved or restored. A
+    /// folder's other bits describe its volume or its content, not its owner's
+    /// choices.
+    pub const KEPT_BY_FOLDERS: Attrs = Attrs(Self::READONLY.0 | Self::HIDDEN.0 | Self::SYSTEM.0);
+
+    /// The part of `self` that `mask` names.
+    pub const fn only(self, mask: Attrs) -> Attrs {
+        Attrs(self.0 & mask.0)
+    }
+
+    /// The raw bits, for the journal.
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Bits a journal recorded, limited to what a folder keeps.
+    pub const fn folder_bits(bits: u64) -> Attrs {
+        Attrs(bits as u16).only(Self::KEPT_BY_FOLDERS)
+    }
 }
 
 /// The reparse point kind of an entry, classified before any decision to copy it
@@ -166,9 +186,11 @@ pub struct FileInfo {
     /// `None` where the volume cannot answer.
     pub identity: Option<FileIdentity>,
     pub size: u64,
-    /// Sum of named-stream bytes beyond the primary stream.
+    /// Sum of named-stream bytes beyond the primary stream. Always 0 in a
+    /// [`DirEntry`]: only [`Fs::stat`] knows.
     pub alt_stream_bytes: u64,
-    /// Whether any named stream exists at all.
+    /// Whether any named stream exists, or might (a volume that failed to
+    /// answer). Always false in a [`DirEntry`]: only [`Fs::stat`] knows.
     pub has_alt_streams: bool,
     pub times: Times,
     pub attrs: Attrs,
@@ -179,10 +201,44 @@ impl FileInfo {
     pub fn is_dir(&self) -> bool {
         self.attrs.contains(Attrs::DIRECTORY)
     }
+
+    /// A symbolic link, junction, cloud placeholder or other reparse point:
+    /// never walked into and never merged into (PLAN §5.4).
+    pub fn is_link_or_placeholder(&self) -> bool {
+        self.reparse.is_some() || self.attrs.contains(Attrs::PLACEHOLDER)
+    }
+}
+
+/// How far a copy's modified time may sit from its source's: FAT keeps
+/// two-second steps.
+pub const TIME_TOLERANCE_SECS: u64 = 2;
+
+/// Whether a verified copy kept what a content comparison cannot see. A move
+/// checks this before its source may go: "nothing is discarded silently during a
+/// move" (PLAN §5.4). Creation time is not compared, because some volumes do not
+/// store one.
+pub fn metadata_kept(source: &FileInfo, copy: &FileInfo) -> Result<(), String> {
+    for (attr, name) in [
+        (Attrs::READONLY, "read-only"),
+        (Attrs::HIDDEN, "hidden"),
+        (Attrs::SYSTEM, "system"),
+    ] {
+        if source.attrs.contains(attr) != copy.attrs.contains(attr) {
+            return Err(format!("the copy did not keep the {name} attribute"));
+        }
+    }
+    if source.attrs.contains(Attrs::ENCRYPTED) && !copy.attrs.contains(Attrs::ENCRYPTED) {
+        return Err("the copy is not encrypted and its source is".to_string());
+    }
+    if source.times.modified.abs_diff(copy.times.modified) > TIME_TOLERANCE_SECS {
+        return Err("the copy did not keep the modified date".to_string());
+    }
+    Ok(())
 }
 
 /// A child as enumeration returns it: the name and the metadata read in the same
-/// call, so planning never re-opens the file to ask again.
+/// call. Named streams are the exception: Windows cannot list them, so the planner
+/// asks [`Fs::stat`] where they matter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
@@ -238,14 +294,22 @@ pub trait CopyProgress {
 pub trait Fs {
     // ---- reads (planning, execution rechecks, verification) ----
 
-    /// One entry's metadata and identity. Errors with `NotFound` when absent.
+    /// One entry's metadata and identity: a link's own, never its target's.
+    /// Errors with `NotFound` when absent.
     fn stat(&mut self, path: &Path) -> io::Result<FileInfo>;
 
-    /// A directory's children, with each child's metadata read in the same call.
+    /// A directory's children, with each child's metadata read in the same call,
+    /// named streams excepted (see [`DirEntry`]).
     fn read_dir(&mut self, path: &Path) -> io::Result<Vec<DirEntry>>;
 
-    /// The volume a path sits on, with its capabilities and free space.
+    /// The volume an existing path's content sits on, with its capabilities and
+    /// free space. Links are followed: a folder that is a mount point answers for
+    /// the volume mounted there, because that is where a write would land. Errors
+    /// with `NotFound` when the path does not exist.
     fn volume(&mut self, path: &Path) -> io::Result<VolumeInfo>;
+
+    /// Where an existing path really is, with every link followed.
+    fn final_path(&mut self, path: &Path) -> io::Result<PathBuf>;
 
     /// Everything an operation must keep, digested: the primary stream and every
     /// named stream. Reads the file's current contents.
@@ -296,13 +360,15 @@ pub trait Fs {
     /// must not leave the file held (the real adapter closes its handle here).
     fn release_hold(&mut self, hold: Hold);
 
-    /// Remove a directory only while it is still empty. A child that appeared
-    /// during the operation errors with `DirectoryNotEmpty` and survives.
+    /// Remove a directory only while it is still empty, a read-only one included.
+    /// A child that appeared during the operation errors with `DirectoryNotEmpty`
+    /// and survives. A link that took the directory's name is refused.
     fn remove_dir_if_empty(&mut self, path: &Path) -> io::Result<()>;
 
-    /// Apply recorded times to a directory after its contents are in place
-    /// (PLAN §5.4: "folder attributes and times are applied after their contents").
-    fn set_dir_times(&mut self, path: &Path, times: Times) -> io::Result<()>;
+    /// Apply recorded times and attributes ([`Attrs::KEPT_BY_FOLDERS`]) to a
+    /// directory after its contents are in place (PLAN §5.4: "folder attributes and
+    /// times are applied after their contents"). A link is refused.
+    fn set_dir_info(&mut self, path: &Path, times: Times, attrs: Attrs) -> io::Result<()>;
 
     // ---- journal storage (the same fault surface as the disk) ----
 

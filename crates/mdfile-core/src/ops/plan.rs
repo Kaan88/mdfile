@@ -103,8 +103,13 @@ pub enum Step {
         to: PathBuf,
         parent_identity: Option<FileIdentity>,
     },
-    /// Apply a directory's recorded times after its contents are in place.
-    ApplyDirTimes { path: PathBuf, times: Times },
+    /// Apply a directory's recorded times and attributes after its contents are
+    /// in place.
+    ApplyDirTimes {
+        path: PathBuf,
+        times: Times,
+        attrs: Attrs,
+    },
     /// Delete one moved file source: hold it, confirm it is still the file the
     /// copy was verified against (identity and content), journal the
     /// permission and flush, then delete through the verified hold. The
@@ -263,11 +268,12 @@ impl Step {
                 json_path(to)?,
                 identity_field(*parent_identity)
             ),
-            Step::ApplyDirTimes { path, times } => format!(
-                "{{\"t\":\"mt\",\"path\":{},\"created\":{},\"modified\":{}}}",
+            Step::ApplyDirTimes { path, times, attrs } => format!(
+                "{{\"t\":\"mt\",\"path\":{},\"created\":{},\"modified\":{},\"attrs\":{}}}",
                 json_path(path)?,
                 times.created,
-                times.modified
+                times.modified,
+                attrs.only(Attrs::KEPT_BY_FOLDERS).bits()
             ),
             Step::DeleteSource {
                 source,
@@ -314,6 +320,9 @@ impl Step {
                     created: super::journal::field_i64_public(json, "created")?,
                     modified: super::journal::field_i64_public(json, "modified")?,
                 },
+                attrs: Attrs::folder_bits(
+                    super::journal::field_u64_public(json, "attrs").unwrap_or(0),
+                ),
             }),
             "del" => Some(Step::DeleteSource {
                 source: path("src")?,
@@ -362,6 +371,12 @@ pub enum Refusal {
     DestinationInsideSource,
     /// Two selected sources overlap; the nested one is covered by its parent.
     CoveredBySelectedParent { parent: PathBuf },
+    /// The folder itself carries alternate streams, which creating a folder
+    /// cannot copy, and this is a move: the folder stays rather than lose them.
+    FolderStreamsNotCopied,
+    /// The destination already has a link of this folder's name. Merging would
+    /// write into whatever it points at.
+    DestinationIsLink,
 }
 
 impl Refusal {
@@ -396,6 +411,13 @@ impl Refusal {
                 "dropped: covered by another selected folder {}",
                 parent.display()
             ),
+            Refusal::FolderStreamsNotCopied => {
+                "not moved: this folder has alternate streams of its own, which cannot be moved"
+                    .to_string()
+            }
+            Refusal::DestinationIsLink => {
+                "refused: a link of this name already exists at the destination".to_string()
+            }
         }
     }
 }
@@ -562,8 +584,9 @@ impl Plan {
     }
 }
 
-/// The planner. Every call it makes goes through [`Fs`]; it re-opens nothing a
-/// directory enumeration already answered (review §11).
+/// The planner. Every call it makes goes through [`Fs`]. It asks once per folder,
+/// and once per file only where the destination cannot hold named streams, which an
+/// enumeration does not report (review §11).
 pub struct Planner<'a> {
     fs: &'a mut dyn Fs,
 }
@@ -615,14 +638,23 @@ impl<'a> Planner<'a> {
         if !is_lossless_path(&target) {
             return Err(PlanError::NameNotRepresentable(target));
         }
-        let volume = self.fs.volume(&target)?;
+        // The folder answers for the volume: the target does not exist yet.
+        let volume = self.fs.volume(dir)?;
         let mut conflicts = Vec::new();
         let mut steps = Vec::new();
+        let existing = self.fs.stat(&target).ok();
         // A case-only rename of the entry onto itself is a rename, not a
-        // conflict; anything else at the target is one (review §6).
-        let same_entry =
-            !volume.caps.case_sensitive_dirs && old_name.eq_ignore_ascii_case(new_name);
-        if !same_entry && let Ok(existing) = self.fs.stat(&target) {
+        // conflict; anything else at the target is one (review §6). The volume
+        // decides which letters fold together ("Ödev" and "ödev" do on NTFS), so
+        // the proof is that the new name already reaches this very entry.
+        let same_entry = old_name.to_lowercase() == new_name.to_lowercase()
+            && existing
+                .as_ref()
+                .is_some_and(|existing| match (existing.identity, info.identity) {
+                    (Some(existing), Some(own)) => existing == own,
+                    _ => !volume.caps.case_sensitive_dirs,
+                });
+        if !same_entry && let Some(existing) = existing {
             conflicts.push(Conflict {
                 destination: target.clone(),
                 source: path.to_path_buf(),
@@ -702,7 +734,7 @@ impl<'a> Planner<'a> {
         if !is_lossless_path(&target) {
             return Err(PlanError::NameNotRepresentable(target));
         }
-        let volume = self.fs.volume(&target)?;
+        let volume = self.fs.volume(parent)?;
         let mut conflicts = Vec::new();
         if let Ok(existing) = self.fs.stat(&target) {
             conflicts.push(Conflict {
@@ -759,18 +791,7 @@ impl<'a> Planner<'a> {
         }
         let dest_volume = self.fs.volume(destination_dir)?;
 
-        // The destination's ancestry, by identity, including the nearest
-        // existing parents above it (review §6).
-        let mut dest_ancestry = BTreeSet::new();
-        let mut ancestor: Option<&Path> = Some(destination_dir);
-        while let Some(dir) = ancestor {
-            if let Ok(info) = self.fs.stat(dir)
-                && let Some(identity) = info.identity
-            {
-                dest_ancestry.insert(identity);
-            }
-            ancestor = dir.parent();
-        }
+        let dest_ancestry = self.destination_ancestry(destination_dir)?;
 
         let mut steps = Vec::new();
         let mut conflicts = Vec::new();
@@ -818,14 +839,13 @@ impl<'a> Planner<'a> {
 
             // Overlapping selections: a source inside an earlier source's
             // subtree is covered by that parent (PLAN §5.4).
-            if let Some(parent) = covered.get(&source_identity)
-                && *parent != *source
+            if let Some(parent) = covered.get(&source_identity).cloned()
+                && parent != *source
+                && (source_info.is_dir() || self.lies_inside(source, &parent))
             {
                 refused.push(RefusedItem {
                     path: source.clone(),
-                    refusal: Refusal::CoveredBySelectedParent {
-                        parent: parent.clone(),
-                    },
+                    refusal: Refusal::CoveredBySelectedParent { parent },
                 });
                 continue;
             }
@@ -839,8 +859,9 @@ impl<'a> Planner<'a> {
                 continue;
             }
 
-            let same_volume =
-                mode.is_move() && self.fs.volume(source).map(|volume| volume.id)? == dest_volume.id;
+            // The source's own identity names its volume. Asking `volume` would
+            // follow a link to the volume it points at, and the link is what moves.
+            let same_volume = mode.is_move() && source_identity.volume == dest_volume.id;
 
             if source_info.is_dir() {
                 if same_volume {
@@ -848,7 +869,9 @@ impl<'a> Planner<'a> {
                     // children come along implicitly — so they must be
                     // covered first, or a nested selection would be moved
                     // twice (review §6: deduplicate overlapping selections).
-                    self.cover_subtree(source, &mut covered)?;
+                    if sources.len() > 1 {
+                        self.cover_subtree(source, source, &mut covered)?;
+                    }
                     steps.push(Step::Rename {
                         from: source.clone(),
                         source_identity: Some(source_identity),
@@ -866,6 +889,7 @@ impl<'a> Planner<'a> {
                 } else {
                     self.walk_dir(
                         source,
+                        source,
                         source_identity,
                         &target,
                         &dest_volume,
@@ -880,10 +904,15 @@ impl<'a> Planner<'a> {
                     )?;
                 }
             } else {
-                if classify_reparse(&source_info, &mut refused, source).is_some() {
+                // A same-volume move renames the entry itself, whatever it is: a
+                // link keeps its target and a placeholder is not downloaded.
+                if !same_volume && classify_reparse(&source_info, &mut refused, source).is_some() {
                     continue;
                 }
-                if let Some(refusal) = check_file_features(&source_info, &dest_volume.caps, mode) {
+                if !same_volume
+                    && let Some(refusal) =
+                        check_file_features(&source_info, &dest_volume.caps, mode)
+                {
                     refused.push(RefusedItem {
                         path: source.clone(),
                         refusal,
@@ -953,10 +982,12 @@ impl<'a> Planner<'a> {
     }
 
     /// Walk one source directory, reusing enumeration metadata, emitting
-    /// CreateDir before children and ApplyDirTimes after them.
+    /// CreateDir before children and ApplyDirTimes after them. `cover_root` is the
+    /// selected source this folder belongs to.
     #[allow(clippy::too_many_arguments)]
     fn walk_dir(
         &mut self,
+        cover_root: &Path,
         source_dir: &Path,
         source_dir_identity: FileIdentity,
         target_dir: &Path,
@@ -970,14 +1001,45 @@ impl<'a> Planner<'a> {
         total_bytes: &mut u64,
         covered: &mut BTreeMap<FileIdentity, PathBuf>,
     ) -> Result<(), PlanError> {
-        let cover_root = root_of_cover(covered, source_dir);
-        covered.entry(source_dir_identity).or_insert(cover_root);
+        let source_info = self.fs.stat(source_dir)?;
+        // Checked on the folder itself, not only on what its parent listed: a link
+        // is never walked into, or a move would delete the files it points at.
+        if classify_reparse(&source_info, refused, source_dir).is_some() {
+            return Ok(());
+        }
+        let existing_target = self.fs.stat(target_dir).ok();
+        if let Some(existing) = &existing_target
+            && existing.is_dir()
+            && existing.is_link_or_placeholder()
+        {
+            refused.push(RefusedItem {
+                path: source_dir.to_path_buf(),
+                refusal: Refusal::DestinationIsLink,
+            });
+            return Ok(());
+        }
+        if source_info.has_alt_streams {
+            if mode.is_move() {
+                refused.push(RefusedItem {
+                    path: source_dir.to_path_buf(),
+                    refusal: Refusal::FolderStreamsNotCopied,
+                });
+                return Ok(());
+            }
+            losses.push(Loss {
+                path: source_dir.to_path_buf(),
+                reason: "this folder's own alternate streams are not copied".to_string(),
+            });
+        }
+        covered
+            .entry(source_dir_identity)
+            .or_insert_with(|| cover_root.to_path_buf());
         // A folder target taken by a file is the one folder question folders
         // can hit; folders otherwise merge without a question (PLAN §3.8).
         // The steps are planned regardless: a Skip decision prunes them in
         // the runner's pre-pass, and KeepBoth retargets the whole subtree to
         // a fresh name at execution time.
-        if let Ok(existing) = self.fs.stat(target_dir)
+        if let Some(existing) = &existing_target
             && !existing.is_dir()
         {
             conflicts.push(Conflict {
@@ -985,7 +1047,7 @@ impl<'a> Planner<'a> {
                 source: source_dir.to_path_buf(),
                 existing_size: existing.size,
                 existing_is_dir: false,
-                incoming_size: source_info_size(self.fs, source_dir)?,
+                incoming_size: source_info.size,
                 incoming_is_dir: true,
             });
         }
@@ -1002,20 +1064,14 @@ impl<'a> Planner<'a> {
         // Times are applied after contents — but only to folders this plan
         // creates. A merged destination folder keeps its own times (an undo
         // could not restore what it never recorded).
-        let merged = self
-            .fs
-            .stat(target_dir)
-            .map(|info| info.is_dir())
-            .unwrap_or(false);
+        let merged = existing_target.as_ref().is_some_and(FileInfo::is_dir);
         // A child's destination parent is this target directory itself: its
         // planned identity when the folder already existed (a merge), and
         // unknown when this plan creates it (the runner revalidates against
         // the folder it created, review §6).
-        let child_parent_identity = if merged {
-            self.fs.stat(target_dir).ok().and_then(|info| info.identity)
-        } else {
-            None
-        };
+        let child_parent_identity = existing_target
+            .filter(FileInfo::is_dir)
+            .and_then(|info| info.identity);
         let entries: Vec<DirEntry> = self.fs.read_dir(source_dir)?;
         for entry in entries {
             let child_source = source_dir.join(&entry.name);
@@ -1040,7 +1096,11 @@ impl<'a> Planner<'a> {
                 });
                 continue;
             }
-            if let Some(parent) = covered.get(&child_identity) {
+            // A folder already covered was selected on its own. A file reached
+            // twice is another hard link to the same data: a file of its own here.
+            if entry.info.is_dir()
+                && let Some(parent) = covered.get(&child_identity)
+            {
                 refused.push(RefusedItem {
                     path: child_source.clone(),
                     refusal: Refusal::CoveredBySelectedParent {
@@ -1051,6 +1111,7 @@ impl<'a> Planner<'a> {
             }
             if entry.info.is_dir() {
                 self.walk_dir(
+                    cover_root,
                     &child_source,
                     child_identity,
                     &child_target,
@@ -1068,7 +1129,21 @@ impl<'a> Planner<'a> {
                 if classify_reparse(&entry.info, refused, &child_source).is_some() {
                     continue;
                 }
-                if let Some(refusal) = check_file_features(&entry.info, &dest_volume.caps, mode) {
+                // An enumeration cannot report named streams. Where the
+                // destination would drop them, the file itself is asked.
+                let child_info = if dest_volume.caps.named_streams {
+                    entry.info
+                } else {
+                    let info = self.fs.stat(&child_source)?;
+                    if info.identity != Some(child_identity) {
+                        return Err(PlanError::Io(format!(
+                            "{} changed while the operation was being planned",
+                            child_source.display()
+                        )));
+                    }
+                    info
+                };
+                if let Some(refusal) = check_file_features(&child_info, &dest_volume.caps, mode) {
                     refused.push(RefusedItem {
                         path: child_source,
                         refusal,
@@ -1080,15 +1155,16 @@ impl<'a> Planner<'a> {
                 {
                     return Err(PlanError::SourceIsDestination(child_target));
                 }
-                let cover_root = root_of_cover(covered, source_dir);
-                covered.entry(child_identity).or_insert(cover_root);
-                *total_bytes += entry.info.size + entry.info.alt_stream_bytes;
+                covered
+                    .entry(child_identity)
+                    .or_insert_with(|| cover_root.to_path_buf());
+                *total_bytes += child_info.size + child_info.alt_stream_bytes;
                 steps.push(Step::CopyFile {
                     source: child_source.clone(),
                     source_identity: Some(child_identity),
                     destination: child_target.clone(),
                     parent_identity: child_parent_identity,
-                    size: entry.info.size,
+                    size: child_info.size,
                     verify: mode.is_move(),
                 });
                 if mode.is_move() {
@@ -1097,12 +1173,12 @@ impl<'a> Planner<'a> {
                         source_identity: Some(child_identity),
                     });
                 }
-                report_copy_loss(&entry.info, &dest_volume.caps, mode, &child_source, losses);
+                report_copy_loss(&child_info, &dest_volume.caps, mode, &child_source, losses);
                 record_conflict_if_taken(
                     self.fs,
                     &child_target,
                     &child_source,
-                    entry.info.size,
+                    child_info.size,
                     false,
                     conflicts,
                 )?;
@@ -1111,7 +1187,8 @@ impl<'a> Planner<'a> {
         if !merged {
             steps.push(Step::ApplyDirTimes {
                 path: target_dir.to_path_buf(),
-                times: source_info_times(self.fs, source_dir)?,
+                times: source_info.times,
+                attrs: source_info.attrs.only(Attrs::KEPT_BY_FOLDERS),
             });
         }
         if mode.is_move() {
@@ -1122,6 +1199,48 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    /// Every folder the destination lies in, by identity, the destination included:
+    /// as the path spells it, and as it really is once links, `subst` and mapped
+    /// drives are followed (review §6).
+    fn destination_ancestry(
+        &mut self,
+        destination_dir: &Path,
+    ) -> Result<BTreeSet<FileIdentity>, PlanError> {
+        let mut ancestry = BTreeSet::new();
+        let mut through_link = false;
+        for dir in destination_dir.ancestors() {
+            if let Ok(info) = self.fs.stat(dir) {
+                through_link |= info.reparse.is_some();
+                ancestry.extend(info.identity);
+            }
+        }
+        match self.fs.final_path(destination_dir) {
+            Ok(real) => {
+                if real != destination_dir {
+                    for dir in real.ancestors() {
+                        if let Ok(info) = self.fs.stat(dir) {
+                            ancestry.extend(info.identity);
+                        }
+                    }
+                }
+            }
+            // Some volumes cannot name a path back. Without a link on the way the
+            // spelled path is enough; with one, "inside the source" is unprovable.
+            Err(_) if !through_link => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(ancestry)
+    }
+
+    /// Whether `path` really lies under `folder`, links and drive aliases
+    /// followed. Unknown counts as inside: the item is listed, not handled twice.
+    fn lies_inside(&mut self, path: &Path, folder: &Path) -> bool {
+        match (self.fs.final_path(path), self.fs.final_path(folder)) {
+            (Ok(path), Ok(folder)) => path.starts_with(folder),
+            _ => true,
+        }
+    }
+
     /// Record every identity under `dir` as covered by its outermost selected
     /// root, without planning any steps — a same-volume folder move renames
     /// the whole subtree with one step, so a nested selection must be refused
@@ -1129,23 +1248,26 @@ impl<'a> Planner<'a> {
     /// but never traversed (PLAN §5.4).
     fn cover_subtree(
         &mut self,
+        cover_root: &Path,
         dir: &Path,
         covered: &mut BTreeMap<FileIdentity, PathBuf>,
     ) -> Result<(), PlanError> {
         let info = self.fs.stat(dir)?;
         if let Some(identity) = info.identity {
-            let root = root_of_cover(covered, dir);
-            covered.entry(identity).or_insert(root);
+            covered
+                .entry(identity)
+                .or_insert_with(|| cover_root.to_path_buf());
         }
-        if info.is_dir() && info.reparse.is_none() {
+        if info.is_dir() && !info.is_link_or_placeholder() {
             let entries = self.fs.read_dir(dir)?;
             for entry in entries {
                 let child = dir.join(&entry.name);
                 if entry.info.is_dir() {
-                    self.cover_subtree(&child, covered)?;
+                    self.cover_subtree(cover_root, &child, covered)?;
                 } else if let Some(child_identity) = entry.info.identity {
-                    let root = root_of_cover(covered, dir);
-                    covered.entry(child_identity).or_insert(root);
+                    covered
+                        .entry(child_identity)
+                        .or_insert_with(|| cover_root.to_path_buf());
                 }
             }
         }
@@ -1176,21 +1298,7 @@ impl Mode {
     }
 }
 
-/// The covering root for identities under `source_dir`: an already-selected
-/// top-level source if one covers it, else the directory itself (which is being
-/// selected now).
-fn root_of_cover(covered: &BTreeMap<FileIdentity, PathBuf>, source_dir: &Path) -> PathBuf {
-    let mut ancestor: Option<&Path> = Some(source_dir);
-    while let Some(dir) = ancestor {
-        if covered.values().any(|root| root.as_path() == dir) {
-            return dir.to_path_buf();
-        }
-        ancestor = dir.parent();
-    }
-    source_dir.to_path_buf()
-}
-
-/// Classify a reparse point: this slice refuses every kind up front, listed.
+/// Classify a reparse point, file or folder: every kind is refused up front, listed.
 /// Placeholder attributes refuse even without a reparse tag, and never hydrate.
 fn classify_reparse(info: &FileInfo, refused: &mut Vec<RefusedItem>, path: &Path) -> Option<()> {
     if let Some(reparse) = info.reparse {
@@ -1275,14 +1383,6 @@ fn existing_identity_of(fs: &mut dyn Fs, path: &Path) -> Result<Option<FileIdent
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
-}
-
-fn source_info_size(fs: &mut dyn Fs, path: &Path) -> Result<u64, PlanError> {
-    Ok(fs.stat(path)?.size)
-}
-
-fn source_info_times(fs: &mut dyn Fs, path: &Path) -> Result<Times, PlanError> {
-    Ok(fs.stat(path)?.times)
 }
 
 /// A name's length the way Windows measures it: UTF-16 code units.

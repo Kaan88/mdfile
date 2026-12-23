@@ -250,7 +250,21 @@ fn crash_and_resume_case(
     // and report, never claim completion. Pinned per cell so a regression
     // that quietly turns a clean cell into kept-and-reported (or the
     // reverse) cannot pass.
-    let kept_before: Vec<(PathBuf, Option<Vec<u8>>)> = uncertain
+    // The other asks name files too: a foreign file at the destination, and a
+    // changed source with whatever stands at its destination.
+    let mut kept_paths = uncertain.clone();
+    for (found, step) in reconciliation.steps.iter().zip(&reconciliation.working) {
+        if matches!(
+            found.verdict,
+            StepVerdict::Foreign | StepVerdict::SourceChanged { .. }
+        ) {
+            kept_paths.push(step.primary_path().to_path_buf());
+            if let Step::CopyFile { source, .. } | Step::Rename { from: source, .. } = step {
+                kept_paths.push(source.clone());
+            }
+        }
+    }
+    let kept_before: Vec<(PathBuf, Option<Vec<u8>>)> = kept_paths
         .iter()
         .map(|path| (path.clone(), fake.contents(path)))
         .collect();
@@ -375,12 +389,22 @@ fn resume_matches_uninterrupted(
     request: &Request,
     kind: OpKind,
     roots: &[&str],
+    completed_floor: usize,
 ) {
     let decisions = skip_decisions();
     let clean = snapshot_clean(name, fixture, request, &decisions, roots);
+    let mut completed = 0;
     for k in 1..=clean.total_calls + 2 {
-        crash_and_resume_case(name, k, fixture, request, &decisions, kind, &clean);
+        let arm = crash_and_resume_case(name, k, fixture, request, &decisions, kind, &clean);
+        completed += usize::from(arm.resumed.is_some_and(|outcome| outcome.completed));
     }
+    // Every arm is checked against its own verdicts, so a classifier that began to
+    // ask everywhere would still pass them. This is what it would not pass.
+    assert!(
+        completed >= completed_floor,
+        "{name}: only {completed} crash points resumed to the finished tree, \
+         {completed_floor} did when this was pinned"
+    );
 }
 
 #[test]
@@ -391,6 +415,7 @@ fn resume_matches_uninterrupted_copy_file() {
         &copy_req(&["C:/src/f1.txt"], "C:/dst"),
         OpKind::Copy,
         &["C:/src", "C:/dst"],
+        15,
     );
 }
 
@@ -402,6 +427,7 @@ fn resume_matches_uninterrupted_copy_folder() {
         &copy_req(&["C:/src/sub"], "C:/dst"),
         OpKind::Copy,
         &["C:/src", "C:/dst"],
+        41,
     );
 }
 
@@ -413,6 +439,7 @@ fn resume_matches_uninterrupted_move_cross_file() {
         &move_req(&["C:/src/f2.txt"], "D:/dst"),
         OpKind::Move,
         &["C:/src", "D:/dst"],
+        27,
     );
 }
 
@@ -424,6 +451,7 @@ fn resume_matches_uninterrupted_move_cross_folder() {
         &move_req(&["C:/src/sub"], "D:/dst"),
         OpKind::Move,
         &["C:/src", "D:/dst"],
+        73,
     );
 }
 
@@ -435,6 +463,7 @@ fn resume_matches_uninterrupted_move_same_volume() {
         &move_req(&["C:/src/f1.txt"], "C:/dst"),
         OpKind::Move,
         &["C:/src", "C:/dst"],
+        14,
     );
 }
 
@@ -451,6 +480,7 @@ fn resume_matches_uninterrupted_rename() {
         },
         OpKind::Rename,
         &["C:/src"],
+        18,
     );
 }
 
@@ -465,7 +495,82 @@ fn resume_matches_uninterrupted_new_folder() {
         },
         OpKind::NewFolder,
         &["C:/dst"],
+        9,
     );
+}
+
+/// The world moves between the crash and the resume, at every crash point: another
+/// file at the destination, an edited source, a replaced source. Whatever was put
+/// there is still there afterwards, byte for byte, and a changed source keeps
+/// whatever stood at its destination.
+#[test]
+fn what_changed_after_a_crash_is_never_consumed() {
+    let (source, destination) = ("C:/src/f2.txt", "D:/dst/f2.txt");
+    let request = move_req(&[source], "D:/dst");
+    let decisions = skip_decisions();
+    let mut probe = fixture_move_cross();
+    do_run(&mut probe, &request, &decisions, &journal(1)).expect("the clean run");
+    type Plant = fn(&mut FakeFs, &str);
+    let plants: [(&str, &str, Plant); 3] = [
+        ("foreign destination", destination, |fake, path| {
+            fake.replace_file(path, b"planted".to_vec());
+        }),
+        ("edited source", source, |fake, path| {
+            fake.overwrite_file(path, b"planted".to_vec());
+        }),
+        ("replaced source", source, |fake, path| {
+            fake.replace_file(path, b"planted".to_vec());
+        }),
+    ];
+    for (name, planted_at, plant) in plants {
+        let (mut asked, mut reached) = (0, 0);
+        for k in 1..=probe.calls() {
+            let context = format!("{name} k={k}");
+            let mut fake = crashed_world(fixture_move_cross, &request, &decisions, k);
+            if fake.contents(Path::new(planted_at)).is_none() {
+                continue;
+            }
+            plant(&mut fake, planted_at);
+            let before = [source, destination].map(|path| fake.contents(Path::new(path)));
+            let Ok(reconciliation) = reconcile(&mut fake, &journal(1)) else {
+                continue;
+            };
+            reached += 1;
+            let ask = reconciliation.steps.iter().any(|found| {
+                matches!(
+                    found.verdict,
+                    StepVerdict::Foreign | StepVerdict::SourceChanged { .. }
+                )
+            });
+            let _ = Engine::new(&mut fake).resume(
+                &reconciliation,
+                &journal(2),
+                &decisions,
+                true,
+                resume_now(),
+                &mut ResumeProgress,
+            );
+            let after = [source, destination].map(|path| fake.contents(Path::new(path)));
+            if ask {
+                // mdfile's own unfinished copy may still be redone from an edited
+                // source; the planted file itself stays where it was put.
+                asked += 1;
+                let planted = usize::from(planted_at == destination);
+                assert_eq!(after[planted], before[planted], "{context}");
+                assert!(after[0].is_some(), "{context}: the source stays");
+            }
+            // An edited source may still move, edit and all, when nothing had been
+            // copied yet. Its content exists somewhere either way.
+            assert!(
+                after.contains(&Some(b"planted".to_vec())),
+                "{context}: the planted content is gone: {after:?}"
+            );
+        }
+        assert!(
+            reached > 5 && asked > 0,
+            "{name}: {asked} asks of {reached}"
+        );
+    }
 }
 
 // ---- idempotence and retention ----

@@ -85,15 +85,16 @@ pub enum Record {
     },
     /// A planned directory exists after `create_dir`.
     FolderCreated { step: usize, path: String },
-    /// A directory's times were applied after its contents.
+    /// A directory's times and attributes were applied after its contents.
     DirTimesApplied { step: usize },
-    /// An empty source (or undo) directory was removed. `times` carries the
-    /// directory's own times, so undo can recreate a moved source folder as
+    /// An empty source (or undo) directory was removed. `times` and `attrs`
+    /// carry the directory's own, so undo can recreate a moved source folder as
     /// it was (PLAN §5.4: a source folder is gone: recreate it).
     DirRemoved {
         step: usize,
         path: String,
         times: super::fs::Times,
+        attrs: super::fs::Attrs,
     },
     /// A cancel was requested; the in-flight file ended cancelled.
     Cancelled { step: usize },
@@ -265,13 +266,19 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
         Record::DirTimesApplied { step } => {
             body.push_str(&format!("{{\"step\":{}}}", step));
         }
-        Record::DirRemoved { step, path, times } => {
+        Record::DirRemoved {
+            step,
+            path,
+            times,
+            attrs,
+        } => {
             body.push_str(&format!(
-                "{{\"step\":{},\"path\":{},\"created\":{},\"modified\":{}}}",
+                "{{\"step\":{},\"path\":{},\"created\":{},\"modified\":{},\"attrs\":{}}}",
                 step,
                 json_string(path),
                 times.created,
-                times.modified
+                times.modified,
+                attrs.only(super::fs::Attrs::KEPT_BY_FOLDERS).bits()
             ));
         }
         Record::Cancelled { step } => {
@@ -588,6 +595,7 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
                 created: field_i64(payload, "created")?,
                 modified: field_i64(payload, "modified")?,
             },
+            attrs: super::fs::Attrs::folder_bits(field_u64(payload, "attrs").unwrap_or(0)),
         }),
         "K" => Some(Record::Cancelled {
             step: field_usize(payload, "step")?,

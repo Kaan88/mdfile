@@ -42,7 +42,7 @@
 //! what keep a reused identity from being mistaken for the same file.
 
 use super::OpKind;
-use super::fs::{FileIdentity, Fs, Times};
+use super::fs::{Attrs, FileIdentity, Fs, TIME_TOLERANCE_SECS, Times};
 use super::journal::{JournalEnd, Record, read_journal_checked};
 use super::plan::Step;
 use std::collections::BTreeMap;
@@ -107,9 +107,9 @@ pub struct StepReconciliation {
     pub state: StepState,
     pub verdict: StepVerdict,
     pub dest_identity: Option<FileIdentity>,
-    /// The times a `DirRemoved` record carried for this step, so a resume
-    /// that re-records the removal can preserve what undo would restore.
-    pub dir_times: Option<Times>,
+    /// The times and attributes a `DirRemoved` record carried for this step, so a
+    /// resume that re-records the removal can preserve what undo would restore.
+    pub dir_info: Option<(Times, Attrs)>,
 }
 
 /// A flushed `DeleteIntent`, carried to the resume executor verbatim: the
@@ -273,7 +273,7 @@ struct StepFold {
     folder_created: bool,
     dir_times_applied: bool,
     dir_removed: bool,
-    dir_times: Option<Times>,
+    dir_info: Option<(Times, Attrs)>,
     source_deleted: bool,
     delete_intent: Option<DeleteIntentRecord>,
     cancelled: bool,
@@ -390,7 +390,9 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
                     _ => classify_folder_path(fs, path),
                 }
             }
-            Step::ApplyDirTimes { path, times } => classify_dir_times(fs, path, *times),
+            Step::ApplyDirTimes { path, times, attrs } => {
+                classify_dir_times(fs, path, *times, *attrs)
+            }
             _ if state == StepState::Completed => StepVerdict::Completed,
             _ => classify_step(
                 fs,
@@ -413,7 +415,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
             state,
             verdict,
             dest_identity: fold.dest_identity,
-            dir_times: fold.dir_times,
+            dir_info: fold.dir_info,
         });
     }
 
@@ -477,10 +479,12 @@ fn fold_record(
                 fold.dir_times_applied = true;
             }
         }
-        Record::DirRemoved { step, times, .. } => {
+        Record::DirRemoved {
+            step, times, attrs, ..
+        } => {
             if let Some(fold) = folds.get_mut(*step) {
                 fold.dir_removed = true;
-                fold.dir_times = Some(*times);
+                fold.dir_info = Some((*times, *attrs));
             }
         }
         Record::SourceDeleted { step } => {
@@ -623,7 +627,7 @@ fn classify_step(
             ..
         } => classify_rename(fs, from, *source_identity, to, predecessor_done),
         Step::CreateDir { path, .. } => classify_folder_path(fs, path),
-        Step::ApplyDirTimes { path, times } => classify_dir_times(fs, path, *times),
+        Step::ApplyDirTimes { path, times, attrs } => classify_dir_times(fs, path, *times, *attrs),
         Step::DeleteSource {
             source,
             source_identity,
@@ -671,14 +675,14 @@ fn classify_folder_path(fs: &mut dyn Fs, path: &Path) -> StepVerdict {
     }
 }
 
-/// An ApplyDirTimes step: the goal state is the times themselves, so the
-/// folder being there is not enough — the step's recorded times are compared
+/// An ApplyDirTimes step: the goal state is the times and attributes themselves,
+/// so the folder being there is not enough — the recorded ones are compared
 /// against the live ones. A folder whose times were applied but whose line
 /// was lost to the crash classifies as complete just the same.
-fn classify_dir_times(fs: &mut dyn Fs, path: &Path, times: Times) -> StepVerdict {
+fn classify_dir_times(fs: &mut dyn Fs, path: &Path, times: Times, attrs: Attrs) -> StepVerdict {
     match fs.stat(path) {
         Ok(info) if info.is_dir() => {
-            if info.times == times {
+            if info.times == times && info.attrs.only(Attrs::KEPT_BY_FOLDERS) == attrs {
                 StepVerdict::Completed
             } else {
                 StepVerdict::NotStarted
@@ -1007,10 +1011,20 @@ fn classify_completed_copy(fs: &mut dyn Fs, step: &Step, fold: &StepFold) -> Ste
         // The content the line recorded is still there: the step is done.
         return StepVerdict::Completed;
     }
-    // The bytes differ from what the line recorded: only the recorded
-    // destination identity makes the file ours to redo.
+    // The bytes differ from what the line recorded. The recorded identity says the
+    // file began as ours, not that nobody has worked in it since: a finished copy
+    // carries its source's modified date, a power cut keeps that date, and an edit
+    // moves it. Only the untouched one is ours to redo.
     match (fold.dest_identity, info.identity) {
         (Some(recorded_identity), Some(actual)) if actual == recorded_identity => {
+            let still_dated_as_copied = fs.stat(source).map(|source| {
+                source.times.modified.abs_diff(info.times.modified) <= TIME_TOLERANCE_SECS
+            });
+            if let Ok(false) = still_dated_as_copied {
+                return StepVerdict::Uncertain {
+                    reason: "the copy was changed after it finished; kept as it is".to_string(),
+                };
+            }
             match restart_source_check(fs, source, *source_identity) {
                 Some(ask) => ask,
                 None => StepVerdict::OursIncomplete,
@@ -1736,6 +1750,7 @@ mod tests {
         };
         let times_step = |path: &str| Step::ApplyDirTimes {
             path: PathBuf::from(path),
+            attrs: Attrs::default(),
             times: Times {
                 created: 100,
                 modified: 200,

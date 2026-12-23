@@ -20,15 +20,17 @@
 //! uses ([`super::run`]'s `delete_source_verified`), so a crash during an
 //! undo leaves the same kind of truthful record as any other operation.
 //!
-//! Known gaps, honestly: directory times of folders the operation created
-//! are not carried on FolderCreated records (only source folders ride their
-//! DirRemoved times back); the 30-day history and the Operations panel are
-//! later slices; undoing an undo is not this slice's job — it needs the undo
-//! journal to carry its own plan record first.
+//! Source folders a move removed come back too, empty ones included, and take their
+//! dates and attributes back after everything is in them.
+//!
+//! Known gaps, honestly: the 30-day history and the Operations panel are later
+//! slices; undoing an undo is not this slice's job — it needs the undo journal to
+//! carry its own plan record first.
 
 use super::fs::{ContentFingerprint, CopyProgress, Flow, Fs};
 use super::journal::{JournalWriter, Record, read_journal_checked};
 use super::plan::Step;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -152,7 +154,7 @@ pub fn undo(
     let mut actions: Vec<UndoAction> = Vec::new();
     // Source folders the forward move removed, with the times that rode on
     // their DirRemoved records: move-back recreates them as they were.
-    let mut dir_times: std::collections::BTreeMap<PathBuf, super::fs::Times> = Default::default();
+    let mut dir_info: BTreeMap<PathBuf, (super::fs::Times, super::fs::Attrs)> = Default::default();
     // Items decided against at build time (an uncertain-fate move copy that
     // must stay), reported before any action runs.
     let mut pre_kept: Vec<ItemOutcome> = Vec::new();
@@ -265,11 +267,13 @@ pub fn undo(
                 });
                 let _ = step;
             }
-            Record::DirRemoved { path, times, .. } => {
+            Record::DirRemoved {
+                path, times, attrs, ..
+            } => {
                 // A source folder the forward move emptied and removed: its
-                // times ride on the record, so a move-back can recreate it
+                // times and attributes ride on the record, so a move-back can recreate it
                 // as it was (review §4, gate 25's shape).
-                dir_times.insert(PathBuf::from(path), *times);
+                dir_info.insert(PathBuf::from(path), (*times, *attrs));
             }
             _ => {}
         }
@@ -344,6 +348,8 @@ pub fn undo(
         completed: true,
     };
 
+    // Source folders this undo brings back, whatever brought them back.
+    let mut recreated: BTreeSet<PathBuf> = BTreeSet::new();
     for action in &actions {
         if writer.failed() {
             // The undo journal is dead: nothing else runs, exactly as a
@@ -351,7 +357,7 @@ pub fn undo(
             outcome.completed = false;
             return Err(UndoError::Journal(super::run::JOURNAL_DEAD.to_string()));
         }
-        match execute_action(fs, action, &mut writer, now, &dir_times) {
+        match execute_action(fs, action, &mut writer, now, &mut recreated) {
             Ok(Some(kept_reason)) => outcome.kept.push(ItemOutcome::Kept {
                 path: action_path(action),
                 reason: kept_reason,
@@ -371,11 +377,76 @@ pub fn undo(
         }
     }
 
+    restore_source_folders(fs, &dir_info, recreated, &mut writer, &mut outcome)?;
+
     writer.flush(fs).map_err(|error| {
         outcome.completed = false;
         UndoError::Journal(format_io(undo_journal, &error))
     })?;
     Ok(outcome)
+}
+
+/// Bring back the source folders the move removed: the ones no file needed (an
+/// empty folder) are created here, and every recreated folder takes its dates and
+/// attributes back last, deepest first, because filling a folder changes its date.
+fn restore_source_folders(
+    fs: &mut dyn Fs,
+    dir_info: &BTreeMap<PathBuf, (super::fs::Times, super::fs::Attrs)>,
+    mut recreated: BTreeSet<PathBuf>,
+    writer: &mut JournalWriter,
+    outcome: &mut UndoOutcome,
+) -> Result<(), UndoError> {
+    let mut keep = |path: &Path, reason: String| {
+        outcome.completed = false;
+        outcome.kept.push(ItemOutcome::Kept {
+            path: path.to_path_buf(),
+            reason,
+        });
+    };
+    // Path order puts a parent before what it holds.
+    for dir in dir_info.keys() {
+        match fs.stat(dir) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                keep(
+                    dir,
+                    format!("the source folder could not be inspected: {error}"),
+                );
+                continue;
+            }
+        }
+        if let Err(error) = fs.create_dir(dir) {
+            keep(
+                dir,
+                format!("the source folder could not be recreated: {error}"),
+            );
+            continue;
+        }
+        recreated.insert(dir.clone());
+        writer
+            .write_now(
+                fs,
+                &Record::FolderCreated {
+                    step: 0,
+                    path: dir.to_string_lossy().to_string(),
+                },
+            )
+            .map_err(|error| UndoError::Journal(error.to_string()))?;
+    }
+    for dir in recreated.iter().rev() {
+        if let Some((times, attrs)) = dir_info.get(dir)
+            && let Err(error) = fs.set_dir_info(dir, *times, *attrs)
+        {
+            keep(
+                dir,
+                format!(
+                    "the recreated folder could not take its dates and attributes back: {error}"
+                ),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn action_path(action: &UndoAction) -> PathBuf {
@@ -394,7 +465,7 @@ fn execute_action(
     action: &UndoAction,
     writer: &mut JournalWriter,
     now: Instant,
-    dir_times: &std::collections::BTreeMap<PathBuf, super::fs::Times>,
+    recreated: &mut BTreeSet<PathBuf>,
 ) -> Result<Option<String>, super::run::DeleteSourceError> {
     match action {
         UndoAction::DeleteCopy {
@@ -415,7 +486,7 @@ fn execute_action(
             fingerprint,
             writer,
             now,
-            dir_times,
+            recreated,
         ),
         UndoAction::RenameBack { from, to } => {
             if fs.stat(from).is_err() {
@@ -455,6 +526,7 @@ fn execute_action(
                                 step: 0,
                                 path: path.to_string_lossy().to_string(),
                                 times: Default::default(),
+                                attrs: Default::default(),
                             },
                         )
                         .map_err(|error| {
@@ -513,7 +585,7 @@ fn move_back(
     fingerprint: &Option<Vec<u8>>,
     writer: &mut JournalWriter,
     now: Instant,
-    dir_times: &std::collections::BTreeMap<PathBuf, super::fs::Times>,
+    recreated: &mut BTreeSet<PathBuf>,
 ) -> Result<Option<String>, super::run::DeleteSourceError> {
     // The copy must still be ours before anything is written back.
     let copy_info = match fs.stat(copy) {
@@ -553,16 +625,8 @@ fn move_back(
                 dir.display()
             )));
         }
-        // The folder comes back as it was: the forward move's DirRemoved
-        // record carried its times (review §4, gate 25's shape).
-        if let Some(times) = dir_times.get(dir)
-            && let Err(error) = fs.set_dir_times(dir, *times)
-        {
-            return Err(super::run::DeleteSourceError::Failed(format!(
-                "the recreated folder {} could not take its times back: {error}",
-                dir.display()
-            )));
-        }
+        // Its dates and attributes come back once everything is in it.
+        recreated.insert(dir.clone());
     }
     match fs.copy_file(copy, source, &mut NoProgress) {
         Ok(()) => {}
@@ -592,6 +656,11 @@ fn move_back(
                 "the moved-back file could not be read: {error}"
             )));
         }
+    }
+    if let Err(reason) = super::run::verify_metadata(fs, copy, source) {
+        return Err(super::run::DeleteSourceError::Failed(format!(
+            "both files are kept: {reason}"
+        )));
     }
     // Now the copy at the destination goes away, through the verified hold,
     // proven to be the file the journal recorded.

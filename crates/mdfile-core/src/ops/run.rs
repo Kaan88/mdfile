@@ -28,6 +28,9 @@
 //! the hold's identity must still be that file, and the source's content must
 //! still match what was verified, or the deletion is refused and the source
 //! stays (gates 9 and 10 of the review's acceptance table).
+//! Verification itself also compares what content cannot show, attributes and the
+//! modified date ([`metadata_kept`]): a destination that dropped one keeps the
+//! move from finishing instead of losing it quietly.
 //!
 //! # Cancellation
 //!
@@ -59,7 +62,7 @@
 //! window, and holding the source across the whole copy is the real
 //! adapter's job (review §1's full shape).
 
-use super::fs::{CopyProgress, FileIdentity, Flow, Fs, Times};
+use super::fs::{Attrs, CopyProgress, FileIdentity, FileInfo, Flow, Fs, Times, metadata_kept};
 use super::journal::{JournalWriter, Record};
 use super::plan::{Conflict, ConflictChoice, Decisions, Plan, PlanError, Planner, Request, Step};
 use super::recover::{Reconciliation, StepState, StepVerdict};
@@ -319,8 +322,16 @@ impl<'a> Engine<'a> {
                     &mut journal,
                     &mut outcome,
                 ),
-                Step::ApplyDirTimes { path, times } => {
-                    self.run_apply_dir_times(index, path, *times, &mut journal, &mut outcome, now);
+                Step::ApplyDirTimes { path, times, attrs } => {
+                    self.run_apply_dir_times(
+                        index,
+                        path,
+                        *times,
+                        *attrs,
+                        &mut journal,
+                        &mut outcome,
+                        now,
+                    );
                 }
                 Step::DeleteSource {
                     source,
@@ -455,7 +466,13 @@ enum ResumeAction {
     /// A copy the crashed journal recorded done, with the live evidence
     /// re-proven at decision time: resume re-records it into the fresh
     /// journal so the next reconciliation sees why the step counts as done.
-    RecordedCopy { size: u64, fingerprint: Vec<u8> },
+    /// `identity` is the live file's, carried over only where the crashed journal
+    /// recorded the same one, so undo keeps its ownership proof.
+    RecordedCopy {
+        size: u64,
+        fingerprint: Vec<u8>,
+        identity: Option<FileIdentity>,
+    },
 }
 
 impl<'a> Engine<'a> {
@@ -588,12 +605,18 @@ impl<'a> Engine<'a> {
                         // Re-prove the live content now so the fresh journal
                         // can carry it: the next reconciliation of THIS
                         // journal must see why the step counts as done.
-                        match self.fs.stat(destination).map(|info| {
-                            self.fs.fingerprint(destination).map(|fp| (info.size, fp.0))
-                        }) {
-                            Ok(Ok((size, fingerprint))) => {
-                                ResumeAction::RecordedCopy { size, fingerprint }
-                            }
+                        match self
+                            .fs
+                            .stat(destination)
+                            .map(|info| self.fs.fingerprint(destination).map(|fp| (info, fp.0)))
+                        {
+                            Ok(Ok((info, fingerprint))) => ResumeAction::RecordedCopy {
+                                size: info.size,
+                                fingerprint,
+                                identity: found
+                                    .dest_identity
+                                    .filter(|recorded| info.identity == Some(*recorded)),
+                            },
                             // The world moved since reconciliation: run the
                             // copy and let the ordinary path report.
                             _ => ResumeAction::Run,
@@ -817,9 +840,25 @@ impl<'a> Engine<'a> {
                 // reconciliation (and undo) sees why the step counts as
                 // done, not just what this run added.
                 (
-                    ResumeAction::RecordedCopy { size, fingerprint },
+                    ResumeAction::RecordedCopy {
+                        size,
+                        fingerprint,
+                        identity,
+                    },
                     Step::CopyFile { verify, .. },
                 ) => {
+                    if let Some(identity) = identity
+                        && let Err(error) = journal.append(
+                            self.fs,
+                            Record::DestIdentity {
+                                step: index,
+                                identity: *identity,
+                            },
+                            now,
+                        )
+                    {
+                        fail_journal(&mut outcome, step.primary_path(), error);
+                    }
                     if let Err(error) = journal.append(
                         self.fs,
                         Record::Copied {
@@ -885,7 +924,7 @@ impl<'a> Engine<'a> {
                     // it was. (Times are `None` only when the record itself
                     // was absent — then the folder was not this job's to
                     // remove, and no record is written.)
-                    let Some(times) = found_dir_times(reconciliation, index) else {
+                    let Some((times, attrs)) = found_dir_info(reconciliation, index) else {
                         continue;
                     };
                     if let Err(error) = journal.append(
@@ -894,6 +933,7 @@ impl<'a> Engine<'a> {
                             step: index,
                             path: path.to_string_lossy().to_string(),
                             times,
+                            attrs,
                         },
                         now,
                     ) {
@@ -1141,8 +1181,16 @@ impl<'a> Engine<'a> {
                         &mut outcome,
                     );
                 }
-                (_, Step::ApplyDirTimes { path, times }) => {
-                    self.run_apply_dir_times(index, path, *times, &mut journal, &mut outcome, now);
+                (_, Step::ApplyDirTimes { path, times, attrs }) => {
+                    self.run_apply_dir_times(
+                        index,
+                        path,
+                        *times,
+                        *attrs,
+                        &mut journal,
+                        &mut outcome,
+                        now,
+                    );
                 }
                 (
                     _,
@@ -1359,14 +1407,28 @@ impl<'a> Engine<'a> {
             });
             return;
         }
-        if let Err(error) = journal.write_now(
-            self.fs,
-            &Record::Copied {
-                step: index,
-                size: info.size,
-                fingerprint: fingerprint.0.clone(),
-            },
-        ) {
+        // The identity undo and a later recovery prove ownership against, read
+        // from the file whose content was just matched.
+        let identity_line = match info.identity {
+            Some(identity) => journal.write_now(
+                self.fs,
+                &Record::DestIdentity {
+                    step: index,
+                    identity,
+                },
+            ),
+            None => Ok(()),
+        };
+        if let Err(error) = identity_line.and_then(|()| {
+            journal.write_now(
+                self.fs,
+                &Record::Copied {
+                    step: index,
+                    size: info.size,
+                    fingerprint: fingerprint.0.clone(),
+                },
+            )
+        }) {
             fail_journal(outcome, destination, error);
             drop_paired_delete(steps, position, dropped_deletions);
             return;
@@ -1418,6 +1480,15 @@ impl<'a> Engine<'a> {
             outcome.failed.push(Failed {
                 path: source.to_path_buf(),
                 reason: "the survivor no longer matches its source".to_string(),
+            });
+            outcome.sources_left.push(source.to_path_buf());
+            drop_paired_delete(steps, position, dropped_deletions);
+            return;
+        }
+        if let Err(reason) = self.metadata_landed(source, destination) {
+            outcome.failed.push(Failed {
+                path: source.to_path_buf(),
+                reason,
             });
             outcome.sources_left.push(source.to_path_buf());
             drop_paired_delete(steps, position, dropped_deletions);
@@ -1476,6 +1547,12 @@ impl<'a> Engine<'a> {
             return;
         }
         outcome.renamed += 1;
+    }
+
+    /// Whether a move's copy kept its source's attributes and modified date, which
+    /// the content comparison cannot see. The reason names what is missing.
+    fn metadata_landed(&mut self, source: &Path, copy: &Path) -> Result<(), String> {
+        verify_metadata(self.fs, source, copy)
     }
 
     /// Re-prove a source deletion from disk when no flushed intent stands:
@@ -1539,6 +1616,13 @@ impl<'a> Engine<'a> {
             outcome.failed.push(Failed {
                 path: source.to_path_buf(),
                 reason: "the source and its copy no longer match".to_string(),
+            });
+            return None;
+        }
+        if let Err(reason) = self.metadata_landed(source, destination) {
+            outcome.failed.push(Failed {
+                path: source.to_path_buf(),
+                reason,
             });
             return None;
         }
@@ -1725,11 +1809,20 @@ impl<'a> Engine<'a> {
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let existing_is_dir = self
-                    .fs
-                    .stat(&path)
-                    .map(|info| info.is_dir())
-                    .unwrap_or(false);
+                let existing = self.fs.stat(&path).ok();
+                let existing_is_dir = existing.as_ref().is_some_and(FileInfo::is_dir);
+                // Planning refuses a destination that is a link; this one took the
+                // name since. Merging would write wherever it points.
+                if kind != super::OpKind::NewFolder
+                    && existing.is_some_and(|info| info.is_dir() && info.is_link_or_placeholder())
+                {
+                    fail_item(
+                        outcome,
+                        &path,
+                        "a link took the folder's name during the operation",
+                    );
+                    return;
+                }
                 // A copy or move merging into an existing folder is not a
                 // new folder; anything else at the planned name goes through
                 // the decision, whatever kind asked for the folder (H2).
@@ -2011,6 +2104,15 @@ impl<'a> Engine<'a> {
             let source_digest = self.fs.fingerprint(source);
             match source_digest {
                 Ok(source_digest) if source_digest == fingerprint => {
+                    if let Err(reason) = self.metadata_landed(source, &destination) {
+                        outcome.failed.push(Failed {
+                            path: destination.clone(),
+                            reason,
+                        });
+                        outcome.sources_left.push(source.to_path_buf());
+                        drop_paired_delete(steps, position, dropped_deletions);
+                        return;
+                    }
                     if let Err(error) =
                         journal.append(self.fs, Record::Verified { step: index }, now)
                     {
@@ -2145,16 +2247,18 @@ impl<'a> Engine<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_apply_dir_times(
         &mut self,
         index: usize,
         path: &Path,
         times: Times,
+        attrs: Attrs,
         journal: &mut JournalWriter,
         outcome: &mut Outcome,
         now: Instant,
     ) {
-        match self.fs.set_dir_times(path, times) {
+        match self.fs.set_dir_info(path, times, attrs) {
             Ok(()) => {
                 if let Err(error) =
                     journal.append(self.fs, Record::DirTimesApplied { step: index }, now)
@@ -2168,11 +2272,25 @@ impl<'a> Engine<'a> {
             Err(error) => {
                 outcome.failed.push(Failed {
                     path: path.to_path_buf(),
-                    reason: format!("the folder's times could not be applied: {error}"),
+                    reason: format!(
+                        "the folder's dates and attributes could not be applied: {error}"
+                    ),
                 });
             }
         }
     }
+}
+
+/// Compare what a copy kept beside its content ([`metadata_kept`]), reading both
+/// files now. Shared with undo.
+pub(super) fn verify_metadata(fs: &mut dyn Fs, source: &Path, copy: &Path) -> Result<(), String> {
+    let source_info = fs
+        .stat(source)
+        .map_err(|error| format!("the source could not be inspected: {error}"))?;
+    let copy_info = fs
+        .stat(copy)
+        .map_err(|error| format!("the copy could not be inspected: {error}"))?;
+    metadata_kept(&source_info, &copy_info)
 }
 
 /// The destructive primitive, shared with undo: hold the source, prove it is
@@ -2376,12 +2494,13 @@ fn drop_paired_delete(steps: &[(usize, Step)], position: usize, dropped: &mut BT
     }
 }
 
-/// The times a `DirRemoved` record carried for a step, for the accounting.
-fn found_dir_times(reconciliation: &Reconciliation, index: usize) -> Option<Times> {
+/// The times and attributes a `DirRemoved` record carried for a step, for the
+/// accounting.
+fn found_dir_info(reconciliation: &Reconciliation, index: usize) -> Option<(Times, Attrs)> {
     reconciliation
         .steps
         .get(index)
-        .and_then(|found| found.dir_times)
+        .and_then(|found| found.dir_info)
 }
 
 /// The paired `CopyFile` that precedes a `DeleteSource`, if any: the mirror
@@ -2461,11 +2580,20 @@ fn run_remove_dir_if_empty(
     journal: &mut JournalWriter,
     outcome: &mut Outcome,
 ) -> Result<(), ()> {
-    let times = fs.stat(path).map(|info| info.times).ok();
+    // Without its dates and attributes undo could not bring the folder back as it
+    // was, so an unreadable folder stays.
+    let info = match fs.stat(path) {
+        Ok(info) => info,
+        Err(_) => {
+            outcome.sources_left.push(path.to_path_buf());
+            return Ok(());
+        }
+    };
     let record = Record::DirRemoved {
         step: index,
         path: path.to_string_lossy().to_string(),
-        times: times.unwrap_or_default(),
+        times: info.times,
+        attrs: info.attrs.only(Attrs::KEPT_BY_FOLDERS),
     };
     match fs.remove_dir_if_empty(path) {
         Ok(()) => {
