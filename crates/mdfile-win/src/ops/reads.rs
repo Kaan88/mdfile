@@ -31,9 +31,10 @@
 //!   (children, with the volume serial from the same directory handle). Where
 //!   a volume refuses the query (some network paths) the identity is `None`
 //!   and `volume()` reports `identity_comparable == false`, so the planner
-//!   refuses destructive steps there (PLAN §5.4).
-//! - Names are UTF-16 and converted lossily; the engine requires
-//!   UTF-8-representable names, the same honest gap the journal records.
+//!   refuses moves away from it (PLAN §5.4). Such a volume may not list ids either
+//!   (FAT32, exFAT); its folders are then listed with the class every volume has.
+//! - Names are UTF-16. One with an unpaired surrogate has no UTF-8 form; it is listed
+//!   with a name that resembles it, marked so, and the planner refuses it.
 //! - Tests run on the local machine's temp volume, plus a second and a FAT volume
 //!   where `MDFILE_TEST_SECOND_VOLUME` and `MDFILE_TEST_FAT_VOLUME` name one. SMB
 //!   and USB are task 9's real-filesystem acceptance.
@@ -79,13 +80,13 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
     FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-    FILE_NAME_NORMALIZED, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_STREAM_INFO, FileAttributeTagInfo,
-    FileBasicInfo, FileIdExtdDirectoryInfo, FileIdInfo, FileStandardInfo, FileStreamInfo,
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    GetVolumeInformationByHandleW, GetVolumePathNameW, OPEN_EXISTING, ReadFile, VOLUME_NAME_DOS,
-    VOLUME_NAME_GUID,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO,
+    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_STREAM_INFO,
+    FileAttributeTagInfo, FileBasicInfo, FileFullDirectoryInfo, FileIdExtdDirectoryInfo,
+    FileIdInfo, FileStandardInfo, FileStreamInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+    GetVolumePathNameW, OPEN_EXISTING, ReadFile, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_REMOTE, DRIVE_REMOVABLE};
 
@@ -271,13 +272,19 @@ impl WinFs {
 
         let mut entries = Vec::new();
         let mut buf = [0u64; ENUM_BUFFER_U64];
+        let mut with_ids = true;
         loop {
+            let class = if with_ids {
+                FileIdExtdDirectoryInfo
+            } else {
+                FileFullDirectoryInfo
+            };
             // SAFETY: the buffer is 64 KiB of 8-byte-aligned storage, exactly
             // the size passed; the kernel fills complete entries only.
             let ok = unsafe {
                 GetFileInformationByHandleEx(
                     handle,
-                    FileIdExtdDirectoryInfo,
+                    class,
                     buf.as_mut_ptr().cast(),
                     ENUM_BUFFER_BYTES,
                 )
@@ -285,72 +292,67 @@ impl WinFs {
             if ok == 0 {
                 // SAFETY: GetLastError is meaningful immediately after the
                 // failed call above and before any other call.
-                let code = unsafe { GetLastError() };
-                if code == ERROR_NO_MORE_FILES {
-                    break;
+                match unsafe { GetLastError() } {
+                    ERROR_NO_MORE_FILES => break,
+                    ERROR_INVALID_PARAMETER
+                    | ERROR_INVALID_FUNCTION
+                    | ERROR_NOT_SUPPORTED
+                    | ERROR_CALL_NOT_IMPLEMENTED
+                        if with_ids && entries.is_empty() =>
+                    {
+                        with_ids = false;
+                        continue;
+                    }
+                    code => return Err(io_error_from_win32(code)),
                 }
-                return Err(io_error_from_win32(code));
             }
             let mut offset = 0usize;
             loop {
-                // SAFETY: the entry chain lies within the buffer; every
-                // offset is 8-byte aligned as the kernel guarantees.
+                // SAFETY: the entry chain lies within the buffer; every offset is
+                // 8-byte aligned as the kernel guarantees, and the class asked for
+                // says which record is there.
                 let entry = unsafe {
-                    &*buf
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(offset)
-                        .cast::<FILE_ID_EXTD_DIR_INFO>()
+                    let record = buf.as_ptr().cast::<u8>().add(offset);
+                    if with_ids {
+                        ListedEntry::with_id(&*record.cast::<FILE_ID_EXTD_DIR_INFO>())
+                    } else {
+                        ListedEntry::without_id(&*record.cast::<FILE_FULL_DIR_INFO>())
+                    }
                 };
-                let name_chars = entry.FileNameLength as usize / 2;
-                // SAFETY: the name is FileNameLength bytes of UTF-16 stored
-                // inline at `FileName`; the record bounds it.
-                let name_u16 = unsafe {
-                    std::slice::from_raw_parts(
-                        std::ptr::addr_of!(entry.FileName).cast::<u16>(),
-                        name_chars,
-                    )
-                };
-                // Names are UTF-16; lossy conversion records the engine's
-                // UTF-8-representable-names gap instead of failing a listing.
-                let name = String::from_utf16_lossy(name_u16);
-                // This Windows build (10.0.26300) DOES return "." and ".."
-                // records from FileIdExtdDirectoryInfo, contrary to the older
-                // documented behavior the plan's "`.` and `..` are NOT
-                // returned" note assumed. They are not children; skip them.
-                // (Hiding them at the handle with POSIX-semantics opens is a
-                // later refinement.)
-                if name != "." && name != ".." {
-                    let identity = volume.map(|volume| FileIdentity {
-                        volume,
-                        file: u128::from_le_bytes(entry.FileId.Identifier),
-                    });
+                // Both classes list "." and "..", which are no children.
+                let dots = [[0x2E].as_slice(), &[0x2E, 0x2E]];
+                if !dots.contains(&entry.name) {
+                    let (name, name_is_approximate) = match String::from_utf16(entry.name) {
+                        Ok(name) => (name, false),
+                        Err(_) => (String::from_utf16_lossy(entry.name), true),
+                    };
+                    let identity = volume
+                        .zip(entry.file)
+                        .map(|(volume, file)| FileIdentity { volume, file });
                     entries.push(DirEntry {
                         name,
+                        name_is_approximate,
                         info: FileInfo {
                             identity,
-                            size: entry.EndOfFile.max(0) as u64,
+                            size: entry.size.max(0) as u64,
                             // Honest gap (module doc): enumeration cannot
                             // report alternate streams; `stat` is the
                             // exact source.
                             alt_stream_bytes: 0,
                             has_alt_streams: false,
                             times: Times {
-                                created: filetime_to_unix_seconds(entry.CreationTime),
-                                modified: filetime_to_unix_seconds(entry.LastWriteTime),
+                                created: filetime_to_unix_seconds(entry.created),
+                                modified: filetime_to_unix_seconds(entry.modified),
                             },
-                            attrs: attrs_from_windows(entry.FileAttributes),
-                            reparse: reparse_from_windows(
-                                entry.FileAttributes,
-                                entry.ReparsePointTag,
-                            ),
+                            attrs: attrs_from_windows(entry.attributes),
+                            reparse: reparse_from_windows(entry.attributes, entry.tag),
                         },
                     });
                 }
-                if entry.NextEntryOffset == 0 {
+                if entry.next == 0 {
                     break;
                 }
-                offset += entry.NextEntryOffset as usize;
+                offset += entry.next as usize;
             }
         }
         Ok(entries)
@@ -424,7 +426,10 @@ impl WinFs {
 
         // Capabilities are built from what the volume itself reports in the
         // same call (the FILE_* support flags), never from its file system's
-        // name alone.
+        // name alone. The largest file is the exception: no flag says it.
+        let name_length = fs_name.iter().position(|unit| *unit == 0).unwrap_or(0);
+        let fat =
+            ["FAT", "FAT32"].contains(&String::from_utf16_lossy(&fs_name[..name_length]).as_str());
         let caps = VolumeCaps {
             named_streams: flags & FILE_NAMED_STREAMS != 0,
             sparse: flags & FILE_SUPPORTS_SPARSE_FILES != 0,
@@ -438,6 +443,7 @@ impl WinFs {
             identity_comparable: identity_of_handle(handle).is_some(),
             removable: drive_type == DRIVE_REMOVABLE,
             network: drive_type == DRIVE_REMOTE || is_unc(&root),
+            max_file_bytes: fat.then_some(u64::from(u32::MAX)),
         };
 
         Ok(VolumeInfo {
@@ -453,40 +459,9 @@ impl WinFs {
     }
 
     pub(super) fn fingerprint_impl(&mut self, path: &Path) -> io::Result<ContentFingerprint> {
-        // Refuse placeholders before any open: reading one would trigger a
-        // download (PLAN §5.4). Hydrated cloud files (a Placeholder reparse
-        // without the recall bits) read locally by design and are hashed.
-        let info = self.stat_impl(path)?;
-        if info.attrs.contains(Attrs::PLACEHOLDER) {
-            return Err(io::Error::other(
-                "refusing to read a cloud placeholder; it would trigger a download",
-            ));
-        }
-        if info.is_dir() {
-            return Err(io::Error::other("is a directory"));
-        }
-
         let wide = to_wide(path);
-        // Sharing read/write/delete so the verification read never blocks the
-        // file's other users. A link is refused right after.
-        // SAFETY: `wide` is NUL-terminated UTF-16; the other arguments are
-        // plain values and nulls that need nothing.
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io_error_from_last_error());
-        }
-        let _guard = HandleGuard(handle);
-        refuse_followed_link(path, handle)?;
+        let guard = self.open_content(path)?;
+        let handle = guard.0;
 
         let mut hasher = Sha256::new()?;
         // The primary stream is hashed unadorned and first (format spec above).
@@ -498,22 +473,8 @@ impl WinFs {
             hasher.hash_bytes(&utf16_le_bytes(&name_u16))?;
             hasher.hash_bytes(&[0x00, 0x00])?; // the documented NUL terminator
             let stream_wide = wide_with_suffix(&wide, &name_u16);
-            // SAFETY: `stream_wide` is NUL-terminated UTF-16 ("path:name:$DATA").
-            let stream_handle = unsafe {
-                CreateFileW(
-                    stream_wide.as_ptr(),
-                    GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    std::ptr::null(),
-                    OPEN_EXISTING,
-                    0,
-                    std::ptr::null_mut(),
-                )
-            };
-            if stream_handle == INVALID_HANDLE_VALUE {
-                return Err(io_error_from_last_error());
-            }
-            let stream_guard = HandleGuard(stream_handle);
+            let stream_guard = open_to_read(&stream_wide)?;
+            let stream_handle = stream_guard.0;
             let expected = stream_size(stream_handle)?;
             hasher.hash_bytes(&expected.to_le_bytes())?;
             let hashed = hasher.hash_file_to_eof(stream_handle)?;
@@ -530,6 +491,179 @@ impl WinFs {
         let digest = hasher.finish()?;
         Ok(ContentFingerprint(digest.to_vec()))
     }
+
+    pub(super) fn adds_nothing_impl(&mut self, partial: &Path, source: &Path) -> io::Result<bool> {
+        let part = self.open_content(partial)?;
+        let whole = self.open_content(source)?;
+        if !is_part_of(part.0, whole.0)? {
+            return Ok(false);
+        }
+        let known = named_stream_names(whole.0)?;
+        for stream in named_stream_names(part.0)? {
+            if !known.contains(&stream) {
+                return Ok(false);
+            }
+            let part = open_to_read(&wide_with_suffix(&to_wide(partial), &stream))?;
+            let whole = open_to_read(&wide_with_suffix(&to_wide(source), &stream))?;
+            if !is_part_of(part.0, whole.0)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Open a file's own content to read. Sharing everything, so that a verification
+    /// never blocks the file's other users. A link is refused.
+    fn open_content(&mut self, path: &Path) -> io::Result<HandleGuard> {
+        // Refuse placeholders before any open: reading one would trigger a
+        // download (PLAN §5.4). Hydrated cloud files (a Placeholder reparse
+        // without the recall bits) read locally by design.
+        let info = self.stat_impl(path)?;
+        if info.attrs.contains(Attrs::PLACEHOLDER) {
+            return Err(io::Error::other(
+                "refusing to read a cloud placeholder; it would trigger a download",
+            ));
+        }
+        if info.is_dir() {
+            return Err(io::Error::other("is a directory"));
+        }
+        let guard = open_to_read(&to_wide(path))?;
+        refuse_followed_link(path, guard.0)?;
+        Ok(guard)
+    }
+}
+
+/// One listed child, from either record Windows lists them in.
+struct ListedEntry<'a> {
+    name: &'a [u16],
+    file: Option<u128>,
+    size: i64,
+    created: i64,
+    modified: i64,
+    attributes: u32,
+    tag: u32,
+    next: u32,
+}
+
+impl<'a> ListedEntry<'a> {
+    /// # Safety
+    /// `entry` is a record the kernel wrote, with its name stored behind it.
+    unsafe fn with_id(entry: &'a FILE_ID_EXTD_DIR_INFO) -> Self {
+        ListedEntry {
+            // SAFETY: the name is FileNameLength bytes of UTF-16 at `FileName`.
+            name: unsafe {
+                std::slice::from_raw_parts(
+                    std::ptr::addr_of!(entry.FileName).cast::<u16>(),
+                    entry.FileNameLength as usize / 2,
+                )
+            },
+            file: Some(u128::from_le_bytes(entry.FileId.Identifier)),
+            size: entry.EndOfFile,
+            created: entry.CreationTime,
+            modified: entry.LastWriteTime,
+            attributes: entry.FileAttributes,
+            tag: entry.ReparsePointTag,
+            next: entry.NextEntryOffset,
+        }
+    }
+
+    /// # Safety
+    /// As [`Self::with_id`].
+    unsafe fn without_id(entry: &'a FILE_FULL_DIR_INFO) -> Self {
+        ListedEntry {
+            // SAFETY: the name is FileNameLength bytes of UTF-16 at `FileName`.
+            name: unsafe {
+                std::slice::from_raw_parts(
+                    std::ptr::addr_of!(entry.FileName).cast::<u16>(),
+                    entry.FileNameLength as usize / 2,
+                )
+            },
+            file: None,
+            size: entry.EndOfFile,
+            created: entry.CreationTime,
+            modified: entry.LastWriteTime,
+            attributes: entry.FileAttributes,
+            // For a reparse point this field carries its tag.
+            tag: entry.EaSize,
+            next: entry.NextEntryOffset,
+        }
+    }
+}
+
+/// Fill `buf` from `handle` as far as the file goes, and say how far that was.
+fn read_full(handle: HANDLE, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let rest = &mut buf[filled..];
+        let mut read: u32 = 0;
+        // SAFETY: the buffer is passed with its own length; a synchronous
+        // (non-overlapped) handle takes a null OVERLAPPED.
+        if unsafe {
+            ReadFile(
+                handle,
+                rest.as_mut_ptr(),
+                rest.len() as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io_error_from_last_error());
+        }
+        if read == 0 {
+            break;
+        }
+        filled += read as usize;
+    }
+    Ok(filled)
+}
+
+/// Whether every block of the open stream `part` is the same block of `whole`, or
+/// zeros: what a write that never finished, or never reached the disk, leaves.
+fn is_part_of(part: HANDLE, whole: HANDLE) -> io::Result<bool> {
+    const BLOCK: usize = 4096;
+    let mut part_buf = vec![0u8; READ_BUFFER];
+    let mut whole_buf = vec![0u8; READ_BUFFER];
+    loop {
+        let part_len = read_full(part, &mut part_buf)?;
+        let whole_len = read_full(whole, &mut whole_buf)?;
+        if part_len > whole_len {
+            return Ok(false);
+        }
+        let same = part_buf[..part_len]
+            .chunks(BLOCK)
+            .zip(whole_buf[..whole_len].chunks(BLOCK))
+            .all(|(part, whole)| {
+                *part == whole[..part.len()] || part.iter().all(|byte| *byte == 0)
+            });
+        if !same {
+            return Ok(false);
+        }
+        if part_len < READ_BUFFER {
+            return Ok(true);
+        }
+    }
+}
+
+/// Open a file or stream to read, sharing everything.
+fn open_to_read(name: &[u16]) -> io::Result<HandleGuard> {
+    // SAFETY: `name` is NUL-terminated UTF-16; the other arguments are plain values
+    // and nulls that need nothing.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io_error_from_last_error());
+    }
+    Ok(HandleGuard(handle))
 }
 
 // ---- helpers shared with the write surface and the journal (pub(super)) ----
@@ -974,7 +1108,7 @@ fn is_primary_stream(name_u16: &[u16]) -> bool {
 
 /// Every named alternate stream's reported name (":name:$DATA"), sorted, without
 /// the primary `::$DATA` entry (one `FileStreamInfo` call; see [`stream_entries`]).
-fn named_stream_names(handle: HANDLE) -> io::Result<Vec<Vec<u16>>> {
+pub(super) fn named_stream_names(handle: HANDLE) -> io::Result<Vec<Vec<u16>>> {
     let mut names: Vec<Vec<u16>> = stream_entries(handle)?
         .into_iter()
         .map(|(name, _)| name)
@@ -1005,7 +1139,7 @@ fn utf16_le_bytes(units: &[u16]) -> Vec<u8> {
 }
 
 /// Append a stream name to an already-wide path (`path` + `:name:$DATA`).
-fn wide_with_suffix(path_wide: &[u16], suffix: &[u16]) -> Vec<u16> {
+pub(super) fn wide_with_suffix(path_wide: &[u16], suffix: &[u16]) -> Vec<u16> {
     let mut wide = path_wide.to_vec();
     wide.pop(); // drop the NUL terminator; the suffix ends with one
     wide.extend_from_slice(suffix);

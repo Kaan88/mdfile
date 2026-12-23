@@ -56,16 +56,11 @@
 //! 9. The taken-old-name undo reports the kept path where the entry now sits
 //!    (the intermediate name), per undo's `action_path`; the test asserts the
 //!    occupant survives and the entry is not lost, at whatever name.
-//! 10. After a crash the run continues over the collapsed state, so the
-//!     `Outcome` it returns is not asserted; the durable journal and the tree
-//!     are.
-//! 11. Undo of an uncertain real-name file is covered by filtering the
-//!     outcome's uncertain list; linking those to undo's `Kept` report needs
-//!     the recovery reconciliation table (a later slice), so those files are
-//!     exempted, not checked.
-//! 12. Acceptance 8's "tear each record" is approximated by one torn tail;
-//!     acceptance 33's recovery-reconcile-then-undo is approximated by undoing
-//!     twice (the reconciliation table is a later slice).
+//! 10. The `Outcome` a crashed run returns is not asserted, because no caller would
+//!     ever see it; the durable journal and the tree are.
+//! 11. In the fail sweeps an uncertain real-name file is exempt from the undo check.
+//!     `interrupted.rs` checks it: undo removes such a file or names it.
+//! 12. Acceptance 8's "tear each record" is approximated by one torn tail.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -159,14 +154,25 @@ fn fixture_fat() -> FakeFs {
     fixture_fat_free(1_000_000_000)
 }
 
+/// A share that gives files no identity.
 fn fixture_opaque() -> FakeFs {
+    fixture_without_identities(OPAQUE_SHARE)
+}
+
+/// A FAT32 stick: no identities either, and no named streams.
+fn fixture_fat_stick() -> FakeFs {
+    fixture_without_identities(FAT32)
+}
+
+fn fixture_without_identities(caps: VolumeCaps) -> FakeFs {
     let mut fake = FakeFs::new();
     fake.mount("C:", NTFS, 1_000_000_000);
-    fake.mount("N:", OPAQUE_SHARE, 1_000_000_000);
+    fake.mount("N:", caps, 1_000_000_000);
     fake.mount("J:", NTFS, 1_000_000);
     seed_source(&mut fake);
     fake.create_dir("N:/dst");
     fake.write_file("N:/remote.txt", b"far".to_vec());
+    fake.write_file("N:/pack/inner/deep.txt", b"deep".to_vec());
     fake
 }
 
@@ -264,6 +270,39 @@ fn tree_without_journal(tree: &[fake::FakePathInfo]) -> Vec<fake::FakePathInfo> 
         .collect()
 }
 
+/// The tree with every date the operation's own work left (a folder's modified date
+/// moves when something in it comes or goes) reduced to "during the operation". When
+/// exactly depends on how many calls ran; which entries carry such a date does not.
+fn settled(tree: &[fake::FakePathInfo]) -> Vec<fake::FakePathInfo> {
+    let settle = |date: i64| date.min(fake::CLOCK_START);
+    tree.iter()
+        .map(|info| {
+            let mut info = info.clone();
+            info.times.created = settle(info.times.created);
+            info.times.modified = settle(info.times.modified);
+            info
+        })
+        .collect()
+}
+
+/// The tree with the modified dates of folders that stay throughout set aside: work
+/// inside them moves those and nothing brings them back. `restored` are the folders
+/// the operation was to remove, whose dates an undo owes.
+fn without_working_dates(
+    tree: &[fake::FakePathInfo],
+    restored: &[String],
+) -> Vec<fake::FakePathInfo> {
+    tree.iter()
+        .map(|info| {
+            let mut info = info.clone();
+            if info.is_dir && !restored.contains(&norm(&info.path)) {
+                info.times.modified = fake::CLOCK_START;
+            }
+            info
+        })
+        .collect()
+}
+
 fn info_of(tree: &[fake::FakePathInfo], path: &str) -> fake::FakePathInfo {
     tree.iter()
         .find(|info| norm(&info.path) == norm(path))
@@ -329,6 +368,53 @@ fn journal_records(fake: &mut FakeFs, path: &Path) -> Vec<journal::JournalEntry>
     read_journal(fake, path).unwrap_or_default()
 }
 
+/// Whether an interrupted run left a file or folder whose origin nothing can prove:
+/// something other than its source's whole content stands at a planned name, and the
+/// journal never got to say that mdfile began it. Only then may recovery ask. Read
+/// from the journal and the disk, not from what recovery says.
+fn left_unproven(fake: &mut FakeFs, journal_path: &Path) -> bool {
+    let records = journal_records(fake, journal_path);
+    let Some(mut steps) = plan_of(&records) else {
+        return false;
+    };
+    let mut accounted = std::collections::BTreeSet::new();
+    let mut new_folder = false;
+    for entry in &records {
+        match &entry.record {
+            Record::Header { kind } => new_folder = *kind == OpKind::NewFolder,
+            Record::Retargeted { step, from, to } => {
+                for planned in steps.iter_mut().skip(*step) {
+                    planned.retarget(Path::new(from), Path::new(to));
+                }
+            }
+            Record::DestIdentity { step, .. }
+            | Record::FolderCreated { step, .. }
+            | Record::LeftOut {
+                step: Some(step), ..
+            } => {
+                accounted.insert(*step);
+            }
+            _ => {}
+        }
+    }
+    steps.iter().enumerate().any(|(index, step)| {
+        !accounted.contains(&index)
+            && match step {
+                Step::CopyFile {
+                    source,
+                    destination,
+                    ..
+                } => fake
+                    .contents(destination)
+                    .is_some_and(|found| fake.contents(source) != Some(found)),
+                Step::CreateDir { path, .. } => {
+                    new_folder && fake.tree().iter().any(|info| Path::new(&info.path) == path)
+                }
+                _ => false,
+            }
+    })
+}
+
 fn plan_of(records: &[journal::JournalEntry]) -> Option<Vec<Step>> {
     records.iter().find_map(|entry| match &entry.record {
         Record::Plan { steps } => Some(steps.clone()),
@@ -374,10 +460,21 @@ fn assert_journal_describes_outcome(
         "the journal must open with a {expected_kind:?} header, got {:?}",
         records[0].record
     );
-    let plan_steps: Vec<Step> = match &records[1].record {
-        Record::Plan { steps } => steps.clone(),
-        other => panic!("the second journal record must be the plan, got {other:?}"),
-    };
+    let plan_steps: Vec<Step> =
+        match records[1..]
+            .iter()
+            .map(|entry| &entry.record)
+            .find(|record| {
+                !matches!(
+                    record,
+                    Record::LeftOut { step: None, .. } | Record::Lost { .. }
+                )
+            }) {
+            Some(Record::Plan { steps }) => steps.clone(),
+            other => panic!(
+                "the plan must come before anything but what the run leaves out, got {other:?}"
+            ),
+        };
 
     // Where each copy step actually wrote (a keep-both retarget moves it).
     let mut actual_dest: Vec<Option<PathBuf>> = plan_steps
@@ -548,7 +645,14 @@ fn assert_move_sources_accounted(
     let records = journal_records(fake, journal_path);
     let mut copy_steps: BTreeMap<usize, (String, PathBuf)> = BTreeMap::new();
     let mut rename_steps: Vec<(String, PathBuf)> = Vec::new();
-    if let Some(steps) = plan_of(&records) {
+    if let Some(mut steps) = plan_of(&records) {
+        for entry in &records {
+            if let Record::Retargeted { step, from, to } = &entry.record {
+                for planned in steps.iter_mut().skip(*step) {
+                    planned.retarget(Path::new(from), Path::new(to));
+                }
+            }
+        }
         for (index, step) in steps.iter().enumerate() {
             match step {
                 Step::CopyFile {
@@ -720,8 +824,16 @@ fn assert_undo_restores_or_reports(
             .cloned()
             .collect()
     };
-    let actual = surviving(&tree_under(&after, dest_root));
-    let expected = surviving(&tree_under(before, dest_root));
+    let removed: Vec<String> = plan_of(&journal_records(fake, journal_path))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|step| match step {
+            Step::RemoveDirIfEmpty { path, .. } => Some(norm(&path.to_string_lossy())),
+            _ => None,
+        })
+        .collect();
+    let actual = without_working_dates(&surviving(&tree_under(&after, dest_root)), &removed);
+    let expected = without_working_dates(&surviving(&tree_under(before, dest_root)), &removed);
     assert_eq!(
         actual,
         expected,
@@ -733,8 +845,8 @@ fn assert_undo_restores_or_reports(
         // folders have fresh identities by nature. Everything else is as it was:
         // structure, attributes, times and content, folders included.
         assert_eq!(
-            without_identity(&tree_under(&after, root)),
-            without_identity(&tree_under(before, root)),
+            without_identity(&without_working_dates(&tree_under(&after, root), &removed)),
+            without_identity(&without_working_dates(&tree_under(before, root), &removed)),
             "the source tree did not return to its starting state after undo"
         );
     }
@@ -948,8 +1060,11 @@ fn move_folder_same_volume_happy() {
         "identities, times and structure travel with the rename"
     );
     assert_eq!(
-        tree_under(&fake.tree(), "C:/src"),
-        drop_under(&tree_under(&before, "C:/src"), "C:/src/sub")
+        without_working_dates(&tree_under(&fake.tree(), "C:/src"), &[]),
+        without_working_dates(
+            &drop_under(&tree_under(&before, "C:/src"), "C:/src/sub"),
+            &[]
+        )
     );
     assert!(
         !journal_records(&mut fake, &journal(1))
@@ -1458,47 +1573,64 @@ fn placeholder_refused() {
     );
 }
 
+/// Where files have no identity, a move could not prove what it deletes and is refused.
+/// A copy deletes nothing and goes ahead, unless its own path shows that it would be a
+/// copy onto or into itself.
 #[test]
-fn identity_unknown_refused() {
-    // The pinned planner refuses destructive steps when the *source's*
-    // identity is unknown, so the fixture keeps a file on the opaque share.
-    let mut fake = fixture_opaque();
-    let before = tree_without_journal(&fake.tree());
-    for (n, kind) in [(1usize, OpKind::Copy), (2usize, OpKind::Move)] {
-        let request = match kind {
-            OpKind::Copy => copy_req(&["N:/remote.txt"], "N:/dst"),
-            _ => move_req(&["N:/remote.txt"], "N:/dst"),
-        };
+fn without_identities_only_plain_copies_run() {
+    for fixture in [fixture_opaque as fn() -> FakeFs, fixture_fat_stick] {
+        let mut fake = fixture();
+        let before = tree_without_journal(&fake.tree());
+        let outcome = do_run(
+            &mut fake,
+            &move_req(&["N:/remote.txt", "N:/pack"], "C:/src"),
+            &Decisions::default(),
+            &journal(1),
+        )
+        .expect("planning only reads");
+        assert_eq!(outcome.refused.len(), 2, "{outcome:?}");
+        assert!(!outcome.completed);
+        assert_eq!(tree_without_journal(&fake.tree()), before);
+
         let mut engine = Engine::new(&mut fake);
-        let plan = engine.plan(&request).expect("planning only reads");
         assert_eq!(
-            plan.refused.len(),
-            1,
-            "{kind:?}: the opaque-source item is listed"
+            engine.plan(&copy_req(&["N:/remote.txt"], "N:")),
+            Err(PlanError::SourceIsDestination(PathBuf::from(
+                "N:/remote.txt"
+            )))
         );
-        assert_eq!(plan.refused[0].refusal, Refusal::IdentityUnknownDestructive);
-        assert!(plan.steps.is_empty(), "{kind:?}: nothing runs against it");
-        let outcome = engine
-            .execute(
-                &plan,
+        let into_itself = engine
+            .plan(&copy_req(&["N:/pack"], "N:/pack/inner"))
+            .expect("planning only reads");
+        assert_eq!(
+            into_itself.refused[0].refusal,
+            Refusal::DestinationInsideSource
+        );
+
+        for (n, destination) in [(2, "C:/src"), (3, "N:/dst")] {
+            let outcome = do_run(
+                &mut fake,
+                &copy_req(&["N:/remote.txt", "N:/pack"], destination),
                 &Decisions::default(),
                 &journal(n),
-                t0(),
-                &mut run::RunAll,
             )
-            .expect("nothing was written");
-        assert_eq!(
-            outcome.copied + outcome.renamed,
-            0,
-            "{kind:?}: nothing moved"
-        );
+            .expect("the copy runs");
+            assert!(outcome.completed, "{outcome:?}");
+            assert_eq!(
+                contents_at(&fake, &format!("{destination}/pack/inner/deep.txt")),
+                b"deep"
+            );
+            let undone =
+                undo::undo(&mut fake, &journal(n), &journal(n + 10), t0()).expect("the undo runs");
+            assert!(undone.completed, "{undone:?}");
+            assert_eq!(
+                without_working_dates(&tree_without_journal(&fake.tree()), &[]),
+                without_working_dates(&before, &[]),
+                "a copy is held, proven by its content and removed without an identity"
+            );
+        }
+        assert_eq!(fake.holds_active(), 0);
     }
-    assert_eq!(
-        tree_without_journal(&fake.tree()),
-        before,
-        "nothing was written to the opaque share"
-    );
-    assert_eq!(fake.holds_active(), 0);
 }
 
 #[test]
@@ -1742,7 +1874,9 @@ fn torn_journal_still_undoes_precisely() {
     );
 }
 
+pub mod interrupted;
 pub mod links_and_metadata;
 pub mod mutations;
+pub mod ownership;
 pub mod recovery;
 pub mod sweeps;

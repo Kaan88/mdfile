@@ -57,12 +57,12 @@ pub enum Record {
     /// The copy was flushed and its content confirmed against the source.
     Verified { step: usize },
     /// The permission to delete a source, written and flushed before the
-    /// deletion. Carries the identity and content fingerprint the source was
-    /// confirmed against.
+    /// deletion. Carries the content fingerprint the source was confirmed against,
+    /// and its identity where the volume has one.
     DeleteIntent {
         step: usize,
         source: String,
-        identity: FileIdentity,
+        identity: Option<FileIdentity>,
         fingerprint: Vec<u8>,
     },
     /// The source is gone, deleted through the verified hold.
@@ -85,6 +85,27 @@ pub enum Record {
     },
     /// A planned directory exists after `create_dir`.
     FolderCreated { step: usize, path: String },
+    /// The planned directory was there already; what the operation puts in it joins
+    /// what it held. It is not the operation's to remove or to date. `in_doubt`: a
+    /// resumed run found it where the plan was to make one, so the interrupted run may
+    /// have made it.
+    FolderMerged {
+        step: usize,
+        path: String,
+        in_doubt: bool,
+    },
+    /// Something the request named and the operation did not do: refused while
+    /// planning, or skipped because its name was taken. `step` is set when a step of
+    /// this plan was skipped while running.
+    LeftOut {
+        step: Option<usize>,
+        path: String,
+        reason: String,
+        /// Skipped by the owner's decision, not refused by mdfile.
+        by_choice: bool,
+    },
+    /// Something a finished copy could not keep.
+    Lost { path: String, reason: String },
     /// A directory's times and attributes were applied after its contents.
     DirTimesApplied { step: usize },
     /// An empty source (or undo) directory was removed. `times` and `attrs`
@@ -111,7 +132,7 @@ impl Record {
     /// Records the writer must not batch, because a later invariant or a
     /// destructive boundary reads up to them.
     fn batchable(&self) -> bool {
-        matches!(self, Record::Copied { .. })
+        matches!(self, Record::Copied { .. } | Record::FolderMerged { .. })
     }
 
     fn kind_tag(&self) -> &'static str {
@@ -126,6 +147,9 @@ impl Record {
             Record::Renamed { .. } => "R",
             Record::Retargeted { .. } => "G",
             Record::FolderCreated { .. } => "F",
+            Record::FolderMerged { .. } => "M",
+            Record::LeftOut { .. } => "L",
+            Record::Lost { .. } => "S",
             Record::DirTimesApplied { .. } => "T",
             Record::DirRemoved { .. } => "E",
             Record::Cancelled { .. } => "K",
@@ -233,7 +257,7 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
                 "{{\"step\":{},\"source\":{},\"identity\":{},\"fp\":\"{}\"}}",
                 step,
                 json_string(source),
-                identity_json(*identity),
+                identity.map_or_else(|| "null".to_string(), identity_json),
                 hex(fingerprint)
             ));
         }
@@ -254,6 +278,39 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
                 step,
                 json_string(from),
                 json_string(to)
+            ));
+        }
+        Record::LeftOut {
+            step,
+            path,
+            reason,
+            by_choice,
+        } => {
+            body.push_str(&format!(
+                "{{\"step\":{},\"path\":{},\"reason\":{},\"choice\":{}}}",
+                step.map_or_else(|| "null".to_string(), |step| step.to_string()),
+                json_string(path),
+                json_string(reason),
+                by_choice
+            ));
+        }
+        Record::Lost { path, reason } => {
+            body.push_str(&format!(
+                "{{\"path\":{},\"reason\":{}}}",
+                json_string(path),
+                json_string(reason)
+            ));
+        }
+        Record::FolderMerged {
+            step,
+            path,
+            in_doubt,
+        } => {
+            body.push_str(&format!(
+                "{{\"step\":{},\"path\":{},\"doubt\":{}}}",
+                step,
+                json_string(path),
+                in_doubt
             ));
         }
         Record::FolderCreated { step, path } => {
@@ -565,7 +622,10 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
         "D" => Some(Record::DeleteIntent {
             step: field_usize(payload, "step")?,
             source: field_str(payload, "source")?,
-            identity: field_identity(payload, "identity")?,
+            identity: match field_raw(payload, "identity")?.as_str() {
+                "null" => None,
+                _ => Some(field_identity(payload, "identity")?),
+            },
             fingerprint: unhex(&field_str(payload, "fp")?)?,
         }),
         "X" => Some(Record::SourceDeleted {
@@ -584,6 +644,24 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
         "F" => Some(Record::FolderCreated {
             step: field_usize(payload, "step")?,
             path: field_str(payload, "path")?,
+        }),
+        "M" => Some(Record::FolderMerged {
+            step: field_usize(payload, "step")?,
+            path: field_str(payload, "path")?,
+            in_doubt: field_bool(payload, "doubt")?,
+        }),
+        "L" => Some(Record::LeftOut {
+            step: match field_raw(payload, "step")?.as_str() {
+                "null" => None,
+                _ => Some(field_usize(payload, "step")?),
+            },
+            path: field_str(payload, "path")?,
+            reason: field_str(payload, "reason")?,
+            by_choice: field_bool(payload, "choice")?,
+        }),
+        "S" => Some(Record::Lost {
+            path: field_str(payload, "path")?,
+            reason: field_str(payload, "reason")?,
         }),
         "T" => Some(Record::DirTimesApplied {
             step: field_usize(payload, "step")?,
@@ -671,16 +749,20 @@ pub struct JournalWriter {
     pending: Vec<Vec<u8>>,
     oldest_pending: Option<Instant>,
     failed: bool,
+    /// The failure hit the batch itself, so what it described never became durable.
+    batch_failed: bool,
 }
 
 impl JournalWriter {
     /// Create the journal file exclusively and write the header plus the plan,
     /// flushed before anything is written to the disk (review §5: "Plan saved
-    /// and flushed").
+    /// and flushed"). `preface` goes before the plan: what is known by then and must
+    /// not be missing from a journal that has one.
     pub fn create(
         fs: &mut dyn Fs,
         path: &Path,
         kind: OpKind,
+        preface: &[Record],
         steps: &[super::plan::Step],
     ) -> io::Result<Self> {
         fs.journal_open(path)?;
@@ -690,8 +772,12 @@ impl JournalWriter {
             pending: Vec::new(),
             oldest_pending: None,
             failed: false,
+            batch_failed: false,
         };
         writer.write_now(fs, &Record::Header { kind })?;
+        for record in preface {
+            writer.write_now(fs, record)?;
+        }
         writer.write_now(
             fs,
             &Record::Plan {
@@ -736,6 +822,12 @@ impl JournalWriter {
         self.pending.len()
     }
 
+    /// Whether completions recorded since the last good flush are lost to a crash. A
+    /// later line that failed on its own leaves the batch before it durable.
+    pub fn batch_undurable(&self) -> bool {
+        self.batch_failed || !self.pending.is_empty()
+    }
+
     /// Flush the pending batch if BATCH_LINES or BATCH_MILLIS says it is due.
     pub fn flush_if_due(&mut self, fs: &mut dyn Fs, now: Instant) -> io::Result<()> {
         let due = match self.oldest_pending {
@@ -767,13 +859,14 @@ impl JournalWriter {
                 // disk, and the journal must keep describing what was done
                 // even through a failed flush (PLAN §5.4).
                 self.pending = lines.split_off(offset);
-
                 self.failed = true;
+                self.batch_failed = true;
                 return Err(error);
             }
         }
         if let Err(error) = fs.journal_flush(&self.path) {
             self.failed = true;
+            self.batch_failed = true;
             return Err(error);
         }
         Ok(())

@@ -38,12 +38,20 @@
 //! which quietly wrote post-crash records no real crash would produce;
 //! recorded here because several older tests were built on that shape.)
 //!
-//! Determinism: `BTreeMap` everywhere and never a `HashMap`, no threads, no
-//! clock; entries created without an explicit time get
-//! `Times { created: 1000, modified: 1000 }`. Names are UTF-8 text, with the
+//! [`FakeFs::kill_at`] ends the process without cutting the power: everything
+//! written stays visible, and so do journal lines appended but never flushed, yet
+//! none of it is durable. A later [`FakeFs::crash`] still takes it away, which is how
+//! the suites tell a flushed copy from one that only looked finished.
+//!
+//! Determinism: `BTreeMap` everywhere and never a `HashMap`, no threads, no real
+//! clock. Fixture entries created without an explicit time get
+//! `Times { created: 1000, modified: 1000 }`. What the operation itself creates, and
+//! what a fixture edits, is dated by a counter that only moves forward; and as on
+//! NTFS, a folder's modified date moves whenever an entry in it appears, disappears
+//! or is renamed. Names are UTF-8 text, with the
 //! same honest gap the journal module records.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -54,6 +62,10 @@ use super::fs::{
 
 /// The chunk size of one copy progress step, exactly as the spec fixes it.
 const CHUNK: usize = 65536;
+
+/// Where the fake's own dates begin, far above every date a fixture sets: from here
+/// on a date means "when the operation touched it".
+pub const CLOCK_START: i64 = 1_000_000;
 
 /// Times given to every entry the fake creates without an explicit time.
 const DEFAULT_TIMES: Times = Times {
@@ -128,10 +140,22 @@ struct Volume {
     next_file: u128,
 }
 
+/// One active hold: an open handle on one entry.
+#[derive(Clone, Debug)]
+struct Held {
+    id: u64,
+    identity: FileIdentity,
+    /// The entry the hold was opened through: deleting through a handle takes that
+    /// name away, not another hard link's.
+    key: String,
+}
+
 /// One journal store: the per-path state behind the journal trait calls.
 #[derive(Clone, Debug, Default)]
 struct JournalStore {
     locked: bool,
+    /// Another process owns it; see [`FakeFs::journal_owned_elsewhere`].
+    elsewhere: bool,
     pending: Vec<Vec<u8>>,
     durable: Vec<Vec<u8>>,
 }
@@ -143,6 +167,10 @@ enum Arm {
     Fail(usize),
     /// The counted call executes, then [`FakeFs::crash`] runs.
     Crash(usize),
+    /// The counted call executes, then the process dies: see [`FakeFs::kill_at`].
+    Kill(usize),
+    /// The same, with a copy stopped halfway through its content.
+    KillMidCopy(usize),
 }
 
 /// A one-shot mid-run mutation: at the counted call, after the call has
@@ -178,10 +206,10 @@ pub struct FakeFs {
     /// Volume root (first component) to volume state.
     volumes: BTreeMap<String, Volume>,
     /// Every active hold; duplicates are allowed (separate opens).
-    holds: Vec<FileIdentity>,
-    /// The entry each hold was opened through: deleting through a handle takes that
-    /// name away, not another hard link's.
-    held_through: BTreeMap<FileIdentity, String>,
+    holds: Vec<Held>,
+    next_hold: u64,
+    /// The modified date the next change gets; see the module documentation.
+    clock: i64,
     calls: usize,
     /// The call numbers at which `remove_via` ran, so tests can locate the
     /// destructive boundary of a run.
@@ -198,6 +226,12 @@ pub struct FakeFs {
     crashed: bool,
     /// See [`FakeFs::lose_attrs_on_copy`].
     lost_on_copy: BTreeMap<String, Attrs>,
+    /// See [`FakeFs::report_loss_on_copy`].
+    loss_on_copy: BTreeMap<String, String>,
+    /// See [`FakeFs::set_approximate_name`].
+    approximate: BTreeSet<String>,
+    /// Set while a call armed with [`FakeFs::kill_mid_copy_at`] runs.
+    cut_copy: bool,
     /// Armed by [`FakeFs::crash_torn_journal`]; see [`Fs::journal_read`].
     torn_tail: bool,
     next_volume_id: u64,
@@ -217,7 +251,8 @@ impl FakeFs {
             nodes: BTreeMap::new(),
             volumes: BTreeMap::new(),
             holds: Vec::new(),
-            held_through: BTreeMap::new(),
+            next_hold: 1,
+            clock: CLOCK_START,
             calls: 0,
             remove_via_calls: Vec::new(),
             blocked_writes: Vec::new(),
@@ -225,6 +260,9 @@ impl FakeFs {
             mutation: None,
             torn_tail: false,
             lost_on_copy: BTreeMap::new(),
+            loss_on_copy: BTreeMap::new(),
+            approximate: BTreeSet::new(),
+            cut_copy: false,
             crashed: false,
             next_volume_id: 1,
         }
@@ -316,10 +354,8 @@ impl FakeFs {
         );
         self.nodes.insert(format!("{parent_key}/{name}"), node);
     }
-    /// Replace a file's content, keeping its identity; the new content is
-    /// durable. Panics when the path is absent or a directory (fixture misuse).
-    /// Replace a file's content, keeping its identity; the new content is
-    /// durable. A path that no longer exists (the operation already deleted
+    /// Replace a file's content, keeping its identity and moving its modified date;
+    /// the new content is durable. A path that no longer exists (the operation already deleted
     /// it) is left alone. Panics on a directory.
     pub fn overwrite_file(&mut self, path: &str, contents: Vec<u8>) {
         let Some(key) = self.resolve_norm(&fixture_norm(path)) else {
@@ -329,7 +365,7 @@ impl FakeFs {
         if node.is_dir {
             panic!("fake fixture: {path:?} is a directory");
         }
-        if self.holds.contains(&node.identity) {
+        if self.holds.iter().any(|h| h.identity == node.identity) {
             // The hold shares read only: the real handle refuses the write
             // (PLAN §5.4), so the fixture records the block and does nothing.
             self.blocked_writes.push(self.calls);
@@ -337,6 +373,8 @@ impl FakeFs {
         }
         node.content = contents.clone();
         node.durable = Some(contents);
+        self.clock += 10;
+        node.times.modified = self.clock;
     }
     /// Set an entry's times (file or directory); panics when unresolvable.
     pub fn set_times(&mut self, path: &str, times: Times) {
@@ -390,6 +428,23 @@ impl FakeFs {
     /// that has nowhere to keep them.
     pub fn lose_attrs_on_copy(&mut self, root: &str, attrs: Attrs) {
         self.lost_on_copy.insert(fixture_norm(root), attrs);
+    }
+    /// Make every finished copy onto the volume at `root` report `what` as lost.
+    pub fn report_loss_on_copy(&mut self, root: &str, what: &str) {
+        self.loss_on_copy
+            .insert(fixture_norm(root), what.to_string());
+    }
+    /// Make `read_dir` say that `path`'s real name only resembles the one it gives.
+    pub fn set_approximate_name(&mut self, path: &str) {
+        let key = self.fixture_key(path);
+        self.approximate.insert(key);
+    }
+    /// Let another, living process own the journal at `path`.
+    pub fn journal_owned_elsewhere(&mut self, path: &str, owned: bool) {
+        self.journals
+            .get_mut(&fixture_norm(path))
+            .unwrap_or_else(|| panic!("fake fixture: no journal at {path:?}"))
+            .elsewhere = owned;
     }
     /// Add one named stream to a file or folder; panics when the volume cannot hold named streams, or the stream name already exists.
     pub fn add_stream(&mut self, path: &str, name: &str, bytes: Vec<u8>) {
@@ -460,7 +515,7 @@ impl FakeFs {
         let held = self
             .nodes
             .get(&key)
-            .is_some_and(|node| self.holds.contains(&node.identity));
+            .is_some_and(|node| self.is_held(node.identity));
         if held {
             // The hold shares read only: the swap cannot get through.
             self.blocked_writes.push(self.calls);
@@ -472,6 +527,8 @@ impl FakeFs {
         node.identity = identity;
         node.content = contents.clone();
         node.durable = Some(contents);
+        self.clock += 10;
+        node.times.modified = self.clock;
     }
 
     /// Exchange a directory for a fresh one with a NEW identity (the model
@@ -524,6 +581,24 @@ impl FakeFs {
     pub fn crash_at(&mut self, call: usize) {
         self.arm = Some(Arm::Crash(call));
     }
+    /// Arm a one-shot process death at trait call `call`: the counted call executes
+    /// normally, then [`FakeFs::kill`] runs.
+    pub fn kill_at(&mut self, call: usize) {
+        self.arm = Some(Arm::Kill(call));
+    }
+    /// [`FakeFs::kill_at`], with the process dying halfway through the content if the
+    /// call is a copy.
+    pub fn kill_mid_copy_at(&mut self, call: usize) {
+        self.arm = Some(Arm::KillMidCopy(call));
+    }
+    /// End the process, power still on; see the module documentation.
+    pub fn kill(&mut self) {
+        for store in self.journals.values_mut() {
+            store.locked = false;
+        }
+        self.holds.clear();
+        self.crashed = true;
+    }
     /// Model power loss; see the module documentation for the full model. A
     /// fresh crash starts with an intact journal tail; re-arm a torn tail with
     /// [`FakeFs::crash_torn_journal`] afterwards.
@@ -532,7 +607,9 @@ impl FakeFs {
             if node.is_dir {
                 continue;
             }
-            node.content = node.durable.take().unwrap_or_default();
+            // What is left is on the disk: the next power cut takes nothing more.
+            node.content = node.durable.clone().unwrap_or_default();
+            node.durable = Some(node.content.clone());
             let durable_streams = node.durable_streams.take();
             for (name, content) in &mut node.streams {
                 let kept = durable_streams
@@ -542,6 +619,7 @@ impl FakeFs {
                     .unwrap_or(0);
                 content.truncate(kept);
             }
+            node.durable_streams = Some(node.streams.clone());
         }
         for store in self.journals.values_mut() {
             store.pending.clear();
@@ -635,7 +713,10 @@ impl FakeFs {
             .map(|m| m.apply);
         if mutation.is_none()
             && !matches!(&self.arm, Some(Arm::Fail(n)) if *n == self.calls)
-            && !matches!(&self.arm, Some(Arm::Crash(n)) if *n == self.calls)
+            && !matches!(
+                &self.arm,
+                Some(Arm::Crash(n) | Arm::Kill(n) | Arm::KillMidCopy(n)) if *n == self.calls
+            )
         {
             return op(self);
         }
@@ -653,9 +734,15 @@ impl FakeFs {
                 self.calls
             )));
         }
-        let out = op(self)?;
-        self.crash();
-        Ok(out)
+        self.cut_copy = matches!(arm, Some(Arm::KillMidCopy(_)));
+        let out = op(self);
+        self.cut_copy = false;
+        if matches!(arm, Some(Arm::Crash(_))) {
+            self.crash();
+        } else {
+            self.kill();
+        }
+        out
     }
     /// Allocate the next identity on a volume; never reused, even after deletes.
     fn alloc_identity(&mut self, root: &str) -> FileIdentity {
@@ -667,6 +754,21 @@ impl FakeFs {
         FileIdentity {
             volume: vol.id,
             file: vol.next_file,
+        }
+    }
+    fn is_held(&self, identity: FileIdentity) -> bool {
+        self.holds.iter().any(|h| h.identity == identity)
+    }
+    /// The date of the next change: later than every one before it.
+    fn tick(&mut self) -> i64 {
+        self.clock += 10;
+        self.clock
+    }
+    /// An entry of the folder at `parent_key` came, went or changed its name.
+    fn touch(&mut self, parent_key: &str) {
+        let now = self.tick();
+        if let Some(node) = self.nodes.get_mut(parent_key) {
+            node.times.modified = now;
         }
     }
     fn caps_of_key(&self, key: &str) -> &VolumeCaps {
@@ -810,6 +912,7 @@ impl FakeFs {
             .filter(|(child, _)| !child[prefix.len()..].contains('/'))
             .map(|(child, _)| DirEntry {
                 name: child[prefix.len()..].to_string(),
+                name_is_approximate: self.approximate.contains(child),
                 info: FileInfo {
                     // Windows cannot list named streams; neither does this.
                     has_alt_streams: false,
@@ -874,8 +977,14 @@ impl FakeFs {
             return Err(already_exists("name is taken"));
         }
         let identity = self.alloc_identity(volume_of_key(&parent_key));
-        self.nodes
-            .insert(format!("{parent_key}/{name}"), Node::dir(identity));
+        let now = self.tick();
+        let mut node = Node::dir(identity);
+        node.times = Times {
+            created: now,
+            modified: now,
+        };
+        self.nodes.insert(format!("{parent_key}/{name}"), node);
+        self.touch(&parent_key);
         Ok(visible_identity(identity, self.caps_of_key(&parent_key)))
     }
     fn copy_file_impl(
@@ -915,6 +1024,7 @@ impl FakeFs {
             dest_key.clone(),
             Node::file(identity, Vec::new(), None, times, attrs),
         );
+        self.touch(&parent_key);
         // The destination identity comes from the destination handle when the
         // first stream starts (PLAN §5.4): report it before any progress step.
         // Where the volume has no identities to compare, there is none to report.
@@ -933,6 +1043,15 @@ impl FakeFs {
                 node.content.extend_from_slice(chunk);
             }
             copied += chunk.len() as u64;
+            if self.cut_copy && copied * 2 >= total {
+                // The process dies here: half the bytes, and the date of the writing.
+                let now = self.tick();
+                if let Some(node) = self.nodes.get_mut(&dest_key) {
+                    node.content.truncate(total as usize / 2);
+                    node.times.modified = now;
+                }
+                return Err(io::Error::other("the process died"));
+            }
             progress.progress(copied, total);
             if progress.flow() == Flow::Cancel {
                 cancelled = true;
@@ -942,6 +1061,7 @@ impl FakeFs {
         if cancelled {
             // `COPYFILE2_PROGRESS_CANCEL` deletes the partial destination.
             self.nodes.remove(&dest_key);
+            self.touch(&parent_key);
             return Err(io::Error::new(io::ErrorKind::Interrupted, "copy cancelled"));
         }
         if self.volumes[&dest_root].caps.named_streams
@@ -949,6 +1069,9 @@ impl FakeFs {
             && let Some(node) = self.nodes.get_mut(&dest_key)
         {
             node.streams = streams;
+        }
+        if let Some(what) = self.loss_on_copy.get(&dest_root) {
+            progress.lost(what);
         }
         Ok(())
     }
@@ -971,8 +1094,7 @@ impl FakeFs {
         }
         // The target is the entry itself: allowed, so a case-only rename can
         // re-store the name with new casing.
-        let held = self.nodes[&from_key].identity;
-        if self.holds.contains(&held) {
+        if self.is_held(self.nodes[&from_key].identity) {
             return Err(io::Error::other("file is held"));
         }
         let to_key = format!("{to_parent_key}/{to_name}");
@@ -983,6 +1105,10 @@ impl FakeFs {
             return Err(io::Error::other("cannot rename a directory into itself"));
         }
         self.move_subtree(&from_key, &to_key);
+        if let Some((from_parent, _)) = split_last(&from_key) {
+            self.touch(from_parent);
+        }
+        self.touch(&to_parent_key);
         Ok(())
     }
     fn flush_impl(&mut self, path: &Path) -> io::Result<()> {
@@ -992,7 +1118,7 @@ impl FakeFs {
         if node.is_dir {
             return Ok(());
         }
-        if self.holds.contains(&node.identity) {
+        if self.holds.iter().any(|h| h.identity == node.identity) {
             return Err(io::Error::other("file is held"));
         }
         node.durable = Some(node.content.clone());
@@ -1006,29 +1132,35 @@ impl FakeFs {
             return Err(io::Error::other("a link is never held"));
         }
         let identity = node.identity;
-        self.holds.push(identity);
-        self.held_through.insert(identity, key);
-        Ok(Hold { identity })
+        let shown = visible_identity(identity, self.caps_of_key(&key));
+        let id = self.next_hold;
+        self.next_hold += 1;
+        self.holds.push(Held { id, identity, key });
+        Ok(Hold {
+            identity: shown,
+            id,
+        })
     }
     fn remove_via_impl(&mut self, hold: &Hold) -> io::Result<()> {
         self.remove_via_calls.push(self.calls);
+        let Some(at) = self.holds.iter().position(|h| h.id == hold.id) else {
+            return Err(not_found());
+        };
         // Find the inode by identity: an entry retargeted to another inode stays
-        // untouched; the hold, and any other hold on the inode, is released.
-        let key = self
-            .held_through
-            .remove(&hold.identity)
+        // untouched; the hold is used up.
+        let held = self.holds.remove(at);
+        let key = Some(held.key)
             .filter(|key| {
                 self.nodes
                     .get(key)
-                    .is_some_and(|node| node.identity == hold.identity)
+                    .is_some_and(|node| node.identity == held.identity)
             })
             .or_else(|| {
                 self.nodes
                     .iter()
-                    .find(|(_, node)| node.identity == hold.identity)
+                    .find(|(_, node)| node.identity == held.identity)
                     .map(|(key, _)| key.clone())
             });
-        self.holds.retain(|h| *h != hold.identity);
         let Some(key) = key else {
             return Err(not_found());
         };
@@ -1043,6 +1175,9 @@ impl FakeFs {
         for k in subtree {
             self.nodes.remove(&k);
         }
+        if let Some((parent, _)) = split_last(&key) {
+            self.touch(parent);
+        }
         Ok(())
     }
     fn remove_dir_if_empty_impl(&mut self, path: &Path) -> io::Result<()> {
@@ -1054,7 +1189,7 @@ impl FakeFs {
         if node.reparse.is_some() {
             return Err(io::Error::other("a link, not a directory"));
         }
-        if self.holds.contains(&node.identity) {
+        if self.is_held(node.identity) {
             return Err(io::Error::other("file is held"));
         }
         let prefix = format!("{key}/");
@@ -1065,7 +1200,42 @@ impl FakeFs {
             ));
         }
         self.nodes.remove(&key);
+        if let Some((parent, _)) = split_last(&key) {
+            self.touch(parent);
+        }
         Ok(())
+    }
+    fn adds_nothing_impl(&mut self, partial: &Path, source: &Path) -> io::Result<bool> {
+        let partial = self.resolve(partial).ok_or_else(not_found)?;
+        let source = self.resolve(source).ok_or_else(not_found)?;
+        let (partial, source) = (&self.nodes[&partial], &self.nodes[&source]);
+        if partial.is_dir || source.is_dir || partial.reparse.is_some() || source.reparse.is_some()
+        {
+            return Err(io::Error::other("only files compare"));
+        }
+        let within = |part: &[u8], whole: &[u8]| {
+            part.len() <= whole.len()
+                && part
+                    .chunks(4096)
+                    .zip(whole.chunks(4096))
+                    .all(|(p, w)| p == &w[..p.len()] || p.iter().all(|b| *b == 0))
+        };
+        Ok(within(&partial.content, &source.content)
+            && partial.streams.iter().all(|(name, bytes)| {
+                source
+                    .streams
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .is_some_and(|(_, whole)| within(bytes, whole))
+            }))
+    }
+    fn journal_claim_impl(&mut self, path: &Path) -> io::Result<()> {
+        let key = normalize(path).ok_or_else(not_found)?;
+        match self.journals.get(&key) {
+            None => Err(not_found()),
+            Some(store) if store.elsewhere => Err(journal_busy()),
+            Some(_) => Ok(()),
+        }
     }
     fn set_dir_info_impl(&mut self, path: &Path, times: Times, attrs: Attrs) -> io::Result<()> {
         let key = self.resolve(path).ok_or_else(not_found)?;
@@ -1085,6 +1255,9 @@ impl FakeFs {
     }
     fn journal_open_impl(&mut self, path: &Path) -> io::Result<()> {
         let key = normalize(path).ok_or_else(not_found)?;
+        if self.journals.get(&key).is_some_and(|store| store.elsewhere) {
+            return Err(journal_busy());
+        }
         if self.journals.get(&key).is_some_and(|store| store.locked) {
             return Err(already_exists("journal already open"));
         }
@@ -1161,7 +1334,7 @@ impl Fs for FakeFs {
     /// Not counted (releasing cannot fail); releasing an already-consumed hold —
     /// via [`Fs::remove_via`] or a crash — or releasing twice is a no-op.
     fn release_hold(&mut self, hold: Hold) {
-        self.holds.retain(|h| *h != hold.identity);
+        self.holds.retain(|h| h.id != hold.id);
     }
     fn remove_dir_if_empty(&mut self, path: &Path) -> io::Result<()> {
         self.guarded(|fs| fs.remove_dir_if_empty_impl(path))
@@ -1171,6 +1344,12 @@ impl Fs for FakeFs {
     }
     fn journal_open(&mut self, path: &Path) -> io::Result<()> {
         self.guarded(|fs| fs.journal_open_impl(path))
+    }
+    fn adds_nothing(&mut self, partial: &Path, source: &Path) -> io::Result<bool> {
+        self.guarded(|fs| fs.adds_nothing_impl(partial, source))
+    }
+    fn journal_claim(&mut self, path: &Path) -> io::Result<()> {
+        self.guarded(|fs| fs.journal_claim_impl(path))
     }
     fn journal_append(&mut self, path: &Path, line: &[u8]) -> io::Result<()> {
         self.guarded(|fs| fs.journal_append_impl(path, line))
@@ -1238,6 +1417,13 @@ fn fnv_bytes(hash: &mut u64, bytes: &[u8]) {
 /// The error every absent path produces.
 fn not_found() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "no such entry")
+}
+
+fn journal_busy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        "another process owns the journal",
+    )
 }
 
 fn already_exists(message: &'static str) -> io::Error {

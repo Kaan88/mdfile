@@ -47,17 +47,20 @@
 //!   whose delete lands at the close performed immediately after — the name is gone
 //!   when the call returns, the same visible contract. The fallback path is kept
 //!   explicit, never hidden.
-//! - Creation time is copied where the destination stores one and a failure to do so
-//!   is not reported: the engine's own check covers attributes and the modified date.
+//! - Creation time is copied after `CopyFile2`, through a handle of its own. A failure
+//!   is reported as a loss ([`CopyProgress::lost`](mdfile_core::ops::CopyProgress::lost))
+//!   and does not hold a move back: some volumes store no such date.
+//! - A sparse or compressed file arrives at its full size, and an EFS file is refused
+//!   where the destination cannot encrypt; neither expansion is reported.
 //! - A cross-volume rename is refused with a plain error (`io::Error::other`);
 //!   the engine never plans one, and Windows' `ERROR_NOT_SAME_DEVICE` would
 //!   carry no engine-meaningful kind.
 //! - `FlushFileBuffers` needs write access, which Windows refuses on a read-only
-//!   file. `flush` takes the attribute off for as long as the open takes, puts it
-//!   back and then flushes. A power cut inside that instant leaves the copy without
+//!   file. `flush` takes the attribute off for as long as the opens take, puts it
+//!   back and then flushes. Each named stream has its own cached data, so each is
+//!   flushed through its own handle. A power cut inside that instant leaves the copy without
 //!   it, and the engine's attribute check then keeps the source.
-//! - A double hold of one file (the engine never does this) replaces the old
-//!   handle with the new one — one live handle per identity, the newest wins.
+//! - A second hold of a held file fails: neither handle shares deletion.
 //! - Times are applied with whole-second precision and the Windows-epoch
 //!   convention of lib.rs's `local_time`; anything before the Windows epoch
 //!   clamps to zero because `FILETIME` cannot represent it.
@@ -70,7 +73,7 @@ use std::path::Path;
 use super::WinFs;
 use super::reads::{
     HandleGuard, attribute_tag, identity_of_handle, io_error_from_win32, link_refused,
-    open_query_handle, refuse_followed_link, to_wide,
+    named_stream_names, open_query_handle, refuse_followed_link, to_wide, wide_with_suffix,
 };
 use mdfile_core::ops::{Attrs, CopyProgress, FileIdentity, Flow, Hold, Times};
 use windows_sys::Win32::Foundation::{
@@ -273,6 +276,36 @@ fn open_shared(path: &Path, access: u32, flags: u32) -> io::Result<HandleGuard> 
     Ok(HandleGuard(handle))
 }
 
+/// Open a file and each of its named streams for writing, the primary stream first.
+/// Sharing read and write lets concurrent readers and writers through; deletion is not
+/// shared, so a concurrent removal cannot race the flush.
+fn open_streams_for_write(path: &Path) -> io::Result<Vec<HandleGuard>> {
+    let open = |name: &[u16]| {
+        // SAFETY: null-terminated UTF-16 buffer outliving the call.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                core::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                core::ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io_error_from_last_error_write());
+        }
+        Ok(HandleGuard(handle))
+    };
+    let name = to_wide(path);
+    let mut handles = vec![open(&name)?];
+    for stream in named_stream_names(handles[0].0)? {
+        handles.push(open(&wide_with_suffix(&name, &stream))?);
+    }
+    Ok(handles)
+}
+
 /// Delete the entry an open handle holds, read-only or not. The handle needs DELETE
 /// access, and the caller closes it at once: without POSIX semantics that close is
 /// what takes the name away.
@@ -453,15 +486,23 @@ fn dispatch_copy2_message(
 }
 
 /// Give the copy at `destination` the creation time of the open `source`, as long as
-/// the name still holds the file that was just written.
-fn keep_creation_time(source: HANDLE, destination: &Path, written: FileIdentity) -> io::Result<()> {
+/// the name still holds the file that was just written. Where files have no identity
+/// the name has to do, but never through a link.
+fn keep_creation_time(
+    source: HANDLE,
+    destination: &Path,
+    written: Option<FileIdentity>,
+) -> io::Result<()> {
     let created = basic_info(source)?.CreationTime;
     let copy = open_shared(
         destination,
         FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
         FILE_FLAG_OPEN_REPARSE_POINT,
     )?;
-    if identity_of_handle(copy.0) != Some(written) {
+    if attribute_tag(copy.0)?.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(link_refused());
+    }
+    if identity_of_handle(copy.0) != written {
         return Err(io::Error::other("another file took the copy's name"));
     }
     let created = FILETIME {
@@ -602,8 +643,10 @@ impl WinFs {
             return Err(io_error_from_hresult(result));
         }
         // CopyFile2 keeps the modified date and stamps a new creation time.
-        if let Some(identity) = context.destination {
-            let _ = keep_creation_time(named.0, destination, identity);
+        if let Err(error) = keep_creation_time(named.0, destination, context.destination) {
+            context
+                .progress
+                .lost(&format!("the copy did not keep its creation date: {error}"));
         }
         Ok(())
     }
@@ -664,29 +707,8 @@ impl WinFs {
     /// `Fs::flush`'s body (mod.rs's trait impl delegates here): a CHECKED
     /// `FlushFileBuffers`, the §5.4 pin.
     pub(super) fn flush_impl(&mut self, path: &Path) -> io::Result<()> {
-        // Sharing read+write lets concurrent readers and writers through;
-        // deletion is not shared, so a concurrent removal cannot race the flush.
-        let open_for_write = || {
-            let name = to_wide(path);
-            // SAFETY: null-terminated UTF-16 buffer outliving the call.
-            let handle = unsafe {
-                CreateFileW(
-                    name.as_ptr(),
-                    GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    core::ptr::null(),
-                    OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
-                    core::ptr::null_mut(),
-                )
-            };
-            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-                return Err(io_error_from_last_error_write());
-            }
-            Ok(HandleGuard(handle))
-        };
-        let guard = match open_for_write() {
-            Ok(guard) => guard,
+        let handles = match open_streams_for_write(path) {
+            Ok(handles) => handles,
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 // Windows gives no write access to a read-only file, not even for a
                 // flush. An open handle keeps the access it was given, so the
@@ -702,16 +724,19 @@ impl WinFs {
                 let Some(lifted) = ReadOnlyLifted::from(&attributes)? else {
                     return Err(error); // denied for another reason
                 };
-                let opened = open_for_write();
+                let opened = open_streams_for_write(path);
                 lifted.put_back()?;
                 opened?
             }
             Err(error) => return Err(error),
         };
-        refuse_followed_link(path, guard.0)?;
-        // SAFETY: a valid file handle opened above.
-        if unsafe { FlushFileBuffers(guard.0) } == 0 {
-            return Err(io_error_from_last_error_write());
+        // The primary stream comes first, and every named one belongs to it.
+        refuse_followed_link(path, handles[0].0)?;
+        for handle in &handles {
+            // SAFETY: a valid file handle opened above.
+            if unsafe { FlushFileBuffers(handle.0) } == 0 {
+                return Err(io_error_from_last_error_write());
+            }
         }
         Ok(())
     }
@@ -719,12 +744,9 @@ impl WinFs {
     /// `Fs::hold`'s body (mod.rs's trait impl delegates here). Open the file
     /// sharing READ ONLY: while the hold stands, no other handle can be
     /// opened for writing, truncation or deletion — readers keep reading. The
-    /// handle lives in `self.holds`, keyed by identity, until `remove_via`,
-    /// `release_hold` or Drop.
-    ///
-    /// Double hold: the engine never double-holds one file; if it happens,
-    /// the new handle replaces the old (which is closed) and the `Hold` is
-    /// returned — one live handle per identity, the newest wins, no leak.
+    /// handle lives in `self.holds` until `remove_via`, `release_hold` or Drop. It is
+    /// the hold: where the volume gives files no identity, what is read and deleted
+    /// under it is still this one file.
     pub(super) fn hold_impl(&mut self, path: &Path) -> io::Result<Hold> {
         let name = to_wide(path);
         // SAFETY: null-terminated UTF-16 buffer outliving the call.
@@ -746,29 +768,21 @@ impl WinFs {
         }
         let guard = HandleGuard(handle);
         refuse_followed_link(path, guard.0)?;
-        let identity = identity_of_handle(guard.0).ok_or_else(|| {
-            io::Error::other("the volume cannot answer identity queries for the file to hold")
-        })?;
+        let identity = identity_of_handle(guard.0);
+        let id = self.next_hold;
+        self.next_hold += 1;
         // The handle's ownership moves into the map; the guard must not close
         // it on the way out.
-        if let Some(held) = self.holds.get_mut(&identity) {
-            // SAFETY: the previously held handle came from CreateFileW and was
-            // only closed here.
-            unsafe { CloseHandle(held.handle) };
-            held.handle = guard.0;
-        } else {
-            self.holds
-                .insert(identity, super::HeldFile { handle: guard.0 });
-        }
+        self.holds.insert(id, super::HeldFile { handle: guard.0 });
         core::mem::forget(guard);
-        Ok(Hold { identity })
+        Ok(Hold { identity, id })
     }
 
     /// `Fs::remove_via`'s body (mod.rs's trait impl delegates here).
     pub(super) fn remove_via_impl(&mut self, hold: &Hold) -> io::Result<()> {
-        // By identity, never by name: a different file that took the name in
+        // Through the handle, never by name: a different file that took the name in
         // the meantime cannot be deleted instead.
-        let handle = match self.holds.get(&hold.identity) {
+        let handle = match self.holds.get(&hold.id) {
             Some(held) => held.handle, // HANDLE is Copy; the borrow ends here
             None => {
                 // The hold is gone: already consumed by remove_via, released,
@@ -780,7 +794,7 @@ impl WinFs {
         // A failure (a reader elsewhere without share-delete, and so on) keeps the
         // file, its name and its hold.
         delete_held(handle)?;
-        self.close_and_drop_hold(hold.identity);
+        self.close_and_drop_hold(hold.id);
         Ok(())
     }
 
@@ -788,7 +802,7 @@ impl WinFs {
     pub(super) fn release_hold_impl(&mut self, hold: Hold) {
         // Idempotent by contract: a hold consumed by remove_via, lost to a
         // crash, or released twice is a no-op, not an error.
-        self.close_and_drop_hold(hold.identity);
+        self.close_and_drop_hold(hold.id);
     }
 
     /// `Fs::remove_dir_if_empty`'s body (mod.rs's trait impl delegates here).
@@ -853,8 +867,8 @@ fn require_directory(handle: HANDLE) -> io::Result<()> {
 impl WinFs {
     /// Close one held handle and remove it from the table — the shared tail
     /// of `remove_via` (success paths) and `release_hold` (always).
-    fn close_and_drop_hold(&mut self, identity: FileIdentity) {
-        if let Some(held) = self.holds.remove(&identity) {
+    fn close_and_drop_hold(&mut self, id: u64) {
+        if let Some(held) = self.holds.remove(&id) {
             // SAFETY: the held handle came from CreateFileW in `hold` and this
             // is its only close.
             unsafe { CloseHandle(held.handle) };
@@ -1262,7 +1276,7 @@ mod tests {
         std::fs::write(&file, b"held content").unwrap();
         let mut fs = WinFs::new();
         let hold = fs.hold(&file).expect("hold");
-        assert_eq!(hold.identity, identity_at_path(&file));
+        assert_eq!(hold.identity, Some(identity_at_path(&file)));
         // While the hold stands, a write-open fails with a sharing violation:
         // the hold's handle shares read only.
         let violation = try_open_for_write(&file).expect_err("blocked while held");
@@ -1305,10 +1319,11 @@ mod tests {
         let file = fixture.path().join("real.txt");
         std::fs::write(&file, b"real").unwrap();
         let fabricated = Hold {
-            identity: FileIdentity {
+            identity: Some(FileIdentity {
                 volume: VolumeId(0x1234_5678),
                 file: 0xDEAD_BEEF_CAFE_F00D_0000_0000_0000_0001,
-            },
+            }),
+            id: 77,
         };
         let mut fs = WinFs::new();
         let error = fs.remove_via(&fabricated).expect_err("made-up identity");

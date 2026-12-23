@@ -70,11 +70,14 @@ pub(in crate::ops) fn settle(path: &Path, seconds: u64, attributes: u32) {
 pub(in crate::ops) fn seed_source_tree(src: &Path) {
     std::fs::create_dir_all(src.join("sub/deep")).expect("seed the source folders");
     std::fs::create_dir_all(src.join("empty")).expect("seed the empty folder");
+    std::fs::create_dir_all(src.join("again")).expect("seed the folder of taken names");
     for (file, bytes) in [
         ("f1.txt", "alpha"),
         ("f2.txt", "beta"),
         ("sub/s1.txt", "gamma"),
         ("sub/deep/d1.txt", "delta"),
+        ("again/f1.txt", "second"),
+        ("again/sentinel.txt", "unwanted"),
     ] {
         std::fs::write(src.join(file), bytes).expect("seed a file");
     }
@@ -88,6 +91,9 @@ pub(in crate::ops) fn seed_source_tree(src: &Path) {
         ("sub/deep", 1_600_400_000, FILE_ATTRIBUTE_READONLY),
         ("sub", 1_600_500_000, FILE_ATTRIBUTE_HIDDEN),
         ("empty", 1_600_600_000, 0),
+        ("again/f1.txt", 1_600_610_000, 0),
+        ("again/sentinel.txt", 1_600_620_000, 0),
+        ("again", 1_600_630_000, 0),
     ] {
         settle(&src.join(path), seconds, attributes);
     }

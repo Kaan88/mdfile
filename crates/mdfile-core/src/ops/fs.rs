@@ -46,6 +46,9 @@ pub struct VolumeCaps {
     pub removable: bool,
     /// A network share.
     pub network: bool,
+    /// The largest file the volume can hold, where it has a limit worth asking
+    /// about (FAT32: one byte short of 4 GB).
+    pub max_file_bytes: Option<u64>,
 }
 
 /// The volume capabilities the fake models for NTFS.
@@ -57,17 +60,20 @@ pub const NTFS: VolumeCaps = VolumeCaps {
     identity_comparable: true,
     removable: false,
     network: false,
+    max_file_bytes: None,
 };
 
-/// The volume capabilities the fake models for FAT32.
+/// The volume capabilities the fake models for FAT32. Windows gives files there no
+/// identity, so nothing on such a volume can be told apart by one.
 pub const FAT32: VolumeCaps = VolumeCaps {
     named_streams: false,
     sparse: false,
     encryption: false,
     case_sensitive_dirs: false,
-    identity_comparable: true,
+    identity_comparable: false,
     removable: false,
     network: false,
+    max_file_bytes: Some(u32::MAX as u64),
 };
 
 /// The volume capabilities the fake models for an SMB share.
@@ -79,6 +85,7 @@ pub const SMB_SHARE: VolumeCaps = VolumeCaps {
     identity_comparable: true,
     removable: false,
     network: true,
+    max_file_bytes: None,
 };
 
 /// A share whose identity queries cannot be trusted: the planner refuses
@@ -91,6 +98,7 @@ pub const OPAQUE_SHARE: VolumeCaps = VolumeCaps {
     identity_comparable: false,
     removable: false,
     network: true,
+    max_file_bytes: None,
 };
 
 /// Per-volume state the engine checks against its plan (free space is an estimate;
@@ -242,6 +250,9 @@ pub fn metadata_kept(source: &FileInfo, copy: &FileInfo) -> Result<(), String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
+    /// The real name is not valid Unicode and `name` only resembles it. No path
+    /// built from it reaches the file, so the planner refuses the item by name.
+    pub name_is_approximate: bool,
     pub info: FileInfo,
 }
 
@@ -256,7 +267,11 @@ pub struct ContentFingerprint(pub Vec<u8>);
 /// handle, so a different file that took the name cannot be deleted instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hold {
-    pub identity: FileIdentity,
+    /// What the held file is, or `None` where the volume has no identities. The
+    /// hold is a handle either way: content read under it is this file's.
+    pub identity: Option<FileIdentity>,
+    /// Which of the implementation's open handles this is.
+    pub id: u64,
 }
 
 /// How the copy should proceed, returned by the progress callback each time the
@@ -279,6 +294,9 @@ pub trait CopyProgress {
     /// Bytes of the primary stream copied so far. The chunk callback in the real
     /// adapter does no allocation, formatting, journal write or UI message.
     fn progress(&mut self, _copied: u64, _total: u64) {}
+    /// Something the finished copy could not keep, in plain words. Called after the
+    /// copy, never from the chunk callback.
+    fn lost(&mut self, _what: &str) {}
     fn flow(&mut self) -> Flow {
         Flow::Continue
     }
@@ -376,6 +394,18 @@ pub trait Fs {
     /// Create the journal file, exclusively owned by this process while open.
     /// A second exclusive open errors with `AlreadyExists`.
     fn journal_open(&mut self, path: &Path) -> io::Result<()>;
+
+    /// Whether everything in `partial` is also in `source`: each block of its content
+    /// and of its named streams is the source's block or still zeros. True for what an
+    /// interrupted copy leaves behind, whatever was cut off or never reached the disk,
+    /// and false for a file someone has worked in since.
+    fn adds_nothing(&mut self, partial: &Path, source: &Path) -> io::Result<bool>;
+
+    /// Take exclusive ownership of an existing journal before recovering or undoing
+    /// it, for as long as this `Fs` lives. Errors with `ResourceBusy` while another
+    /// process owns it: that job is still running. A journal this `Fs` already owns
+    /// is simply its own.
+    fn journal_claim(&mut self, path: &Path) -> io::Result<()>;
 
     /// Append one prepared, checksummed line to the journal. The bytes reach the
     /// file immediately; durability comes from [`Fs::journal_flush`].

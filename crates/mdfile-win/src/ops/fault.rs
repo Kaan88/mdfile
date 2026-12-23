@@ -282,6 +282,14 @@ impl Fs for FaultFs<'_> {
         self.guarded(|inner| inner.journal_open(path))
     }
 
+    fn adds_nothing(&mut self, partial: &Path, source: &Path) -> io::Result<bool> {
+        self.guarded(|fs| fs.adds_nothing(partial, source))
+    }
+
+    fn journal_claim(&mut self, path: &Path) -> io::Result<()> {
+        self.guarded(|fs| fs.journal_claim(path))
+    }
+
     fn journal_append(&mut self, path: &Path, line: &[u8]) -> io::Result<()> {
         self.guarded(|inner| inner.journal_append(path, line))
     }
@@ -308,7 +316,7 @@ mod tests {
         ConflictChoice, Decisions, Engine, FakeFs, ItemOutcome, NTFS, OpKind, Outcome, Record,
         Request, RunError, Step, UndoError, VolumeId, read_journal, run::RunAll, undo,
     };
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::time::Instant;
 
     // ---- fixtures (ported from mdfile-core's sweeps; fake leg only) ----
@@ -341,6 +349,8 @@ mod tests {
         fake.set_attrs("C:/src/sub/deep", Attrs::READONLY);
         fake.set_attrs("C:/src/sub/s1.txt", Attrs::READONLY);
         fake.add_stream("C:/src/sub/deep/d1.txt", "note", b"nested".to_vec());
+        fake.write_file("C:/src/again/f1.txt", b"second".to_vec());
+        fake.write_file("C:/src/again/sentinel.txt", b"unwanted".to_vec());
     }
 
     fn fake_copy_fixture() -> FakeFs {
@@ -371,8 +381,6 @@ mod tests {
     struct SplitVolume<F> {
         inner: F,
         apart: PathBuf,
-        /// Holds handed out under the stand-in id, to translate back.
-        holds: BTreeSet<FileIdentity>,
     }
 
     impl<F> SplitVolume<F> {
@@ -380,22 +388,11 @@ mod tests {
             SplitVolume {
                 inner,
                 apart: PathBuf::from(apart),
-                holds: BTreeSet::new(),
             }
         }
 
         fn is_apart(&self, path: &Path) -> bool {
             path.starts_with(&self.apart)
-        }
-
-        fn real(&self, hold: &Hold) -> Hold {
-            Hold {
-                identity: if self.holds.contains(&hold.identity) {
-                    other_volume(hold.identity)
-                } else {
-                    hold.identity
-                },
-            }
         }
     }
 
@@ -415,6 +412,9 @@ mod tests {
         }
         fn progress(&mut self, copied: u64, total: u64) {
             self.0.progress(copied, total);
+        }
+        fn lost(&mut self, what: &str) {
+            self.0.lost(what);
         }
         fn flow(&mut self) -> mdfile_core::ops::Flow {
             self.0.flow()
@@ -486,18 +486,15 @@ mod tests {
         fn hold(&mut self, path: &Path) -> io::Result<Hold> {
             let mut hold = self.inner.hold(path)?;
             if self.is_apart(path) {
-                hold.identity = other_volume(hold.identity);
-                self.holds.insert(hold.identity);
+                hold.identity = hold.identity.map(other_volume);
             }
             Ok(hold)
         }
         fn remove_via(&mut self, hold: &Hold) -> io::Result<()> {
-            let real = self.real(hold);
-            self.inner.remove_via(&real)
+            self.inner.remove_via(hold)
         }
         fn release_hold(&mut self, hold: Hold) {
-            let real = self.real(&hold);
-            self.inner.release_hold(real);
+            self.inner.release_hold(hold);
         }
         fn remove_dir_if_empty(&mut self, path: &Path) -> io::Result<()> {
             self.inner.remove_dir_if_empty(path)
@@ -507,6 +504,12 @@ mod tests {
         }
         fn journal_open(&mut self, path: &Path) -> io::Result<()> {
             self.inner.journal_open(path)
+        }
+        fn adds_nothing(&mut self, partial: &Path, source: &Path) -> io::Result<bool> {
+            self.inner.adds_nothing(partial, source)
+        }
+        fn journal_claim(&mut self, path: &Path) -> io::Result<()> {
+            self.inner.journal_claim(path)
         }
         fn journal_append(&mut self, path: &Path, line: &[u8]) -> io::Result<()> {
             self.inner.journal_append(path, line)
@@ -547,6 +550,11 @@ mod tests {
         name: &'static str,
         kind: OpKind,
         request: Request,
+        /// The answer to every name that is taken.
+        taken: ConflictChoice,
+        /// Folders of the source tree that only lose a file of theirs: that moves their
+        /// date, and Windows' own undo does not bring it back either.
+        worked_in: &'static [&'static str],
         /// The source tree, which undo must bring back exactly.
         source_dir: String,
         /// Source files whose bytes must survive every failure prefix,
@@ -571,7 +579,20 @@ mod tests {
         source: &str,
         placed: &[&str],
     ) -> Scenario {
-        let sources = vec![PathBuf::from(format!("{}/{source}", roots.src))];
+        scenario_of(roots, name, kind, &[source], placed)
+    }
+
+    fn scenario_of(
+        roots: &Roots,
+        name: &'static str,
+        kind: OpKind,
+        sources: &[&str],
+        placed: &[&str],
+    ) -> Scenario {
+        let sources = sources
+            .iter()
+            .map(|source| PathBuf::from(format!("{}/{source}", roots.src)))
+            .collect();
         let destination_dir = PathBuf::from(&roots.dst);
         Scenario {
             name,
@@ -586,11 +607,20 @@ mod tests {
                     destination_dir,
                 },
             },
+            taken: ConflictChoice::Skip,
+            worked_in: &[],
             source_dir: roots.src.clone(),
-            watch_sources: ["f1.txt", "f2.txt", "sub/s1.txt", "sub/deep/d1.txt"]
-                .iter()
-                .map(|file| format!("{}/{file}", roots.src))
-                .collect(),
+            watch_sources: [
+                "f1.txt",
+                "f2.txt",
+                "sub/s1.txt",
+                "sub/deep/d1.txt",
+                "again/f1.txt",
+                "again/sentinel.txt",
+            ]
+            .iter()
+            .map(|file| format!("{}/{file}", roots.src))
+            .collect(),
             sentinel: format!("{}/sentinel.txt", roots.dst),
             expected_dest: placed
                 .iter()
@@ -644,6 +674,41 @@ mod tests {
         )
     }
 
+    /// One name is taken at the destination and skipped; the rest goes ahead.
+    fn one_skipped(roots: &Roots, kind: OpKind) -> Scenario {
+        scenario_of(
+            roots,
+            "sweep_one_skipped",
+            kind,
+            &["again/sentinel.txt", "f2.txt", "sub"],
+            &["f2.txt", "sub/s1.txt", "sub/deep/d1.txt"],
+        )
+    }
+
+    /// Two sources of one name that both stay.
+    fn same_names(roots: &Roots, kind: OpKind) -> Scenario {
+        Scenario {
+            taken: ConflictChoice::KeepBoth,
+            worked_in: &["again"],
+            ..scenario_of(
+                roots,
+                "sweep_same_names",
+                kind,
+                &["f1.txt", "again/f1.txt"],
+                &["f1.txt", "f1 (2).txt"],
+            )
+        }
+    }
+
+    fn between_volumes(roots: &Roots) -> Vec<Scenario> {
+        vec![
+            move_file(roots),
+            move_folder(roots),
+            one_skipped(roots, OpKind::Move),
+            same_names(roots, OpKind::Move),
+        ]
+    }
+
     fn rename(roots: &Roots, name: &'static str, new_name: &str) -> Scenario {
         Scenario {
             kind: OpKind::Rename,
@@ -665,6 +730,8 @@ mod tests {
             copy_folder(roots),
             move_file(roots),
             move_folder(roots),
+            one_skipped(roots, OpKind::Copy),
+            same_names(roots, OpKind::Copy),
             rename(roots, "sweep_rename", "renamed.txt"),
             rename(roots, "sweep_case_only_rename", "F1.TXT"),
         ]
@@ -679,7 +746,10 @@ mod tests {
 
     /// One engine run against any [`Fs`], the way the suites drive it.
     fn run_on(fs: &mut dyn Fs, scenario: &Scenario) -> Result<Outcome, RunError> {
-        let decisions = skip_decisions();
+        let decisions = Decisions {
+            default: Some(scenario.taken),
+            ..Decisions::default()
+        };
         Engine::new(fs).execute_request(
             &scenario.request,
             &decisions,
@@ -805,8 +875,8 @@ mod tests {
             )
         });
         assert!(
-            outcome.completed,
-            "{}: the clean run must complete",
+            outcome.completed || !outcome.skipped.is_empty(),
+            "{}: the clean run must do all but what was skipped",
             scenario.name
         );
         let total_calls = fault.calls();
@@ -835,6 +905,18 @@ mod tests {
 
     // ---- the shared invariant assertions (trait reads only) ----
 
+    /// The planned steps under the names a keep-both decision gave them.
+    fn with_actual_names(mut steps: Vec<Step>, records: &[JournalEntry]) -> Vec<Step> {
+        for entry in records {
+            if let Record::Retargeted { step, from, to } = &entry.record {
+                for planned in steps.iter_mut().skip(*step) {
+                    planned.retarget(Path::new(from), Path::new(to));
+                }
+            }
+        }
+        steps
+    }
+
     /// No watched source changed in place, and none is gone unless the
     /// journal proves the move: a durable `Copied` line matching the bytes at
     /// the planned destination, a `DeleteIntent` naming the source, and (when
@@ -856,6 +938,7 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default();
+        let plan_steps = with_actual_names(plan_steps, &records);
         for (path, was) in sources {
             let norm_path = norm(path);
             match fingerprint_of(fs, path) {
@@ -1157,9 +1240,17 @@ mod tests {
             });
             tree
         };
+        let dates_aside = |mut tree: BTreeMap<String, Kept>| {
+            for folder in scenario.worked_in {
+                if let Some(kept) = tree.get_mut(*folder) {
+                    kept.times.modified = 0;
+                }
+            }
+            tree
+        };
         assert_eq!(
-            tree_of(fs, &scenario.source_dir),
-            before.0,
+            dates_aside(tree_of(fs, &scenario.source_dir)),
+            dates_aside(before.0.clone()),
             "{context}: the source did not come back; kept={kept:?}"
         );
         assert_eq!(
@@ -1232,7 +1323,7 @@ mod tests {
     #[test]
     fn sweep_moves_between_volumes_on_the_fake() {
         let roots = Roots::fake("D:/dst");
-        for scenario in [move_file(&roots), move_folder(&roots)] {
+        for scenario in between_volumes(&roots) {
             sweep_fail_every_call(&scenario, &mut fake_move_cross_fixture);
         }
     }
@@ -1241,7 +1332,7 @@ mod tests {
     #[test]
     fn sweep_moves_between_volumes_on_one_volume_of_the_fake() {
         let roots = Roots::fake("C:/dst");
-        for scenario in [move_file(&roots), move_folder(&roots)] {
+        for scenario in between_volumes(&roots) {
             let probe = probe_scenario(&scenario, &mut || {
                 SplitVolume::new(fake_copy_fixture(), &roots.dst)
             });
@@ -1269,7 +1360,7 @@ mod tests {
             ordinals_match(&scenario, fake_copy_fixture);
         }
         let apart = Roots::fake("D:/dst");
-        for scenario in [move_file(&apart), move_folder(&apart)] {
+        for scenario in between_volumes(&apart) {
             ordinals_match(&scenario, fake_move_cross_fixture);
         }
     }
@@ -1700,7 +1791,7 @@ mod tests {
 
             fn sweep_moves_between_volumes(&self) {
                 let roots = self.roots();
-                for scenario in [move_file(&roots), move_folder(&roots)] {
+                for scenario in between_volumes(&roots) {
                     let probe = probe_scenario(&scenario, &mut || self.build());
                     assert!(!probe.remove_via_calls.is_empty(), "{}", scenario.name);
                     sweep_fail_every_call(&scenario, &mut || self.build());
@@ -1739,6 +1830,19 @@ mod tests {
         #[test]
         fn sweep_move_folder_on_the_disk() {
             sweep(move_folder, "move_folder");
+        }
+
+        #[test]
+        fn sweep_taken_names_on_the_disk() {
+            sweep(|roots| one_skipped(roots, OpKind::Copy), "copy_skip");
+            sweep(|roots| one_skipped(roots, OpKind::Move), "move_skip");
+            sweep(|roots| same_names(roots, OpKind::Copy), "copy_twins");
+        }
+
+        #[test]
+        fn sweep_taken_names_between_stand_in_volumes_on_the_disk() {
+            sweep_apart(|roots| one_skipped(roots, OpKind::Move), "apart_skip");
+            sweep_apart(|roots| same_names(roots, OpKind::Move), "apart_twins");
         }
 
         #[test]
@@ -1859,7 +1963,11 @@ mod tests {
                     &mut RunAll,
                 )
                 .expect("the copy runs");
-            assert!(outcome.completed, "{outcome:?}");
+            assert!(
+                !outcome.completed && outcome.failed.is_empty(),
+                "what a copy leaves behind keeps it from being complete: {outcome:?}"
+            );
+            assert_eq!(outcome.losses, plan.losses);
             for (file, bytes) in [("sub/s1.txt", "gamma"), ("sub/deep/d1.txt", "delta")] {
                 assert_eq!(
                     std::fs::read_to_string(destination.path.join(file)).expect("the copy"),
@@ -1876,6 +1984,84 @@ mod tests {
             assert_eq!(plan.refused.len(), 1, "{plan:?}");
             assert!(plan.steps.is_empty(), "{plan:?}");
             assert_eq!(tree_of(&mut fs, &string_of(&src)), before);
+        }
+
+        /// FAT32 and exFAT give files no identity. Copies onto and off such a volume
+        /// work all the same, undo holds and removes them by handle, and a move away
+        /// from it is refused.
+        #[test]
+        fn files_without_identities_are_copied_held_and_removed() {
+            let Some(volume) = std::env::var_os(FAT_VOLUME) else {
+                eprintln!("skipping the files without identities: {FAT_VOLUME} is not set");
+                return;
+            };
+            let local = Root::temp("no_id");
+            let stick = Root::new(Path::new(&volume), "no_id");
+            let source = local.path.join("pack");
+            std::fs::create_dir_all(source.join("inner")).expect("the folders");
+            for (file, attributes) in [("one.txt", 0), ("inner/two.txt", FILE_ATTRIBUTE_READONLY)] {
+                std::fs::write(source.join(file), file).expect("a file");
+                settle(&source.join(file), 1_600_000_000, attributes);
+            }
+            let mut fs = WinFs::new();
+            let journal = |n: usize| local.path.join(format!("{n}.journal"));
+            let run = |fs: &mut WinFs, request: Request, n: usize| {
+                Engine::new(fs)
+                    .execute_request(
+                        &request,
+                        &skip_decisions(),
+                        &journal(n),
+                        Instant::now(),
+                        &mut RunAll,
+                    )
+                    .expect("the operation runs")
+            };
+            let copy = |from: &Path, to: &Path| Request::Copy {
+                sources: vec![from.to_path_buf()],
+                destination_dir: to.to_path_buf(),
+            };
+
+            let outcome = run(&mut fs, copy(&source, &stick.path), 1);
+            assert!(outcome.completed, "{outcome:?}");
+            let on_stick = stick.path.join("pack");
+            let listed = fs.read_dir(&on_stick).expect("the listing");
+            assert_eq!(listed.len(), 2, "{listed:?}");
+            let has_identities = fs.stat(&on_stick).expect("the folder").identity.is_some();
+            assert!(
+                listed
+                    .iter()
+                    .all(|entry| entry.info.identity.is_some() == has_identities)
+            );
+
+            let back = local.path.join("back");
+            std::fs::create_dir(&back).expect("a folder");
+            let outcome = run(&mut fs, copy(&on_stick, &back), 2);
+            assert!(outcome.completed, "{outcome:?}");
+            assert_eq!(
+                std::fs::read_to_string(back.join("pack/inner/two.txt")).expect("the copy"),
+                "inner/two.txt"
+            );
+
+            if !has_identities {
+                let outcome = run(
+                    &mut fs,
+                    Request::Move {
+                        sources: vec![on_stick.clone()],
+                        destination_dir: back.clone(),
+                    },
+                    3,
+                );
+                assert_eq!(outcome.refused.len(), 1, "{outcome:?}");
+                let hold = fs.hold(&on_stick.join("one.txt")).expect("a hold");
+                assert_eq!(hold.identity, None);
+                std::fs::write(on_stick.join("one.txt"), b"x").expect_err("held");
+                fs.release_hold(hold);
+            }
+
+            let undone =
+                undo(&mut fs, &journal(1), &journal(4), Instant::now()).expect("the undo runs");
+            assert!(undone.completed, "{undone:?}");
+            assert!(!on_stick.exists());
         }
 
         /// Gates 9 and 10 on the disk: whatever call the change lands behind, a source

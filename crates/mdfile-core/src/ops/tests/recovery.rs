@@ -59,7 +59,7 @@ use std::time::Instant;
 /// instances, and the journal files are the runs' own metadata — compare
 /// everything else exactly.
 fn comparable(fake: &FakeFs) -> Vec<fake::FakePathInfo> {
-    without_identity(&tree_without_journal(&fake.tree()))
+    settled(&without_identity(&tree_without_journal(&fake.tree())))
 }
 
 /// Every file's bytes under any of `roots`, keyed by normalized path.
@@ -389,22 +389,25 @@ fn resume_matches_uninterrupted(
     request: &Request,
     kind: OpKind,
     roots: &[&str],
-    completed_floor: usize,
 ) {
     let decisions = skip_decisions();
     let clean = snapshot_clean(name, fixture, request, &decisions, roots);
-    let mut completed = 0;
     for k in 1..=clean.total_calls + 2 {
         let arm = crash_and_resume_case(name, k, fixture, request, &decisions, kind, &clean);
-        completed += usize::from(arm.resumed.is_some_and(|outcome| outcome.completed));
+        // Every arm is checked against its own verdicts, so a classifier that began to
+        // ask everywhere would still pass them. What may ask is decided here from the
+        // crashed world alone.
+        let mut crashed = crashed_world(fixture, request, &decisions, k);
+        if let Some(outcome) = arm.resumed
+            && !left_unproven(&mut crashed, &journal(1))
+        {
+            assert!(
+                outcome.completed,
+                "{name} k={k}: nothing here is in doubt, yet the resume did not finish: \
+                 {outcome:?}"
+            );
+        }
     }
-    // Every arm is checked against its own verdicts, so a classifier that began to
-    // ask everywhere would still pass them. This is what it would not pass.
-    assert!(
-        completed >= completed_floor,
-        "{name}: only {completed} crash points resumed to the finished tree, \
-         {completed_floor} did when this was pinned"
-    );
 }
 
 #[test]
@@ -415,7 +418,6 @@ fn resume_matches_uninterrupted_copy_file() {
         &copy_req(&["C:/src/f1.txt"], "C:/dst"),
         OpKind::Copy,
         &["C:/src", "C:/dst"],
-        15,
     );
 }
 
@@ -427,7 +429,6 @@ fn resume_matches_uninterrupted_copy_folder() {
         &copy_req(&["C:/src/sub"], "C:/dst"),
         OpKind::Copy,
         &["C:/src", "C:/dst"],
-        41,
     );
 }
 
@@ -439,7 +440,6 @@ fn resume_matches_uninterrupted_move_cross_file() {
         &move_req(&["C:/src/f2.txt"], "D:/dst"),
         OpKind::Move,
         &["C:/src", "D:/dst"],
-        27,
     );
 }
 
@@ -451,7 +451,6 @@ fn resume_matches_uninterrupted_move_cross_folder() {
         &move_req(&["C:/src/sub"], "D:/dst"),
         OpKind::Move,
         &["C:/src", "D:/dst"],
-        73,
     );
 }
 
@@ -463,7 +462,6 @@ fn resume_matches_uninterrupted_move_same_volume() {
         &move_req(&["C:/src/f1.txt"], "C:/dst"),
         OpKind::Move,
         &["C:/src", "C:/dst"],
-        14,
     );
 }
 
@@ -480,7 +478,6 @@ fn resume_matches_uninterrupted_rename() {
         },
         OpKind::Rename,
         &["C:/src"],
-        18,
     );
 }
 
@@ -495,7 +492,6 @@ fn resume_matches_uninterrupted_new_folder() {
         },
         OpKind::NewFolder,
         &["C:/dst"],
-        9,
     );
 }
 
@@ -811,6 +807,7 @@ fn survivor_accepted_and_undoable() {
     );
     let context = format!("{name} k={k}");
     fake.overwrite_file(destination, b"alpha".to_vec());
+    fake.set_times(destination, info_of(&fake.tree(), "C:/src/f1.txt").times);
     let reconciliation = reconcile(&mut fake, &journal(1))
         .unwrap_or_else(|error| panic!("{context}: reconcile failed: {error:?}"));
     assert_eq!(
@@ -868,8 +865,8 @@ fn survivor_accepted_and_undoable() {
         "{context}: the survivor is gone after undo"
     );
     assert_eq!(
-        comparable(&fake),
-        clean.before,
+        without_working_dates(&comparable(&fake), &[]),
+        without_working_dates(&clean.before, &[]),
         "{context}: undo returns the tree to its pre-job shape"
     );
     assert_eq!(fake.holds_active(), 0, "{context}: no hold survives");
@@ -903,6 +900,7 @@ fn survivor_declined_is_kept_and_reported() {
     );
     let context = format!("{name} k={k}");
     fake.overwrite_file(destination, b"alpha".to_vec());
+    fake.set_times(destination, info_of(&fake.tree(), "C:/src/f1.txt").times);
     let reconciliation = reconcile(&mut fake, &journal(1))
         .unwrap_or_else(|error| panic!("{context}: reconcile failed: {error:?}"));
     assert!(

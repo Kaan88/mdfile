@@ -18,6 +18,10 @@
 //! exclusive *ownership* against mutation holds exactly as the trait
 //! requires; concurrent readers are harmless to an append-only log.
 //!
+//! Recovery and undo take the same kind of handle on a journal they did not write
+//! ([`Fs::journal_claim`]) and keep it until this `WinFs` is dropped, so a journal is
+//! deleted or archived only after that.
+//!
 //! Like the fake, journal line bytes are prepared and checksummed by the
 //! caller; this module stores them verbatim. Names are UTF-16 and converted
 //! lossily on the read path — the engine requires UTF-8-representable names,
@@ -94,6 +98,42 @@ impl WinFs {
             });
         }
         self.journals
+            .insert(path.to_path_buf(), super::JournalFile { handle });
+        Ok(())
+    }
+
+    /// Own a journal an earlier run left. The handle that says so shares reading only,
+    /// like the one the run itself kept, so whichever process is second is refused:
+    /// a second recovery, or a recovery of a job that is still running.
+    pub(super) fn journal_claim_impl(&mut self, path: &Path) -> io::Result<()> {
+        if self.journals.contains_key(path) || self.claimed.contains_key(path) {
+            return Ok(());
+        }
+        let wide = to_wide(path);
+        // SAFETY: `wide` is NUL-terminated UTF-16; the rest are plain values.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            // SAFETY: immediately after the failed CreateFileW above.
+            let code = unsafe { GetLastError() };
+            return Err(match code {
+                ERROR_SHARING_VIOLATION => io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "another process owns the journal",
+                ),
+                _ => io_error_from_win32(code),
+            });
+        }
+        self.claimed
             .insert(path.to_path_buf(), super::JournalFile { handle });
         Ok(())
     }
@@ -364,6 +404,36 @@ mod tests {
         let mut fresh = WinFs::new();
         let err = fresh.journal_open(&journal).expect_err("second run's open");
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        cleanup(&dir);
+    }
+
+    /// Two mdfile processes: while one runs or recovers a job, the other cannot take it.
+    #[test]
+    fn a_journal_has_one_owner_at_a_time() {
+        let dir = fixture("journal_claim");
+        let journal = dir.join("job.journal");
+        let mut running = WinFs::new();
+        running.journal_open(&journal).expect("open");
+        running.journal_append(&journal, b"line\n").expect("append");
+        let mut other = WinFs::new();
+        let busy = other.journal_claim(&journal).expect_err("the job runs");
+        assert_eq!(busy.kind(), io::ErrorKind::ResourceBusy);
+        running.journal_claim(&journal).expect("its own journal");
+        drop(running);
+
+        other.journal_claim(&journal).expect("the run is over");
+        other.journal_claim(&journal).expect("already its own");
+        assert_eq!(other.journal_read(&journal).expect("read").len(), 1);
+        let mut third = WinFs::new();
+        let busy = third.journal_claim(&journal).expect_err("being recovered");
+        assert_eq!(busy.kind(), io::ErrorKind::ResourceBusy);
+        drop(other);
+        third.journal_claim(&journal).expect("free again");
+        let missing = third
+            .journal_claim(&dir.join("absent.journal"))
+            .expect_err("no such journal");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        drop(third);
         cleanup(&dir);
     }
 

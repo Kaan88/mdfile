@@ -239,7 +239,11 @@ fn a_folders_own_streams_stop_its_move_and_are_listed_by_a_copy() {
 fn folder_attributes_travel_and_come_back() {
     let mut fake = fixture_move_cross();
     fake.set_attrs("C:/src/empty", Attrs::SYSTEM);
-    let before = without_identity(&tree_under(&fake.tree(), "C:/src"));
+    let removed = ["C:/src/sub", "C:/src/sub/deep", "C:/src/empty"].map(norm);
+    let before = without_working_dates(
+        &without_identity(&tree_under(&fake.tree(), "C:/src")),
+        &removed,
+    );
     let outcome = do_run(
         &mut fake,
         &move_req(&["C:/src/sub", "C:/src/empty"], "D:/dst"),
@@ -262,7 +266,10 @@ fn folder_attributes_travel_and_come_back() {
         "nothing is left over: {undone:?}"
     );
     assert_eq!(
-        without_identity(&tree_under(&fake.tree(), "C:/src")),
+        without_working_dates(
+            &without_identity(&tree_under(&fake.tree(), "C:/src")),
+            &removed
+        ),
         before,
         "every folder is back with its dates and attributes, the empty one too"
     );
@@ -314,9 +321,6 @@ fn resume_keeps_the_source_when_the_copy_lost_an_attribute() {
         // The crash left the copy; something cleared its attribute since.
         fake.set_attrs("D:/dst/s1.txt", Attrs::default());
         fake.lose_attrs_on_copy("D:", Attrs::READONLY);
-        let intent_flushed = journal_records(&mut fake, &journal(1))
-            .iter()
-            .any(|entry| matches!(entry.record, Record::DeleteIntent { .. }));
         let Ok(reconciliation) = reconcile(&mut fake, &journal(1)) else {
             continue;
         };
@@ -328,16 +332,14 @@ fn resume_keeps_the_source_when_the_copy_lost_an_attribute() {
             t0(),
             &mut run::RunAll,
         );
-        // Once the permission to delete is on disk the copy was proven whole;
-        // what happened to it afterwards was the owner's doing.
-        if !intent_flushed {
-            resumed += 1;
-            assert_eq!(
-                fake.contents(Path::new("C:/src/sub/s1.txt")),
-                Some(b"gamma".to_vec()),
-                "k={k}: the source stays"
-            );
-        }
+        // Also with the permission to delete on record: it was given for the copy as it
+        // was, and the attribute is gone from the only copy that would be left.
+        resumed += 1;
+        assert_eq!(
+            fake.contents(Path::new("C:/src/sub/s1.txt")),
+            Some(b"gamma".to_vec()),
+            "k={k}: the source stays"
+        );
     }
     assert!(resumed > 0, "the sweep reached the cells it is about");
 }

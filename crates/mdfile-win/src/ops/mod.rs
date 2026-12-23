@@ -68,19 +68,24 @@ pub(super) struct JournalFile {
 }
 
 /// The real-disk [`Fs`](mdfile_core::ops::Fs) implementation. Holds and
-/// journals keep their handles here, keyed by identity and path, so
-/// `remove_via` deletes by identity and a dropped [`WinFs`] never leaks an
+/// journals keep their handles here, keyed by the hold's own number and by path, so
+/// `remove_via` deletes what the handle holds and a dropped [`WinFs`] never leaks an
 /// open handle.
 pub struct WinFs {
-    pub(super) holds: BTreeMap<mdfile_core::ops::FileIdentity, HeldFile>,
+    pub(super) holds: BTreeMap<u64, HeldFile>,
+    pub(super) next_hold: u64,
     pub(super) journals: BTreeMap<PathBuf, JournalFile>,
+    /// Journals of earlier runs, owned while they are recovered or undone.
+    pub(super) claimed: BTreeMap<PathBuf, JournalFile>,
 }
 
 impl WinFs {
     pub fn new() -> Self {
         WinFs {
             holds: BTreeMap::new(),
+            next_hold: 1,
             journals: BTreeMap::new(),
+            claimed: BTreeMap::new(),
         }
     }
 }
@@ -101,7 +106,11 @@ impl Drop for WinFs {
             // anywhere else; closing once here is the only close.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(held.handle) };
         }
-        for (_, journal) in std::mem::take(&mut self.journals) {
+        let journals = std::mem::take(&mut self.journals);
+        for (_, journal) in journals
+            .into_iter()
+            .chain(std::mem::take(&mut self.claimed))
+        {
             // SAFETY: as above — the exclusive journal handle's only close.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(journal.handle) };
         }
@@ -138,6 +147,13 @@ impl mdfile_core::ops::Fs for WinFs {
     }
 
     // ---- mutations (writes.rs) ----
+    fn adds_nothing(
+        &mut self,
+        partial: &std::path::Path,
+        source: &std::path::Path,
+    ) -> std::io::Result<bool> {
+        self.adds_nothing_impl(partial, source)
+    }
     fn create_dir(
         &mut self,
         path: &std::path::Path,
@@ -186,6 +202,9 @@ impl mdfile_core::ops::Fs for WinFs {
     // ---- journal storage (journal.rs) ----
     fn journal_open(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         self.journal_open_impl(path)
+    }
+    fn journal_claim(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.journal_claim_impl(path)
     }
     fn journal_append(&mut self, path: &std::path::Path, line: &[u8]) -> std::io::Result<()> {
         self.journal_append_impl(path, line)

@@ -22,7 +22,10 @@ fn fail_sweep(
     let mut probe = fixture();
     let clean = do_run(&mut probe, request, decisions, &journal(1))
         .unwrap_or_else(|error| panic!("{name}: the clean run must succeed, got {error:?}"));
-    assert!(clean.completed, "{name}: the clean run must complete");
+    assert!(
+        clean.completed || !clean.skipped.is_empty(),
+        "{name}: the clean run must do all but what was skipped"
+    );
     let total_calls = probe.calls();
     let after_tree = tree_without_journal(&probe.tree());
 
@@ -426,5 +429,62 @@ fn sweep_copy_keep_both() {
         None,
         false,
         &["C:/dst/sentinel.txt", "C:/dst/f1.txt"],
+    );
+}
+
+/// One name taken and skipped, the rest done, with every call failing in turn.
+#[test]
+fn sweep_skipping_a_taken_name() {
+    let sources = ["C:/src/f1.txt", "C:/src/f2.txt", "C:/src/sub"];
+    fail_sweep(
+        "copy_skip",
+        interrupted::fixture_taken_names,
+        &copy_req(&sources, "D:/dst"),
+        &skip_decisions(),
+        OpKind::Copy,
+        "D:/dst",
+        None,
+        false,
+        &["D:/dst/sentinel.txt", "D:/dst/f1.txt"],
+    );
+    fail_sweep(
+        "move_skip",
+        interrupted::fixture_taken_names,
+        &move_req(&sources, "D:/dst"),
+        &skip_decisions(),
+        OpKind::Move,
+        "D:/dst",
+        Some("C:/src"),
+        false,
+        &["D:/dst/sentinel.txt", "D:/dst/f1.txt"],
+    );
+}
+
+/// Two sources of one name that both stay: the second meets the first one's copy.
+#[test]
+fn sweep_two_sources_of_one_name() {
+    let sources = ["C:/src/f1.txt", "C:/src2/f1.txt"];
+    let keep_both = choice_decisions(ConflictChoice::KeepBoth);
+    fail_sweep(
+        "copy_same_names",
+        interrupted::fixture_same_names,
+        &copy_req(&sources, "D:/dst"),
+        &keep_both,
+        OpKind::Copy,
+        "D:/dst",
+        None,
+        false,
+        &["D:/dst/sentinel.txt"],
+    );
+    fail_sweep(
+        "move_same_names",
+        interrupted::fixture_same_names,
+        &move_req(&sources, "D:/dst"),
+        &keep_both,
+        OpKind::Move,
+        "D:/dst",
+        Some("C:"),
+        false,
+        &["D:/dst/sentinel.txt"],
     );
 }

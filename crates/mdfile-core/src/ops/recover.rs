@@ -9,11 +9,11 @@
 //!
 //! What a verdict is, and what it honestly is not:
 //!
-//! - A matching `DestIdentity` record is the ownership proof: that identity
-//!   came from the destination handle while our stream held the name. It makes
-//!   the file `OursIncomplete` even when its content looks complete — resume
-//!   re-copies over our own file, the simplest safe move. Identity is the
-//!   ownership proof; content is not.
+//! - A matching `DestIdentity` record proves that the file began as ours: that
+//!   identity came from the destination handle while our stream held the name. It
+//!   does not prove that nobody has worked in the file since, so it is
+//!   `OursIncomplete`, and resume copies over it, only while everything in it is
+//!   also in the source ([`Fs::adds_nothing`]). Anything more is `Uncertain`.
 //! - A content fingerprint equal to the source's *current* fingerprint is
 //!   strong evidence of a complete copy ([`StepVerdict::CompleteSurvivor`]),
 //!   but it is evidence, not ownership: it is claimed only when no identity
@@ -24,6 +24,9 @@
 //!   destination with the planned size and different bytes is
 //!   [`StepVerdict::Uncertain`], and no file is ever deleted merely because
 //!   its completion line is missing.
+//! - What this process recovers, no other process may be running: [`reconcile`]
+//!   takes the journal for itself first ([`Fs::journal_claim`]) and refuses with
+//!   [`RecoverError::InUse`] when another one owns it.
 //! - Reconcile is read-only against the world: stats, fingerprints and journal
 //!   reads. It never creates, writes, renames or deletes anything; every
 //!   action belongs to the resume executor.
@@ -44,7 +47,8 @@
 use super::OpKind;
 use super::fs::{Attrs, FileIdentity, Fs, TIME_TOLERANCE_SECS, Times};
 use super::journal::{JournalEnd, Record, read_journal_checked};
-use super::plan::Step;
+use super::plan::{Loss, Step};
+use super::run::Skipped;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -57,7 +61,8 @@ pub enum StepVerdict {
     /// Nothing of this step is on disk; resume may simply run it.
     NotStarted,
     /// The destination's identity matches the DestIdentity recorded while our
-    /// stream held it: mdfile's own incomplete file. Resume may copy over it.
+    /// stream held it, and nothing is in it that its source does not have: mdfile's
+    /// own incomplete file. Resume may copy over it.
     /// Also covers a rename whose `to` carries the step's source identity but
     /// whose journal line was lost to the crash.
     OursIncomplete,
@@ -66,8 +71,8 @@ pub enum StepVerdict {
     /// the completion line is missing. Offer to accept it as done.
     CompleteSurvivor,
     /// A flushed DeleteIntent exists but no SourceDeleted: the source still
-    /// awaits its verified deletion. Resume re-verifies identity + fingerprint
-    /// against the intent's records, then deletes through the hold. If the
+    /// awaits its verified deletion. Resume proves it again against the copy that
+    /// stands now, then deletes through the hold. If the
     /// source is already gone, the flushed intent authorizes exactly that:
     /// verdict Completed. If the source is present but no longer matches the
     /// intent, it is SourceChanged — never delete.
@@ -81,6 +86,9 @@ pub enum StepVerdict {
     /// The source is missing or changed since the plan: keep the destination
     /// and ask.
     SourceChanged { reason: String },
+    /// The run skipped this step because its name was taken. Whatever stands there is
+    /// not this step's work.
+    LeftOut { reason: String },
 }
 
 /// How far the run got with one step, per the journal's valid prefix.
@@ -107,9 +115,12 @@ pub struct StepReconciliation {
     pub state: StepState,
     pub verdict: StepVerdict,
     pub dest_identity: Option<FileIdentity>,
-    /// The times and attributes a `DirRemoved` record carried for this step, so a
-    /// resume that re-records the removal can preserve what undo would restore.
-    pub dir_info: Option<(Times, Attrs)>,
+    /// The content the verdict rests on, for a copy that is complete: resume acts on
+    /// the file only while it still holds exactly this.
+    pub proven: Option<Vec<u8>>,
+    /// The folder was there already and only took in what was planned; the value is the
+    /// record's [`in_doubt`](Record::FolderMerged).
+    pub merged: Option<bool>,
 }
 
 /// A flushed `DeleteIntent`, carried to the resume executor verbatim: the
@@ -121,7 +132,7 @@ pub struct StepReconciliation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeleteIntentRecord {
     pub source: PathBuf,
-    pub identity: FileIdentity,
+    pub identity: Option<FileIdentity>,
     pub fingerprint: Vec<u8>,
 }
 
@@ -144,6 +155,11 @@ pub struct Reconciliation {
     /// record journalled, plus every fresh `Uncertain` finding of this pass.
     /// Deduplicated by path.
     pub uncertain: Vec<(PathBuf, String)>,
+    /// What planning refused, what the owner's decisions skipped before the run, and
+    /// what finished copies could not keep, as the journal lists them.
+    pub refused: Vec<Skipped>,
+    pub skipped: Vec<Skipped>,
+    pub losses: Vec<Loss>,
     /// The steps exactly as the `Plan` record carries them, in order. The
     /// planned destinations here are NOT rewritten by `Retargeted` records —
     /// the classification (and `steps`) works on the retargeted names, this
@@ -186,6 +202,8 @@ pub enum RecoverError {
     /// A newer build wrote it, and no decision may be made from a prefix
     /// that stops there.
     UnknownRecord { seq: u64, kind: String },
+    /// Another process owns the journal: its job is still running.
+    InUse,
     /// Missing, empty, or no readable Header/Plan prefix.
     NoJournal,
     /// A structural problem the parser accepted but reconciliation cannot
@@ -207,6 +225,7 @@ impl Clone for RecoverError {
                 seq: *seq,
                 kind: kind.clone(),
             },
+            RecoverError::InUse => RecoverError::InUse,
             RecoverError::NoJournal => RecoverError::NoJournal,
             RecoverError::Malformed(what) => RecoverError::Malformed(what.clone()),
         }
@@ -223,7 +242,8 @@ impl PartialEq for RecoverError {
                 RecoverError::UnknownRecord { seq: a, kind: b },
                 RecoverError::UnknownRecord { seq: c, kind: d },
             ) => a == c && b == d,
-            (RecoverError::NoJournal, RecoverError::NoJournal) => true,
+            (RecoverError::InUse, RecoverError::InUse)
+            | (RecoverError::NoJournal, RecoverError::NoJournal) => true,
             (RecoverError::Malformed(a), RecoverError::Malformed(b)) => a == b,
             _ => false,
         }
@@ -240,6 +260,7 @@ impl core::fmt::Display for RecoverError {
                 f,
                 "record {seq} has the unknown kind '{kind}'; a newer build wrote this journal"
             ),
+            RecoverError::InUse => write!(f, "this operation is still running"),
             RecoverError::NoJournal => {
                 write!(
                     f,
@@ -251,8 +272,6 @@ impl core::fmt::Display for RecoverError {
     }
 }
 
-/// One step's journalled facts, folded from the valid prefix in order.
-#[derive(Clone, Default)]
 /// The journal-wide facts `fold_record` fills in: everything that is not
 /// one step's fold.
 #[derive(Debug)]
@@ -261,8 +280,12 @@ struct JournalFacts {
     uncertain: Vec<(PathBuf, String)>,
     done_recorded: bool,
     done_completed: bool,
+    refused: Vec<Skipped>,
+    skipped: Vec<Skipped>,
+    losses: Vec<Loss>,
 }
 
+/// One step's journalled facts, folded from the valid prefix in order.
 #[derive(Clone, Debug, Default)]
 struct StepFold {
     dest_identity: Option<FileIdentity>,
@@ -271,9 +294,10 @@ struct StepFold {
     verified: bool,
     renamed: bool,
     folder_created: bool,
+    folder_merged: Option<bool>,
+    left_out: Option<String>,
     dir_times_applied: bool,
     dir_removed: bool,
-    dir_info: Option<(Times, Attrs)>,
     source_deleted: bool,
     delete_intent: Option<DeleteIntentRecord>,
     cancelled: bool,
@@ -283,6 +307,16 @@ struct StepFold {
 /// Read-only against the world: stats, fingerprints and journal reads only.
 /// Reconcile never creates, writes, renames or deletes anything.
 pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation, RecoverError> {
+    match fs.journal_claim(journal_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(RecoverError::NoJournal);
+        }
+        Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
+            return Err(RecoverError::InUse);
+        }
+        Err(error) => return Err(RecoverError::Journal(error)),
+    }
     let (entries, end) = match read_journal_checked(fs, journal_path) {
         Ok(read) => read,
         // A missing journal is not a read failure: there is nothing to
@@ -314,6 +348,9 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
         uncertain: Vec::new(),
         done_recorded: false,
         done_completed: false,
+        refused: Vec::new(),
+        skipped: Vec::new(),
+        losses: Vec::new(),
     };
 
     for entry in &entries {
@@ -335,7 +372,12 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
                 folds = steps.iter().map(|_| StepFold::default()).collect();
             }
             record => {
-                if !plan_seen {
+                // What the run leaves out is written ahead of the plan.
+                let known_ahead = matches!(
+                    record,
+                    Record::LeftOut { step: None, .. } | Record::Lost { .. }
+                );
+                if !plan_seen && !known_ahead {
                     run_records_before_plan += 1;
                 }
                 fold_record(
@@ -364,7 +406,20 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
     for (index, step) in working.iter().enumerate() {
         let fold = &folds[index];
         let state = step_state(step, fold);
+        let mut proven = None;
         let verdict = match step {
+            _ if let Some(reason) = &fold.left_out => StepVerdict::LeftOut {
+                reason: reason.clone(),
+            },
+            // The copy this deletion would rest on was never made.
+            Step::DeleteSource { .. }
+                if let Some(reason) = paired_copy_index(&working, index)
+                    .and_then(|copy| folds[copy].left_out.as_ref()) =>
+            {
+                StepVerdict::LeftOut {
+                    reason: reason.clone(),
+                }
+            }
             // A journalled completion is not proof the bytes survived a
             // power cut: unflushed copy content collapses while the line
             // stays durable, so the content the `Copied` line recorded is
@@ -372,6 +427,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
             // `DirTimesApplied` line claims are compared the same way —
             // the folder being there is not the goal state.
             Step::CopyFile { .. } if state == StepState::Completed => {
+                proven = fold.copied_fingerprint.clone();
                 classify_completed_copy(fs, step, fold)
             }
             // A new folder asked for by name whose creation the journal
@@ -398,8 +454,13 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
                 fs,
                 step,
                 fold,
-                paired_copy_destination(&working, index).as_deref(),
+                // Only a verified copy says anything about its source: an unfinished
+                // one differs because it is unfinished.
+                paired_copy_index(&working, index)
+                    .filter(|copy| step_completed(&working[*copy], &folds[*copy]))
+                    .map(|copy| working[copy].primary_path()),
                 rename_predecessor_done(&working, &folds, index),
+                &mut proven,
             ),
         };
         // A fresh Uncertain finding joins the report alongside the records.
@@ -415,7 +476,8 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
             state,
             verdict,
             dest_identity: fold.dest_identity,
-            dir_info: fold.dir_info,
+            proven,
+            merged: fold.folder_merged,
         });
     }
 
@@ -426,6 +488,9 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
         done_completed: journal_facts.done_completed,
         steps,
         uncertain: journal_facts.uncertain,
+        refused: journal_facts.refused,
+        skipped: journal_facts.skipped,
+        losses: journal_facts.losses,
         plan,
         working,
         retargets,
@@ -474,17 +539,50 @@ fn fold_record(
                 fold.folder_created = true;
             }
         }
+        Record::FolderMerged { step, in_doubt, .. } => {
+            if let Some(fold) = folds.get_mut(*step) {
+                fold.folder_merged = Some(*in_doubt);
+            }
+        }
+        Record::LeftOut {
+            step,
+            path,
+            reason,
+            by_choice,
+        } => {
+            if let Some(step) = step {
+                if let Some(fold) = folds.get_mut(*step) {
+                    fold.left_out = Some(reason.clone());
+                }
+                return;
+            }
+            let item = Skipped {
+                path: PathBuf::from(path),
+                reason: reason.clone(),
+            };
+            if *by_choice {
+                journal_facts.skipped.push(item);
+            } else {
+                journal_facts.refused.push(item);
+            }
+        }
+        Record::Lost { path, reason } => {
+            let loss = Loss {
+                path: PathBuf::from(path),
+                reason: reason.clone(),
+            };
+            if !journal_facts.losses.contains(&loss) {
+                journal_facts.losses.push(loss);
+            }
+        }
         Record::DirTimesApplied { step } => {
             if let Some(fold) = folds.get_mut(*step) {
                 fold.dir_times_applied = true;
             }
         }
-        Record::DirRemoved {
-            step, times, attrs, ..
-        } => {
+        Record::DirRemoved { step, .. } => {
             if let Some(fold) = folds.get_mut(*step) {
                 fold.dir_removed = true;
-                fold.dir_info = Some((*times, *attrs));
             }
         }
         Record::SourceDeleted { step } => {
@@ -580,7 +678,7 @@ fn step_completed(step: &Step, fold: &StepFold) -> bool {
     match step {
         Step::CopyFile { verify, .. } => fold.copied && (!*verify || fold.verified),
         Step::Rename { .. } => fold.renamed,
-        Step::CreateDir { .. } => fold.folder_created,
+        Step::CreateDir { .. } => fold.folder_created || fold.folder_merged.is_some(),
         Step::DeleteSource { .. } => fold.source_deleted,
         Step::RemoveDirIfEmpty { .. } => fold.dir_removed,
         Step::ApplyDirTimes { .. } => fold.dir_times_applied,
@@ -612,6 +710,7 @@ fn classify_step(
     fold: &StepFold,
     paired_copy_destination: Option<&Path>,
     predecessor_done: Option<bool>,
+    proven: &mut Option<Vec<u8>>,
 ) -> StepVerdict {
     match step {
         Step::CopyFile {
@@ -619,7 +718,7 @@ fn classify_step(
             source_identity,
             destination,
             ..
-        } => classify_copy(fs, source, *source_identity, destination, fold),
+        } => classify_copy(fs, source, *source_identity, destination, fold, proven),
         Step::Rename {
             from,
             source_identity,
@@ -632,30 +731,22 @@ fn classify_step(
             source,
             source_identity,
         } => classify_delete_source(fs, source, *source_identity, fold, paired_copy_destination),
-        Step::RemoveDirIfEmpty { path } => classify_remove_dir(fs, path),
+        Step::RemoveDirIfEmpty { path, .. } => classify_remove_dir(fs, path),
     }
 }
 
-/// The paired copy's destination for a `DeleteSource` step, if the plan has
+/// The paired copy of a `DeleteSource` step, if the plan has
 /// one before it: the nearest preceding `CopyFile` with the same source (the
 /// mirror of the runner's own pairing rule).
-fn paired_copy_destination(steps: &[Step], index: usize) -> Option<PathBuf> {
-    let source = match &steps[index] {
-        Step::DeleteSource { source, .. } => source.clone(),
-        _ => return None,
+fn paired_copy_index(steps: &[Step], index: usize) -> Option<usize> {
+    let Step::DeleteSource { source, .. } = &steps[index] else {
+        return None;
     };
-    for step in steps[..index].iter().rev() {
-        match step {
-            Step::CopyFile {
-                source: other,
-                destination,
-                ..
-            } if *other == source => return Some(destination.clone()),
-            Step::CopyFile { source: other, .. } if *other != source => return None,
-            _ => {}
-        }
-    }
-    None
+    let copy = steps[..index]
+        .iter()
+        .rposition(|step| matches!(step, Step::CopyFile { .. }))?;
+    matches!(&steps[copy], Step::CopyFile { source: copied, .. } if copied == source)
+        .then_some(copy)
 }
 
 /// A folder-named step (CreateDir, ApplyDirTimes) reads the same tree facts:
@@ -827,8 +918,8 @@ fn classify_delete_source(
     };
     match fs.stat(&intent.source) {
         Ok(info) => {
-            if let Some(actual) = info.identity
-                && actual != intent.identity
+            if let (Some(actual), Some(recorded)) = (info.identity, intent.identity)
+                && actual != recorded
             {
                 return StepVerdict::SourceChanged {
                     reason: "the source at the recorded path is no longer the file the deletion \
@@ -863,6 +954,7 @@ fn classify_copy(
     planned_source: Option<FileIdentity>,
     destination: &Path,
     fold: &StepFold,
+    proven: &mut Option<Vec<u8>>,
 ) -> StepVerdict {
     let info = match fs.stat(destination) {
         Ok(info) => info,
@@ -888,13 +980,12 @@ fn classify_copy(
     match fold.dest_identity {
         Some(recorded) => match info.identity {
             Some(actual) if actual == recorded => {
-                // The verdict is defined by this identity matching (it is
-                // ours even when the content looks complete: resume redoes
-                // the copy). Redoing it needs the source, so a missing or
-                // changed one turns the ask.
+                // The file began as ours, and resume redoes the copy even when the
+                // content looks complete. Redoing it needs the source, so a missing
+                // or changed one turns the ask.
                 match restart_source_check(fs, source, planned_source) {
                     Some(ask) => ask,
-                    None => StepVerdict::OursIncomplete,
+                    None => redo_if_untouched(fs, source, destination),
                 }
             }
             // Someone else's file took the name: leave it untouched.
@@ -947,6 +1038,7 @@ fn classify_copy(
                 }
             };
             if dest_fp == src_fp {
+                *proven = Some(dest_fp.0);
                 StepVerdict::CompleteSurvivor
             } else {
                 StepVerdict::Uncertain {
@@ -1027,13 +1119,28 @@ fn classify_completed_copy(fs: &mut dyn Fs, step: &Step, fold: &StepFold) -> Ste
             }
             match restart_source_check(fs, source, *source_identity) {
                 Some(ask) => ask,
-                None => StepVerdict::OursIncomplete,
+                None => redo_if_untouched(fs, source, destination),
             }
         }
         _ => StepVerdict::Uncertain {
             reason: "the copied content no longer matches its completion line, and its \
                      ownership cannot be re-established"
                 .to_string(),
+        },
+    }
+}
+
+/// A copy that began as ours is ours to redo only while everything in it is also in
+/// the source: what the owner did to it since is in no other place.
+fn redo_if_untouched(fs: &mut dyn Fs, source: &Path, destination: &Path) -> StepVerdict {
+    match fs.adds_nothing(destination, source) {
+        Ok(true) => StepVerdict::OursIncomplete,
+        Ok(false) => StepVerdict::Uncertain {
+            reason: "the unfinished copy holds something its source does not; kept as it is"
+                .to_string(),
+        },
+        Err(error) => StepVerdict::Uncertain {
+            reason: format!("the unfinished copy could not be compared with its source: {error}"),
         },
     }
 }
@@ -1121,7 +1228,8 @@ mod tests {
     /// dead. The fixture files survive (they were written durably).
     fn write_journal(fake: &mut FakeFs, kind: OpKind, steps: &[Step], records: &[Record]) {
         let path = journal_path();
-        let mut writer = JournalWriter::create(fake, &path, kind, steps).expect("journal opens");
+        let mut writer =
+            JournalWriter::create(fake, &path, kind, &[], steps).expect("journal opens");
         for record in records {
             writer.write_now(fake, record).expect("record written");
         }
@@ -1534,7 +1642,7 @@ mod tests {
                     .get(&1)
                     .expect("the intent is carried");
                 assert_eq!(record.source, PathBuf::from("C:/src/a.txt"));
-                assert_eq!(record.identity, planned_identity);
+                assert_eq!(record.identity, Some(planned_identity));
                 assert_eq!(record.fingerprint, planned_fp);
                 return;
             }
@@ -1574,7 +1682,7 @@ mod tests {
                     .delete_intents
                     .get(&1)
                     .expect("the intent is carried");
-                assert_eq!(record.identity, planned_identity);
+                assert_eq!(record.identity, Some(planned_identity));
                 assert_eq!(record.fingerprint, planned_fp);
                 return;
             }
@@ -1797,6 +1905,8 @@ mod tests {
         fake.create_dir("C:/src/olddir");
         let steps = vec![Step::RemoveDirIfEmpty {
             path: PathBuf::from("C:/src/olddir"),
+            times: Times::default(),
+            attrs: Attrs::default(),
         }];
         write_journal(&mut fake, OpKind::Move, &steps, &[]);
         let report = reconcile(&mut fake, &journal_path()).unwrap();
@@ -1805,6 +1915,8 @@ mod tests {
         let mut fake = fixture();
         let steps = vec![Step::RemoveDirIfEmpty {
             path: PathBuf::from("C:/src/gone"),
+            times: Times::default(),
+            attrs: Attrs::default(),
         }];
         write_journal(&mut fake, OpKind::Move, &steps, &[]);
         let report = reconcile(&mut fake, &journal_path()).unwrap();

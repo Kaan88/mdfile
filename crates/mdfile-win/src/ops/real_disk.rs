@@ -358,3 +358,97 @@ fn a_name_ending_in_a_dot_is_its_own_file() {
     assert!(!verbatim.exists());
     assert_eq!(std::fs::read(&plain).expect("the plain file"), b"plain");
 }
+
+/// A stream has cached data of its own. The flush opens each one, read-only file or not,
+/// and one it cannot open is a failure and not passed over.
+#[test]
+fn a_flush_covers_every_named_stream() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = Root::temp("stream_flush");
+    let file = root.path.join("file.txt");
+    let stream = root.path.join("file.txt:extra");
+    std::fs::write(&file, b"content").expect("the file");
+    std::fs::write(&stream, b"more").expect("its stream");
+    let mut fs = WinFs::new();
+    for attributes in [0, FILE_ATTRIBUTE_READONLY] {
+        settle(&file, 1_600_000_000, attributes);
+        let before = fs.stat(&file).expect("the file");
+        fs.flush(&file).expect("the flush");
+        assert_eq!(fs.stat(&file).expect("the file"), before);
+
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(&stream)
+            .expect("a reader that admits no writer");
+        fs.flush(&file).expect_err("the stream cannot be flushed");
+        drop(reader);
+        assert_eq!(fs.stat(&file).expect("the file"), before);
+    }
+}
+
+/// What an interrupted copy leaves is in its source block for block, or zeros. One byte
+/// of the owner's makes it theirs.
+#[test]
+fn an_unfinished_copy_is_told_from_one_somebody_worked_in() {
+    let root = Root::temp("adds_nothing");
+    let source = root.path.join("source.bin");
+    let partial = root.path.join("partial.bin");
+    let whole: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8 + 1).collect();
+    std::fs::write(&source, &whole).expect("the source");
+    std::fs::write(root.path.join("source.bin:extra"), b"stream").expect("its stream");
+    let mut fs = WinFs::new();
+    let mut hole = whole.clone();
+    hole[65_536..131_072].fill(0);
+    let mut edited = whole.clone();
+    edited[150_000] ^= 1;
+    let mut longer = whole.clone();
+    longer.push(1);
+    for (content, expected) in [
+        (Vec::new(), true),
+        (whole[..100_001].to_vec(), true),
+        (hole, true),
+        (vec![0; whole.len()], true),
+        (whole.clone(), true),
+        (edited, false),
+        (longer, false),
+    ] {
+        std::fs::write(&partial, &content).expect("the partial");
+        assert_eq!(
+            fs.adds_nothing(&partial, &source).expect("both open"),
+            expected,
+            "{} bytes",
+            content.len()
+        );
+    }
+    std::fs::write(&partial, &whole).expect("the partial");
+    let stream = root.path.join("partial.bin:extra");
+    std::fs::write(&stream, b"str").expect("half a stream");
+    assert!(fs.adds_nothing(&partial, &source).expect("both open"));
+    std::fs::write(&stream, b"STR").expect("another stream");
+    assert!(!fs.adds_nothing(&partial, &source).expect("both open"));
+    std::fs::remove_file(&stream).expect("the stream goes");
+    std::fs::write(root.path.join("partial.bin:note"), b"note").expect("a note");
+    assert!(!fs.adds_nothing(&partial, &source).expect("both open"));
+}
+
+/// Half a surrogate pair is a legal name on NTFS and no Unicode text. It is listed, and
+/// marked as a name no path can be built from.
+#[test]
+fn a_name_that_is_no_text_is_marked() {
+    use std::os::windows::ffi::OsStringExt;
+    let root = Root::temp("surrogate");
+    let mut wide = vec![0xD83D];
+    wide.extend("half.txt".encode_utf16());
+    let odd = root.path.join(std::ffi::OsString::from_wide(&wide));
+    std::fs::write(&odd, b"odd").expect("the file");
+    std::fs::write(root.path.join("plain.txt"), b"plain").expect("the file");
+    let mut entries = WinFs::new().read_dir(&root.path).expect("the listing");
+    entries.sort_by_key(|entry| entry.name_is_approximate);
+    let marks: Vec<bool> = entries
+        .iter()
+        .map(|entry| entry.name_is_approximate)
+        .collect();
+    assert_eq!(marks, [false, true]);
+    assert_eq!(entries[0].name, "plain.txt");
+}
