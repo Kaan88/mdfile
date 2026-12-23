@@ -4,6 +4,7 @@
 use super::super::*;
 use super::*;
 use crate::details::{Activation, Content, Installed, OpenBranch, Toggle};
+use mdfile_core::state::{PaneId, WindowState};
 use std::collections::{BTreeMap, HashMap};
 
 /// Folders whose open branches are remembered, least recently used first out.
@@ -18,7 +19,7 @@ const REMEMBERED_BELOW: usize = 96;
 const REMOTE_LOADS: usize = 1;
 
 /// Which folders are open, per folder shown in Tree. In memory only.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct OpenFolders {
     clock: u64,
     /// When the root was last shown, and each folder last opened by hand.
@@ -68,6 +69,27 @@ impl OpenFolders {
         }
     }
 
+    fn retire(&mut self, update: &DriveUpdate) {
+        self.roots.retain(|root, _| {
+            !matches!(root.root(), mdfile_core::location::PathRoot::Drive(c) if update.changed(*c))
+        });
+    }
+
+    /// Take over what a pane showed since it got its copy of this.
+    fn learn(&mut self, from: &Self, since: u64) {
+        for (root, (used, open)) in &from.roots {
+            if *used > since {
+                self.roots.insert(root.clone(), (*used, open.clone()));
+            }
+        }
+        self.clock = self.clock.max(from.clock);
+        while self.roots.len() > REMEMBERED {
+            let oldest = self.roots.iter().min_by_key(|(_, (used, _))| *used);
+            let oldest = oldest.expect("not empty").0.clone();
+            self.roots.remove(&oldest);
+        }
+    }
+
     /// Parents come before their children.
     fn wanted(&mut self, root: &FolderPath) -> Vec<PathBuf> {
         self.clock += 1;
@@ -85,7 +107,29 @@ impl OpenFolders {
 #[derive(Default)]
 pub(in crate::app) struct Live {
     runtime: Option<RealTreeRuntime>,
+    /// The window's memory, or this pane's own while the tab is split.
     open: OpenFolders,
+    /// Whose memory `open` is, while the tab is split.
+    owner: Option<PaneId>,
+}
+
+/// Memories that wait. One window has one memory for all its tabs, but two panes on the same
+/// folder can have different folders open below it, so each pane of a split tab has a copy.
+#[derive(Default)]
+pub(in crate::app) struct Folders {
+    /// The window's, while the active tab is split.
+    window: OpenFolders,
+    /// Of the panes of hidden split tabs.
+    panes: HashMap<PaneId, OpenFolders>,
+}
+
+impl Folders {
+    pub(in crate::app) fn retire(&mut self, update: &DriveUpdate) {
+        self.window.retire(update);
+        for open in self.panes.values_mut() {
+            open.retire(update);
+        }
+    }
 }
 
 fn refusal(reject: ExpandReject, limits: TreeLimits) -> Option<String> {
@@ -211,9 +255,7 @@ impl Live {
         if let Some(runtime) = &mut self.runtime {
             runtime.drives_changed(update, now);
         }
-        self.open.roots.retain(|root, _| {
-            !matches!(root.root(), mdfile_core::location::PathRoot::Drive(c) if update.changed(*c))
-        });
+        self.open.retire(update);
     }
 
     pub(in crate::app) fn close(&mut self) {
@@ -365,10 +407,11 @@ impl MdfileApp {
                 self.details.tree_settled();
             }
         }
-        if let Some(at) = runtime.next_deadline() {
-            cx.timer_at("tree", at);
+        let due = runtime.next_deadline();
+        if let Some(at) = due {
+            cx.timer_at(self.lane("tree"), at);
         } else {
-            cx.cancel_timer("tree");
+            cx.cancel_timer(self.lane("tree"));
         }
         if let Some(notice) = notice {
             self.toast = Some(notice);
@@ -376,8 +419,54 @@ impl MdfileApp {
             cx.request_redraw_all();
         }
         if self.details.blocks_listing() {
-            cx.timer_at("details", now + mdshared_ui::dnd::FRAME);
+            cx.timer_at(self.lane("details"), now + mdshared_ui::dnd::FRAME);
         }
+    }
+
+    /// The active tab is being split. `divide_folders` follows once each pane has its place.
+    pub(in crate::app) fn lend_folders(&mut self) {
+        self.folders.window = std::mem::take(&mut self.tree.open);
+    }
+
+    /// Each pane goes on with a memory of its own.
+    pub(in crate::app) fn divide_folders(&mut self) {
+        self.own_folders();
+        self.on_other(Self::own_folders);
+    }
+
+    fn own_folders(&mut self) {
+        let id = self.window().active_tab().pane_id();
+        let window = &self.folders.window;
+        let mut open = self
+            .folders
+            .panes
+            .remove(&id)
+            .unwrap_or_else(|| window.clone());
+        // So that whatever is shown from now on counts as newer than the window's.
+        open.clock = open.clock.max(window.clock);
+        self.tree.open = open;
+        self.tree.owner = Some(id);
+    }
+
+    /// The split tab hides or is whole again. The window learns what both panes showed, last
+    /// from the one with the focus, and each pane finds its own again with its tab.
+    pub(in crate::app) fn unite_folders(&mut self, mut other: Live) {
+        let since = self.folders.window.clock;
+        for live in [&mut other, &mut self.tree] {
+            let open = std::mem::take(&mut live.open);
+            self.folders.window.learn(&open, since);
+            if let Some(id) = live.owner.take() {
+                self.folders.panes.insert(id, open);
+            }
+        }
+        self.tree.open = std::mem::take(&mut self.folders.window);
+        let tabs = self
+            .state
+            .window(self.window_key)
+            .map_or(&[][..], WindowState::tabs);
+        self.folders
+            .panes
+            .retain(|id, _| tabs.iter().any(|tab| tab.is_split() && tab.holds_pane(*id)));
     }
 
     /// Cancel every branch: another view, folder or tab is in front.
@@ -387,7 +476,7 @@ impl MdfileApp {
         {
             runtime.leave_tree(cx.now());
         }
-        cx.cancel_timer("tree");
+        cx.cancel_timer(self.lane("tree"));
     }
 
     /// A branch worker reported (`Some`), or a branch timer is due.

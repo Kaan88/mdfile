@@ -188,6 +188,8 @@ pub(super) struct Pages {
     pressed: Option<Command>,
     scan: Option<(Instant, SystemTime)>,
     worker: OpSlot<io::Result<()>>,
+    /// When `worker` has to have answered.
+    due: Option<Instant>,
     barrier: bool,
 }
 
@@ -196,6 +198,18 @@ impl Pages {
         self.cancel();
         self.rows_visible = None;
         self.barrier = true;
+    }
+
+    fn blocks(&self, pane: Option<&RealPaneListing>) -> bool {
+        self.barrier || self.painted.is_some() || pane.and_then(kind).is_some()
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(super) fn owns_node(&self, target: accesskit::NodeId) -> bool {
+        self.painted.as_ref().is_some_and(|(generation, page)| {
+            let mut buttons = page.buttons.iter();
+            buttons.any(|b| self.ids.scope(button_id(*generation, page.kind, b.0)) == target)
+        })
     }
 
     fn quiet_header(&self, pane: Option<&RealPaneListing>) -> bool {
@@ -407,6 +421,7 @@ impl Pages {
                 }
             },
         )?;
+        self.due = Some(deadline);
         Ok(deadline)
     }
 
@@ -508,9 +523,9 @@ impl Pages {
     pub(super) fn nodes(
         &self,
         tree: &mut a11y::Tree,
+        root: accesskit::NodeId,
     ) -> Option<(accesskit::NodeId, accesskit::NodeId)> {
         let (generation, page) = self.painted.as_ref()?;
-        let root = a11y::id("Listing.Page");
         let mut node = accesskit::Node::new(accesskit::Role::Group);
         let label = format!("{} {} {}", page.heading, page.message, page.system);
         node.set_label(if label.trim().is_empty() {
@@ -544,6 +559,70 @@ fn button_id(generation: Generation, kind: Kind, action: Command) -> accesskit::
     a11y::id(&format!("Listing.{}.{kind:?}.{action:?}", generation.get()))
 }
 
+/// One pane, as accessibility reads it: the one with the focus, or the other half of a split.
+#[cfg_attr(not(feature = "a11y"), allow(dead_code))]
+pub(super) struct PaneView<'a> {
+    /// Keeps the fixed node names of two panes apart.
+    pub(super) scope: &'static str,
+    pub(super) pane: Option<&'a RealPaneListing>,
+    pub(super) pages: &'a Pages,
+    pub(super) details: &'a Details,
+    pub(super) toast: Option<&'a str>,
+}
+
+#[cfg(feature = "a11y")]
+impl PaneView<'_> {
+    fn id(&self, name: &str) -> accesskit::NodeId {
+        a11y::id(&format!("{}{name}", self.scope))
+    }
+
+    /// The root of the pane's nodes, and the one that has the focus while the pane does.
+    pub(super) fn nodes(
+        &self,
+        tree: &mut a11y::Tree,
+        home: bool,
+    ) -> (accesskit::NodeId, accesskit::NodeId) {
+        if home {
+            let id = self.id("Home");
+            let mut node = accesskit::Node::new(accesskit::Role::Group);
+            node.set_label("Home. Choose a place or press Ctrl+L to enter a path.");
+            tree.add(id, node);
+            return (id, id);
+        }
+        if self.pages.quiet_header(self.pane)
+            && let Some(header) = self.details.pending_header(tree)
+        {
+            return header;
+        }
+        if self.pages.blocks(self.pane)
+            && (self.pages.barrier || !self.pane.is_some_and(|p| self.pages.matches(p)))
+        {
+            let root = self.id("Listing.Transition");
+            tree.add(root, accesskit::Node::new(accesskit::Role::Group));
+            return (root, root);
+        }
+        let Some((root, focus)) = self.pages.nodes(tree, self.id("Listing.Page")) else {
+            return self.details.nodes(tree, self.pane);
+        };
+        let (_, page) = self.pages.painted.as_ref().unwrap();
+        let mut active = focus;
+        if page.kind == Kind::Lost {
+            let (list, rows) = self.details.nodes(tree, self.pane);
+            tree.get_mut(root).unwrap().push_child(list);
+            if self.pages.focused.is_none() {
+                active = rows;
+            }
+        }
+        let id = self.id("Listing.RecoveryStatus");
+        let mut status = accesskit::Node::new(accesskit::Role::Status);
+        status.set_label(self.toast.unwrap_or(&page.status));
+        status.set_live(accesskit::Live::Polite);
+        tree.add(id, status);
+        tree.get_mut(root).unwrap().push_child(id);
+        (root, active)
+    }
+}
+
 impl MdfileApp {
     pub(super) fn draw_pane(
         &mut self,
@@ -572,9 +651,7 @@ impl MdfileApp {
     }
 
     pub(super) fn page_blocks_details(&self) -> bool {
-        self.pages.barrier
-            || self.pages.painted.is_some()
-            || self.pane.as_ref().and_then(kind).is_some()
+        self.pages.blocks(self.pane.as_ref())
     }
 
     pub(super) fn awaiting_first_rows(&self) -> bool {
@@ -612,7 +689,9 @@ impl MdfileApp {
                         | KeyName::Escape
                 )
             ),
-            Event::Press { y, .. } => *y >= self.skin.bar_rect(0.).bottom() + self.skin.page_banner,
+            Event::Press { y, .. } => {
+                *y >= self.details.pane_rect((0., 0.)).y + self.skin.page_banner
+            }
             Event::Release { .. }
             | Event::Wheel { .. }
             | Event::PointerMove { .. }
@@ -676,49 +755,14 @@ impl MdfileApp {
         before != (self.pages.hover, self.pages.focused, self.pages.pressed)
     }
 
-    #[cfg(feature = "a11y")]
-    pub(super) fn pane_nodes(
-        &self,
-        tree: &mut a11y::Tree,
-    ) -> (accesskit::NodeId, accesskit::NodeId) {
-        if self.home() {
-            let id = a11y::id("Home");
-            let mut node = accesskit::Node::new(accesskit::Role::Group);
-            node.set_label("Home. Choose a place or press Ctrl+L to enter a path.");
-            tree.add(id, node);
-            return (id, id);
+    pub(super) fn focused_view(&self) -> PaneView<'_> {
+        PaneView {
+            scope: "",
+            pane: self.pane.as_ref(),
+            pages: &self.pages,
+            details: &self.details,
+            toast: self.toast.as_deref(),
         }
-        if self.pages.quiet_header(self.pane.as_ref())
-            && let Some(header) = self.details.pending_header(tree)
-        {
-            return header;
-        }
-        if self.page_blocks_details()
-            && (self.pages.barrier || !self.pane.as_ref().is_some_and(|p| self.pages.matches(p)))
-        {
-            let root = a11y::id("Listing.Transition");
-            tree.add(root, accesskit::Node::new(accesskit::Role::Group));
-            return (root, root);
-        }
-        let Some((root, focus)) = self.pages.nodes(tree) else {
-            return self.details.nodes(tree, self.pane.as_ref());
-        };
-        let (_, page) = self.pages.painted.as_ref().unwrap();
-        let mut active = focus;
-        if page.kind == Kind::Lost {
-            let (list, rows) = self.details.nodes(tree, self.pane.as_ref());
-            tree.get_mut(root).unwrap().push_child(list);
-            if self.pages.focused.is_none() {
-                active = rows;
-            }
-        }
-        let id = a11y::id("Listing.RecoveryStatus");
-        let mut status = accesskit::Node::new(accesskit::Role::Status);
-        status.set_label(self.toast.as_deref().unwrap_or(&page.status));
-        status.set_live(accesskit::Live::Polite);
-        tree.add(id, status);
-        tree.get_mut(root).unwrap().push_child(id);
-        (root, active)
     }
 
     pub(super) fn page_input(&mut self, cx: &mut impl InputHost, event: &Event, rows_active: bool) {
@@ -818,7 +862,7 @@ impl MdfileApp {
                 ) {
                     Ok(deadline) => {
                         self.toast = None;
-                        cx.timer_at("recovery", deadline)
+                        cx.timer_at(self.lane("recovery"), deadline)
                     }
                     Err(e) => self.page_notice(cx, e.to_string()),
                 }
@@ -831,6 +875,13 @@ impl MdfileApp {
         self.toast = Some(text);
         cx.timer_at("toast", cx.now() + Duration::from_secs(3));
         cx.request_redraw_all();
+    }
+
+    pub(super) fn schedule_recovery(&self, cx: &mut impl InputHost) {
+        match self.pages.due.filter(|_| self.pages.worker.is_pending()) {
+            Some(at) => cx.timer_at(self.lane("recovery"), at),
+            None => cx.cancel_timer(self.lane("recovery")),
+        }
     }
 
     pub(super) fn poll_recovery(&mut self, cx: &mut impl InputHost) {

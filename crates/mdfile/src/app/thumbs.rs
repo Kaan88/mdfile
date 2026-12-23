@@ -14,10 +14,13 @@ struct Shown {
     scan: u64,
 }
 
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 pub(super) struct Thumbs {
     controller: Option<Controller>,
     shown: Option<Shown>,
+    start: Option<(Arc<dyn Source>, Wake)>,
 }
 
 impl Thumbs {
@@ -29,8 +32,27 @@ impl Thumbs {
     }
 
     pub fn start_with(&mut self, source: Arc<dyn Source>, wake: impl Fn() + Send + Sync + 'static) {
-        self.controller = Some(Controller::with_source(source, wake));
+        let wake: Wake = Arc::new(wake);
+        let ring = wake.clone();
+        self.controller = Some(Controller::with_source(source.clone(), move || ring()));
         self.shown = None;
+        self.start = Some((source, wake));
+    }
+
+    /// For the other pane of a split tab. It starts nothing until that pane shows a Grid.
+    pub fn sibling(&self) -> Self {
+        let mut other = Self::default();
+        if let Some((source, wake)) = self.start.clone() {
+            other.start_with(source, move || wake());
+        }
+        other
+    }
+
+    /// Two panes together keep no more pictures than one.
+    pub fn share(&mut self, shared: bool) {
+        if let Some(controller) = &mut self.controller {
+            controller.share(shared);
+        }
     }
 
     /// Cancel all work and free every picture. A blocked read keeps its thread.

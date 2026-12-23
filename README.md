@@ -42,6 +42,11 @@ each with its key. Type part of a name or an ordinary word ("reload", "thumbnail
 A command that cannot run now stays in the list, dimmed, with the reason. Ctrl+H
 shows or hides hidden items.
 
+**Two panes and the clipboard.** Ctrl+Shift+S or the Split button puts a second folder
+beside the first in the same tab. F6 changes sides, and Alt+Shift+Left or Right moves the
+divider. Ctrl+C and Ctrl+X put the selected files on the Windows clipboard for other
+programs, and Ctrl+Shift+C copies their paths. Paste is not built yet.
+
 - [CLAUDE.md](CLAUDE.md): status, next step and working rules for agents
 - [docs/BRIEF.md](docs/BRIEF.md): the owner's decisions
 - [docs/PLAN.md](docs/PLAN.md): the plan the build starts from (spikes, milestones, architecture)

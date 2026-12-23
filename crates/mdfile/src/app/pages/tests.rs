@@ -331,7 +331,7 @@ fn dropped_share_keeps_scan_stamp_and_blocks_row_activation() {
             {
                 let mut tree = a11y::Tree::new(a11y::id("window"));
                 tree.begin();
-                let (_, focus) = app.pane_nodes(&mut tree);
+                let (_, focus) = app.focused_view().nodes(&mut tree, app.home());
                 assert_ne!(focus, a11y::id("Details.Name"));
             }
             inspect(&mut app, key(KeyName::End));
@@ -669,7 +669,7 @@ fn mockup_17_painter_and_actions() {
             #[cfg(feature = "a11y")]
             {
                 let mut tree = a11y::Tree::new(a11y::id("Listing.Page"));
-                let (_, focus) = pages.nodes(&mut tree).unwrap();
+                let (_, focus) = pages.nodes(&mut tree, a11y::id("Listing.Page")).unwrap();
                 tree.end(focus);
                 let id = button_id(pane.generation(), kind, cmd);
                 assert!(tree.accepts(id));
