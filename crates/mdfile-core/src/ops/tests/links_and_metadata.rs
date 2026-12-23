@@ -397,6 +397,31 @@ fn a_typed_name_stays_one_name_in_its_folder() {
     }
 }
 
+/// FAT and some shares give files no identity. Copying there works, and undo takes
+/// back only what it can prove by content.
+#[test]
+fn a_copy_to_a_volume_without_identities_completes() {
+    let mut fake = fixture_opaque();
+    let outcome = do_run(
+        &mut fake,
+        &copy_req(&["C:/src/sub"], "N:/dst"),
+        &skip_decisions(),
+        &journal(1),
+    )
+    .expect("the copy runs");
+    assert!(outcome.completed, "{outcome:?}");
+    assert!(outcome.uncertain.is_empty(), "{outcome:?}");
+    assert!(
+        !journal_records(&mut fake, &journal(1))
+            .iter()
+            .any(|entry| matches!(&entry.record, Record::DestIdentity { .. }))
+    );
+    fake.overwrite_file("N:/dst/sub/s1.txt", b"edited".to_vec());
+    let undone = undo::undo(&mut fake, &journal(1), &journal(2), t0()).expect("undo runs");
+    assert_eq!(contents_at(&fake, "N:/dst/sub/s1.txt"), b"edited".to_vec());
+    assert!(!undone.kept.is_empty(), "{undone:?}");
+}
+
 #[test]
 fn hard_links_inside_a_folder_are_files_of_their_own() {
     let fixture = || {

@@ -861,7 +861,7 @@ impl FakeFs {
         }
         Ok(ContentFingerprint(hash.to_be_bytes().to_vec()))
     }
-    fn create_dir_impl(&mut self, path: &Path) -> io::Result<FileIdentity> {
+    fn create_dir_impl(&mut self, path: &Path) -> io::Result<Option<FileIdentity>> {
         let norm = normalize(path).ok_or_else(not_found)?;
         if self.volumes.contains_key(&norm) {
             return Err(already_exists("name is taken"));
@@ -876,7 +876,7 @@ impl FakeFs {
         let identity = self.alloc_identity(volume_of_key(&parent_key));
         self.nodes
             .insert(format!("{parent_key}/{name}"), Node::dir(identity));
-        Ok(identity)
+        Ok(visible_identity(identity, self.caps_of_key(&parent_key)))
     }
     fn copy_file_impl(
         &mut self,
@@ -917,7 +917,10 @@ impl FakeFs {
         );
         // The destination identity comes from the destination handle when the
         // first stream starts (PLAN §5.4): report it before any progress step.
-        progress.destination_identity(identity);
+        // Where the volume has no identities to compare, there is none to report.
+        if let Some(identity) = visible_identity(identity, self.caps_of_key(&dest_key)) {
+            progress.destination_identity(identity);
+        }
         let total = content.len() as u64;
         let mut cancelled = false;
         let mut copied = 0u64;
@@ -1132,7 +1135,7 @@ impl Fs for FakeFs {
     fn fingerprint(&mut self, path: &Path) -> io::Result<ContentFingerprint> {
         self.guarded(|fs| fs.fingerprint_impl(path))
     }
-    fn create_dir(&mut self, path: &Path) -> io::Result<FileIdentity> {
+    fn create_dir(&mut self, path: &Path) -> io::Result<Option<FileIdentity>> {
         self.guarded(|fs| fs.create_dir_impl(path))
     }
     fn copy_file(

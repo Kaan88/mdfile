@@ -318,8 +318,9 @@ pub trait Fs {
     // ---- mutations ----
 
     /// Create one directory. An existing entry (of either kind) errors with
-    /// `AlreadyExists`; nothing is replaced.
-    fn create_dir(&mut self, path: &Path) -> io::Result<FileIdentity>;
+    /// `AlreadyExists`; nothing is replaced. The new folder's identity, or `None`
+    /// where the volume has none to compare.
+    fn create_dir(&mut self, path: &Path) -> io::Result<Option<FileIdentity>>;
 
     /// Copy one file, created exclusively at `destination` (`COPY_FILE_FAIL_IF_EXISTS`;
     /// straight to the real name for new files, owner decision of 2026-12-20).

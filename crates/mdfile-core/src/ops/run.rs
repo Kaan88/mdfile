@@ -202,7 +202,7 @@ impl<'a> Engine<'a> {
         let mut verified_sources: BTreeMap<usize, VerifiedSource> = BTreeMap::new();
         // Directories this run created, by path: a parent the plan did not
         // know revalidates against the folder the engine itself made.
-        let mut created_dirs: BTreeMap<PathBuf, FileIdentity> = BTreeMap::new();
+        let mut created_dirs: BTreeMap<PathBuf, Option<FileIdentity>> = BTreeMap::new();
         // Copies whose completion record is in the writer's pending buffer —
         // durable to nobody yet. When a flush fails they become uncertain:
         // the copy exists, but recovery could never prove it ours.
@@ -551,7 +551,7 @@ impl<'a> Engine<'a> {
         let mut verified_sources: BTreeMap<usize, VerifiedSource> = BTreeMap::new();
         // Directories the crashed run recorded creating exist; children
         // revalidate against them the way execute's children do (review §6).
-        let mut created_dirs: BTreeMap<PathBuf, FileIdentity> = BTreeMap::new();
+        let mut created_dirs: BTreeMap<PathBuf, Option<FileIdentity>> = BTreeMap::new();
         // Copies whose completion record sits in the writer's pending buffer;
         // a flush failure turns them uncertain, exactly as in execute.
         let mut unflushed_copies: Vec<PathBuf> = Vec::new();
@@ -577,7 +577,7 @@ impl<'a> Engine<'a> {
                         match self.fs.stat(path) {
                             Ok(info) => match info.identity {
                                 Some(identity) => {
-                                    created_dirs.insert(path.clone(), identity);
+                                    created_dirs.insert(path.clone(), Some(identity));
                                     ResumeAction::Recorded
                                 }
                                 // The volume cannot answer for identities:
@@ -1643,7 +1643,7 @@ impl<'a> Engine<'a> {
         &mut self,
         parent: Option<&Path>,
         planned: Option<FileIdentity>,
-        created_dirs: &BTreeMap<PathBuf, FileIdentity>,
+        created_dirs: &BTreeMap<PathBuf, Option<FileIdentity>>,
     ) -> Result<(), String> {
         let Some(parent) = parent else {
             return Ok(());
@@ -1667,12 +1667,20 @@ impl<'a> Engine<'a> {
             // fail closed rather than write beside an unverified folder.
             match created_dirs.get(parent) {
                 Some(made) => {
-                    if actual.is_some_and(|identity| identity != *made) {
+                    // Without identities to compare, at least it is no link.
+                    let same = match (made, actual) {
+                        (Some(made), Some(actual)) => *made == actual,
+                        _ => !info.is_link_or_placeholder(),
+                    };
+                    if !same {
                         return Err(
                             "the destination parent changed during the operation".to_string()
                         );
                     }
                 }
+                // A volume without identities (FAT, some shares) gave planning none
+                // to record either. The folder is there and is no link.
+                None if actual.is_none() && !info.is_link_or_placeholder() => {}
                 None => {
                     return Err(
                         "the destination parent this plan was to create is not the engine's own folder"
@@ -1759,7 +1767,7 @@ impl<'a> Engine<'a> {
         decisions: &Decisions,
         steps: &mut [(usize, Step)],
         position: usize,
-        created_dirs: &mut BTreeMap<PathBuf, FileIdentity>,
+        created_dirs: &mut BTreeMap<PathBuf, Option<FileIdentity>>,
         journal: &mut JournalWriter,
         outcome: &mut Outcome,
         now: Instant,
@@ -1833,10 +1841,8 @@ impl<'a> Engine<'a> {
                     // the folder the plan meant to create: the merged one
                     // is the baseline from here on, identity as it stands
                     // right now.
-                    if let Ok(info) = self.fs.stat(&path)
-                        && let Some(identity) = info.identity
-                    {
-                        created_dirs.insert(path.clone(), identity);
+                    if let Ok(info) = self.fs.stat(&path) {
+                        created_dirs.insert(path.clone(), info.identity);
                     }
                 } else {
                     match self.resolve_taken_destination(
@@ -1895,7 +1901,7 @@ impl<'a> Engine<'a> {
         steps: &mut [(usize, Step)],
         position: usize,
         dropped_deletions: &mut BTreeSet<usize>,
-        created_dirs: &BTreeMap<PathBuf, FileIdentity>,
+        created_dirs: &BTreeMap<PathBuf, Option<FileIdentity>>,
         verified_sources: &mut BTreeMap<usize, VerifiedSource>,
         unflushed_copies: &mut Vec<PathBuf>,
         journal: &mut JournalWriter,
@@ -2160,7 +2166,7 @@ impl<'a> Engine<'a> {
         decisions: &Decisions,
         steps: &mut [(usize, Step)],
         position: usize,
-        created_dirs: &BTreeMap<PathBuf, FileIdentity>,
+        created_dirs: &BTreeMap<PathBuf, Option<FileIdentity>>,
         journal: &mut JournalWriter,
         outcome: &mut Outcome,
     ) {
