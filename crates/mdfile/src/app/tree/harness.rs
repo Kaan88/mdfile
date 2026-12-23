@@ -502,9 +502,13 @@ impl SharedFakeEnv {
         self.reads.iter().filter(|read| read.in_flight()).count()
     }
 
-    pub(super) fn held_by_branches(&self) -> usize {
+    fn reads_of_branches(&self) -> impl Iterator<Item = &FakeReadControl> {
         let of_branch = |read: &&FakeReadControl| read.in_flight() && read.of_branch();
-        self.reads.iter().filter(of_branch).count()
+        self.reads.iter().filter(of_branch)
+    }
+
+    pub(super) fn held_by_branches(&self) -> usize {
+        self.reads_of_branches().count()
     }
 
     pub(super) fn reads_for(&self, path: &Path) -> Vec<FakeReadControl> {
@@ -726,8 +730,9 @@ impl BranchFactory for FakeBranchFactory {
         )
     }
 
-    fn reads_held(&self, _: &FolderPath) -> usize {
-        self.env.borrow().held_by_branches()
+    fn reads_held(&self, _: &FolderPath) -> Vec<ReaderId> {
+        let env = self.env.borrow();
+        env.reads_of_branches().map(|read| read.id).collect()
     }
 }
 

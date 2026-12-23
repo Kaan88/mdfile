@@ -28,7 +28,7 @@ use mdshared_app::dirlist::{
 };
 use mdshared_app::dirwatch::{DirWatcher, Signal};
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
@@ -68,31 +68,49 @@ pub fn real_pane_listing_held(
 /// Share reads of one owner whose worker has not ended. A cancelled read counts
 /// until then, because it still holds a permit of its server.
 #[derive(Clone, Default)]
-pub struct HeldReads(Arc<Mutex<Vec<ServerKey>>>);
+pub struct HeldReads(Arc<Mutex<Held>>);
+
+#[derive(Default)]
+struct Held {
+    next_token: u64,
+    reads: Vec<(u64, ServerKey, Option<ReaderId>)>,
+}
 
 impl HeldReads {
-    pub fn count(&self, server: &ServerKey) -> usize {
+    /// The reads that hold a permit of `server`.
+    pub fn reads(&self, server: &ServerKey) -> Vec<ReaderId> {
         let lane = server.lane();
-        let held = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        held.iter().filter(|key| **key == lane).count()
+        let held = self.lock();
+        let of_server = held.reads.iter().filter(|(_, key, _)| *key == lane);
+        of_server.filter_map(|(_, _, id)| *id).collect()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Held> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn hold(&self, server: &ServerKey) -> HeldRead {
-        let lane = server.lane();
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        held.push(lane.clone());
-        HeldRead(self.clone(), lane)
+        let mut held = self.lock();
+        let token = held.next_token;
+        held.next_token += 1;
+        held.reads.push((token, server.lane(), None));
+        HeldRead(self.clone(), token)
+    }
+
+    /// The read has its id only once its worker runs, which may have ended.
+    fn started(&self, token: u64, id: ReaderId) {
+        let mut held = self.lock();
+        if let Some(read) = held.reads.iter_mut().find(|read| read.0 == token) {
+            read.2 = Some(id);
+        }
     }
 }
 
-struct HeldRead(HeldReads, ServerKey);
+struct HeldRead(HeldReads, u64);
 
 impl Drop for HeldRead {
     fn drop(&mut self) {
-        let mut held = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = held.iter().position(|key| *key == self.1) {
-            held.swap_remove(at);
-        }
+        self.0.lock().reads.retain(|read| read.0 != self.1);
     }
 }
 
@@ -142,6 +160,7 @@ impl RealFolderReader {
             .try_acquire(Some(server_key.clone()), OpKind::FolderRead)
             .map_err(|busy| io::Error::new(io::ErrorKind::WouldBlock, busy))?;
         let held = self.held.hold(&server_key);
+        let token = held.1;
 
         let cancel = CancelSignal::new();
         let worker_cancel = cancel.clone();
@@ -171,6 +190,7 @@ impl RealFolderReader {
             move || stream_wake(),
             hooks,
         )?;
+        self.held.started(token, read.id().into());
 
         Ok(RealReadHandle {
             read,

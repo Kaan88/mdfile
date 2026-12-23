@@ -918,6 +918,94 @@ fn share_folders_wait_for_a_permit_and_respect_quarantine() {
     no_launch(app, calls);
 }
 
+/// Every folder is on one share, so share rules also run off Windows.
+struct OneShare;
+
+impl mdfile_core::net::DriveClassifier for OneShare {
+    fn classify_drive(&self, _: char) -> mdfile_core::net::DriveRemote {
+        mdfile_core::net::DriveRemote::MappedUnc {
+            server: "test-nas".into(),
+        }
+    }
+
+    fn server_key_for_folder(&self, _: &FolderPath) -> Option<mdfile_core::net::ServerKey> {
+        Some(mdfile_core::net::ServerKey::unc("test-nas"))
+    }
+}
+
+#[test]
+fn a_tab_shown_while_its_share_is_down_keeps_the_nested_row() {
+    let (_fixture, mut app, mut host, calls, _) = start("tree-down");
+    app.tree = Default::default();
+    app.state.process.caches.net = NetServices::with_classifier(Arc::new(OneShare));
+    let net = app.state.process.caches.net.clone();
+    let server = mdfile_core::net::ServerKey::unc("test-nas");
+    // An evicted tab comes back with a pane on this network.
+    ctrl(&mut host, &mut app, KeyName::Char('t'), false);
+    let deadline = app.window().next_eviction().unwrap();
+    app.sync_tabs(&mut host, deadline, false);
+    ctrl(&mut host, &mut app, KeyName::Char('w'), false);
+    until_rows(&mut host, &mut app, &CLOSED);
+    assert!(app.pane.as_ref().unwrap().is_remote());
+    open(&mut host, &mut app, "0:alpha");
+    let all = rows(&app);
+
+    let hide = |host: &mut Host, app: &mut MdfileApp| {
+        ctrl(host, app, KeyName::Char('t'), false);
+        assert!(app.home());
+    };
+    let show = |host: &mut Host, app: &mut MdfileApp| {
+        ctrl(host, app, KeyName::Char('w'), false);
+    };
+    let down = || {
+        net.reachability()
+            .record_timeout_server(&server, Instant::now());
+    };
+    let lost = |app: &MdfileApp| {
+        let phase = app.pane.as_ref().unwrap().phase();
+        matches!(phase, PanePhase::Disconnected { .. })
+    };
+    let wait = |host: &mut Host, app: &mut MdfileApp, done: &dyn Fn(&MdfileApp) -> bool| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done(app) {
+            assert!(Instant::now() < end, "stalled at {:?}", rows(app));
+            step(host, app);
+            std::thread::yield_now();
+        }
+    };
+    for how in ["folder down", "all down", "shown again while down"] {
+        pick(&mut host, &mut app, "1:inner.txt");
+        hide(&mut host, &mut app);
+        if how == "folder down" {
+            show(&mut host, &mut app);
+            wait(&mut host, &mut app, &ready);
+            app.stop_tree(&mut host);
+            down();
+            wait(&mut host, &mut app, &|app| rows(app)[1].starts_with("1:!"));
+        } else {
+            down();
+            show(&mut host, &mut app);
+            wait(&mut host, &mut app, &lost);
+        }
+        if how == "shown again while down" {
+            hide(&mut host, &mut app);
+            show(&mut host, &mut app);
+            step(&mut host, &mut app);
+            // Nothing can be opened, so no folder waits either.
+            assert!(lost(&app));
+            assert_eq!(rows(&app), CLOSED);
+        }
+        assert_ne!(rows(&app), all, "{how}");
+        step(&mut host, &mut app);
+        net.reachability().clear_server(&server);
+        press(&mut host, &mut app, KeyName::F(5));
+        until(&mut host, &mut app, |app| ready(app) && rows(app) == all);
+        assert_eq!(selected(&app), ["1:inner.txt"], "{how}");
+        assert_eq!(cursor(&app).as_deref(), Some("1:inner.txt"), "{how}");
+    }
+    no_launch(app, calls);
+}
+
 #[test]
 fn restored_session_tab_opens_as_a_live_tree() {
     let (fixture, mut app, _, base, _) = isolated("tree-session");

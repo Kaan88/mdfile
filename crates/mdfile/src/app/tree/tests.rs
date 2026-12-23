@@ -2470,6 +2470,55 @@ fn a_worker_that_never_ends_does_not_stop_the_other_folders() {
 }
 
 #[test]
+fn one_folder_opened_during_a_quarantine_is_read_when_it_ends() {
+    let mut share = Share::new("share-quarantine-one", 2, 100);
+    share.hung = vec![share.path(0)];
+    share.open(0);
+    share.run(16_000);
+    share.open(1);
+    assert_eq!((share.ready(), share.reads(1)), (0, 0));
+    let wait = share.rt.next_deadline().expect("asks again by itself") - at_ms(share.now);
+    assert!((1..=1_000).contains(&wait.as_millis()), "{wait:?}");
+    share.run(28_000);
+    assert_eq!(share.reads(1), 0);
+    share.run(3_000);
+    assert_eq!(share.ready(), 1);
+    assert_eq!(share.most_by_branches(), 1);
+}
+
+#[test]
+fn giving_up_one_worker_does_not_free_the_permit_of_the_next() {
+    let mut share = Share::new("share-stuck-ended", 3, 5_000);
+    share.cancel_ms = None;
+    share.hung = vec![share.path(0)];
+    let close = |share: &mut Share, n: usize| {
+        let path = share.path(n);
+        share.rt.collapse(&path, at_ms(share.now));
+        share.settle();
+    };
+    let held = |share: &Share| share.env.borrow().held_by_branches();
+    share.open(0);
+    close(&mut share, 0);
+    share.open(1);
+    share.run(15_100);
+    assert_eq!((share.reads(1), held(&share)), (1, 2));
+    // The stuck worker ends after all, then its successor hangs and is closed.
+    let stuck = share.env.borrow().latest_read_for(&share.path(0)).unwrap();
+    share.ends.insert(stuck.id, share.now);
+    share.settle();
+    assert_eq!(held(&share), 1);
+    let next = share.env.borrow().latest_read_for(&share.path(1)).unwrap();
+    share.ends.insert(next.id, u64::MAX);
+    close(&mut share, 1);
+    share.open(2);
+    share.run(14_000);
+    assert_eq!((share.reads(2), held(&share)), (0, 1));
+    // It has its own 15 s.
+    share.run(2_000);
+    assert_eq!((share.reads(2), held(&share)), (1, 2));
+}
+
+#[test]
 fn f5_on_a_failed_share_folder_waits_for_the_server_and_keeps_its_message() {
     let mut share = Share::new("share-f5", 1, 100);
     let path = share.path(0);

@@ -348,10 +348,10 @@ pub(crate) trait BranchFactory {
         wake: BranchWake,
     ) -> PaneListing<Self::Reader, Self::Watcher, Self::Reachability>;
 
-    /// Permits of `folder`'s server that reads of these branches hold,
-    /// cancelled reads included until their worker ends. That end wakes the
+    /// Reads of these branches that hold a permit of `folder`'s server,
+    /// cancelled ones included until their worker ends. That end wakes the
     /// branch it belonged to.
-    fn reads_held(&self, folder: &FolderPath) -> usize;
+    fn reads_held(&self, folder: &FolderPath) -> Vec<ReaderId>;
 }
 
 /// Production [`BranchFactory`] wired to [`real_pane_listing_held`] and shared [`NetServices`].
@@ -397,9 +397,9 @@ impl BranchFactory for RealBranchFactory {
         pane
     }
 
-    fn reads_held(&self, folder: &FolderPath) -> usize {
+    fn reads_held(&self, folder: &FolderPath) -> Vec<ReaderId> {
         let server = self.net.reachability().server_key_for_folder(folder);
-        server.map_or(0, |server| self.held.count(&server))
+        server.map_or_else(Vec::new, |server| self.held.reads(&server))
     }
 }
 
@@ -534,6 +534,13 @@ where
         }
     }
 
+    fn read_due(&self) -> Option<Instant> {
+        match &self.state {
+            BranchState::Live { pane, .. } => pane.read_due(),
+            _ => None,
+        }
+    }
+
     fn projection_branch(&self) -> Branch<'_> {
         match &self.state {
             BranchState::Queued => Branch::Loading,
@@ -621,10 +628,9 @@ pub(crate) struct TreeRuntime<F: BranchFactory> {
     /// The root went from one share read straight into the next, so one branch
     /// read may go beside it.
     branch_turn: bool,
-    /// Since when a closed folder's worker holds a permit, and how many such
-    /// workers we no longer wait for.
-    abandoned_since: Option<Instant>,
-    given_up: usize,
+    /// Reads that no open folder waits for but whose worker still holds a
+    /// permit, and when we give up on each.
+    abandoned: Vec<(ReaderId, Instant)>,
     shutdown: bool,
     stats: TreeStats,
 }
@@ -658,8 +664,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
             retry_at: None,
             due_at: None,
             branch_turn: false,
-            abandoned_since: None,
-            given_up: 0,
+            abandoned: Vec::new(),
             shutdown: false,
             stats: TreeStats::default(),
         }
@@ -1491,7 +1496,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
     /// back to back one branch read goes with each of its reads.
     fn schedule(&mut self, root_source: &dyn ListingSource, now: Instant) -> (usize, bool) {
         self.due_at = None;
-        let later = self.queue_due_reads(now);
+        self.queue_due_reads(now);
         let given_up_at = self.watch_abandoned(now);
         if self
             .root
@@ -1504,6 +1509,8 @@ impl<F: BranchFactory> TreeRuntime<F> {
         self.retry_at = self.retry_at.filter(|at| now < *at);
         let started = self.start_loads(root_source, now);
         let refreshed = self.start_refreshes(now);
+        // Last, since a folder that could not be read just now asks again.
+        let later = self.next_due_read();
         self.due_at = later;
         if !(self.load_queue.is_empty() && self.refresh_queue.is_empty()) {
             // Anything else that holds a turn wakes us when it ends.
@@ -1536,51 +1543,56 @@ impl<F: BranchFactory> TreeRuntime<F> {
     }
 
     /// Queue the branches that ask for a read by now, parents first, behind
-    /// whatever waits already. Returns when the next one will ask.
-    fn queue_due_reads(&mut self, now: Instant) -> Option<Instant> {
-        let mut later: Option<Instant> = None;
+    /// whatever waits already.
+    fn queue_due_reads(&mut self, now: Instant) {
         for path in self.paths_by_depth() {
             let slot = &self.branches[&path];
             let BranchState::Live { pane, .. } = &slot.state else {
                 continue;
             };
-            match pane.read_due() {
-                Some(at) if at > now => later = Some(later.map_or(at, |old| old.min(at))),
-                Some(_) if !self.refresh_queue.iter().any(|(id, _)| *id == slot.id) => {
-                    self.refresh_queue.push_back((slot.id, Refresh::Due));
-                }
-                _ => {}
+            if pane.read_due().is_some_and(|at| at <= now) && !self.waits_to_refresh(slot.id) {
+                self.refresh_queue.push_back((slot.id, Refresh::Due));
             }
         }
-        later
     }
 
-    fn reads_held(&self) -> usize {
+    /// When the next branch that is not queued yet asks for a read.
+    fn next_due_read(&self) -> Option<Instant> {
+        let slots = self.branches.values();
+        slots
+            .filter(|slot| !self.waits_to_refresh(slot.id))
+            .filter_map(BranchSlot::read_due)
+            .min()
+    }
+
+    fn waits_to_refresh(&self, id: BranchId) -> bool {
+        self.refresh_queue.iter().any(|(queued, _)| *queued == id)
+    }
+
+    fn reads_held(&self) -> Vec<ReaderId> {
         self.root
             .as_ref()
             .filter(|root| root.share)
-            .map_or(0, |root| self.factory.reads_held(&root.folder))
+            .map_or_else(Vec::new, |root| self.factory.reads_held(&root.folder))
     }
 
     /// Cancelled reads hold their permit until the worker ends, normally at
     /// once. Returns when we stop waiting for one that does not.
     fn watch_abandoned(&mut self, now: Instant) -> Option<Instant> {
         let held = self.reads_held();
-        // A read that just ended may still count as active.
-        let abandoned = held.saturating_sub(self.active_reads());
-        self.given_up = self.given_up.min(held);
-        if abandoned > self.given_up {
-            let until = *self.abandoned_since.get_or_insert(now) + BUSY_LIMIT;
-            if now < until {
-                return Some(until);
+        self.abandoned.retain(|(id, _)| held.contains(id));
+        for id in held {
+            if !self.active_read_ids().any(|active| active == id)
+                && !self.abandoned.iter().any(|(known, _)| *known == id)
+            {
+                self.abandoned.push((id, now + BUSY_LIMIT));
             }
-            self.given_up = abandoned;
         }
-        self.abandoned_since = None;
-        None
+        let limits = self.abandoned.iter().map(|(_, until)| *until);
+        limits.filter(|until| now < *until).min()
     }
 
-    fn may_read(&self, first_load: bool) -> bool {
+    fn may_read(&self, first_load: bool, now: Instant) -> bool {
         let Some(root) = &self.root else {
             return false;
         };
@@ -1596,14 +1608,20 @@ impl<F: BranchFactory> TreeRuntime<F> {
             };
             busy < limit
         } else {
-            let held = self.reads_held().saturating_sub(self.given_up);
-            held.max(self.active_reads()) < limit && (root.share_read.is_none() || self.branch_turn)
+            let mut held = self.reads_held();
+            held.retain(|id| {
+                let given_up = |(known, until): &(ReaderId, Instant)| known == id && *until <= now;
+                !self.abandoned.iter().any(given_up)
+            });
+            // A read that just ended may still count as active.
+            held.len().max(self.active_reads()) < limit
+                && (root.share_read.is_none() || self.branch_turn)
         }
     }
 
     fn start_refreshes(&mut self, now: Instant) -> bool {
         let mut changed = false;
-        while self.may_read(false) {
+        while self.may_read(false, now) {
             let Some((id, kind)) = self.refresh_queue.pop_front() else {
                 break;
             };
@@ -1638,12 +1656,14 @@ impl<F: BranchFactory> TreeRuntime<F> {
     }
 
     fn active_reads(&self) -> usize {
-        self.branches
-            .values()
-            .filter(|slot| {
-                matches!(&slot.state, BranchState::Live { pane, .. } if pane.active_read_id().is_some())
-            })
-            .count()
+        self.active_read_ids().count()
+    }
+
+    fn active_read_ids(&self) -> impl Iterator<Item = ReaderId> {
+        self.branches.values().filter_map(|slot| match &slot.state {
+            BranchState::Live { pane, .. } => pane.active_read_id(),
+            _ => None,
+        })
     }
 
     fn alloc_scope_id(&mut self) -> ScopeId {
@@ -2017,7 +2037,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
         };
 
         let mut started = 0;
-        while self.may_read(true) {
+        while self.may_read(true, now) {
             let Some(branch_id) = self.load_queue.pop_front() else {
                 break;
             };

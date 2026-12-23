@@ -251,18 +251,17 @@ fn a_cancelled_share_read_counts_for_its_owner_until_the_worker_ends() {
         let _ = woken.send(());
     });
     pane.navigate(share, Instant::now());
-    assert_eq!(tree.count(&server), 1);
+    let read = pane.active_read_id().unwrap();
+    assert_eq!(tree.reads(&server), [read]);
     drop(pane);
     // Cancelled, so it reads nothing, but the worker is still there.
-    assert_eq!(tree.count(&server), 1);
+    assert_eq!(tree.reads(&server), [read]);
     assert_eq!(net.limiter().abandoned_ops(&server), 1);
-    assert_eq!(
-        tree.count(&ServerKey::unc("else")) + other.count(&server),
-        0
-    );
+    assert_eq!(tree.reads(&ServerKey::unc("else")), []);
+    assert_eq!(other.reads(&server), []);
     open.send(()).unwrap();
     wakes.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(tree.count(&server), 0);
+    assert_eq!(tree.reads(&server), []);
     assert_eq!(net.limiter().in_flight_ops(&server), 0);
 }
 

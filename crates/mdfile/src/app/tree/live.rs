@@ -111,11 +111,17 @@ fn refusal(reject: ExpandReject, limits: TreeLimits) -> Option<String> {
 }
 
 impl<F: BranchFactory> TreeRuntime<F> {
-    /// Still waiting for a first answer from some folder.
-    fn loading(&self) -> bool {
-        self.branches
-            .values()
-            .any(|slot| matches!(slot.projection_branch(), Branch::Loading))
+    /// Rows may still come without the user: some folder waits for its first
+    /// answer or for its server, or the pane itself does.
+    fn waiting_for_rows(&self) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|root| root.phase != RootPhase::Ready)
+            || self.branches.values().any(|slot| {
+                let branch = slot.projection_branch();
+                matches!(branch, Branch::Loading)
+                    || matches!(branch, Branch::Failed(_)) && slot.read_due().is_some()
+            })
     }
 
     /// Owned copy for Details, in path order.
@@ -347,7 +353,7 @@ impl MdfileApp {
             if installed != Installed::Same {
                 cx.request_redraw_all();
             }
-            if !runtime.loading() {
+            if !runtime.waiting_for_rows() {
                 self.details.tree_settled();
             }
         }
