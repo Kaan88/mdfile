@@ -607,6 +607,7 @@ fn a_volume_mounted_in_a_folder_has_a_bin() {
     assert!(at_place != ticket.is_some());
     assert_eq!(outcome.recycled, usize::from(ticket.is_some()));
     assert!(outcome.uncertain.is_empty());
+    drop(fs);
     if !at_place {
         let back = undone(&mut disk(), &place.journal(1), &place.journal(2));
         assert!(back.completed, "{back:?}");

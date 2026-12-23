@@ -708,9 +708,14 @@ its four trade-offs (BRIEF, "Follow-up: file operation safety").
   overwriting a file that appeared since.
 - **The bin: Windows' engine, not our own writer** (2026-12-20). Recycle with `IFileOperation` in
   the helper process (`FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NO_UI | FOFX_EARLYFAILURE`, as
-  Yazi does), in small batches until the callbacks are proven at scale. Its progress sink rejects
+  Yazi does, and `FOF_NO_CONNECTED_ELEMENTS`: without it Windows takes `page_files` along with
+  `page.htm` and does not say so, seen on 2026-12-23), in small batches until the callbacks are
+  proven at scale. Its progress sink rejects
   an item in `PreDeleteItem` when `TSF_DELETE_RECYCLE_IF_POSSIBLE` is not set (Microsoft documents
-  that flag only as "recycle if possible", so this is a guard, not a guarantee), and the item
+  that flag only as "recycle if possible", so this is a guard, not a guarantee: Windows sets it for
+  an item larger than its bin, then deletes that for good and reports success, seen on
+  2026-12-23), measures the item against the bin there once more, with a margin, and holds a file
+  against writers until it has moved. An item
   counts as recycled only when `PostDeleteItem` reports success and returns the new bin item. Also
   check `GetAnyOperationsAborted`, even when `PerformOperations` fails: S7's locked fixture
   returned a per-item failure although the top-level call succeeded. Uncertain, oversized or
@@ -1242,7 +1247,7 @@ Gate 1 of [the review's acceptance tests](research/astra-fileops-review-20261220
 | 2 | Crash recovery: the reconciliation table of §5.4 run against the fake (destination identity matches, complete-content survivors, uncertain real-name files), idempotent recovery, the resume invariant ("a resumed job ends where an uninterrupted one would"), unfinished-journal retention. | 1 |
 | 3 | T: the real Windows adapter over `Fs`: `CopyFile2` with its callback, holds via `CreateFileW` sharing, checked `FlushFileBuffers`, identity by volume + file id, fingerprints by BCrypt SHA-256 (§5.6); the fake and the real adapter proven equivalent against the same suite. | 1 |
 | 4 | The replace flow (unique short temporary name, private same-volume backup, rename in, bin afterwards, every transition journalled first) and the conflict sheet's Replace decision. | 3 |
-| 5 | T: the Recycle Bin through `IFileOperation` in the helper process (replacing `trash` on Windows), durable tickets, per-volume policy and quota checks. Built headless on `claude/m3-recycle`; not wired and not yet run on Windows: [M3 recycle](M3-RECYCLE.md). [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | 3 |
+| 5 | T: the Recycle Bin through `IFileOperation` in the helper process (replacing `trash` on Windows), durable tickets, per-volume policy and quota checks. Built headless on `claude/m3-recycle` and run on Windows in CI; not wired: [M3 recycle](M3-RECYCLE.md). [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | 3 |
 | 6 | The queue: job scheduling, per-device budgets, pause and resume, the status-bar pill, the Operations panel, toasts, and the conflict sheet wired to the planner's conflicts. | 2–5 |
 | 7 | Permanent delete (bounded parallel, folders deepest first, never a child outside the approved plan) and the no-bin warning path of §3.8. | 5 |
 | 8 | Clipboard files (`CF_HDROP`, preferred drop effect) and split with "to other pane". | 3 |

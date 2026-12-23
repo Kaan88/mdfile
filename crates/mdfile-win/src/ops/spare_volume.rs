@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 const LABEL: &str = "MDTEST";
 
@@ -92,26 +93,39 @@ impl SpareVolume {
 
     /// Change one of the bin's settings: `NukeOnDelete`, or `MaxCapacity` in megabytes.
     pub fn set(&self, name: &str, value: Option<u32>) {
+        assert!(self.try_set(name, value), "{name} does not stay {value:?}");
+    }
+
+    /// Windows writes these settings itself when it first needs them, and Explorer may be
+    /// about to after the last test. So the change has to hold for a moment.
+    fn try_set(&self, name: &str, value: Option<u32>) -> bool {
         let (key, number) = (self.key(), value.unwrap_or(0).to_string());
-        match value {
-            Some(_) => output(
-                "reg",
-                &[
-                    "add",
-                    &key,
-                    "/v",
-                    name,
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    &number,
-                    "/f",
-                ],
-            ),
-            None if self.setting(name).is_none() => return,
-            None => output("reg", &["delete", &key, "/v", name, "/f"]),
-        };
-        assert_eq!(self.setting(name), value, "{name}");
+        for _ in 0..20 {
+            if self.setting(name) != value {
+                match value {
+                    Some(_) => output(
+                        "reg",
+                        &[
+                            "add",
+                            &key,
+                            "/v",
+                            name,
+                            "/t",
+                            "REG_DWORD",
+                            "/d",
+                            &number,
+                            "/f",
+                        ],
+                    ),
+                    None => output("reg", &["delete", &key, "/v", name, "/f"]),
+                };
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            if self.setting(name) == value {
+                return true;
+            }
+        }
+        false
     }
 
     /// Show the volume in a folder of its own and nowhere else: its letter is gone until
@@ -141,9 +155,15 @@ impl SpareVolume {
 
 impl Drop for SpareVolume {
     fn drop(&mut self) {
-        for (name, value) in self.before {
-            self.set(name, value);
-        }
+        let back = self
+            .before
+            .map(|(name, value)| self.try_set(name, value))
+            .iter()
+            .all(|done| *done);
+        assert!(
+            back || std::thread::panicking(),
+            "the bin's settings are not what they were"
+        );
     }
 }
 

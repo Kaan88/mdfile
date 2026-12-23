@@ -78,10 +78,10 @@ impl Place {
     /// Take these out of the bin again if they are in it, whatever the journals say.
     fn retrieve(&self, items: &[RecycleItem]) {
         let mut fs = WinFs::new();
-        for (index, item) in items.iter().enumerate() {
+        for item in items {
             if let Ok(Some(ticket)) = fs.find_recycled(item)
                 && fs
-                    .restore(&ticket, &self.at(&format!("out {index}")))
+                    .restore(&ticket, &self.at(&format!("out {}", ticket.payload)))
                     .is_ok()
             {
                 let _ = fs.clear_record(&ticket);
