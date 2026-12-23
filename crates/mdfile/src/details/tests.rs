@@ -1577,6 +1577,25 @@ fn review_rejects_unknown_accessibility_before_queue_and_scroll_does_not_focus()
 }
 
 #[test]
+fn a_click_on_an_edge_after_a_reset_changes_no_width() {
+    let root = Fixture::new("resetclick");
+    let (mut pane, rx) = root.pane();
+    let mut d = Details::new(Skin::look_a());
+    finish(&mut d, &mut pane, &rx);
+    d.reset_widths();
+    d.layout((1280., 800.), 0);
+    let before = d.table.to_setting();
+    d.pointer = (846., 97.);
+    d.press(Button::Left, 1, Mods::default());
+    d.release(&mut pane, Instant::now());
+    assert_eq!(d.table.to_setting(), before);
+    // Name still takes the room of a wider window.
+    let name = d.table.spans()[0].w;
+    d.layout((1480., 800.), 0);
+    assert_eq!(d.table.spans()[0].w, name + 200.);
+}
+
+#[test]
 fn reset_widths_returns_to_the_defaults_and_outlives_the_saved_file() {
     let root = Fixture::new("resetwidths");
     let path = root.0.join("test.ini");

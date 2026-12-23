@@ -20,11 +20,11 @@ mod catalogue;
 pub(crate) use catalogue::CommandId;
 use catalogue::{Choice, GROUPS, Row, browse, search};
 
-use mdfile_core::listing::{Column, PanePhase};
+use mdfile_core::listing::{Generation, PanePhase};
 use mdfile_core::location::{FolderPath, PathRoot};
 use mdfile_core::session::View;
 use mdfile_core::sidebar::DriveUpdate;
-use mdfile_core::state::TabDescriptor;
+use mdfile_core::state::{TabDescriptor, TabId};
 #[cfg(feature = "a11y")]
 use mdshared_ui::a11y::{self, accesskit};
 use mdshared_ui::cursor::Cursor;
@@ -65,11 +65,23 @@ pub(super) struct CommandPalette {
     retired_while_open: Vec<char>,
     /// The rows as last listed.
     rows: Vec<Row>,
-    /// The row the highlight left because it could not run for the moment. Enter must not run
-    /// the row it landed on.
+    /// The row the user asked for that cannot run now: the best match of what they typed, or
+    /// the row the highlight had. Enter must not run the row the highlight landed on instead.
     displaced: Option<u32>,
+    /// Whether Enter worked on the pane when the opener button was pressed.
+    armed_at_press: bool,
+    resume: Option<Resume>,
+    /// The rows as they were when the card closed. Enter opens no file there until the user
+    /// has touched them again.
+    no_file: Option<(TabId, Option<Generation>, u64)>,
     #[cfg(feature = "a11y")]
     serial: u64,
+}
+
+/// The pane as the card found it. If nothing changed when it closes, Enter works there as before.
+struct Resume {
+    rows: (TabId, Option<Generation>, u64),
+    armed: bool,
 }
 
 impl Default for CommandPalette {
@@ -97,6 +109,9 @@ impl Default for CommandPalette {
             retired_while_open: Vec::new(),
             rows: Vec::new(),
             displaced: None,
+            armed_at_press: false,
+            resume: None,
+            no_file: None,
             #[cfg(feature = "a11y")]
             serial: 0,
         }
@@ -145,7 +160,7 @@ impl CommandPalette {
     /// Lists `rows` against the query. A changed query starts at its best match; otherwise the
     /// selection stays on its row.
     fn list(&mut self, rows: Vec<Row>, restart: bool) {
-        let kept = self.displaced.or(self.palette.selected_id());
+        let mut kept = self.displaced.or(self.palette.selected_id());
         let needle = self.palette.needle();
         let entries = if needle.is_empty() {
             browse(&rows, &self.recent)
@@ -154,6 +169,12 @@ impl CommandPalette {
         };
         if restart {
             self.palette.set_entries(Vec::new());
+            // The toolkit starts at the first row that can run. After typing that is a worse
+            // match than the one the user sees on top.
+            kept = entries
+                .first()
+                .filter(|e| !needle.is_empty() && !e.enabled)
+                .map(|e| e.id);
         }
         // Ranked here, so that synonyms count. The toolkit only ranks labels.
         self.palette.set_literal(!needle.is_empty());
@@ -163,7 +184,7 @@ impl CommandPalette {
         self.rows = rows;
         self.displaced = kept.filter(|&id| {
             let index = self.palette.listed_ids().iter().position(|&i| i == id);
-            !restart && !index.is_some_and(|i| self.palette.select(i))
+            !index.is_some_and(|i| self.palette.select(i))
         });
     }
 
@@ -381,9 +402,12 @@ impl MdfileApp {
             | CommandId::GridLarge
             | CommandId::GridHuge
             | CommandId::ToggleHidden
-            | CommandId::SortByName
-            | CommandId::SortByModified
-            | CommandId::SortBySize
+            | CommandId::SortNameAscending
+            | CommandId::SortNameDescending
+            | CommandId::SortNewest
+            | CommandId::SortOldest
+            | CommandId::SortLargest
+            | CommandId::SortSmallest
             | CommandId::SelectAll
             | CommandId::SelectNone
             | CommandId::InvertSelection
@@ -577,10 +601,22 @@ impl MdfileApp {
                     Err("select one folder")
                 }
             }
-            CommandId::ToggleHidden
-            | CommandId::SortByName
-            | CommandId::SortByModified
-            | CommandId::SortBySize => self.folder_view_ready(),
+            // The listing applies it once the scan is in.
+            CommandId::ToggleHidden => match self.pane.as_ref().map(|p| p.phase()) {
+                None => Err("no folder open"),
+                Some(
+                    PanePhase::Ready { .. }
+                    | PanePhase::Loading { .. }
+                    | PanePhase::Streaming { .. },
+                ) => Ok(()),
+                Some(_) => Err("folder unavailable"),
+            },
+            CommandId::SortNameAscending
+            | CommandId::SortNameDescending
+            | CommandId::SortNewest
+            | CommandId::SortOldest
+            | CommandId::SortLargest
+            | CommandId::SortSmallest => self.folder_view_ready(),
         };
         base?;
         if self.command_targets_retired_drive(id) {
@@ -672,6 +708,10 @@ impl MdfileApp {
         if composing {
             self.commands.discard_ime = true;
         }
+        self.commands.resume = Some(Resume {
+            rows: self.rows_state(),
+            armed: !self.details_disarmed && self.queued_visit.is_none(),
+        });
         self.queued_visit = None;
         self.details_disarmed = true;
         self.details.disarm_file_click();
@@ -730,7 +770,13 @@ impl MdfileApp {
         self.commands.preedit = false;
         self.commands.palette.set_preedit(None);
         self.commands.palette.cancel();
-        self.details_disarmed = true;
+        let rows = self.rows_state();
+        self.details_disarmed = !self
+            .commands
+            .resume
+            .take()
+            .is_some_and(|r| r.armed && r.rows == rows);
+        self.commands.no_file = Some(rows);
         self.details.disarm_file_click();
         cx.cancel_timer("command-field");
         cx.set_cursor(Cursor::Default);
@@ -761,6 +807,23 @@ impl MdfileApp {
                 self.sidebar_action(cx, sidebar::Action::Open(place));
             }
         }
+        self.commands.no_file = Some(self.rows_state());
+    }
+
+    /// Changes when the tab, its read or the user's own input on the rows does.
+    fn rows_state(&self) -> (TabId, Option<Generation>, u64) {
+        (
+            self.window().active_tab().id(),
+            self.pane.as_ref().map(|p| p.generation()),
+            self.details.input_revision(),
+        )
+    }
+
+    /// Whether Enter still belongs to the card that just closed, as far as files go.
+    pub(super) fn palette_holds_files(&self) -> bool {
+        self.commands
+            .no_file
+            .is_some_and(|rows| rows == self.rows_state())
     }
 
     fn leave_fields(&mut self, cx: &mut impl InputHost) {
@@ -770,10 +833,20 @@ impl MdfileApp {
         cx.schedule_address(&self.address);
     }
 
+    /// Hidden items are a setting of the window: every tab and every later folder follows.
+    /// A folder that shows them only because the user went to a hidden item is turned off first.
     fn toggle_hidden(&mut self, cx: &mut impl InputHost) {
         if let Some(pane) = &mut self.pane {
             let next = !pane.show_hidden();
             pane.set_show_hidden(next, cx.now());
+            self.show_hidden = next;
+            self.hidden_set_in = Some(pane.generation());
+            self.history.forget_hidden(next);
+            if self.hidden_reveal.take().is_some() {
+                self.select_name = None;
+            }
+            self.select_parent_entry &= next;
+            self.hidden_changed_in_other_tabs(next);
             self.schedule_listing(cx);
             cx.request_redraw_all();
         }
@@ -831,6 +904,8 @@ impl MdfileApp {
             | CommandId::GridLarge
             | CommandId::GridHuge => {
                 self.leave_fields(cx);
+                // As by its key: Enter works afterwards if it did before.
+                let disarmed = self.details_disarmed;
                 if let (Some(size), Some(pane)) = (id.grid_size(), &self.pane) {
                     self.details.set_grid_size(pane, size);
                 }
@@ -840,6 +915,7 @@ impl MdfileApp {
                     View::Grid
                 };
                 self.select_view(cx, view);
+                self.details_disarmed = disarmed;
                 self.schedule_details(cx);
             }
             CommandId::ResetWidths => {
@@ -854,6 +930,8 @@ impl MdfileApp {
                     CommandId::SelectNone => self.details.select_none(),
                     _ => self.details.invert_selection(),
                 }
+                // A selection made by name counts as one made by hand.
+                self.details_disarmed = false;
                 self.schedule_details(cx);
                 cx.request_redraw_all();
             }
@@ -885,16 +963,15 @@ impl MdfileApp {
                 self.leave_fields(cx);
                 self.toggle_hidden(cx);
             }
-            CommandId::SortByName | CommandId::SortByModified | CommandId::SortBySize => {
+            CommandId::SortNameAscending
+            | CommandId::SortNameDescending
+            | CommandId::SortNewest
+            | CommandId::SortOldest
+            | CommandId::SortLargest
+            | CommandId::SortSmallest => {
                 self.leave_fields(cx);
-                let column = match id {
-                    CommandId::SortByName => Column::Name,
-                    CommandId::SortByModified => Column::Modified,
-                    CommandId::SortBySize => Column::Size,
-                    _ => unreachable!(),
-                };
-                if let Some(pane) = &mut self.pane {
-                    pane.toggle_sort(column, cx.now());
+                if let (Some(sort), Some(pane)) = (id.sort(), &mut self.pane) {
+                    pane.set_sort(sort, cx.now());
                     self.schedule_listing(cx);
                     cx.request_redraw_all();
                 }
@@ -1005,8 +1082,12 @@ impl MdfileApp {
             }
         }
         if press::is_lost(event) || matches!(event, Event::CloseRequested) {
-            if let Event::PressLost { button } = *event {
-                self.commands.take_held(button);
+            match *event {
+                Event::PressLost { button } => {
+                    self.commands.take_held(button);
+                }
+                Event::Focus(false) => self.commands.held.clear(),
+                _ => {}
             }
             if self.commands.button_pressed || self.commands.button_hover {
                 self.commands.button_pressed = false;
@@ -1116,6 +1197,8 @@ impl MdfileApp {
                         None
                     };
                     if self.can_open_command_palette() {
+                        // Only the press on the button had disarmed it.
+                        self.details_disarmed = !self.commands.armed_at_press;
                         self.open_command_palette(cx, drained);
                     }
                 }
@@ -1157,6 +1240,10 @@ impl MdfileApp {
         match event {
             Event::Focus(false) | Event::CloseRequested => {
                 self.close_command_palette(cx);
+                if matches!(event, Event::Focus(false)) {
+                    // The releases may go to another window.
+                    self.commands.held.clear();
+                }
                 return false;
             }
             Event::Theme { .. } => return false,
@@ -1181,9 +1268,10 @@ impl MdfileApp {
                 cx.cancel_timer("command-field");
                 return false;
             }
+            // The folder underneath still wants to know, to reconnect a share.
             Event::Focus(true) => {
                 cx.request_redraw_all();
-                return true;
+                return false;
             }
             _ => {}
         }
@@ -1258,7 +1346,7 @@ impl MdfileApp {
                 if k.name == Some(KeyName::Enter)
                     && !menu_before
                     && !self.commands.composing()
-                    && (self.commands.displaced.take().is_some() || moved) =>
+                    && (self.commands.displaced.is_some() || moved || !k.mods.none()) =>
             {
                 cx.request_redraw_all();
             }
@@ -1304,7 +1392,21 @@ impl MdfileApp {
                     }
                     None => Outcome::None,
                 };
-                if self.commands.palette.selected_id() != selected_before {
+                // With one row left to choose, stepping to it doesn't move the highlight.
+                let stepped = !menu_before
+                    && matches!(
+                        k.name,
+                        Some(
+                            KeyName::Up
+                                | KeyName::Down
+                                | KeyName::PageUp
+                                | KeyName::PageDown
+                                | KeyName::Home
+                                | KeyName::End
+                        )
+                    )
+                    && k.mods.none();
+                if stepped || self.commands.palette.selected_id() != selected_before {
                     self.commands.displaced = None;
                 }
                 self.apply_palette_outcome(cx, outcome, scroll_before, menu_before);
@@ -1583,6 +1685,7 @@ impl MdfileApp {
                 }
                 self.commands.record_held(*button);
                 cx.forget_click();
+                self.commands.armed_at_press = !self.details_disarmed;
                 self.details_disarmed = true;
                 self.details.disarm_file_click();
                 if *button == Button::Left && self.commands.button_painted == Some((w, r)) {
@@ -1662,6 +1765,8 @@ impl MdfileApp {
         // The pane was painted just before the card, which can make its selection usable.
         let rows = self.command_rows();
         if rows != self.commands.rows {
+            // The toolkit remembers a pressed row by its place in the list.
+            self.commands.palette.cancel();
             self.commands.list(rows, false);
             self.commands.invalidate_paint();
         }

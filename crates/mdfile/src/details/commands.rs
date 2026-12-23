@@ -36,7 +36,7 @@ impl Details {
     /// Every column back to its default, as a double-click on each edge does.
     pub fn reset_widths(&mut self) {
         self.cancel();
-        self.table = Table::new(widths::columns(self.skin));
+        self.table = widths::table(self.skin);
         for k in 0..SORT.len() {
             self.widths.save(&self.table, k);
         }

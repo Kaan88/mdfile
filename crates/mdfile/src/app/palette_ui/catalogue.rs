@@ -4,7 +4,9 @@
 use super::*;
 use crate::gridview::Size;
 use crate::sidebar::Target as Place;
+use mdfile_core::listing::{Column, Sort};
 use mdshared_app::fuzzy;
+use std::borrow::Cow;
 
 /// Permanent command identities passed as `palette::Entry::id`. 26 stays free for sorting by
 /// type and 29 for the Tree view.
@@ -28,9 +30,9 @@ pub(crate) enum CommandId {
     ViewGrid = 21,
     ToggleSidebar = 22,
     ToggleHidden = 23,
-    SortByName = 24,
-    SortByModified = 25,
-    SortBySize = 27,
+    SortNameAscending = 24,
+    SortNewest = 25,
+    SortLargest = 27,
     ResetWidths = 28,
     GridSmall = 30,
     GridMedium = 31,
@@ -40,6 +42,9 @@ pub(crate) enum CommandId {
     SelectNone = 41,
     InvertSelection = 42,
     OpenInNewTab = 50,
+    SortNameDescending = 60,
+    SortOldest = 61,
+    SortSmallest = 62,
 }
 
 /// The list order. Groups must stay together: the toolkit prints a header per run.
@@ -63,9 +68,12 @@ pub(super) const ALL: &[CommandId] = &[
     CommandId::GridMedium,
     CommandId::GridLarge,
     CommandId::GridHuge,
-    CommandId::SortByName,
-    CommandId::SortByModified,
-    CommandId::SortBySize,
+    CommandId::SortNameAscending,
+    CommandId::SortNameDescending,
+    CommandId::SortNewest,
+    CommandId::SortOldest,
+    CommandId::SortLargest,
+    CommandId::SortSmallest,
     CommandId::ToggleHidden,
     CommandId::ToggleSidebar,
     CommandId::ResetWidths,
@@ -113,9 +121,12 @@ impl CommandId {
             | Self::GridHuge
             | Self::ToggleSidebar
             | Self::ToggleHidden
-            | Self::SortByName
-            | Self::SortByModified
-            | Self::SortBySize
+            | Self::SortNameAscending
+            | Self::SortNameDescending
+            | Self::SortNewest
+            | Self::SortOldest
+            | Self::SortLargest
+            | Self::SortSmallest
             | Self::ResetWidths => GROUP_VIEW,
             Self::SelectAll | Self::SelectNone | Self::InvertSelection => GROUP_SELECT,
             Self::OpenInNewTab => GROUP_FILE,
@@ -145,9 +156,12 @@ impl CommandId {
             Self::GridHuge => "Grid: huge",
             Self::ToggleSidebar => "Toggle sidebar",
             Self::ToggleHidden => "Show hidden items",
-            Self::SortByName => "Sort by name",
-            Self::SortByModified => "Sort by date modified",
-            Self::SortBySize => "Sort by size",
+            Self::SortNameAscending => "Sort by name, A to Z",
+            Self::SortNameDescending => "Sort by name, Z to A",
+            Self::SortNewest => "Sort by date, newest first",
+            Self::SortOldest => "Sort by date, oldest first",
+            Self::SortLargest => "Sort by size, largest first",
+            Self::SortSmallest => "Sort by size, smallest first",
             Self::ResetWidths => "Reset column widths",
             Self::SelectAll => "Select all",
             Self::SelectNone => "Select none",
@@ -174,9 +188,12 @@ impl CommandId {
             Self::GridHuge => &["huge icons", "extra large"],
             Self::ToggleSidebar => &["hide sidebar", "show sidebar", "navigation pane"],
             Self::ToggleHidden => &["hide hidden files", "dotfiles", "invisible"],
-            Self::SortByName => &["order by name", "alphabetical"],
-            Self::SortByModified => &["order by date", "newest", "oldest", "time"],
-            Self::SortBySize => &["order by size", "largest", "smallest"],
+            Self::SortNameAscending => &["order by name", "alphabetical"],
+            Self::SortNameDescending => &["reverse alphabetical"],
+            Self::SortNewest => &["order by date modified", "latest", "recent"],
+            Self::SortOldest => &["earliest"],
+            Self::SortLargest => &["order by size", "biggest"],
+            Self::SortSmallest => &["tiniest"],
             Self::ResetWidths => &["default columns"],
             Self::SelectAll => &["mark everything"],
             Self::SelectNone => &["deselect", "clear selection"],
@@ -231,11 +248,30 @@ impl CommandId {
             | Self::GridHuge => glyph::GRID_VIEW,
             Self::ToggleSidebar => glyph::SIDEBAR,
             Self::ToggleHidden => glyph::FILTER,
-            Self::SortByName | Self::SortByModified | Self::SortBySize => glyph::SORT,
+            Self::SortNameAscending
+            | Self::SortNameDescending
+            | Self::SortNewest
+            | Self::SortOldest
+            | Self::SortLargest
+            | Self::SortSmallest => glyph::SORT,
             Self::ResetWidths => glyph::TABLE,
             Self::SelectAll | Self::SelectNone | Self::InvertSelection => glyph::SELECT_ALL,
             Self::OpenInNewTab => glyph::OPEN,
         }
+    }
+
+    /// The order a sort command gives, whatever the order was before.
+    pub(super) fn sort(self) -> Option<Sort> {
+        let (column, descending) = match self {
+            Self::SortNameAscending => (Column::Name, false),
+            Self::SortNameDescending => (Column::Name, true),
+            Self::SortNewest => (Column::Modified, true),
+            Self::SortOldest => (Column::Modified, false),
+            Self::SortLargest => (Column::Size, true),
+            Self::SortSmallest => (Column::Size, false),
+            _ => return None,
+        };
+        Some(Sort { column, descending })
     }
 
     pub(super) fn grid_size(self) -> Option<Size> {
@@ -271,7 +307,7 @@ impl Choice {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Row {
     pub(super) choice: Choice,
-    label: String,
+    label: Cow<'static, str>,
     icon: &'static str,
     /// Why it cannot run now.
     pub(super) blocked: Option<&'static str>,
@@ -303,7 +339,7 @@ impl Row {
             Some(reason) if !key.is_empty() => format!("{reason} · {key}"),
             reason => reason.unwrap_or(key).to_string(),
         };
-        Entry::new(self.choice.id(), self.label.as_str())
+        Entry::new(self.choice.id(), self.label.as_ref())
             .icon(self.icon)
             .group(group)
             .enabled(self.blocked.is_none())
@@ -378,7 +414,7 @@ impl MdfileApp {
             .map(|&id| self.command_row(id))
             .chain(self.sidebar.destinations().map(|(place, title, icon)| Row {
                 choice: Choice::Place(place),
-                label: format!("Go to {title}"),
+                label: format!("Go to {title}").into(),
                 icon,
                 blocked: self.place_retired(place).then_some("drive changed"),
             }))
@@ -390,9 +426,9 @@ impl MdfileApp {
         let label = match (id, &self.pane) {
             (CommandId::ToggleHidden, Some(pane)) if blocked.is_none() => {
                 let state = if pane.show_hidden() { "on" } else { "off" };
-                format!("{}: {state}", id.label())
+                format!("{}: {state}", id.label()).into()
             }
-            _ => id.label().to_string(),
+            _ => id.label().into(),
         };
         Row {
             choice: Choice::Command(id),

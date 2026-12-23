@@ -191,6 +191,12 @@ pub struct MdfileApp {
     history: History,
     queued_visit: Option<(Destination, Option<u64>)>,
     hidden_reveal: Option<(mdfile_core::listing::Generation, u64)>,
+    /// The window's own setting. A pane can also show hidden items for one visit, when the
+    /// user goes to one.
+    show_hidden: bool,
+    /// The generation it was last changed in. Cancelling that one would bring back a view from
+    /// before the change.
+    hidden_set_in: Option<mdfile_core::listing::Generation>,
     history_menu: Option<mdshared_ui::menu::Menu<u64>>,
     commands: palette_ui::CommandPalette,
     // Losing an input owner asynchronously is not consent to activate the
@@ -429,6 +435,8 @@ impl MdfileApp {
             history: Default::default(),
             queued_visit: None,
             hidden_reveal: None,
+            show_hidden: false,
+            hidden_set_in: None,
             history_menu: None,
             commands: Default::default(),
             details_disarmed: false,
@@ -923,7 +931,9 @@ impl MdfileApp {
         self.hidden_reveal = None;
         self.bind_initial_pane(&dest, now);
         self.commit_tab(true);
-        let reveal = dest.select.as_ref().is_some_and(|f| f.hidden) || self.history.hidden(index);
+        let reveal = self.show_hidden
+            || dest.select.as_ref().is_some_and(|f| f.hidden)
+            || self.history.hidden(index);
         let Some(pane) = self.pane.as_mut() else {
             return;
         };
@@ -979,7 +989,11 @@ impl MdfileApp {
         self.pages.cancel();
         let Some(pane) = &mut self.pane else { return };
         let retry_origin = self.history.retry_origin(pane);
+        let changed = self.hidden_set_in == Some(pane.generation());
         let update = pane.cancel(now);
+        if changed || self.show_hidden {
+            pane.set_show_hidden(self.show_hidden, now);
+        }
         self.history.clear_request();
         self.hidden_reveal = None;
         self.select_name = None;
@@ -1014,6 +1028,9 @@ impl MdfileApp {
             // The previous content was also provisional, with no committed
             // visit to return to. Stop the implicit reload started by cancel.
             pane.cancel(now);
+            if changed || self.show_hidden {
+                pane.set_show_hidden(self.show_hidden, now);
+            }
             self.details.navigation();
         }
     }
@@ -1049,6 +1066,10 @@ impl MdfileApp {
         if let Some(pane) = &mut self.pane {
             displayed = pane.content_location().is_some_and(|l| update.replaced(l));
             target = pane.drives_changed(update, now);
+            if target && self.show_hidden {
+                // The reveal of one item ends with the old drive, the setting doesn't.
+                pane.set_show_hidden(true, now);
+            }
             if target {
                 self.history
                     .replaced_target(pane, self.details.input_revision());
@@ -1270,6 +1291,7 @@ impl MdfileApp {
             || self.sidebar.has_focus()
             || self.sidebar.captures_pointer()
             || self.commands.busy()
+            || self.palette_holds_files()
             || self.title.busy()
             || self.history_menu.is_some()
             || self.queued_visit.is_some()

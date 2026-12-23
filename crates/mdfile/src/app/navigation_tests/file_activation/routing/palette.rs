@@ -787,11 +787,13 @@ fn modal_open_cancels_queued_visit_and_blur_reschedules_listing() {
 fn drive_updates_reconcile_ahead_of_open_and_block_replaced_drive_commands() {
     use mdfile_core::{location::PathRoot, sidebar::DriveUpdate};
 
-    let (_fixture, mut app, mut host, base, calls) = ready_folder("palette-drive-retire");
+    let (fixture, mut app, mut host, base, calls) = ready_folder("palette-drive-retire");
     let PathRoot::Drive(letter) = *base.root() else {
         panic!("expected drive-rooted fixture on Windows");
     };
     let sub = base.join_segment("sub");
+    // Grid needs a row to show.
+    fs::write(fixture.0.join("sub/note.txt"), []).unwrap();
     app.begin_navigation(folder(sub.clone()), None, Instant::now());
     let deadline = Instant::now() + STORE_WAIT;
     while !matches!(

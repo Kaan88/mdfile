@@ -12,7 +12,7 @@ that menu exists.
 |---|---|
 | Go | Back, Forward, Up, Refresh, Go to folder… |
 | Tabs | New, Duplicate, Close, Close others, Close to the right, Reopen closed, Next, Previous |
-| View | Details, Grid, Grid: small/medium/large/huge, Sort by name/date modified/size, Show hidden items, Toggle sidebar, Reset column widths |
+| View | Details, Grid, Grid: small/medium/large/huge, Sort by name (A to Z, Z to A), date (newest, oldest first) and size (largest, smallest first), Show hidden items, Toggle sidebar, Reset column widths |
 | Select | All, None, Invert |
 | File | Open in new tab (one selected folder, as Ctrl+Enter) |
 | Places | "Go to …" for each pin and each resolved drive of the sidebar |
@@ -33,19 +33,40 @@ the two. Two keys were missing and are added here: **Ctrl+H** (hidden items; ign
 in the address field and during composition, focus stays put) and **Ctrl+A in Grid**.
 F1 no longer means Details. F2 still means Grid until Rename arrives.
 
+A sort command gives the order it names whatever the order was before. Clicking a
+column header still turns the order round.
+
+**Hidden items** are a setting of the window. Every tab, new or old, and every later
+folder follows it, and turning it off also clears what Back would have brought back.
+Going to a hidden item still shows hidden items for that one visit without changing
+the setting. It works while a folder is loading. It is not saved: `settings.ini` holds
+the tabs, the window's place and one process-wide preference, so a window setting would
+need a new field in its format.
+
 ## Ownership
 
 - The card is modal. Opening it cancels presses, hover, queued travel, address
-  work and composition underneath, and blocks opening a file until a fresh row
-  gesture. A held status-bar view button gives up its press before the palette sees
+  work and composition underneath. The palette itself never opens a file, and an
+  Enter held down after choosing a command does nothing.
+- When the card closes, Enter works on the selected row or page button if it did
+  before the card opened and the tab, the folder read and the user's own input there
+  are unchanged. Otherwise it waits for a fresh row gesture. The three Select commands
+  count as such a gesture, like Ctrl+A. A file is stricter: after the card, Enter opens
+  one only once the user has moved to or clicked a row, so a second Enter meant for the
+  card starts no program.
+- A held status-bar view button gives up its press before the palette sees
   the key; the matching release is swallowed.
 - Clicks wait for a paint that covers the whole card and its edit menu. Commands
   chosen by name do not wait for the pane's paint barrier, except Open in new tab,
   which acts on the selected row.
 - Rows follow the window while the card is open (`schedule_details`, drive updates,
   and once more when the card is drawn). If the highlighted row stops being
-  available, the toolkit moves the highlight. `displaced` keeps the next Enter off
-  that neighbour and gives the highlight back when the row can run again.
+  available, the toolkit moves the highlight. The same happens when the best match of
+  a query cannot run. `displaced` remembers the row that was meant: Enter does nothing
+  until the user moves the highlight, and the row gets it back when it can run. A mouse
+  press ends when the rows change under it.
+- Only plain Enter chooses. Losing the window's focus closes the card and forgets held
+  buttons, whose releases may go elsewhere.
 - A drive that changed while the card was open blocks commands and places that
   would land on it ("drive changed"), until the card is reopened.
 - Row IDs are fixed per command, known folder and drive letter (1000 + alias,
@@ -93,6 +114,8 @@ cargo check --locked -p mdfile --no-default-features
 cargo test --locked -p mdfile --bin mdfile
 cargo test --locked -p mdfile --bin mdfile --features measure-m1
 ```
+
+Each fix from the review was also taken out on its own to see its test fail.
 
 `completed_selection_survives_paused_remap_at_switch_and_expiry` and
 `page_review_empty_refresh_cancels_resize_and_scroll_capture` fail in some runs

@@ -258,6 +258,16 @@ impl History {
             self.visits[i].hidden = pane.show_hidden();
         }
     }
+    /// After the user turned hidden items on or off for the window, no visit keeps its own.
+    pub fn forget_hidden(&mut self, show: bool) {
+        let streamed = self.pending.as_mut().and_then(|p| p.streamed.as_mut());
+        for saved in self.resuming.iter_mut().chain(streamed) {
+            saved.show_hidden = show;
+        }
+        for visit in &mut self.visits {
+            visit.hidden = false;
+        }
+    }
     pub fn hidden(&self, index: Option<usize>) -> bool {
         self.resuming.as_ref().map_or_else(
             || index.is_some_and(|i| self.visits[i].hidden),

@@ -2,7 +2,11 @@
 use super::*;
 use crate::app::tabs::TabCommand;
 use crate::gridview::Size;
-use mdfile_core::{listing::Column, sidebar::DriveUpdate, state::TabDescriptor};
+use mdfile_core::{
+    listing::{Column, Sort},
+    sidebar::DriveUpdate,
+    state::TabDescriptor,
+};
 
 fn chord(id: CommandId) -> Event {
     let chord = mdshared_ui::keys::parse(id.shortcut()).unwrap();
@@ -64,11 +68,13 @@ struct Seen {
     folder: Option<String>,
     view: View,
     hidden: Option<bool>,
-    sort: Option<Column>,
+    sort: Option<Sort>,
     selected: usize,
     sidebar: bool,
     address: bool,
     generation: Option<Generation>,
+    /// Whether Enter works on the selection.
+    armed: bool,
 }
 
 fn seen(app: &MdfileApp) -> Seen {
@@ -87,11 +93,12 @@ fn seen(app: &MdfileApp) -> Seen {
             .pane
             .as_ref()
             .and_then(|p| p.displayed_view())
-            .map(|v| v.sort.column),
+            .map(|v| v.sort),
         selected: app.details.selection().len(),
         sidebar: app.details.pane_rect((1280., 800.)).x > 0.,
         address: app.address.active(),
         generation: app.pane.as_ref().map(|p| p.generation()),
+        armed: !app.details_disarmed,
     }
 }
 
@@ -179,7 +186,13 @@ fn ordinary_words_find_commands_and_a_changed_query_starts_at_its_best_match() {
         ("parent", CommandId::Up),
         ("thumbnails", CommandId::ViewGrid),
         ("large icons", CommandId::GridLarge),
-        ("newest", CommandId::SortByModified),
+        ("newest", CommandId::SortNewest),
+        ("oldest", CommandId::SortOldest),
+        ("alphabetical", CommandId::SortNameAscending),
+        ("z to a", CommandId::SortNameDescending),
+        ("biggest", CommandId::SortLargest),
+        ("smallest", CommandId::SortSmallest),
+        ("grid", CommandId::ViewGrid),
         ("Hide Sidebar", CommandId::ToggleSidebar),
         ("dotf", CommandId::ToggleHidden),
         ("address", CommandId::GoToFolder),
@@ -204,9 +217,12 @@ fn ordinary_words_find_commands_and_a_changed_query_starts_at_its_best_match() {
     type_str(&mut app, &mut host, "o");
     assert_eq!(
         app.commands.selected_id(),
-        Some(CommandId::SortByName as u32)
+        Some(CommandId::SortNameAscending as u32)
     );
-    assert_eq!(app.commands.listed_ids()[0], CommandId::SortByName as u32);
+    assert_eq!(
+        app.commands.listed_ids()[0],
+        CommandId::SortNameAscending as u32
+    );
     assert_eq!(app.commands.scroll(), 0.);
 
     // Nothing matches: Enter has nothing to run and the box keeps working.
@@ -259,7 +275,7 @@ fn the_empty_list_puts_recent_first_and_what_cannot_run_last_in_its_group() {
     for id in [
         ViewGrid,
         GridHuge,
-        SortByName,
+        SortNameAscending,
         ToggleHidden,
         SelectAll,
         ResetWidths,
@@ -403,7 +419,7 @@ fn an_empty_folder_still_offers_hidden_items_but_no_row_commands() {
     ] {
         assert!(!can_run(&mut app, &mut host, id), "{id:?}");
     }
-    assert!(can_run(&mut app, &mut host, SortBySize));
+    assert!(can_run(&mut app, &mut host, SortLargest));
     run(&mut app, &mut host, ToggleHidden);
     assert!(app.pane.as_ref().unwrap().show_hidden());
     no_launch(app, calls);
@@ -634,5 +650,352 @@ fn look_a_12() {
         }
         host.event(&mut app, esc());
     }
+    no_launch(app, calls);
+}
+
+/// Whether the best match of `words` waits, blocked, and Enter leaves everything alone.
+fn enter_waits(app: &mut MdfileApp, host: &mut Host, words: &str, best: CommandId) {
+    let before = seen(app);
+    host.event(app, f1());
+    type_str(app, host, words);
+    assert_eq!(app.commands.listed_ids()[0], best as u32, "{words}");
+    assert_ne!(app.commands.selected_id(), Some(best as u32), "{words}");
+    for _ in 0..3 {
+        host.event(app, enter());
+        assert!(app.commands.is_open(), "{words}");
+    }
+    host.event(app, esc());
+    assert_eq!(seen(app), before, "{words}");
+}
+
+#[test]
+fn enter_waits_while_the_best_match_cannot_run() {
+    use CommandId::*;
+    let (_fixture, mut app, mut host, calls) = busy_window("palette-best-blocked");
+    let base = app.address.base().as_folder().unwrap().clone();
+    app.begin_navigation(folder(base), None, Instant::now());
+    // "sort" also finds Close other tabs, letter by letter.
+    enter_waits(&mut app, &mut host, "sort", SortNameAscending);
+    assert_eq!(app.window().tabs().len(), 3);
+
+    // Stepping is a choice, and the best match comes back once it can run.
+    host.event(&mut app, f1());
+    type_str(&mut app, &mut host, "sort");
+    settle(&mut app, &mut host);
+    assert_eq!(app.commands.selected_id(), Some(SortNameAscending as u32));
+    host.event(&mut app, enter());
+    assert!(!app.commands.is_open());
+
+    run(&mut app, &mut host, NewTab);
+    paint_all(&mut app, &mut host);
+    enter_waits(&mut app, &mut host, "up", Up);
+    enter_waits(&mut app, &mut host, "sort", SortNameAscending);
+    host.event(&mut app, f1());
+    type_str(&mut app, &mut host, "sort");
+    let tabs = app.window().tabs().len();
+    host.event(&mut app, key(KeyName::Down, Mods::default()));
+    host.event(&mut app, enter());
+    assert!(!app.commands.is_open());
+    assert_ne!(app.window().tabs().len(), tabs);
+    no_launch(app, calls);
+}
+
+#[test]
+fn a_blocked_grid_view_does_not_pass_enter_to_a_size() {
+    use CommandId::*;
+    let (_fixture, mut app, mut host, _base, calls) = ready_folder("palette-grid-blocked");
+    run(&mut app, &mut host, GridHuge);
+    paint_all(&mut app, &mut host);
+    assert!(can_run(&mut app, &mut host, GridSmall));
+    enter_waits(&mut app, &mut host, "grid", ViewGrid);
+    assert_eq!(app.details.grid_size(), Size::Huge);
+    no_launch(app, calls);
+}
+
+#[test]
+fn enter_works_on_the_folder_again_once_the_card_closes() {
+    use CommandId::*;
+    let ctrl = Mods {
+        ctrl: true,
+        ..Mods::default()
+    };
+    let start = |tag: &str| {
+        let (fixture, mut app, mut host, base, calls) = ready_folder(tag);
+        host.click(&mut app, 0, 1);
+        paint_all(&mut app, &mut host);
+        (fixture, app, host, base, calls)
+    };
+    type Close = fn(&mut MdfileApp, &mut Host);
+    let ways: [(&str, Close); 5] = [
+        ("esc", |app, host| {
+            host.event(app, f1());
+            host.event(app, esc());
+        }),
+        ("button", |app, host| {
+            let r = app.command_button_rect(host.size.0).unwrap();
+            click_at(app, host, r.cx(), r.cy());
+            assert!(app.commands.is_open());
+            host.event(app, esc());
+        }),
+        ("view", |app, host| run(app, host, ViewGrid)),
+        ("widths", |app, host| run(app, host, ResetWidths)),
+        ("hidden", |app, host| {
+            run(app, host, ToggleHidden);
+            settle(app, host);
+        }),
+    ];
+    for (tag, close) in ways {
+        let (_fixture, mut app, mut host, base, calls) = start(&format!("palette-enter-{tag}"));
+        close(&mut app, &mut host);
+        assert!(!app.commands.is_open());
+        paint_all(&mut app, &mut host);
+        host.event(&mut app, enter());
+        settle(&mut app, &mut host);
+        let child = base.join_segment("child");
+        assert_eq!(app.address.base().as_folder(), Some(&child), "{tag}");
+        no_launch(app, calls);
+    }
+
+    // Ctrl+Enter opens a tab.
+    let (_fixture, mut app, mut host, _base, calls) = start("palette-enter-tab");
+    host.event(&mut app, f1());
+    host.event(&mut app, esc());
+    host.event(&mut app, key(KeyName::Enter, ctrl));
+    assert_eq!(app.window().tabs().len(), 2);
+
+    // A tab left through the card still takes Enter when the user is back.
+    run(&mut app, &mut host, NextTab);
+    settle(&mut app, &mut host);
+    host.event(&mut app, chord(PreviousTab));
+    settle(&mut app, &mut host);
+    assert_eq!(app.window().active_index(), 0);
+    assert!(!app.details_disarmed);
+    no_launch(app, calls);
+}
+
+#[test]
+fn the_card_never_hands_enter_to_what_changed_underneath() {
+    use CommandId::*;
+    // A file stays shut on the Enter that ran a command, held down or not.
+    let (_fixture, mut app, mut host, base, calls) = ready_folder("palette-enter-file");
+    host.click(&mut app, 2, 1);
+    paint_all(&mut app, &mut host);
+    run(&mut app, &mut host, ResetWidths);
+    let mut held = enter();
+    if let Event::Key(k) = &mut held {
+        k.repeat = true;
+    }
+    host.event(&mut app, held);
+    assert!(!app.tabs.file_pending);
+
+    // Neither a second Enter nor Esc and Enter opens it.
+    host.event(&mut app, enter());
+    host.event(&mut app, f1());
+    host.event(&mut app, esc());
+    host.event(&mut app, enter());
+    assert!(!app.tabs.file_pending && !app.details_disarmed);
+
+    // It was disarmed before the card: it stays so.
+    app.details_disarmed = true;
+    host.event(&mut app, f1());
+    host.event(&mut app, esc());
+    assert!(app.details_disarmed);
+    app.details_disarmed = false;
+
+    // The folder was read again under the card.
+    host.event(&mut app, f1());
+    app.begin_navigation(folder(base), None, Instant::now());
+    host.event(&mut app, esc());
+    assert!(app.details_disarmed);
+    settle(&mut app, &mut host);
+
+    // A fresh click on the file is the user's own.
+    host.event(&mut app, f1());
+    host.event(&mut app, esc());
+    host.click(&mut app, 2, 1);
+    paint_all(&mut app, &mut host);
+    host.event(&mut app, enter());
+    host.failed_open(&mut app);
+    assert_eq!(calls.try_iter().count(), 1);
+}
+
+#[test]
+fn a_page_button_takes_enter_after_the_card_closes() {
+    let (_fixture, mut app, mut host, base, calls) = ready_folder("palette-enter-page");
+    app.begin_navigation(folder(base.join_segment("gone")), None, Instant::now());
+    host.drain_until(&mut app, |app| {
+        matches!(app.pane.as_ref().unwrap().phase(), PanePhase::Failed(_))
+    });
+    paint_all(&mut app, &mut host);
+    host.event(&mut app, key(KeyName::Tab, Mods::default()));
+    host.event(&mut app, f1());
+    host.event(&mut app, esc());
+    paint_all(&mut app, &mut host);
+    let before = app.pane.as_ref().unwrap().generation();
+    host.event(&mut app, enter());
+    assert_ne!(app.pane.as_ref().unwrap().generation(), before);
+    no_launch(app, calls);
+}
+
+#[test]
+fn hidden_items_are_a_setting_of_the_window() {
+    use CommandId::*;
+    let shown = |app: &MdfileApp| app.pane.as_ref().unwrap().show_hidden();
+    let (_fixture, mut app, mut host, base, calls) = ready_folder("palette-hidden-window");
+    let sub = base.join_segment("sub");
+    app.tab_command(&mut host, TabCommand::Background(sub.clone()));
+    app.tab_command(&mut host, TabCommand::Next);
+    settle(&mut app, &mut host);
+    app.tab_command(&mut host, TabCommand::Previous);
+    settle(&mut app, &mut host);
+    assert_eq!(app.window().active_index(), 0);
+
+    run(&mut app, &mut host, ToggleHidden);
+    settle(&mut app, &mut host);
+    let rows = app.pane.as_ref().unwrap().row_count();
+    // The next folder, a parked tab, a duplicate and a new tab all follow.
+    go(&mut app, &mut host, sub.clone());
+    assert!(shown(&app));
+    for command in [NextTab, PreviousTab, DuplicateTab] {
+        run(&mut app, &mut host, command);
+        settle(&mut app, &mut host);
+        assert!(shown(&app), "{command:?}");
+    }
+    run(&mut app, &mut host, NewTab);
+    paint_all(&mut app, &mut host);
+    app.navigate(&mut host, folder(base.clone()));
+    settle(&mut app, &mut host);
+    assert!(shown(&app));
+    assert_eq!(app.pane.as_ref().unwrap().row_count(), rows);
+
+    // Off again, everywhere, Back included.
+    host.event(&mut app, chord(ToggleHidden));
+    settle(&mut app, &mut host);
+    assert_eq!(app.pane.as_ref().unwrap().row_count(), rows - 1);
+    for _ in 0..app.window().tabs().len() {
+        host.event(&mut app, chord(NextTab));
+        settle(&mut app, &mut host);
+        assert!(!shown(&app));
+        host.event(&mut app, chord(Back));
+        settle(&mut app, &mut host);
+        assert!(!shown(&app));
+    }
+    no_launch(app, calls);
+}
+
+#[test]
+fn hidden_items_can_be_switched_while_a_folder_loads() {
+    let (_fixture, mut app, mut host, base, calls) = ready_folder("palette-hidden-loading");
+    let sub = base.join_segment("sub");
+    app.begin_navigation(folder(sub.clone()), None, Instant::now());
+    assert!(app.pane.as_ref().unwrap().phase().is_loading());
+    host.event(&mut app, chord(CommandId::ToggleHidden));
+    assert!(app.pane.as_ref().unwrap().show_hidden());
+    // Cancelling the load goes back to the old folder, not to the old setting.
+    app.cancel_navigation(Instant::now(), host.size);
+    settle(&mut app, &mut host);
+    assert_eq!(app.address.base().as_folder(), Some(&base));
+    assert!(app.pane.as_ref().unwrap().show_hidden());
+
+    app.begin_navigation(folder(sub), None, Instant::now());
+    run(&mut app, &mut host, CommandId::ToggleHidden);
+    settle(&mut app, &mut host);
+    assert!(!app.pane.as_ref().unwrap().show_hidden());
+    no_launch(app, calls);
+}
+
+#[test]
+fn sort_commands_give_the_order_they_name() {
+    use CommandId::*;
+    let (_fixture, mut app, mut host, _base, calls) = ready_folder("palette-sorts");
+    for (id, column, descending) in [
+        (SortNameDescending, Column::Name, true),
+        (SortNameAscending, Column::Name, false),
+        (SortNewest, Column::Modified, true),
+        (SortOldest, Column::Modified, false),
+        (SortLargest, Column::Size, true),
+        (SortSmallest, Column::Size, false),
+    ] {
+        // Twice gives the same order.
+        for _ in 0..2 {
+            run(&mut app, &mut host, id);
+            settle(&mut app, &mut host);
+            assert_eq!(seen(&app).sort, Some(Sort { column, descending }), "{id:?}");
+        }
+    }
+    no_launch(app, calls);
+}
+
+#[test]
+fn a_press_ends_when_the_rows_change_under_it() {
+    let (_fixture, mut app, mut host, base, calls) = ready_folder("palette-press-rows");
+    let drives = crate::sidebar::tests::fixtures();
+    app.sidebar.set_drives(&drives);
+    host.event(&mut app, f1());
+    type_str(&mut app, &mut host, "drive");
+    paint_all(&mut app, &mut host);
+    let before = app.commands.listed_ids().to_vec();
+    let row = app.commands.row_rect(0);
+    host.event(&mut app, press(row.cx(), row.cy(), Button::Left));
+    app.sidebar.set_drives(&drives[2..]);
+    paint_all(&mut app, &mut host);
+    assert_ne!(app.commands.listed_ids()[0], before[0]);
+    let generation = app.pane.as_ref().unwrap().generation();
+    host.event(&mut app, release(row.cx(), row.cy(), Button::Left));
+    assert!(app.commands.is_open());
+    assert_eq!(app.pane.as_ref().unwrap().generation(), generation);
+    assert_eq!(app.address.base().as_folder(), Some(&base));
+    no_launch(app, calls);
+}
+
+#[test]
+fn losing_focus_forgets_held_buttons_and_returning_checks_the_folder() {
+    let (_fixture, mut app, mut host, _base, calls) = ready_folder("palette-focus");
+    let button = app.command_button_rect(host.size.0).unwrap();
+    // The release went to another window, first without the card, then with it.
+    for open in [false, true] {
+        if open {
+            host.event(&mut app, f1());
+        }
+        host.event(&mut app, press(button.cx(), button.cy(), Button::Middle));
+        host.event(&mut app, Event::Focus(false));
+        assert!(!app.commands.is_open());
+        host.event(&mut app, Event::Focus(true));
+        host.event(&mut app, f1());
+        assert!(app.commands.is_open(), "{open}");
+        host.event(&mut app, esc());
+    }
+
+    host.event(&mut app, f1());
+    let handled = app.command_palette_input(&mut host, &Event::Focus(true));
+    assert!(!handled && app.commands.is_open());
+    host.event(&mut app, Event::Focus(true));
+    assert!(app.commands.is_open());
+    no_launch(app, calls);
+}
+
+#[test]
+fn only_plain_enter_chooses_a_row() {
+    let (_fixture, mut app, mut host, _base, calls) = ready_folder("palette-enter-mods");
+    assert!(point_at(&mut app, &mut host, CommandId::NewTab as u32));
+    for mods in [
+        Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+        Mods {
+            alt: true,
+            ..Mods::default()
+        },
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    ] {
+        host.event(&mut app, key(KeyName::Enter, mods));
+        assert!(app.commands.is_open());
+    }
+    host.event(&mut app, enter());
+    assert_eq!(app.window().tabs().len(), 2);
     no_launch(app, calls);
 }
