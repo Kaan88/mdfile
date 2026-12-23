@@ -58,8 +58,6 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         if: steps.earlier.outputs.passed != 'true'
-        with:
-          cache-on-failure: true
       - name: test.ps1
         id: gate
         if: steps.earlier.outputs.passed != 'true'
