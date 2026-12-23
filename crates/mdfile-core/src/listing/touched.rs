@@ -2,7 +2,7 @@
 //! The pane itself only rescans; it never applies these to the rows.
 
 use mdshared_app::{dirlist::Change, dirwatch::Signal};
-use std::path::PathBuf;
+use std::{ffi::OsStr, path::PathBuf};
 
 /// Beyond this, reload everything rather than keep a list.
 const MAX_PATHS: usize = 64;
@@ -33,12 +33,8 @@ impl Touched {
     }
 
     fn name(&mut self, path: PathBuf) {
-        // Windows may report the short form of a name (PHOTOS~1.JPG), which
-        // cannot be matched to its row.
-        let short = path
-            .file_name()
-            .is_none_or(|name| name.as_encoded_bytes().contains(&b'~'));
-        if short || self.paths.len() == MAX_PATHS {
+        // A short name cannot be matched to its row.
+        if path.file_name().is_none_or(is_short) || self.paths.len() == MAX_PATHS {
             self.everything();
         } else if !self.all && !self.paths.contains(&path) {
             self.paths.push(path);
@@ -49,4 +45,19 @@ impl Touched {
         self.all = true;
         self.paths = Vec::new();
     }
+}
+
+/// Could this be the 8.3 form that Windows makes for a longer name
+/// (`PHOTOS~1.JPG`)? Not every `~`: Office and editors use it in the names of
+/// their temporary files.
+fn is_short(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    let (base, ext) = name.split_once('.').unwrap_or((&name, ""));
+    let stem = base.trim_end_matches(|c: char| c.is_ascii_digit());
+    base.chars().count() <= 8
+        && stem.len() < base.len()
+        && stem.len() > 1
+        && stem.ends_with('~')
+        && ext.chars().count() <= 3
+        && !ext.contains('.')
 }

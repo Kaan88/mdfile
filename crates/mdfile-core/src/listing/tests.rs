@@ -2951,7 +2951,10 @@ fn scan_changes_with_every_read_but_not_with_a_view_or_a_failed_refresh() {
     let dir = local_folder(&["photos"]);
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
     assert_eq!(pane.scan(), None);
+    let before = std::time::SystemTime::now();
     pane.navigate(dir.clone(), at_ms(5));
+    let admitted = std::time::SystemTime::now();
+    std::thread::sleep(Duration::from_millis(20));
     assert_eq!(pane.scan(), None);
     let rows = || vec![make_entry(&dir, "a.png", Kind::File)];
     pane.reader().latest().complete_ok(rows());
@@ -2959,6 +2962,7 @@ fn scan_changes_with_every_read_but_not_with_a_view_or_a_failed_refresh() {
     // The start of the read, not its completion.
     let first = pane.scan().unwrap();
     assert_eq!(first.started, at_ms(5));
+    assert!((before..=admitted).contains(&first.wall));
 
     pane.set_filter("a", at_ms(100));
     pane.poll(at_ms(110));
@@ -3021,6 +3025,27 @@ fn watch_names_are_kept_until_taken_and_uncertain_reports_cover_everything() {
         paths: vec![],
     };
     assert_eq!(report(vec![Signal::Rescan]), everything);
+    // Office and editor temporaries are not short names.
+    let temporaries = [
+        "~$report.docx",
+        "~WRL0003.tmp",
+        "notes~",
+        "notes.md~",
+        "~1.png",
+        "holiday~2024.png",
+        "a~1.jpeg",
+        "a~1.b.png",
+        "a~b1.png",
+    ];
+    for name in temporaries {
+        let reported = report(vec![changed(Change::Removed(path(name)))]);
+        assert_eq!(reported.paths, [path(name)], "{name}");
+        assert!(!reported.all);
+    }
+    for name in ["PHOTOS~1", "A~12.JPG", "ÖDEV~1.PNG", "photo~10.pn"] {
+        let reported = report(vec![changed(Change::Removed(path(name)))]);
+        assert_eq!(reported, everything, "{name}");
+    }
     // A short name cannot be matched to its row.
     assert_eq!(
         report(vec![

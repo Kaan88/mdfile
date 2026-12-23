@@ -30,7 +30,7 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        // TEMP can hold a short name (RUNNER~1), which the reader refuses.
+        // Tests compare names, and TEMP can hold a short one (RUNNER~1).
         let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
         let root = temp.join(format!(
             "thumbnail-{}-{}",
@@ -151,8 +151,109 @@ fn reads_fixture_rejects_wrong_stamp_size_and_cancellation() {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
+    // A program that merely has it open for writing does not hide the picture.
     let _writer = File::options().write(true).open(&path).unwrap();
-    assert!(read_local(&path, size, modified, created, data.len(), || false).is_err());
+    let got = read_local(&path, size, modified, created, data.len(), || false);
+    assert_eq!(got.unwrap(), data);
+}
+
+/// Runs `act` at every point where a read or a recheck pauses. It must succeed
+/// there, and a result may only ever be the unchanged file.
+fn never_in_the_way(label: &str, act: impl Fn(&Path)) {
+    let fixture = Fixture::new();
+    let folder = fixture.0.join(label);
+    fs::create_dir(&folder).unwrap();
+    let data = vec![73u8; 2 * CHUNK + 5];
+    for reading in [true, false] {
+        let mut point = 1;
+        loop {
+            let path = folder.join(format!("{reading}-{point}.png"));
+            fs::write(&path, &data).unwrap();
+            let meta = fs::metadata(&path).unwrap();
+            let file = Listed {
+                path: &path,
+                size: meta.len(),
+                modified: meta.modified().ok(),
+                created: meta.created().ok(),
+                scanned: SystemTime::now() + Duration::from_secs(60),
+            };
+            let calls = Cell::new(0);
+            let look = || {
+                calls.set(calls.get() + 1);
+                if calls.get() == point {
+                    act(&path);
+                }
+                false
+            };
+            if reading {
+                if let Ok((bytes, _)) = read_listed(&file, data.len(), look) {
+                    assert!(bytes == data, "{label} at {point}");
+                }
+            } else {
+                let (_, id) = read_listed(&file, data.len(), || false).unwrap();
+                let _ = recheck(&file, &id, look);
+            }
+            if calls.get() < point {
+                break;
+            }
+            point += 1;
+        }
+        assert!(point > 5);
+    }
+}
+
+#[test]
+fn a_read_never_blocks_a_rename() {
+    never_in_the_way("rename", |path| {
+        fs::rename(path, path.with_extension("moved")).unwrap();
+        assert!(!path.exists());
+    });
+}
+
+#[test]
+fn a_read_never_blocks_a_delete_or_a_new_file_in_its_place() {
+    never_in_the_way("delete", |path| {
+        fs::remove_file(path).unwrap();
+        fs::write(path, b"new").unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"new");
+    });
+}
+
+#[test]
+fn a_read_never_blocks_a_save_or_a_replacing_rename() {
+    never_in_the_way("save", |path| {
+        fs::write(path, b"saved").unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"saved");
+    });
+    never_in_the_way("replace", |path| {
+        let new = path.with_extension("tmp");
+        fs::write(&new, b"atomic").unwrap();
+        fs::rename(&new, path).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"atomic");
+    });
+}
+
+#[test]
+fn a_folder_typed_in_another_case_still_shows_its_files() {
+    let fixture = Fixture::new();
+    let folder = fixture.0.join("Photos");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a.png"), b"abc").unwrap();
+    let meta = fs::metadata(folder.join("a.png")).unwrap();
+    let file = |path| Listed {
+        path,
+        size: 3,
+        modified: meta.modified().ok(),
+        created: meta.created().ok(),
+        scanned: SystemTime::now() + Duration::from_secs(60),
+    };
+    let typed = fixture.0.join("pHOTOS").join("a.png");
+    let (bytes, id) = read_listed(&file(&typed), 3, || false).unwrap();
+    assert_eq!(bytes, b"abc");
+    recheck(&file(&typed), &id, || false).unwrap();
+    // The file's own name comes from the listing, so it must match exactly.
+    let leaf = folder.join("A.png");
+    assert!(read_listed(&file(&leaf), 3, || false).is_err());
 }
 
 #[test]

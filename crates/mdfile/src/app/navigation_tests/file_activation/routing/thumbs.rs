@@ -18,7 +18,7 @@ const RED: &[u8] = &[
 ];
 
 /// Every path holds the red picture until `file` moves on to another one with
-/// the same size and dates, which is not a picture at all.
+/// the same size and dates, which is not a picture at all. 9 refuses to say.
 #[derive(Default)]
 struct Disk {
     file: AtomicU8,
@@ -55,6 +55,9 @@ impl Source for Disk {
         self.log.lock().unwrap().push("read");
         self.scans.lock().unwrap().push(file.scanned);
         let id = self.identity();
+        if id.id[0] == 9 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let first = id.id[0] == 0;
         let data = if first {
             RED.into()
@@ -79,6 +82,8 @@ struct Live {
     host: Host,
     disk: Arc<Disk>,
     base: FolderPath,
+    /// After the first scan was admitted and before it was installed.
+    admitted: SystemTime,
     #[cfg(windows)]
     drives: Arc<mdfile_core::net::MappedDriveTable>,
     fixture: Fixture,
@@ -91,6 +96,8 @@ fn live(label: &str) -> Live {
     app.state.process.caches.net = mdfile_core::net::NetServices::with_classifier(drives.clone());
     app.details.set_view(View::Grid);
     app.begin_navigation(folder(base.clone()), None, Instant::now());
+    let admitted = SystemTime::now();
+    std::thread::sleep(Duration::from_millis(20));
     finish(&mut app, &rx);
     let host = Host::new(&mut app);
     let disk = Arc::new(Disk::default());
@@ -102,6 +109,7 @@ fn live(label: &str) -> Live {
         host,
         disk,
         base,
+        admitted,
         #[cfg(windows)]
         drives,
         fixture,
@@ -109,12 +117,17 @@ fn live(label: &str) -> Live {
 }
 
 impl Live {
-    /// Is the picture in the second cell, in a frame painted now?
-    fn red(&mut self) -> bool {
+    fn paint(&mut self) -> mdshared_text::Bitmap {
         let mut image = mdshared_text::Bitmap::new(1280, 800);
         let mut p = Painter::new(&mut image, &mut self.host.gfx, 1.);
         self.app
             .draw_content(&mut p, (1280., 800.), true, Instant::now());
+        image
+    }
+
+    /// Is the picture in the second cell, in a frame painted now?
+    fn red(&mut self) -> bool {
+        let image = self.paint();
         let at = 4 * (152 * 1280 + 430);
         image.pixels[at..at + 3] == [0, 0, 255]
     }
@@ -150,10 +163,10 @@ impl Live {
 #[test]
 fn a_live_grid_shows_a_picture_until_a_rescan_finds_another_file() {
     let mut t = live("thumbs-swap");
-    let started = SystemTime::now();
     t.load();
-    // The bound handed to the reader predates the scan's completion.
-    assert!(t.disk.scans.lock().unwrap()[0] <= started);
+    // The bound handed to the reader is when the scan was admitted, not when
+    // it completed and not when the Grid first asked.
+    assert!(t.disk.scans.lock().unwrap()[0] <= t.admitted);
     // Sorting shows the same scan in another order.
     let pane = t.app.pane.as_mut().unwrap();
     pane.toggle_sort(mdfile_core::listing::Column::Modified, Instant::now());
@@ -179,6 +192,30 @@ fn a_live_grid_shows_a_picture_until_a_rescan_finds_another_file() {
     t.wake();
     assert!(!t.red());
     assert_eq!(t.disk.log(), ["recheck", "read"]);
+}
+
+#[test]
+fn the_icon_of_a_refused_file_never_changes() {
+    let mut t = live("thumbs-refused");
+    t.disk.file.store(9, Ordering::Relaxed);
+    t.red();
+    t.wake();
+    // The second cell only: the status bar may tell the rescans apart.
+    let cell = |t: &mut Live| -> Vec<u8> {
+        let image = t.paint();
+        (90..240)
+            .flat_map(|y| image.pixels[4 * (y * 1280 + 370)..4 * (y * 1280 + 490)].to_vec())
+            .collect()
+    };
+    let icon = cell(&mut t);
+    assert_eq!(t.disk.log(), ["read"]);
+    for _ in 0..3 {
+        t.rescan();
+        assert!(cell(&mut t) == icon);
+        t.wake();
+        assert!(cell(&mut t) == icon);
+        assert_eq!(t.disk.log(), ["read"]);
+    }
 }
 
 #[test]
@@ -301,6 +338,7 @@ fn the_production_reader_reaches_the_grid_and_notices_a_same_stamp_swap() {
         host,
         disk: Default::default(),
         base,
+        admitted: SystemTime::UNIX_EPOCH,
         drives: Default::default(),
         fixture,
     };

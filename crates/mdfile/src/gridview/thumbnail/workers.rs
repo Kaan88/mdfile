@@ -1,14 +1,15 @@
 //! One FIFO for both workers: a blocked read owns only its own thread.
 //! The controller reserves every job through drain, including its pixels.
 
-use super::{Arc, AtomicBool, Done, Job, Key, Ordering, Source, VecDeque};
+use super::{Arc, AtomicBool, Done, Epoch, Job, Key, Ordering, Source, VecDeque};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Condvar, Mutex},
     thread,
 };
 
-type Result = (Arc<Key>, Done);
+/// With the number of the scan it was admitted under.
+type Result = (Arc<Key>, u64, Done);
 
 #[derive(Default)]
 struct State {
@@ -21,7 +22,7 @@ struct State {
 impl State {
     fn cancel(&mut self, matches: impl Fn(&Arc<Key>) -> bool) {
         self.queue.retain(|job| !matches(&job.key));
-        self.done.retain(|(key, _)| !matches(key));
+        self.done.retain(|(key, ..)| !matches(key));
         for (key, stop) in &self.active {
             if matches(key) {
                 stop.store(true, Ordering::Relaxed);
@@ -91,6 +92,16 @@ impl Workers {
         self.shared.state.lock().unwrap().cancel(matches);
     }
 
+    /// A new scan. Whatever it does not keep is cancelled; what has not started
+    /// yet starts under the new one.
+    pub(super) fn renew(&self, scan: &Arc<Epoch>, keep: impl Fn(&Arc<Key>) -> bool) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.cancel(|key| !keep(key));
+        for job in &mut state.queue {
+            job.epoch = scan.clone();
+        }
+    }
+
     pub(super) fn clear(&self) {
         self.shared.state.lock().unwrap().cancel(|_| true);
     }
@@ -138,7 +149,7 @@ impl Shared {
             if !matches!(ran, Ok(Ok(()))) {
                 done = Done::Refused;
             }
-            let key = job.key;
+            let (key, scan) = (job.key, job.epoch.number);
             let mut state = self.state.lock().unwrap();
             // By flag, not key: a cancelled recheck shares its key with the next.
             state.active.retain(|(_, s)| !Arc::ptr_eq(s, &stop));
@@ -146,7 +157,7 @@ impl Shared {
                 continue;
             }
             let wake = state.done.is_empty();
-            state.done.push((key, done));
+            state.done.push((key, scan, done));
             drop(state);
             if wake {
                 let _ = catch_unwind(AssertUnwindSafe(|| (self.wake)()));

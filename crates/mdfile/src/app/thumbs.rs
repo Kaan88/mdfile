@@ -4,7 +4,7 @@
 use super::*;
 use crate::gridview::thumbnail::{Controller, Local, Source};
 use mdfile_core::{location::PathRoot, state::ResidencyId};
-use std::{sync::atomic::AtomicBool, time::SystemTime};
+use std::sync::atomic::AtomicBool;
 
 /// Whose rows the controller serves, and the scan behind them.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,7 +43,7 @@ impl Thumbs {
     }
 
     pub fn poll(&mut self) -> bool {
-        self.controller.as_mut().is_some_and(Controller::poll)
+        self.controller.as_mut().is_some_and(Controller::changed)
     }
 
     /// The controller only while it serves the pane's rows.
@@ -78,21 +78,17 @@ impl Thumbs {
             generation: pane.generation(),
             scan: scan.serial,
         };
-        // Read the wall clock first: a late start only refuses more.
-        let scanned = SystemTime::now()
-            .checked_sub(Instant::now().saturating_duration_since(scan.started))
-            .unwrap_or(SystemTime::UNIX_EPOCH);
         let same = |s: Shown| s.tab == next.tab && s.generation == next.generation;
         if !self.shown.is_some_and(same) || !controller.active() {
             let gone = match folder.root() {
                 PathRoot::Drive(letter) => retirement(*letter),
                 _ => Arc::default(),
             };
-            controller.open(&folder.to_path_buf(), scanned, gone);
+            controller.open(&folder.to_path_buf(), scan.wall, gone);
         } else {
             controller.touch(&touched);
             if self.shown != Some(next) {
-                controller.refresh(scanned);
+                controller.refresh(scan.wall);
             }
         }
         self.shown = Some(next);

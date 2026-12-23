@@ -850,9 +850,155 @@ fn a_refused_file_waits_for_the_next_scan() {
     }
     assert_eq!(disk.log(), ["Rlate.png"]);
     c.refresh(SystemTime::now());
-    assert_eq!(show(&mut c, &["late.png"]), ".");
+    // Read again behind its icon.
+    assert_eq!(show(&mut c, &["late.png"]), "-");
     idle(&c);
     assert_eq!(show(&mut c, &["late.png"]), "#");
+    assert_eq!(disk.log(), ["Rlate.png"]);
+}
+
+#[test]
+fn icons_of_refused_and_undecodable_files_never_blink() {
+    let (disk, mut c) = on_disk();
+    disk.put("junk.png", &[7; PNG.len()], 1, 10);
+    let names = ["cloud.png", "junk.png"];
+    show(&mut c, &names);
+    idle(&c);
+    assert_eq!(show(&mut c, &names), "--");
+    let (retained, path) = (c.retained, Path::new("photos").join("cloud.png"));
+    let junk = Path::new("photos").join("junk.png");
+    disk.log();
+    for round in 0..12 {
+        match round % 4 {
+            0 => c.refresh(SystemTime::now()),
+            1 => c.touch(&Touched {
+                all: true,
+                paths: vec![],
+            }),
+            2 => c.touch(&Touched {
+                all: false,
+                paths: vec![path.clone(), junk.clone()],
+            }),
+            // Replaced in place: the comparison fails and it is read anew.
+            _ => {
+                disk.put("junk.png", &[8; PNG.len()], 1, 20 + round);
+                c.refresh(SystemTime::now());
+            }
+        }
+        // Before, during and after each background attempt.
+        for _ in 0..4 {
+            assert_eq!(show(&mut c, &names), "--", "round {round}");
+            assert!(c.retained <= BUDGET);
+            // Scrolling away gives the attempt's reservation back.
+            if round % 2 == 0 {
+                show(&mut c, &[]);
+                assert_eq!((c.pending, c.retained), (0, retained));
+            }
+            assert_eq!(show(&mut c, &names), "--");
+            idle(&c);
+        }
+        assert!(disk.log().contains(&"Rcloud.png".into()));
+        assert_eq!((c.pending, c.retained), (0, retained));
+    }
+}
+
+#[test]
+fn a_running_read_outlives_new_scans_and_is_then_compared() {
+    type Log = Arc<Mutex<Vec<(char, String, SystemTime)>>>;
+    struct Gated {
+        started: mpsc::Sender<mpsc::Sender<()>>,
+        log: Log,
+    }
+    impl Gated {
+        fn note(&self, kind: char, file: &Listed<'_>) {
+            let name = file.path.file_name().unwrap().to_str().unwrap();
+            let line = (kind, name.to_owned(), file.scanned);
+            self.log.lock().unwrap().push(line);
+        }
+    }
+    impl Source for Gated {
+        fn run(&self, job: &mut dyn FnMut()) -> io::Result<()> {
+            job();
+            Ok(())
+        }
+        fn read(
+            &self,
+            file: &Listed<'_>,
+            _: usize,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<(Vec<u8>, FileIdentity)> {
+            self.note('R', file);
+            let (release, wait) = mpsc::channel();
+            self.started.send(release).unwrap();
+            wait.recv_timeout(WAIT).unwrap();
+            Ok((PNG.to_vec(), FILE))
+        }
+        fn recheck(
+            &self,
+            file: &Listed<'_>,
+            _: &FileIdentity,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<()> {
+            self.note('C', file);
+            Ok(())
+        }
+    }
+    let (started, rx) = mpsc::channel();
+    let log = Log::default();
+    let source = Gated {
+        started,
+        log: log.clone(),
+    };
+    let mut c = Controller::with_source(Arc::new(source), || {});
+    let at = |s| UNIX_EPOCH + Duration::from_secs(s);
+    c.open(Path::new("photos"), at(1), Arc::default());
+    let names = ["a.png", "b.png", "c.png"];
+    assert_eq!(show(&mut c, &names), "...");
+    // Two are running and one is queued while the folder keeps changing.
+    let running = [
+        rx.recv_timeout(WAIT).unwrap(),
+        rx.recv_timeout(WAIT).unwrap(),
+    ];
+    for s in 2..5 {
+        c.refresh(at(s));
+        assert_eq!(show(&mut c, &names), "...");
+        assert_eq!(c.pending, 3);
+    }
+    for release in running {
+        release.send(()).unwrap();
+    }
+    rx.recv_timeout(WAIT).unwrap().send(()).unwrap();
+    idle(&c);
+    assert_eq!(show(&mut c, &names), "###");
+    idle(&c);
+    assert_eq!(show(&mut c, &names), "###");
+    idle(&c);
+    let mut log = log.lock().unwrap().clone();
+    log.sort();
+    let line = |kind, name: &str, s| (kind, name.to_owned(), at(s));
+    // The queued one started under the last scan and needs no comparison.
+    assert_eq!(
+        log,
+        [
+            line('C', "a.png", 4),
+            line('C', "b.png", 4),
+            line('R', "a.png", 1),
+            line('R', "b.png", 1),
+            line('R', "c.png", 4),
+        ]
+    );
+}
+
+#[test]
+fn a_result_drained_by_a_partial_paint_still_asks_for_a_redraw() {
+    let (disk, mut c) = on_disk();
+    disk.put("a.png", PNG, 1, 10);
+    show(&mut c, &["a.png"]);
+    idle(&c);
+    // Any paint takes the result, even one clipped to the sidebar.
+    let _ = c.frame(1.);
+    assert!(c.changed());
+    assert!(!c.changed());
 }
 
 #[test]
@@ -904,6 +1050,7 @@ fn a_retired_drive_takes_its_pictures_before_the_window_hears_of_it() {
     let job = Job {
         key: Arc::new(c.frame(1.).key(&file("a.png"), 64).unwrap()),
         epoch: Arc::new(Epoch {
+            number: 0,
             scanned: SystemTime::now(),
             gone,
         }),

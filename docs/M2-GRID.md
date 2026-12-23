@@ -41,8 +41,7 @@ per viewport. It does not measure private commit. Scroll controls and the
 The live Grid passes [the controller](M2-THUMB-CACHE.md) as its provider.
 PNG and JPEG files of up to 4,000,000 bytes and 4,000,000 pixels in a local
 folder get a picture; a failed, refused or unsupported file keeps its type
-icon. Not shown: cloud folders, network folders, FAT and exFAT volumes, and
-folders opened under another spelling than on disk
+icon. Not shown: cloud folders, network folders, FAT and exFAT volumes
 ([reader limits](M2-THUMB-READER.md#remaining-limits)).
 
 ## Local comparison, 2026-12-15

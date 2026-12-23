@@ -50,7 +50,7 @@ mod views;
 use mdshared_app::dirwatch::Signal;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Delay before showing the thin progress line when no usable batch has arrived (PLAN §3.10).
 pub const PROGRESS_LINE_AFTER: Duration = Duration::from_millis(150);
@@ -116,6 +116,9 @@ pub struct Scan {
     pub serial: u64,
     /// When the read was admitted, never later than its first directory query.
     pub started: Instant,
+    /// The wall clock at that moment, for comparison with file times. Read then,
+    /// not derived later, so a clock that steps in between cannot move it.
+    pub wall: SystemTime,
 }
 
 impl From<ReadId> for ReaderId {
@@ -822,6 +825,7 @@ struct ActiveRead<H> {
     generation: Generation,
     target: Location,
     admitted_at: Instant,
+    admitted_wall: SystemTime,
     admission_token: u64,
     server_key: Option<String>,
     handle: H,
@@ -1706,6 +1710,7 @@ where
         let server_key = self.reachability.remote_key(&location);
         let is_remote = server_key.is_some();
         let admission_token = self.reachability.admission_token(&location);
+        let admitted_wall = SystemTime::now();
         match self
             .reader
             .start_read(folder_path, self.batch_options, self.target_view.clone())
@@ -1717,6 +1722,7 @@ where
                     generation,
                     target: location.clone(),
                     admitted_at: now,
+                    admitted_wall,
                     admission_token,
                     server_key,
                     handle,

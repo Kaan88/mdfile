@@ -105,6 +105,7 @@ impl Key {
 
 /// One scan of the active folder.
 struct Epoch {
+    number: u64,
     /// No later than the start of the scan.
     scanned: SystemTime,
     /// Set as soon as the drive changes, before the window hears of it.
@@ -172,9 +173,13 @@ impl Job {
 }
 
 enum State {
+    /// First read.
     Pending,
     Ready(Picture),
+    /// No picture: refused if nothing was `seen`, otherwise not decodable.
     Failed,
+    /// A refused file, read again behind its icon.
+    Retry,
 }
 
 struct Slot {
@@ -189,6 +194,12 @@ struct Slot {
     checking: bool,
 }
 
+impl Slot {
+    fn reading(&self) -> bool {
+        matches!(self.state, State::Pending | State::Retry)
+    }
+}
+
 pub(crate) struct Controller {
     pool: Workers,
     epoch: u64,
@@ -198,6 +209,8 @@ pub(crate) struct Controller {
     retained: usize,
     /// Reads and rechecks that have not been drained.
     pending: usize,
+    /// A frame drained results that its own clip may have hidden.
+    unseen: bool,
 }
 
 impl Controller {
@@ -209,6 +222,7 @@ impl Controller {
             pool: Workers::new(source, wake),
             epoch: 0,
             scan: Arc::new(Epoch {
+                number: 0,
                 scanned: SystemTime::UNIX_EPOCH,
                 gone: Arc::default(),
             }),
@@ -216,6 +230,7 @@ impl Controller {
             slots: VecDeque::new(),
             retained: 0,
             pending: 0,
+            unseen: false,
         }
     }
 
@@ -223,7 +238,11 @@ impl Controller {
     /// the start of the scan behind its rows; `gone` retires its drive.
     pub(crate) fn open(&mut self, folder: &Path, scanned: SystemTime, gone: Arc<AtomicBool>) {
         self.retire();
-        self.scan = Arc::new(Epoch { scanned, gone });
+        self.scan = Arc::new(Epoch {
+            number: self.epoch,
+            scanned,
+            gone,
+        });
         if folder.as_os_str().len() <= MAX_FOLDER {
             let folder = folder.to_owned();
             self.folder = (folder.capacity() <= MAX_FOLDER).then_some(folder);
@@ -234,13 +253,9 @@ impl Controller {
         self.folder.is_some()
     }
 
+    /// Drop every picture and all work.
     pub(crate) fn retire(&mut self) {
         self.folder = None;
-        self.forget();
-    }
-
-    /// Drop every picture and all work, but stay on the folder.
-    fn forget(&mut self) {
         self.epoch += 1;
         self.pool.clear();
         self.slots.clear();
@@ -248,31 +263,36 @@ impl Controller {
         self.pending = 0;
     }
 
-    /// A new scan of the same folder, even one with identical rows. Unfinished
-    /// work is void. A picture stays only until its file is compared again.
+    /// A new scan of the same folder, even one with identical rows. A picture
+    /// stays only until its file is compared again. A read already running goes
+    /// on under the older scan's stricter bound, or a busy folder could restart
+    /// it for ever; its result is compared like any other older picture.
     pub(crate) fn refresh(&mut self, scanned: SystemTime) {
         self.epoch += 1;
-        self.pool.clear();
-        self.pending = 0;
         self.scan = Arc::new(Epoch {
+            number: self.epoch,
             scanned,
             gone: self.scan.gone.clone(),
         });
-        let retained = &mut self.retained;
-        self.slots.retain_mut(|slot| {
+        for slot in &mut self.slots {
             slot.checking = false;
-            if slot.seen.is_none() {
-                *retained -= slot.charge;
-            }
-            slot.seen.is_some()
+        }
+        let slots = &self.slots;
+        self.pool.renew(&self.scan, |key| {
+            slots
+                .iter()
+                .any(|s| s.reading() && Arc::ptr_eq(&s.key, key))
         });
+        self.pending = slots.iter().filter(|s| s.reading()).count();
     }
 
     /// The watch saw a change. What it named, or everything if it could not
     /// say, stops showing now, before the refresh that will follow.
     pub(crate) fn touch(&mut self, touched: &Touched) {
         if touched.all {
-            self.forget();
+            for i in (0..self.slots.len()).rev() {
+                self.expire(i);
+            }
         }
         for path in &touched.paths {
             self.invalidate(path);
@@ -282,28 +302,56 @@ impl Controller {
     pub(crate) fn invalidate(&mut self, path: &Path) {
         for i in (0..self.slots.len()).rev() {
             if self.slots[i].key.path == path.as_os_str() {
-                self.remove(i);
+                self.expire(i);
             }
         }
     }
 
-    fn remove(&mut self, i: usize) {
-        let slot = self.slots.remove(i).unwrap();
-        if slot.checking || matches!(slot.state, State::Pending) {
+    /// What is known about this file no longer holds. A picture goes; an icon
+    /// stays an icon until another read has something better.
+    fn expire(&mut self, i: usize) {
+        if !matches!(self.slots[i].state, State::Failed | State::Retry) {
+            self.remove(i);
+            return;
+        }
+        self.halt(i);
+        let slot = &mut self.slots[i];
+        self.retained -= slot.charge;
+        slot.charge = slot.key.path.capacity();
+        self.retained += slot.charge;
+        slot.state = State::Failed;
+        slot.seen = None;
+        slot.proved = 0;
+        slot.checking = false;
+    }
+
+    fn halt(&mut self, i: usize) {
+        let slot = &self.slots[i];
+        if slot.checking || slot.reading() {
             self.pool.cancel(|key| Arc::ptr_eq(key, &slot.key));
             self.pending -= 1;
         }
-        self.retained -= slot.charge;
     }
 
-    /// Drain on wake; redraw if anything changed (including a failure).
-    pub(crate) fn poll(&mut self) -> bool {
+    fn remove(&mut self, i: usize) {
+        self.halt(i);
+        self.retained -= self.slots.remove(i).unwrap().charge;
+    }
+
+    /// Drain on wake. Redraw the whole pane if true: something changed, here or
+    /// in a frame that may have painted only another part of the window.
+    pub(crate) fn changed(&mut self) -> bool {
+        self.poll() | std::mem::take(&mut self.unseen)
+    }
+
+    /// Drain; true if anything changed (including a failure).
+    fn poll(&mut self) -> bool {
         if self.active() && self.scan.gone.load(Ordering::Acquire) {
             self.retire();
             return true;
         }
         let mut changed = false;
-        for (key, done) in self.pool.drain() {
+        for (key, scan, done) in self.pool.drain() {
             // Match this admission, not even a subsequent equal key.
             let Some(i) = self.slots.iter().position(|s| Arc::ptr_eq(&s.key, &key)) else {
                 continue;
@@ -313,10 +361,10 @@ impl Controller {
             let slot = &mut self.slots[i];
             if std::mem::take(&mut slot.checking) {
                 if matches!(done, Done::Same) {
-                    slot.proved = self.epoch;
+                    slot.proved = scan;
                 } else {
                     // Another file, or no longer provable. Read it again.
-                    self.remove(i);
+                    self.expire(i);
                 }
                 continue;
             }
@@ -332,7 +380,7 @@ impl Controller {
                 Done::Blank(id) => (State::Failed, Some(id)),
                 Done::Same | Done::Refused => (State::Failed, None),
             };
-            slot.proved = self.epoch;
+            slot.proved = scan;
             self.retained += slot.charge;
         }
         changed
@@ -340,7 +388,7 @@ impl Controller {
 
     /// One adapter per complete visible draw. Pass the painter's exact scale.
     pub(crate) fn frame(&mut self, scale: f32) -> Frame<'_> {
-        self.poll();
+        self.unseen |= self.poll();
         for slot in &mut self.slots {
             slot.visible = false;
         }
@@ -361,28 +409,49 @@ impl Controller {
         sent
     }
 
+    /// Evict pictures that this paint does not show until `charge` fits.
+    fn make_room(&mut self, slots: usize, charge: usize) -> bool {
+        while self.slots.len() > slots || self.retained + charge > BUDGET {
+            let Some(i) = self.slots.iter().position(|s| !s.visible) else {
+                return false;
+            };
+            self.remove(i);
+        }
+        true
+    }
+
     fn lookup(&mut self, key: Key) -> Thumbnail<'_> {
         if let Some(i) = self.slots.iter().position(|s| *s.key == key) {
             let mut hit = self.slots.remove(i).unwrap();
             hit.visible = true;
-            // Compare once per scan, and only what is on screen. A full queue
-            // leaves the rest for the redraw that follows its next result.
-            if hit.proved != self.epoch
+            // Compare or retry once per scan, and only what is on screen. A full
+            // queue leaves the rest for the redraw that follows its next result.
+            let due = hit.proved != self.epoch
                 && !hit.checking
-                && let Some(was) = hit.seen
-                && self.pending < OUTSTANDING
-            {
+                && !hit.reading()
+                && self.pending < OUTSTANDING;
+            if due && let Some(was) = hit.seen {
                 hit.checking = self.submit(hit.key.clone(), Some(was));
                 if !hit.checking {
                     self.retained -= hit.charge;
                     return Thumbnail::Icon;
                 }
             }
+            let again = (due && hit.seen.is_none()).then(|| hit.key.clone());
             self.slots.push_back(hit);
+            if let Some(key) = again {
+                let pixels = 2 * key.square();
+                if self.make_room(SLOTS, pixels) && self.submit(key, None) {
+                    self.retained += pixels;
+                    let slot = self.slots.back_mut().unwrap();
+                    slot.charge += pixels;
+                    slot.state = State::Retry;
+                }
+            }
             return match &mut self.slots.back_mut().unwrap().state {
                 State::Ready(pic) => Thumbnail::Ready(pic),
                 State::Pending => Thumbnail::Pending,
-                State::Failed => Thumbnail::Icon,
+                State::Failed | State::Retry => Thumbnail::Icon,
             };
         }
 
@@ -392,15 +461,12 @@ impl Controller {
         if self.pending == OUTSTANDING {
             return Thumbnail::Pending;
         }
-        while self.slots.len() == SLOTS || self.retained + charge > BUDGET {
-            let Some(i) = self.slots.iter().position(|s| !s.visible) else {
-                return if self.pending > 0 {
-                    Thumbnail::Pending
-                } else {
-                    Thumbnail::Icon
-                };
+        if !self.make_room(SLOTS - 1, charge) {
+            return if self.pending > 0 {
+                Thumbnail::Pending
+            } else {
+                Thumbnail::Icon
             };
-            self.remove(i);
         }
         let key = Arc::new(key);
         let (state, charge, result) = if self.submit(key.clone(), None) {
@@ -503,12 +569,18 @@ impl Thumbnails for Frame<'_> {
                 c.pending -= 1;
                 return true;
             }
-            if !matches!(slot.state, State::Pending) {
+            if !slot.reading() {
                 return true;
             }
             c.pending -= 1;
             c.retained -= slot.charge;
-            false
+            if matches!(slot.state, State::Pending) {
+                return false;
+            }
+            slot.state = State::Failed;
+            slot.charge = slot.key.path.capacity();
+            c.retained += slot.charge;
+            true
         });
     }
 

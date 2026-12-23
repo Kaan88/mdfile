@@ -260,6 +260,7 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
         let admission_token = self.reachability.admission_token(&location);
         let server_key = self.reachability.remote_key(&location);
         let view = self.target_view.clone();
+        let admitted_wall = SystemTime::now();
         match self
             .reader
             .start_read(path, self.batch_options, view.clone())
@@ -272,6 +273,7 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
                     target: location,
                     generation: self.generation,
                     admitted_at: now,
+                    admitted_wall,
                     admission_token,
                     server_key,
                     view,
@@ -369,6 +371,7 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
                             self.scan = Some(Scan {
                                 serial: self.scan.map_or(1, |scan| scan.serial + 1),
                                 started: read.admitted_at,
+                                wall: read.admitted_wall,
                             });
                             self.refresh_failures = 0;
                             self.refresh_error = None;

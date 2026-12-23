@@ -185,9 +185,9 @@ fn open(parent: Option<&File>, name: &[u16], directory: bool) -> io::Result<File
             &mut ios,
             null(),
             0,
-            // Deny deletion throughout the walk and writes to the leaf.
-            // Do not block unrelated child renames in ancestor directories.
-            FILE_SHARE_READ | if directory { FILE_SHARE_WRITE } else { 0 },
+            // The user comes first: nobody may fail to save, rename or delete
+            // because of a picture. Changes are caught by comparing instead.
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
             kind | FILE_OPEN_NO_RECALL | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             null(),
@@ -290,11 +290,13 @@ fn inspect(file: &File, directory: bool) -> io::Result<Identity> {
 
 // Check the entry *before* opening the child. Each parent is a fresh handle
 // used for just one exact query (Windows remembers its first search filter).
+// Returns the name as it is on disk. A folder may be asked for in another case
+// or by its short name, as the address bar allows; the ID binds it either way.
 fn lookup(
     parent: &File,
     name: &[u16],
     directory: bool,
-) -> io::Result<FILE_ID_EXTD_DIR_INFORMATION> {
+) -> io::Result<(FILE_ID_EXTD_DIR_INFORMATION, Vec<u16>)> {
     let string = unicode(name)?;
     let mut buffer = [0u64; 96];
     // SAFETY: aligned storage for the header and 255 UTF-16 units. Synchronous
@@ -315,22 +317,25 @@ fn lookup(
             1,
         ))?;
         let offset = offset_of!(FILE_ID_EXTD_DIR_INFORMATION, FileName);
-        require(
-            ios.Information >= offset + size_of_val(name)
-                && ios.Information <= size_of_val(&buffer),
-        )?;
+        require(ios.Information > offset && ios.Information <= size_of_val(&buffer))?;
         let entry = buffer
             .as_ptr()
             .cast::<FILE_ID_EXTD_DIR_INFORMATION>()
             .read();
         attributes(entry.FileAttributes, directory)?;
-        require(entry.ReparsePointTag == 0 && entry.FileNameLength as usize == size_of_val(name))?;
+        let bytes = entry.FileNameLength as usize;
+        require(
+            entry.ReparsePointTag == 0
+                && bytes > 0
+                && bytes.is_multiple_of(2)
+                && offset + bytes <= ios.Information,
+        )?;
         let actual = std::slice::from_raw_parts(
             buffer.as_ptr().cast::<u8>().add(offset).cast::<u16>(),
-            name.len(),
+            bytes / 2,
         );
-        require(actual == name && entry.FileId.Identifier != [0; 16])?;
-        Ok(entry)
+        require((directory || actual == name) && entry.FileId.Identifier != [0; 16])?;
+        Ok((entry, actual.to_vec()))
     }
 }
 
@@ -414,7 +419,7 @@ fn find(file: &Listed<'_>, cancelled: &impl Fn() -> bool) -> io::Result<Found> {
         require(!directory || parents.len() < 256)?;
         let parent = parents.last().ok_or_else(denied)?;
         require(inspect(parent, true)?.volume == volume)?;
-        let entry = lookup(parent, name, directory)?;
+        let (entry, name) = lookup(parent, name, directory)?;
         if !directory {
             require(
                 stamp
@@ -433,12 +438,12 @@ fn find(file: &Listed<'_>, cancelled: &impl Fn() -> bool) -> io::Result<Found> {
                 root,
                 volume,
                 parents,
-                name: name.to_vec(),
+                name,
                 stamp,
                 entry,
             });
         }
-        let child = open(Some(parent), name, true)?;
+        let child = open(Some(parent), &name, true)?;
         let opened = inspect(&child, true)?;
         verify_opened(opened, volume, entry.FileId.Identifier, None)?;
         parents.push(child);

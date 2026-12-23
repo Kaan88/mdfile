@@ -23,18 +23,29 @@ disk cache. Other systems, and app tests that install no source, draw icons.
   whose pane is `Ready` on a folder that is not classified as remote.
 - **Another tab, folder or generation:** `open`. Everything is dropped.
 - **Another scan of the same folder** (`PaneListing::scan`, which sorting and
-  filtering do not change): `refresh`. This is a new epoch. Queued, running
-  and undrained work is void. A finished picture stays, but its file must
+  filtering do not change): `refresh`. This is a new epoch. A finished picture
+  stays, but its file must
   prove itself again with `recheck` when its cell is next drawn, once per
-  scan. A failed proof drops the picture and reads the file afresh. Files that
-  were read but did not decode keep their icon the same way.
+  scan. A failed proof drops the picture and reads the file afresh. Unfinished
+  rechecks are void. A read that is already running goes on under its older,
+  stricter scan bound, so a folder that keeps changing cannot restart it for
+  ever; its picture is then rechecked like any other. A queued read moves to
+  the new scan.
 - **A watch report** (`PaneListing::take_touched`): the files it names lose
-  their pictures at once, before the rescan it starts. A rescan request, a
-  short name or more than 64 names drops everything.
+  their pictures at once, before the rescan it starts. A rescan request, an
+  8.3 name (`PHOTOS~1.JPG`) or more than 64 names drops every picture. Other
+  names with a `~`, such as Office's temporary files, are ordinary names.
+- **No picture:** a file that was refused or did not decode shows its icon. It
+  is tried again once per scan and after a report that names it, always behind
+  the icon, which only a finished picture replaces. So a OneDrive folder does
+  not flicker.
+- The scan's bound is `Scan::wall`, the wall clock read as the scan was
+  admitted.
 - **Leaving:** another view, a page, navigation, a tab switch and closing all
   `retire`. A drive change sets the shared retirement flag, which stops reads
   and hides pictures even before the window is told.
-- On wake (`Msg::Thumbnails`), `poll` drains and the pane is redrawn. Requests
+- On wake (`Msg::Thumbnails`), `changed` drains and the pane is redrawn, also
+  when a paint of another part of the window drained first. Requests
   use exact `OsString` paths, both optional times, file size, device edge and
   scale bits. The row index is ignored. A result must match its admission by
   `Arc` identity.
@@ -74,7 +85,7 @@ pixel bytes; long paths can reduce that count.
 
 | State | Charge in addition to native path capacity |
 | --- | --- |
-| Queued, running or undrained read | Two `4 × edge²` RGBA buffers, reserved before submission |
+| Queued, running or undrained read, retries included | Two `4 × edge²` RGBA buffers, reserved before submission |
 | Ready | Actual scaled `Image.rgba.capacity()` plus `4 × edge²` for preparation, even before first draw |
 | Failed | Zero; shares the 256-slot cap with pending and ready entries |
 | Being rechecked | Zero extra; the picture keeps its charge |
@@ -86,8 +97,8 @@ even for an empty or zero-area viewport. Off-screen ready images stay cached
 until eviction. Only off-screen entries can be evicted, including when the oldest key is
 still visible. When full of visible entries, additional cells wait for completions
 or show the type icon if nothing is pending. Failed reads and decodes stay
-negative until eviction or invalidation. A new scan retries a refused file, and
-rechecks one that did not decode.
+negative until eviction. A new scan retries a refused file, and
+rechecks one that did not decode. A retry that does not fit waits.
 
 `Picture` exposes no prepared-capacity getter. This bound relies on Grid's
 aspect fit within the requested device square and the pinned `Picture::draw`
@@ -139,6 +150,8 @@ place, and leaves an undecodable one alone; watch reports by name and in full;
 refused files; scrolling away from a recheck; drive retirement before the host
 wake; and a job that fails to get low priority. `app/navigation_tests/…/thumbs.rs`
 runs the same through the real pane, router and painter, checking pixels.
-Windows-only tests, not yet run when this was written: network and retired
-drives, and the production reader from a real file to the Grid and through a
-same-stamp swap.
+Windows-only tests, passed in CI run 51366250939 on `d8db579`: network and
+retired drives, and the production reader from a real file to the Grid and
+through a same-stamp swap. After the review of that commit: icons of refused
+files that never change, a running read that outlives new scans, and a result
+drained by a partial paint.
