@@ -148,6 +148,34 @@ pub enum Step {
         /// `None` for a folder.
         modified: Option<i64>,
     },
+    /// Put a new file in an old one's place, as the owner chose to: the old one is renamed to
+    /// `backup`, then the new one to `destination`, and neither ever over anything. See
+    /// [`super::replace`].
+    Replace {
+        /// Where the new file is from.
+        source: PathBuf,
+        source_identity: Option<FileIdentity>,
+        destination: PathBuf,
+        parent_identity: Option<FileIdentity>,
+        /// The new file's copy beside `destination`, made by the step before this one.
+        /// `None` for a move on one volume, which renames the source itself.
+        temporary: Option<PathBuf>,
+        old: Replaced,
+        /// The old file's name from then on, in its own folder. A [`Step::Recycle`] at the
+        /// plan's end sends it to the bin, where there can be one.
+        backup: PathBuf,
+    },
+}
+
+/// The file that a [`Step::Replace`] is to replace, as it was when the owner was asked.
+/// Anything else that has its name by then is left alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replaced {
+    /// Its path with its own capitals: the new file's name may differ in them.
+    pub path: PathBuf,
+    pub identity: Option<FileIdentity>,
+    pub size: u64,
+    pub modified: i64,
 }
 
 impl Step {
@@ -158,7 +186,7 @@ impl Step {
             Step::CreateDir { path, .. }
             | Step::ApplyDirTimes { path, .. }
             | Step::RemoveDirIfEmpty { path, .. } => path,
-            Step::CopyFile { destination, .. } => destination,
+            Step::CopyFile { destination, .. } | Step::Replace { destination, .. } => destination,
             Step::Rename { to, .. } => to,
             Step::DeleteSource { source, .. } | Step::Recycle { source, .. } => source,
         }
@@ -183,6 +211,9 @@ impl Step {
             Step::CreateDir { path, .. }
             | Step::ApplyDirTimes { path, .. }
             | Step::CopyFile {
+                destination: path, ..
+            }
+            | Step::Replace {
                 destination: path, ..
             }
             | Step::Rename { to: path, .. }
@@ -252,6 +283,23 @@ impl Step {
                 moved
             }
             Step::RemoveDirIfEmpty { path, .. } => swap(path, old_prefix, new_prefix),
+            Step::Replace {
+                destination,
+                parent_identity,
+                temporary,
+                old,
+                backup,
+                ..
+            } => {
+                let moved = swap(destination, old_prefix, new_prefix);
+                if moved {
+                    *parent_identity = None;
+                    for path in [&mut old.path, backup].into_iter().chain(temporary) {
+                        swap(path, old_prefix, new_prefix);
+                    }
+                }
+                moved
+            }
             Step::DeleteSource { .. } | Step::Recycle { .. } => false,
         }
     }
@@ -330,6 +378,30 @@ impl Step {
                 size,
                 modified.map_or_else(|| "null".to_string(), |time| time.to_string())
             ),
+            Step::Replace {
+                source,
+                source_identity,
+                destination,
+                parent_identity,
+                temporary,
+                old,
+                backup,
+            } => format!(
+                "{{\"t\":\"rp\",\"src\":{},\"srcid\":{},\"dst\":{},\"dstparent\":{},\"tmp\":{},\"old\":{},\"oldid\":{},\"oldsize\":{},\"oldtime\":{},\"bak\":{}}}",
+                json_path(source)?,
+                identity_field(*source_identity),
+                json_path(destination)?,
+                identity_field(*parent_identity),
+                match temporary {
+                    Some(path) => json_path(path)?,
+                    None => "null".to_string(),
+                },
+                json_path(&old.path)?,
+                identity_field(old.identity),
+                old.size,
+                old.modified,
+                json_path(backup)?
+            ),
         })
     }
 
@@ -383,6 +455,20 @@ impl Step {
                 source_identity: super::journal::field_identity_public(json, "srcid")?,
                 size: super::journal::field_u64_public(json, "size")?,
                 modified: super::journal::field_i64_public(json, "modified"),
+            }),
+            "rp" => Some(Step::Replace {
+                source: path("src")?,
+                source_identity: super::journal::field_identity_public(json, "srcid"),
+                destination: path("dst")?,
+                parent_identity: super::journal::field_identity_public(json, "dstparent"),
+                temporary: path("tmp"),
+                old: Replaced {
+                    path: path("old")?,
+                    identity: super::journal::field_identity_public(json, "oldid"),
+                    size: super::journal::field_u64_public(json, "oldsize")?,
+                    modified: super::journal::field_i64_public(json, "oldtime")?,
+                },
+                backup: path("bak")?,
             }),
             _ => None,
         }
@@ -565,15 +651,33 @@ pub struct Conflict {
     /// What has the name, where the volume can say.
     pub existing_identity: Option<FileIdentity>,
     pub existing_size: u64,
+    /// With its size, what the owner is shown. A file that differs from it later is not
+    /// replaced.
+    pub existing_modified: i64,
     pub existing_is_dir: bool,
     pub incoming_size: u64,
+    pub incoming_modified: i64,
     pub incoming_is_dir: bool,
 }
 
-/// What to do with a conflict. `Replace` is accepted from callers but refused by
-/// this slice's runner: the replace flow (unique temporary name, private backup,
-/// recycle afterwards) is a later M3 slice, and the engine refuses rather than
-/// improvise it.
+impl Conflict {
+    fn new(destination: &Path, existing: &FileInfo, source: &Path, incoming: &FileInfo) -> Self {
+        Conflict {
+            destination: destination.to_path_buf(),
+            source: source.to_path_buf(),
+            existing_identity: existing.identity,
+            existing_size: existing.size,
+            existing_modified: existing.times.modified,
+            existing_is_dir: existing.is_dir(),
+            incoming_size: incoming.size,
+            incoming_modified: incoming.times.modified,
+            incoming_is_dir: incoming.is_dir(),
+        }
+    }
+}
+
+/// What to do with a conflict. `Replace` is for a copy or a move, and for two files: see
+/// [`super::replace`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictChoice {
     Skip,
@@ -619,7 +723,6 @@ pub enum PlanError {
         needed: u64,
         free: u64,
     },
-    ReplaceUnsupported(PathBuf),
     NameNotRepresentable(PathBuf),
     EmptySources,
     RenameTargetMissing(PathBuf),
@@ -653,11 +756,6 @@ impl core::fmt::Display for PlanError {
             PlanError::NotEnoughSpace { needed, free } => {
                 write!(f, "not enough space: need {needed} bytes, {free} free")
             }
-            PlanError::ReplaceUnsupported(path) => write!(
-                f,
-                "replace needs the M3 replace flow and is not available yet: {}",
-                path.display()
-            ),
             PlanError::NameNotRepresentable(path) => write!(
                 f,
                 "a name on this path cannot be journalled losslessly yet: {}",
@@ -802,15 +900,7 @@ impl<'a> Planner<'a> {
                     _ => !volume.caps.case_sensitive_dirs,
                 });
         if !same_entry && let Some(existing) = existing {
-            conflicts.push(Conflict {
-                destination: target.clone(),
-                source: path.to_path_buf(),
-                existing_identity: existing.identity,
-                existing_size: existing.size,
-                existing_is_dir: existing.is_dir(),
-                incoming_size: info.size,
-                incoming_is_dir: info.is_dir(),
-            });
+            conflicts.push(Conflict::new(&target, &existing, path, &info));
         }
         if same_entry {
             // A unique intermediate name, then the final name; both steps are
@@ -887,13 +977,8 @@ impl<'a> Planner<'a> {
         let mut conflicts = Vec::new();
         if let Ok(existing) = self.fs.stat(&target) {
             conflicts.push(Conflict {
-                destination: target.clone(),
-                source: target.clone(),
-                existing_identity: existing.identity,
-                existing_size: existing.size,
-                existing_is_dir: existing.is_dir(),
                 incoming_size: 0,
-                incoming_is_dir: true,
+                ..Conflict::new(&target, &existing, &target, &parent_info)
             });
         }
         Ok(Plan {
@@ -1005,21 +1090,15 @@ impl<'a> Planner<'a> {
 
             if source_info.is_dir() {
                 if same_volume {
-                    // A same-volume move of a folder is one rename; its children come
-                    // along.
-                    steps.push(Step::Rename {
-                        from: source.clone(),
-                        source_identity,
-                        to: target.clone(),
-                        parent_identity: dest_info.identity,
-                    });
-                    record_conflict_if_taken(
-                        self.fs,
-                        &target,
+                    self.move_dir(
                         source,
-                        source_info.size,
-                        true,
+                        &source_info,
+                        &target,
+                        dest_info.identity,
+                        &dest_ancestry,
+                        &mut steps,
                         &mut conflicts,
+                        &mut refused,
                     )?;
                 } else {
                     self.walk_dir(
@@ -1079,14 +1158,7 @@ impl<'a> Planner<'a> {
                     }
                 }
                 report_copy_loss(&source_info, &dest_volume.caps, mode, source, &mut losses);
-                record_conflict_if_taken(
-                    self.fs,
-                    &target,
-                    source,
-                    source_info.size,
-                    false,
-                    &mut conflicts,
-                )?;
+                record_conflict_if_taken(self.fs, &target, source, &source_info, &mut conflicts);
             }
         }
 
@@ -1109,6 +1181,104 @@ impl<'a> Planner<'a> {
             free_bytes: dest_volume.free_bytes,
             destination_volume: dest_volume.id,
         })
+    }
+
+    /// Move a folder on its own volume. That is one rename, and its children come along. Where
+    /// a folder of its name is there already, the two merge without a question (PLAN §3.8):
+    /// each child moves by itself, and the emptied folder goes.
+    #[allow(clippy::too_many_arguments)]
+    fn move_dir(
+        &mut self,
+        source_dir: &Path,
+        source_info: &FileInfo,
+        target_dir: &Path,
+        parent_identity: Option<FileIdentity>,
+        dest_ancestry: &BTreeSet<FileIdentity>,
+        steps: &mut Vec<Step>,
+        conflicts: &mut Vec<Conflict>,
+        refused: &mut Vec<RefusedItem>,
+    ) -> Result<(), PlanError> {
+        let into = self.fs.stat(target_dir).ok().filter(|existing| {
+            // What a link leads to is not this folder's to fill, or to empty.
+            existing.is_dir()
+                && !existing.is_link_or_placeholder()
+                && !source_info.is_link_or_placeholder()
+                && existing.identity != source_info.identity
+        });
+        let Some(into) = into else {
+            steps.push(Step::Rename {
+                from: source_dir.to_path_buf(),
+                source_identity: source_info.identity,
+                to: target_dir.to_path_buf(),
+                parent_identity,
+            });
+            record_conflict_if_taken(self.fs, target_dir, source_dir, source_info, conflicts);
+            return Ok(());
+        };
+        let refuse = |refused: &mut Vec<RefusedItem>, path: PathBuf, refusal| {
+            refused.push(RefusedItem { path, refusal });
+        };
+        if source_info.has_alt_streams {
+            refuse(
+                refused,
+                source_dir.to_path_buf(),
+                Refusal::FolderStreamsNotCopied,
+            );
+            return Ok(());
+        }
+        for entry in self.fs.read_dir(source_dir)? {
+            let child_source = source_dir.join(&entry.name);
+            if entry.name_is_approximate {
+                refuse(refused, child_source, Refusal::NameNotUnicode);
+                continue;
+            }
+            let Some(identity) = entry.info.identity else {
+                refuse(refused, child_source, Refusal::IdentityUnknownDestructive);
+                continue;
+            };
+            if dest_ancestry.contains(&identity) {
+                refuse(refused, child_source, Refusal::DestinationInsideSource);
+                continue;
+            }
+            let child_target = target_dir.join(&entry.name);
+            if entry.info.is_dir() {
+                // A listing does not say whether a folder has streams of its own.
+                let info = self.fs.stat(&child_source)?;
+                self.move_dir(
+                    &child_source,
+                    &info,
+                    &child_target,
+                    into.identity,
+                    dest_ancestry,
+                    steps,
+                    conflicts,
+                    refused,
+                )?;
+                continue;
+            }
+            if self.is_same_file(&child_source, Some(identity), &child_target)? {
+                return Err(PlanError::SourceIsDestination(child_target));
+            }
+            steps.push(Step::Rename {
+                from: child_source.clone(),
+                source_identity: Some(identity),
+                to: child_target.clone(),
+                parent_identity: into.identity,
+            });
+            record_conflict_if_taken(
+                self.fs,
+                &child_target,
+                &child_source,
+                &entry.info,
+                conflicts,
+            );
+        }
+        steps.push(Step::RemoveDirIfEmpty {
+            path: source_dir.to_path_buf(),
+            times: source_info.times,
+            attrs: source_info.attrs.only(Attrs::KEPT_BY_FOLDERS),
+        });
+        Ok(())
     }
 
     /// Walk one source directory, reusing enumeration metadata, emitting
@@ -1182,15 +1352,7 @@ impl<'a> Planner<'a> {
         if let Some(existing) = &existing_target
             && !existing.is_dir()
         {
-            conflicts.push(Conflict {
-                destination: target_dir.to_path_buf(),
-                source: source_dir.to_path_buf(),
-                existing_identity: existing.identity,
-                existing_size: existing.size,
-                existing_is_dir: false,
-                incoming_size: source_info.size,
-                incoming_is_dir: true,
-            });
+            conflicts.push(Conflict::new(target_dir, existing, source_dir, &source_info));
         }
         // The parent's planned identity: known when it already exists (a
         // merged destination folder), unknown when this plan creates it.
@@ -1306,10 +1468,9 @@ impl<'a> Planner<'a> {
                     self.fs,
                     &child_target,
                     &child_source,
-                    child_info.size,
-                    false,
+                    &child_info,
                     conflicts,
-                )?;
+                );
             }
         }
         if !merged {
@@ -1540,22 +1701,12 @@ fn record_conflict_if_taken(
     fs: &mut dyn Fs,
     target: &Path,
     source: &Path,
-    incoming_size: u64,
-    incoming_is_dir: bool,
+    incoming: &FileInfo,
     conflicts: &mut Vec<Conflict>,
-) -> Result<(), PlanError> {
+) {
     if let Ok(existing) = fs.stat(target) {
-        conflicts.push(Conflict {
-            destination: target.to_path_buf(),
-            source: source.to_path_buf(),
-            existing_identity: existing.identity,
-            existing_size: existing.size,
-            existing_is_dir: existing.is_dir(),
-            incoming_size,
-            incoming_is_dir,
-        });
+        conflicts.push(Conflict::new(target, &existing, source, incoming));
     }
-    Ok(())
 }
 
 /// Names that mean a device to Windows in every folder, with any extension.

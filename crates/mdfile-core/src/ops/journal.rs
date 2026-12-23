@@ -78,6 +78,14 @@ pub enum Record {
         from: String,
         to: String,
     },
+    /// Written and flushed before a [`Step::Replace`](super::plan::Step::Replace) renames
+    /// anything: the old file to its backup or back again, or the new one to its name. The
+    /// [`Record::Renamed`] with the same paths says that it was done.
+    Moving {
+        step: usize,
+        from: String,
+        to: String,
+    },
     /// A keep-both decision moved a step's planned destination to a fresh
     /// name before anything was written there. Not a filesystem rename: the
     /// step's own record (Copied, FolderCreated, Renamed) carries the actual
@@ -218,6 +226,7 @@ impl Record {
             Record::DeleteIntent { .. } => "D",
             Record::SourceDeleted { .. } => "X",
             Record::Renamed { .. } => "R",
+            Record::Moving { .. } => ">",
             Record::Retargeted { .. } => "G",
             Record::FolderCreated { .. } => "F",
             Record::FolderMerged { .. } => "M",
@@ -353,7 +362,7 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
         Record::SourceDeleted { step } => {
             body.push_str(&format!("{{\"step\":{}}}", step));
         }
-        Record::Renamed { step, from, to } => {
+        Record::Renamed { step, from, to } | Record::Moving { step, from, to } => {
             body.push_str(&format!(
                 "{{\"step\":{},\"from\":{},\"to\":{}}}",
                 step,
@@ -811,6 +820,11 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
             step: field_usize(payload, "step")?,
         }),
         "R" => Some(Record::Renamed {
+            step: field_usize(payload, "step")?,
+            from: field_str(payload, "from")?,
+            to: field_str(payload, "to")?,
+        }),
+        ">" => Some(Record::Moving {
             step: field_usize(payload, "step")?,
             from: field_str(payload, "from")?,
             to: field_str(payload, "to")?,

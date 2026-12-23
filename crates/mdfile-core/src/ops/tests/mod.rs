@@ -1746,28 +1746,38 @@ fn skip_decision_keeps_everything() {
     assert_eq!(fake.holds_active(), 0);
 }
 
+/// Only a copy or a move replaces a file. A new name for one, or for a new folder, does not.
 #[test]
-fn replace_decision_is_refused() {
-    let mut fake = fixture_copy();
-    fake.write_file("C:/dst/f1.txt", b"original".to_vec());
-    let before = tree_without_journal(&fake.tree());
-    let error = do_run(
-        &mut fake,
-        &copy_req(&["C:/src/f1.txt"], "C:/dst"),
-        &choice_decisions(ConflictChoice::Replace),
-        &journal(1),
-    )
-    .expect_err("replace needs the later M3 flow");
-    assert!(
-        matches!(error, RunError::ReplaceUnsupported(_)),
-        "got {error:?}"
-    );
-    assert_eq!(
-        tree_without_journal(&fake.tree()),
-        before,
-        "nothing changed"
-    );
-    assert_eq!(fake.holds_active(), 0);
+fn a_rename_and_a_new_folder_never_replace() {
+    let rename = Request::Rename {
+        path: PathBuf::from("C:/src/f1.txt"),
+        new_name: "f2.txt".to_string(),
+    };
+    let new_folder = Request::NewFolder {
+        parent: PathBuf::from("C:/src"),
+        name: "f2.txt".to_string(),
+    };
+    for request in [rename, new_folder] {
+        let mut fake = fixture_copy();
+        let before = tree_without_journal(&fake.tree());
+        let error = do_run(
+            &mut fake,
+            &request,
+            &choice_decisions(ConflictChoice::Replace),
+            &journal(1),
+        )
+        .expect_err("nothing is replaced");
+        assert!(
+            matches!(error, RunError::ReplaceUnsupported(_)),
+            "got {error:?}"
+        );
+        assert_eq!(
+            tree_without_journal(&fake.tree()),
+            before,
+            "nothing changed"
+        );
+        assert_eq!(fake.holds_active(), 0);
+    }
 }
 
 #[test]
@@ -1894,4 +1904,5 @@ pub mod mutations;
 pub mod ownership;
 pub mod recovery;
 pub mod recycle;
+pub mod replace;
 pub mod sweeps;

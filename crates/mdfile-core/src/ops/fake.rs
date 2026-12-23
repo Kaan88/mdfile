@@ -1375,6 +1375,9 @@ impl FakeFs {
         }
         // The target is the entry itself: allowed, so a case-only rename can
         // re-store the name with new casing.
+        if self.open_elsewhere.contains(&from_key) || self.read_elsewhere.contains(&from_key) {
+            return Err(io::Error::other("the file is in use"));
+        }
         if self.is_held(self.nodes[&from_key].identity) {
             return Err(io::Error::other("file is held"));
         }

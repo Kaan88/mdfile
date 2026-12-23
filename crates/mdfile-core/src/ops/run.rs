@@ -68,8 +68,7 @@
 //!
 //! No pause (the in-flight file ends cancelled or failed; PAUSE comes with
 //! the real `CopyFile2` adapter), no parallel device budgets
-//! (later M3 slice), no replace flow (a `Replace` decision is refused), and
-//! the time-based batch flush is inert within one `execute` call because the
+//! (later M3 slice), and the time-based batch flush is inert within one `execute` call because the
 //! caller supplies a single `Instant` — the job queue drives time in a later
 //! slice.
 //!
@@ -88,6 +87,7 @@ use super::plan::{
     retarget_from,
 };
 use super::recover::{Reconciliation, StepState, StepVerdict};
+use super::replace::{Swap, Swaps};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -132,9 +132,20 @@ pub struct Failed {
     pub reason: String,
 }
 
+/// An old file that was replaced, or was about to be, and is not in the Recycle Bin. It is in
+/// its folder under a name that says so, and only the owner deletes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backup {
+    pub path: PathBuf,
+    /// Where it was.
+    pub replaced: PathBuf,
+    /// Why it is still there.
+    pub reason: String,
+}
+
 /// What one run did. `completed` is true only when everything asked for was done and
 /// arrived whole: nothing refused, skipped, failed, lost, left uncertain or left
-/// behind, and nothing cancelled.
+/// behind, no backup among it, and nothing cancelled.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
     pub completed: bool,
@@ -143,8 +154,13 @@ pub struct Outcome {
     pub renamed: usize,
     pub created_dirs: usize,
     pub deleted_sources: usize,
-    /// Items that went to the Recycle Bin, each with a ticket in the journal.
+    /// New files that took an old one's place. They count among the copied or the renamed too.
+    pub replaced: usize,
+    /// Items that went to the Recycle Bin, each with a ticket in the journal. What a copy or
+    /// a move replaced is among them.
     pub recycled: usize,
+    /// What was replaced and did not go there.
+    pub backups: Vec<Backup>,
     pub skipped: Vec<Skipped>,
     /// What planning refused, with its reasons. An item another selected folder
     /// already covers is not listed: it was done with that folder.
@@ -176,8 +192,8 @@ pub enum RunError {
     /// happened before the failure — uncertain files, skips, sources left —
     /// so the caller can still report them. No `Done` line was written.
     Stopped(Box<Outcome>),
-    /// A conflict decision asked for Replace, which needs the later M3
-    /// replace flow; the engine refuses rather than improvise.
+    /// A conflict decision asked for Replace where a file is renamed or a folder is made.
+    /// Only a copy or a move replaces what has a name.
     ReplaceUnsupported(PathBuf),
     /// Planning or reconstruction failed before anything was written
     /// (execute_request's planning, resume's reconciliation alignment).
@@ -264,6 +280,11 @@ pub struct Engine<'a> {
     /// The taken names whose files both stay, as the journal being resumed has it: the
     /// answer died with the process that was given it.
     kept_both: BTreeSet<PathBuf>,
+    /// The replacements this run has to do with.
+    swaps: Swaps,
+    /// The names of the plan's files, as most volumes compare them, with the last step that
+    /// has each: made once, when a name to keep both files under is looked for.
+    spoken_for: Option<BTreeMap<String, usize>>,
 }
 
 impl<'a> Engine<'a> {
@@ -274,6 +295,8 @@ impl<'a> Engine<'a> {
             not_ours: BTreeSet::new(),
             made: BTreeSet::new(),
             kept_both: BTreeSet::new(),
+            swaps: Swaps::default(),
+            spoken_for: None,
         }
     }
 
@@ -292,6 +315,33 @@ impl<'a> Engine<'a> {
         now: Instant,
         control: &mut dyn JobControl,
     ) -> Result<Outcome, RunError> {
+        let ended = self.execute_steps(plan, decisions, journal_path, now, control);
+        self.with_backups(ended)
+    }
+
+    /// However a run ended, its outcome names every old file that is not in the bin.
+    fn with_backups(&mut self, ended: Result<Outcome, RunError>) -> Result<Outcome, RunError> {
+        match ended {
+            Ok(mut outcome) => {
+                self.swaps.report(&mut outcome);
+                Ok(outcome)
+            }
+            Err(RunError::Stopped(mut outcome)) => {
+                self.swaps.report(&mut outcome);
+                Err(RunError::Stopped(outcome))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn execute_steps(
+        &mut self,
+        plan: &Plan,
+        decisions: &Decisions,
+        journal_path: &Path,
+        now: Instant,
+        control: &mut dyn JobControl,
+    ) -> Result<Outcome, RunError> {
         if plan.kind == super::OpKind::Recycle {
             let bins = &decisions.untrusted_bins;
             return super::recycle::execute(self.fs, plan, bins, journal_path, now, control);
@@ -301,6 +351,8 @@ impl<'a> Engine<'a> {
         self.resuming = false;
         self.made.clear();
         self.kept_both.clear();
+        self.swaps = Swaps::default();
+        self.spoken_for = None;
         // Step positions that must never run: a `DeleteSource` whose paired copy failed
         // or was skipped, and the dates of a folder this run did not make after all.
         let mut dropped_deletions = BTreeSet::new();
@@ -325,11 +377,17 @@ impl<'a> Engine<'a> {
 
         // The ask is answered before anything runs (PLAN §3.8); conflicts
         // without a decision skip, the safe default.
+        let mut replacing: Vec<&Conflict> = Vec::new();
         for conflict in &plan.conflicts {
             match decisions
                 .for_destination(&conflict.destination)
                 .unwrap_or(ConflictChoice::Skip)
             {
+                ConflictChoice::Replace
+                    if matches!(plan.kind, super::OpKind::Copy | super::OpKind::Move) =>
+                {
+                    replacing.push(conflict);
+                }
                 ConflictChoice::Replace => {
                     return Err(RunError::ReplaceUnsupported(conflict.destination.clone()));
                 }
@@ -343,7 +401,13 @@ impl<'a> Engine<'a> {
 
         // The journal carries the steps that will run, and its records, undo and
         // recovery all number them by their place in that list.
-        let planned: Vec<Step> = steps.into_iter().map(|(_, step)| step).collect();
+        let mut planned: Vec<Step> = steps.into_iter().map(|(_, step)| step).collect();
+        let mut not_replaced = Vec::new();
+        if !replacing.is_empty() {
+            (planned, not_replaced) =
+                super::replace::choose(self.fs, journal_path, &replacing, planned);
+            self.swaps = Swaps::of(planned.iter());
+        }
         let mut steps: Vec<(usize, Step)> = planned.iter().cloned().enumerate().collect();
         outcome.refused = plan
             .refused
@@ -353,6 +417,7 @@ impl<'a> Engine<'a> {
                 path: item.path.clone(),
                 reason: item.refusal.reason(),
             })
+            .chain(not_replaced)
             .collect();
         outcome.losses = plan.losses.clone();
         let mut preface = left_out_records(&outcome);
@@ -365,6 +430,7 @@ impl<'a> Engine<'a> {
         for position in 0..steps.len() {
             failures.record(self.fs, &mut journal, &outcome, now);
             if dropped_deletions.contains(&position) {
+                self.roll_back(&steps, position, &mut journal, &mut outcome);
                 continue;
             }
             if journal.failed() {
@@ -379,12 +445,23 @@ impl<'a> Engine<'a> {
                 }
                 return Err(RunError::Stopped(Box::new(outcome)));
             }
-            if control.flow() == Flow::Cancel {
+            // A finished copy still takes its name. That is a moment's work.
+            let begun = matches!(
+                &steps[position].1,
+                Step::Replace {
+                    temporary: Some(_),
+                    ..
+                }
+            );
+            if !begun && control.flow() == Flow::Cancel {
                 return self.finish_cancelled(
-                    steps[position].0,
+                    &steps,
+                    position,
+                    decisions,
                     &mut journal,
                     outcome,
                     &mut unflushed_copies,
+                    now,
                 );
             }
             let (index, step) = steps[position].clone();
@@ -504,11 +581,18 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                Step::Recycle { source, .. } => fail_item(
+                Step::Replace { .. } => self.run_replace(
+                    &mut steps,
+                    position,
+                    decisions,
+                    &mut dropped_deletions,
+                    &created_dirs,
+                    &mut verified_sources,
+                    &mut journal,
                     &mut outcome,
-                    source,
-                    "only a delete to the Recycle Bin has such a step",
                 ),
+                // What has been replaced goes to the bin when all else is done.
+                Step::Recycle { .. } => {}
                 Step::RemoveDirIfEmpty { path, times, attrs } => {
                     if run_remove_dir_if_empty(
                         self.fs,
@@ -530,6 +614,7 @@ impl<'a> Engine<'a> {
             if outcome.cancelled {
                 // A cancel arrived mid-copy; the Cancelled record is written,
                 // and the run ends here with no Done-but-completed claim.
+                self.wind_down(&steps, position, decisions, &mut journal, &mut outcome, now);
                 if let Err(_error) = journal.write_now(self.fs, &Record::Done { completed: false })
                 {
                     return Err(RunError::Stopped(Box::new(outcome)));
@@ -550,21 +635,30 @@ impl<'a> Engine<'a> {
         }
 
         failures.record(self.fs, &mut journal, &outcome, now);
+        self.wind_down(&steps, steps.len(), decisions, &mut journal, &mut outcome, now);
         finish_run(self.fs, &mut journal, outcome, &mut unflushed_copies)
     }
 
     /// End a run the owner cancelled between two steps.
+    #[allow(clippy::too_many_arguments)]
     fn finish_cancelled(
         &mut self,
-        step: usize,
+        steps: &[(usize, Step)],
+        position: usize,
+        decisions: &Decisions,
         journal: &mut JournalWriter,
         mut outcome: Outcome,
         unflushed_copies: &mut Vec<PathBuf>,
+        now: Instant,
     ) -> Result<Outcome, RunError> {
         outcome.cancelled = true;
+        let step = steps[position].0;
         let written = journal
             .write_now(self.fs, &Record::Cancelled { step })
-            .and_then(|()| journal.write_now(self.fs, &Record::Done { completed: false }));
+            .and_then(|()| {
+                self.wind_down(steps, position, decisions, journal, &mut outcome, now);
+                journal.write_now(self.fs, &Record::Done { completed: false })
+            });
         if written.is_err() {
             // Steps have run: what they did travels with the failure.
             if journal.batch_undurable() {
@@ -573,6 +667,127 @@ impl<'a> Engine<'a> {
             return Err(RunError::Stopped(Box::new(outcome)));
         }
         Ok(outcome)
+    }
+
+    /// Before a run says it is done: the replacements it did not get to are taken back, and what
+    /// has been replaced goes to the bin. `from` is the first step that has not run. Nobody goes
+    /// on with a cancelled job, so this is not left for later.
+    fn wind_down(
+        &mut self,
+        steps: &[(usize, Step)],
+        from: usize,
+        decisions: &Decisions,
+        journal: &mut JournalWriter,
+        outcome: &mut Outcome,
+        now: Instant,
+    ) {
+        if self.swaps.is_empty() {
+            return;
+        }
+        for position in from..steps.len() {
+            // In a fresh run only the copy that was cancelled can have left something.
+            if self.resuming || position <= from + 1 {
+                self.roll_back(steps, position, journal, outcome);
+            }
+        }
+        let blocked = if decisions.trust_bin_again {
+            BTreeSet::new()
+        } else {
+            let lost = outcome.untrusted_bins.iter();
+            lost.chain(&decisions.untrusted_bins).copied().collect()
+        };
+        let plain: Vec<Step> = steps.iter().map(|(_, step)| step.clone()).collect();
+        let swaps = &mut self.swaps;
+        super::replace::send_backups(self.fs, journal, outcome, swaps, &plain, &blocked, now);
+        self.swaps.report(outcome);
+    }
+
+    /// Take back what a replacement that will not happen has begun. Nothing, for other steps.
+    fn roll_back(
+        &mut self,
+        steps: &[(usize, Step)],
+        position: usize,
+        journal: &mut JournalWriter,
+        outcome: &mut Outcome,
+    ) {
+        let (index, step) = &steps[position];
+        if matches!(step, Step::Replace { .. }) && !self.swaps.is_done(*index) {
+            Swap {
+                fs: self.fs,
+                journal,
+                outcome,
+                swaps: &mut self.swaps,
+                index: *index,
+                step,
+                spoken_for: &mut |_| false,
+            }
+            .roll_back();
+        }
+    }
+
+    /// Put a new file in an old one's place, and let the steps after it know the copy by its
+    /// name.
+    #[allow(clippy::too_many_arguments)]
+    fn run_replace(
+        &mut self,
+        steps: &mut [(usize, Step)],
+        position: usize,
+        decisions: &Decisions,
+        dropped: &mut BTreeSet<usize>,
+        created_dirs: &BTreeMap<PathBuf, Option<FileIdentity>>,
+        verified_sources: &mut BTreeMap<usize, VerifiedSource>,
+        journal: &mut JournalWriter,
+        outcome: &mut Outcome,
+    ) {
+        let (index, step) = steps[position].clone();
+        let Step::Replace {
+            destination,
+            parent_identity,
+            temporary,
+            ..
+        } = &step
+        else {
+            return;
+        };
+        let parent = self.check_dest_parent(destination.parent(), *parent_identity, created_dirs);
+        let answer = decisions.per_destination.get(destination);
+        let spoken_for = &mut self.spoken_for;
+        let steps_now = &*steps;
+        let name = Swap {
+            fs: self.fs,
+            journal,
+            outcome,
+            swaps: &mut self.swaps,
+            index,
+            step: &step,
+            spoken_for: &mut |path| is_spoken_for(spoken_for, steps_now, position, path),
+        }
+        .run(parent, answer == Some(&ConflictChoice::KeepBoth));
+        let (Some(_), Some(copy)) = (temporary, position.checked_sub(1)) else {
+            return;
+        };
+        let deletion = paired_delete_position(steps, copy);
+        match name {
+            Some(name) => {
+                if let Some(copy) = deletion
+                    .and_then(|deletion| verified_sources.get_mut(&deletion))
+                    .and_then(|source| source.kept_in.as_mut())
+                {
+                    copy.path = name.clone();
+                }
+                if let Step::CopyFile { destination, .. } = &mut steps[copy].1 {
+                    *destination = name;
+                }
+            }
+            None => {
+                if let Step::Replace { source, .. } = &step
+                    && deletion.is_some()
+                {
+                    outcome.sources_left.push(source.clone());
+                }
+                dropped.extend(deletion);
+            }
+        }
     }
 
     /// Convenience: plan and execute in one call. A planning failure comes
@@ -605,6 +820,8 @@ enum ResumeAction {
     /// partial, then runs the ordinary copy path (PLAN §5.4: "copy again
     /// over it — mdfile's own file").
     RunOverOwnPartial { recorded_identity: FileIdentity },
+    /// The copy at a temporary name is not known to be whole: it goes, and is made again.
+    RedoTemporary,
     /// A complete survivor stands at the destination and the caller accepted
     /// it as done. The fresh journal records it (so undo can account for it)
     /// and a move still finishes its source deletion.
@@ -657,6 +874,9 @@ impl<'a> Engine<'a> {
     /// re-describes the finished job, and nothing touches the world. A
     /// cancelled job is refused — starting the job again is the way back,
     /// not resume.
+    ///
+    /// The caller's newer answers about single names count for every step that is not finished,
+    /// and "Replace" for one that has not begun; see [`super::replace`].
     pub fn resume(
         &mut self,
         reconciliation: &Reconciliation,
@@ -666,14 +886,30 @@ impl<'a> Engine<'a> {
         now: Instant,
         control: &mut dyn JobControl,
     ) -> Result<Outcome, RunError> {
-        // The crashed run's OWN steps — every `Retargeted` rewrite applied —
-        // at their original indices. Executing the planned names instead
-        // would fingerprint and re-record names a keep-both decision may
-        // have given to someone else's file; the fresh journal's Plan record
-        // keeps the planned names, with the rewrites re-journalled first.
-        let mut steps: Vec<(usize, Step)> =
-            reconciliation.working.iter().cloned().enumerate().collect();
-        if steps.len() != reconciliation.steps.len() {
+        let ended = self.resume_steps(
+            reconciliation,
+            journal_path,
+            decisions,
+            accept_survivors,
+            now,
+            control,
+        );
+        self.with_backups(ended)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resume_steps(
+        &mut self,
+        reconciliation: &Reconciliation,
+        journal_path: &Path,
+        decisions: &Decisions,
+        accept_survivors: bool,
+        now: Instant,
+        control: &mut dyn JobControl,
+    ) -> Result<Outcome, RunError> {
+        self.swaps = Swaps::default();
+        self.spoken_for = None;
+        if reconciliation.working.len() != reconciliation.steps.len() {
             return Err(RunError::Plan(
                 "the reconciliation does not cover every planned step".to_string(),
             ));
@@ -711,6 +947,16 @@ impl<'a> Engine<'a> {
                 control,
             );
         }
+        let reopened = super::replace::reopen(self.fs, reconciliation, journal_path, decisions);
+        let reconciliation = &reopened.found;
+        // The crashed run's OWN steps — every `Retargeted` rewrite applied —
+        // at their original indices. Executing the planned names instead
+        // would fingerprint and re-record names a keep-both decision may
+        // have given to someone else's file; the fresh journal's Plan record
+        // keeps the planned names, with the rewrites re-journalled first.
+        let mut steps: Vec<(usize, Step)> =
+            reconciliation.working.iter().cloned().enumerate().collect();
+        self.swaps = Swaps::of(reconciliation.working.iter());
         self.resuming = true;
         self.not_ours.clear();
         self.made.clear();
@@ -814,6 +1060,17 @@ impl<'a> Engine<'a> {
                     StepVerdict::Completed => ResumeAction::Recorded,
                     _ => ResumeAction::Run,
                 },
+                // The run's own name, and it may have everything or next to nothing. The source
+                // is there, so it is made anew.
+                Step::CopyFile { destination, .. }
+                    if self.swaps.is_temporary(destination)
+                        && !matches!(
+                            found.verdict,
+                            StepVerdict::Completed | StepVerdict::SourceChanged { .. }
+                        ) =>
+                {
+                    ResumeAction::RedoTemporary
+                }
                 Step::CopyFile { destination, .. } => match &found.verdict {
                     StepVerdict::LeftOut { .. } => ResumeAction::LeaveOut,
                     StepVerdict::Completed => {
@@ -960,6 +1217,7 @@ impl<'a> Engine<'a> {
                             match &actions[copy_position] {
                                 ResumeAction::Run
                                 | ResumeAction::RunOverOwnPartial { .. }
+                                | ResumeAction::RedoTemporary
                                 | ResumeAction::AcceptSurvivor => {
                                     // The copy re-runs or is accepted, and
                                     // re-proves itself; the deletion follows
@@ -989,7 +1247,11 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                Step::Recycle { .. } => ResumeAction::Run,
+                Step::Replace { .. } if found.verdict == StepVerdict::Completed => {
+                    ResumeAction::Recorded
+                }
+                // It looks at the disk before each thing it does.
+                Step::Replace { .. } | Step::Recycle { .. } => ResumeAction::Run,
                 Step::RemoveDirIfEmpty { .. } => match found.verdict {
                     StepVerdict::Completed => ResumeAction::Recorded,
                     _ => ResumeAction::Run,
@@ -1042,11 +1304,38 @@ impl<'a> Engine<'a> {
             fail_item(&mut outcome, steps[position].1.primary_path(), &reason);
             drop_paired_delete(&steps, position, &mut dropped_deletions);
         }
+        outcome.skipped.extend(reopened.too_late);
+        self.take_up_swaps(reconciliation, &mut outcome);
+        for position in reopened.to_clear {
+            if let (
+                Step::CopyFile {
+                    source,
+                    destination,
+                    ..
+                },
+                Some(identity),
+            ) = (
+                &steps[position].1,
+                reconciliation.steps[position].dest_identity,
+            ) {
+                let (index, journal) = (steps[position].0, &mut journal);
+                // What cannot be cleared away is reported.
+                let _ = self.remove_own_partial(
+                    source,
+                    destination,
+                    identity,
+                    index,
+                    journal,
+                    &mut outcome,
+                );
+            }
+        }
 
         let mut failures = FailureLog::default();
         for position in 0..steps.len() {
             failures.record(self.fs, &mut journal, &outcome, now);
             if dropped_deletions.contains(&position) {
+                self.roll_back(&steps, position, &mut journal, &mut outcome);
                 continue;
             }
             if journal.failed() {
@@ -1057,12 +1346,23 @@ impl<'a> Engine<'a> {
                 }
                 return Err(RunError::Stopped(Box::new(outcome)));
             }
-            if control.flow() == Flow::Cancel {
+            // A finished copy still takes its name. That is a moment's work.
+            let begun = matches!(
+                &steps[position].1,
+                Step::Replace {
+                    temporary: Some(_),
+                    ..
+                }
+            );
+            if !begun && control.flow() == Flow::Cancel {
                 return self.finish_cancelled(
-                    steps[position].0,
+                    &steps,
+                    position,
+                    decisions,
                     &mut journal,
                     outcome,
                     &mut unflushed_copies,
+                    now,
                 );
             }
             let (index, step) = steps[position].clone();
@@ -1075,9 +1375,19 @@ impl<'a> Engine<'a> {
                     Step::Rename { .. }
                     | Step::CreateDir { .. }
                     | Step::RemoveDirIfEmpty { .. }
+                    | Step::Replace { .. }
                     | Step::DeleteSource { .. },
                 ) => {}
+                (
+                    ResumeAction::LeaveOut,
+                    Step::Replace {
+                        temporary: Some(_), ..
+                    },
+                ) => {
+                    self.roll_back(&steps, position, &mut journal, &mut outcome);
+                }
                 (ResumeAction::LeaveOut, _) => {
+                    self.roll_back(&steps, position, &mut journal, &mut outcome);
                     if let StepVerdict::LeftOut { reason } = &reconciliation.steps[position].verdict
                         && !matches!(step, Step::DeleteSource { .. })
                     {
@@ -1133,6 +1443,9 @@ impl<'a> Engine<'a> {
                         path: path.clone(),
                         reason: reason.clone(),
                     });
+                    if self.swaps.is_temporary(path) {
+                        drop_paired_delete(&steps, position, &mut dropped_deletions);
+                    }
                 }
                 (ResumeAction::KeepSource { reason }, _) => {
                     outcome.failed.push(Failed {
@@ -1282,7 +1595,7 @@ impl<'a> Engine<'a> {
                     );
                 }
                 (
-                    _,
+                    action,
                     Step::CopyFile {
                         source,
                         source_identity,
@@ -1292,6 +1605,9 @@ impl<'a> Engine<'a> {
                         ..
                     },
                 ) => {
+                    if matches!(action, ResumeAction::RedoTemporary) {
+                        self.clear_temporary(&steps, position + 1, &mut journal, &mut outcome);
+                    }
                     self.run_copy_file(
                         index,
                         source,
@@ -1410,11 +1726,18 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                (_, Step::Recycle { source, .. }) => fail_item(
+                (_, Step::Replace { .. }) => self.run_replace(
+                    &mut steps,
+                    position,
+                    decisions,
+                    &mut dropped_deletions,
+                    &created_dirs,
+                    &mut verified_sources,
+                    &mut journal,
                     &mut outcome,
-                    source,
-                    "only a delete to the Recycle Bin has such a step",
                 ),
+                // What has been replaced goes to the bin when all else is done.
+                (_, Step::Recycle { .. }) => {}
                 (_, Step::RemoveDirIfEmpty { path, times, attrs }) => {
                     if run_remove_dir_if_empty(
                         self.fs,
@@ -1433,6 +1756,7 @@ impl<'a> Engine<'a> {
             if outcome.cancelled {
                 // A cancel arrived mid-copy; the Cancelled record is written,
                 // and the run ends here with no Done-but-completed claim.
+                self.wind_down(&steps, position, decisions, &mut journal, &mut outcome, now);
                 if let Err(_error) = journal.write_now(self.fs, &Record::Done { completed: false })
                 {
                     return Err(RunError::Stopped(Box::new(outcome)));
@@ -1450,7 +1774,78 @@ impl<'a> Engine<'a> {
             }
         }
         failures.record(self.fs, &mut journal, &outcome, now);
+        self.wind_down(&steps, steps.len(), decisions, &mut journal, &mut outcome, now);
         finish_run(self.fs, &mut journal, outcome, &mut unflushed_copies)
+    }
+
+    /// What the replacements of the crashed run have left, for the outcome and for the bin.
+    fn take_up_swaps(&mut self, found: &Reconciliation, outcome: &mut Outcome) {
+        for (index, step) in found.working.iter().enumerate() {
+            let state = &found.steps[index];
+            match step {
+                Step::Replace { .. } => {
+                    if state.verdict == StepVerdict::Completed {
+                        self.swaps.finished_before(index);
+                    }
+                    if super::replace::in_backup(self.fs, step) {
+                        self.swaps.found_aside(index, step);
+                    }
+                }
+                Step::Recycle {
+                    source,
+                    source_identity,
+                    ..
+                } => {
+                    let replaced = self.swaps.sent_by(index).and_then(|swap| {
+                        let Step::Replace { old, .. } = &found.working[swap] else {
+                            return None;
+                        };
+                        self.swaps.is_done(swap).then(|| old.path.clone())
+                    });
+                    match &state.verdict {
+                        StepVerdict::CompleteSurvivor => outcome.recycled += 1,
+                        StepVerdict::Uncertain { reason } => {
+                            outcome.uncertain.push(source.clone());
+                            fail_item(outcome, source, reason);
+                            if found.handed_over.contains_key(&index) {
+                                outcome.untrusted_bins.insert(source_identity.volume);
+                            }
+                        }
+                        StepVerdict::SourceChanged { .. } => {
+                            if let Some(replaced) = replaced {
+                                let reason = "the file that was replaced here has left its backup, \
+                                              and not for the Recycle Bin";
+                                fail_item(outcome, &replaced, reason);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Remove an unfinished copy from the temporary name that the replacement at `position` is
+    /// to take it from. What stays there makes the copy fail, which is reported.
+    fn clear_temporary(
+        &mut self,
+        steps: &[(usize, Step)],
+        position: usize,
+        journal: &mut JournalWriter,
+        outcome: &mut Outcome,
+    ) {
+        let (index, step) = &steps[position];
+        Swap {
+            fs: self.fs,
+            journal,
+            outcome,
+            swaps: &mut self.swaps,
+            index: *index,
+            step,
+            spoken_for: &mut |_| false,
+        }
+        .clear_away();
     }
 
     /// Put everything the crashed journal recorded into the one that goes on from it, so
@@ -1527,6 +1922,54 @@ impl<'a> Engine<'a> {
                         from: text(from),
                         to: text(to),
                     });
+                }
+                (ResumeAction::Recorded, Step::Replace { source, temporary, destination, backup, .. }) => {
+                    let mut renamed = |from: &Path, to: &Path| {
+                        records.push(Record::Renamed {
+                            step: step_index,
+                            from: text(from),
+                            to: text(to),
+                        });
+                    };
+                    if found.swap.aside {
+                        renamed(destination, backup);
+                    }
+                    let name = found.swap.placed.as_ref().unwrap_or(destination);
+                    renamed(temporary.as_ref().unwrap_or(source), name);
+                }
+                // Undo has to look for the old file, wherever this run ends.
+                (action, Step::Replace { destination, backup, .. }) if found.swap.aside => {
+                    records.push(Record::Renamed {
+                        step: step_index,
+                        from: text(destination),
+                        to: text(backup),
+                    });
+                    if let (ResumeAction::LeaveOut, StepVerdict::LeftOut { reason }) =
+                        (action, &found.verdict)
+                    {
+                        records.push(Record::LeftOut {
+                            step: Some(step_index),
+                            path: text(destination),
+                            reason: reason.clone(),
+                            by_choice: true,
+                        });
+                    }
+                }
+                (_, Step::Recycle { .. }) => {
+                    if let Some(ticket) = reconciliation.tickets.get(&step_index) {
+                        records.push(Record::Recycled {
+                            step: step_index,
+                            ticket: ticket.clone(),
+                        });
+                    } else if let StepVerdict::Uncertain { reason } = &found.verdict
+                        && let Some(ended) = reconciliation.handed_over.get(&step_index)
+                    {
+                        records.push(Record::RecycleUnknown {
+                            step: step_index,
+                            reason: reason.clone(),
+                            ended: *ended,
+                        });
+                    }
                 }
                 (ResumeAction::Recorded, Step::CreateDir { path, .. }) => {
                     records.push(match found.merged {
@@ -2101,12 +2544,28 @@ impl<'a> Engine<'a> {
         };
         match answer.unwrap_or(ConflictChoice::Skip) {
             ConflictChoice::Replace => {
-                // The plan pre-pass already refuses Replace; reaching this
-                // point means the destination appeared mid-run.
-                outcome.failed.push(Failed {
-                    path: destination.to_path_buf(),
-                    reason: "replace needs the M3 replace flow".to_string(),
+                // What was there when the owner was asked has a step of its own that replaces
+                // it. This came later, and nobody has been asked about it.
+                let by_this_job = steps[..position].iter().any(|(_, step)| {
+                    step.source_side_path().is_none() && step.primary_path() == destination
                 });
+                let reason = if by_this_job {
+                    "another of the chosen files has this name already, and was not replaced"
+                } else {
+                    "another file took its name during the operation, and was not replaced"
+                };
+                if let Err(error) = journal.write_now(
+                    self.fs,
+                    &Record::LeftOut {
+                        step: Some(step_index),
+                        path: destination.to_string_lossy().to_string(),
+                        reason: reason.to_string(),
+                        by_choice: false,
+                    },
+                ) {
+                    fail_journal(outcome, destination, error);
+                }
+                fail_item(outcome, destination, reason);
                 Err(())
             }
             ConflictChoice::Skip => {
@@ -2133,7 +2592,7 @@ impl<'a> Engine<'a> {
             ConflictChoice::KeepBoth => match keep_both_destination(
                 self.fs,
                 destination,
-                steps.iter().skip(position + 1).map(|(_, step)| step),
+                &mut |path| is_spoken_for(&mut self.spoken_for, steps, position, path),
             ) {
                 Some(new_destination) => {
                     // Journal the retarget under the documented convention
@@ -2148,6 +2607,10 @@ impl<'a> Engine<'a> {
                     ) {
                         fail_journal(outcome, destination, error);
                         return Err(());
+                    }
+                    if matches!(steps[position].1, Step::CreateDir { .. }) {
+                        // What goes into the folder has other names now.
+                        self.spoken_for = None;
                     }
                     let from_here = steps.iter_mut().skip(position).map(|(_, step)| step);
                     retarget_from(from_here, destination, &new_destination);
@@ -2381,6 +2844,26 @@ impl<'a> Engine<'a> {
         now: Instant,
         control: &mut dyn JobControl,
     ) {
+        // A copy that is to replace a file is not begun when that cannot be.
+        let swap = steps.get(position + 1).filter(|_| self.swaps.is_temporary(destination));
+        if let Some((index, step @ Step::Replace { destination: name, .. })) = swap {
+            let keep_both = decisions.per_destination.get(name) == Some(&ConflictChoice::KeepBoth);
+            let possible = keep_both
+                || Swap {
+                    fs: self.fs,
+                    journal,
+                    outcome,
+                    swaps: &mut self.swaps,
+                    index: *index,
+                    step,
+                    spoken_for: &mut |_| false,
+                }
+                .still_possible();
+            if !possible {
+                drop_paired_delete(steps, position, dropped_deletions);
+                return;
+            }
+        }
         // Revalidate the destination parent and the source (review §6).
         if let Err(reason) =
             self.check_dest_parent(destination.parent(), parent_identity, created_dirs)
@@ -2415,6 +2898,15 @@ impl<'a> Engine<'a> {
         // carried out (PLAN §3.8).
         let mut destination = destination.to_path_buf();
         if self.fs.stat(&destination).is_ok() {
+            if self.swaps.is_temporary(&destination) {
+                fail_item(
+                    outcome,
+                    &destination,
+                    "another file took the temporary name of its copy",
+                );
+                drop_paired_delete(steps, position, dropped_deletions);
+                return;
+            }
             match self.resolve_taken_destination(
                 &destination,
                 decisions,
@@ -2615,6 +3107,11 @@ impl<'a> Engine<'a> {
         }
         outcome.copied += 1;
         unflushed_copies.push(destination.to_path_buf());
+        self.swaps.made(
+            destination,
+            &proven.fingerprint.0,
+            VerifiedCopy::of(destination, &proven.info),
+        );
         if !verify {
             return Some(None);
         }
@@ -2710,7 +3207,7 @@ impl<'a> Engine<'a> {
     ) -> io::Result<()> {
         for reason in lost {
             let loss = Loss {
-                path: path.to_path_buf(),
+                path: self.swaps.named(path).to_path_buf(),
                 reason,
             };
             if outcome.losses.contains(&loss) {
@@ -3238,8 +3735,23 @@ fn dir_times_position(steps: &[(usize, Step)], position: usize, path: &Path) -> 
 }
 
 /// Drop the paired `DeleteSource` that follows a failed or skipped copy, so a
-/// source whose copy did not complete is never deleted.
+/// source whose copy did not complete is never deleted. Nor does the copy replace anything.
 fn drop_paired_delete(steps: &[(usize, Step)], position: usize, dropped: &mut BTreeSet<usize>) {
+    if let (
+        Some((_, Step::CopyFile { source, .. })),
+        Some((
+            _,
+            Step::Replace {
+                source: incoming,
+                temporary: Some(_),
+                ..
+            },
+        )),
+    ) = (steps.get(position), steps.get(position + 1))
+        && source == incoming
+    {
+        dropped.insert(position + 1);
+    }
     if let Some(offset) = paired_delete_position(steps, position) {
         dropped.insert(offset);
     }
@@ -3311,6 +3823,7 @@ pub(super) fn finish_run(
         && outcome.losses.is_empty()
         && outcome.uncertain.is_empty()
         && outcome.sources_left.is_empty()
+        && outcome.backups.is_empty()
         && !outcome.cancelled;
     if let Err(_error) = journal.write_now(
         fs,
@@ -3371,21 +3884,37 @@ fn run_remove_dir_if_empty(
     }
 }
 
+/// Whether one of the steps after `position` is to use the name `path`.
+fn is_spoken_for(
+    names: &mut Option<BTreeMap<String, usize>>,
+    steps: &[(usize, Step)],
+    position: usize,
+    path: &Path,
+) -> bool {
+    // Most volumes take two names that differ in case for one.
+    let name_of = |path: &Path| path.to_string_lossy().to_lowercase();
+    let names = names.get_or_insert_with(|| {
+        steps
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, step))| step.source_side_path().is_none())
+            .map(|(position, (_, step))| (name_of(step.primary_path()), position))
+            .collect()
+    });
+    names
+        .get(&name_of(path))
+        .is_some_and(|last| *last > position)
+}
+
 /// Compute the keep-both destination against the live filesystem
 /// ("name (2).ext"; a dotfile's leading dot is not an extension separator).
 /// A candidate must not push the name past the component limit (PLAN §5.4).
-/// Nor may it be a name that one of the `later` steps is to use.
-fn keep_both_destination<'s>(
+/// Nor may it be a name that is `spoken_for`.
+pub(super) fn keep_both_destination(
     fs: &mut dyn Fs,
     destination: &Path,
-    later: impl Iterator<Item = &'s Step>,
+    spoken_for: &mut dyn FnMut(&Path) -> bool,
 ) -> Option<PathBuf> {
-    // Most volumes take two names that differ in case for one.
-    let name_of = |path: &Path| path.to_string_lossy().to_lowercase();
-    let spoken_for: BTreeSet<String> = later
-        .filter(|step| step.source_side_path().is_none())
-        .map(|step| name_of(step.primary_path()))
-        .collect();
     let name = destination.file_name()?.to_str()?;
     let dir = destination.parent()?;
     let (stem, extension) = match name.rsplit_once('.') {
@@ -3403,7 +3932,7 @@ fn keep_both_destination<'s>(
             return None;
         }
         let candidate = dir.join(candidate);
-        if !spoken_for.contains(&name_of(&candidate)) && fs.stat(&candidate).is_err() {
+        if !spoken_for(&candidate) && fs.stat(&candidate).is_err() {
             return Some(candidate);
         }
     }
@@ -3411,7 +3940,8 @@ fn keep_both_destination<'s>(
 }
 
 /// The owner's answers for single names, for the journal: the process they were given to may
-/// die. "Replace" is not among them, so it has to be asked for again.
+/// die. "Replace" is a step of the plan by now ([`Step::Replace`]), for whatever has the name.
+/// Nothing that takes the name later is replaced on the strength of it.
 fn answer_records(decisions: &Decisions) -> impl Iterator<Item = Record> + '_ {
     decisions
         .per_destination

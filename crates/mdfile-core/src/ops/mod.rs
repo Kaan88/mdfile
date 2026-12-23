@@ -30,6 +30,7 @@ pub mod journal;
 pub mod plan;
 pub mod recover;
 pub mod recycle;
+pub mod replace;
 pub mod run;
 pub mod undo;
 
@@ -46,13 +47,13 @@ pub use fs::{
 pub use journal::{BATCH_LINES, BATCH_MILLIS, FORMAT_VERSION, Record, read_journal};
 pub use plan::{
     Conflict, ConflictChoice, Decisions, Loss, MAX_NAME_CHARS, NotRecyclable, Plan, PlanError,
-    Planner, Refusal, RefusedItem, Request, Step, retarget_from,
+    Planner, Refusal, RefusedItem, Replaced, Request, Step, retarget_from,
 };
 pub use recover::{
     DeleteIntentRecord, Reconciliation, RecoverError, StepReconciliation, StepState, StepVerdict,
     reconcile,
 };
-pub use run::{Engine, JobControl, Outcome, RunError};
+pub use run::{Backup, Engine, JobControl, Outcome, RunError};
 pub use undo::{ItemOutcome, UndoError, UndoOutcome, undo};
 
 /// The operation kinds the engine runs. An undo journal carries the kind of the

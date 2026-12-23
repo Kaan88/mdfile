@@ -40,7 +40,7 @@ use super::plan::{
 };
 use super::recover::{Reconciliation, StepVerdict};
 use super::run::{
-    JobControl, Outcome, RunError, Skipped, fail_item, fail_journal, finish_run, journal_error,
+    JobControl, Outcome, RunAll, RunError, Skipped, fail_item, fail_journal, finish_run, journal_error,
     left_out_records,
 };
 use super::undo::{ItemOutcome, UndoError, UndoOutcome, format_io};
@@ -170,7 +170,7 @@ impl Planner<'_> {
 }
 
 /// Why an item of this kind is not sent, whatever its size.
-fn unfit(info: &FileInfo) -> Option<NotRecyclable> {
+pub(super) fn unfit(info: &FileInfo) -> Option<NotRecyclable> {
     if info.attrs.contains(Attrs::PLACEHOLDER) {
         return Some(NotRecyclable::Placeholder);
     }
@@ -333,6 +333,16 @@ fn look_for(fs: &mut dyn Fs, item: &RecycleItem) -> Whereabouts {
     }
 }
 
+/// The ticket of an item that was sent and never heard of again, if the bin has it. An error
+/// says why nobody could look.
+pub(super) fn find(fs: &mut dyn Fs, item: &RecycleItem) -> Result<Option<BinTicket>, String> {
+    match look_for(fs, item) {
+        Whereabouts::InBin(ticket) => Ok(Some(ticket)),
+        Whereabouts::AtPlace | Whereabouts::Nowhere => Ok(None),
+        Whereabouts::Unclear(reason) => Err(reason),
+    }
+}
+
 /// The verdict on one step, and the ticket if the item is in the bin.
 pub(super) fn classify(
     fs: &mut dyn Fs,
@@ -400,20 +410,29 @@ pub(super) fn execute(
         ..Outcome::default()
     };
     let preface = left_out_records(&outcome);
-    let journal = JournalWriter::create(fs, journal_path, plan.kind, &preface, &plan.steps)
+    let mut journal = JournalWriter::create(fs, journal_path, plan.kind, &preface, &plan.steps)
         .map_err(journal_error)?;
-    Run {
-        fs,
-        journal,
-        outcome,
-        steps: &plan.steps,
-        queue: (0..plan.steps.len()).collect(),
-        blocked: untrusted.clone(),
-        proven: BTreeSet::new(),
-        cancelled: false,
-        now,
+    let queue = (0..plan.steps.len()).collect();
+    let blocked = untrusted.clone();
+    Run::new(fs, &mut journal, outcome, &plan.steps, queue, blocked, now).run(control)
+}
+
+/// Send what a copy or a move has replaced, at its end: the steps in `queue`. The journal and
+/// the job are the caller's, and so is the end of both. What stays is among the failures.
+pub(super) fn send_backups(
+    fs: &mut dyn Fs,
+    journal: &mut JournalWriter,
+    steps: &[Step],
+    queue: VecDeque<usize>,
+    blocked: BTreeSet<VolumeId>,
+    now: Instant,
+) -> Outcome {
+    let mut run = Run::new(fs, journal, Outcome::default(), steps, queue, blocked, now);
+    match run.drain(&mut RunAll) {
+        // The journal failed, and says so itself.
+        Err(RunError::Stopped(outcome)) => *outcome,
+        _ => run.outcome,
     }
-    .run(control)
 }
 
 /// Go on with a job that was cut: what is in the bin stays there, with its ticket, and
@@ -499,18 +518,8 @@ pub(super) fn resume(
     }
     journal.flush(fs).map_err(journal_error)?;
     hand_over(fs, &found.journal_path, journal_path, false).map_err(journal_error)?;
-    Run {
-        fs,
-        journal,
-        outcome,
-        steps: &found.working,
-        queue,
-        blocked,
-        proven: BTreeSet::new(),
-        cancelled: false,
-        now,
-    }
-    .run(control)
+    let steps = &found.working;
+    Run::new(fs, &mut journal, outcome, steps, queue, blocked, now).run(control)
 }
 
 /// An item on its way: its step, the item, and a file's date at the last look.
@@ -518,7 +527,7 @@ type Sent = (usize, RecycleItem, Option<i64>);
 
 struct Run<'a> {
     fs: &'a mut dyn Fs,
-    journal: JournalWriter,
+    journal: &'a mut JournalWriter,
     outcome: Outcome,
     steps: &'a [Step],
     /// The steps still to do, in order.
@@ -532,25 +541,55 @@ struct Run<'a> {
     now: Instant,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
+    fn new(
+        fs: &'a mut dyn Fs,
+        journal: &'a mut JournalWriter,
+        outcome: Outcome,
+        steps: &'a [Step],
+        queue: VecDeque<usize>,
+        blocked: BTreeSet<VolumeId>,
+        now: Instant,
+    ) -> Self {
+        Run {
+            fs,
+            journal,
+            outcome,
+            steps,
+            queue,
+            blocked,
+            proven: BTreeSet::new(),
+            cancelled: false,
+            now,
+        }
+    }
+
     fn run(mut self, control: &mut dyn JobControl) -> Result<Outcome, RunError> {
+        if let Some(next) = self.drain(control)? {
+            self.outcome.cancelled = true;
+            let written = self
+                .journal
+                .write_now(self.fs, &Record::Cancelled { step: next })
+                .and_then(|()| {
+                    let done = Record::Done { completed: false };
+                    self.journal.write_now(self.fs, &done)
+                });
+            return match written {
+                Ok(()) => Ok(self.outcome),
+                Err(_) => Err(self.stopped()),
+            };
+        }
+        finish_run(self.fs, self.journal, self.outcome, &mut Vec::new())
+    }
+
+    /// Work through the queue. `Some` is the step the caller said stop before.
+    fn drain(&mut self, control: &mut dyn JobControl) -> Result<Option<usize>, RunError> {
         while let Some(next) = self.queue.front().copied() {
             if self.journal.failed() {
                 return Err(self.stopped());
             }
             if self.cancelled || control.flow() == Flow::Cancel {
-                self.outcome.cancelled = true;
-                let written = self
-                    .journal
-                    .write_now(self.fs, &Record::Cancelled { step: next })
-                    .and_then(|()| {
-                        let done = Record::Done { completed: false };
-                        self.journal.write_now(self.fs, &done)
-                    });
-                return match written {
-                    Ok(()) => Ok(self.outcome),
-                    Err(_) => Err(self.stopped()),
-                };
+                return Ok(Some(next));
             }
             let batch = self.next_batch();
             if batch.is_empty() {
@@ -577,7 +616,7 @@ impl Run<'_> {
         if self.journal.failed() {
             return Err(self.stopped());
         }
-        finish_run(self.fs, &mut self.journal, self.outcome, &mut Vec::new())
+        Ok(None)
     }
 
     fn stopped(&mut self) -> RunError {
@@ -894,7 +933,7 @@ pub(super) fn undo(
     // The last one first: two items of one name went one after the other, and so on.
     for (index, ticket) in tickets.iter().rev() {
         let modified = dates.get(index).copied().flatten();
-        match put_back(fs, &mut writer, *index, ticket, now) {
+        match put_back(fs, &mut writer, *index, ticket, &ticket.original, now) {
             Ok(None) => {
                 outcome.restored += 1;
                 let changed = modified.is_some_and(|planned| {
@@ -926,18 +965,18 @@ pub(super) fn undo(
     Ok(outcome)
 }
 
-/// Restore one ticket. `Some` is why the item stays in the bin; an error is the undo
-/// journal's.
-fn put_back(
+/// Restore one ticket's item to `to`, a real path on its volume. `Some` is why the item stays
+/// in the bin; an error is the undo journal's.
+pub(super) fn put_back(
     fs: &mut dyn Fs,
     writer: &mut JournalWriter,
     index: usize,
     ticket: &BinTicket,
+    to: &Path,
     now: Instant,
 ) -> io::Result<Option<String>> {
     const TAKEN: &str =
         "something else has its name now, and it stays in the Recycle Bin beside that";
-    let to = ticket.original.as_path();
     let back = |info: &super::fs::FileInfo| info.identity == Some(ticket.identity);
     let there = match fs.stat(to) {
         Ok(info) if back(&info) => true,
