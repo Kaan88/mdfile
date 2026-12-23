@@ -52,6 +52,13 @@ pub(crate) enum CommandId {
     SortNameDescending = 60,
     SortOldest = 61,
     SortSmallest = 62,
+    Split = 70,
+    SwitchPane = 71,
+    SwapPanes = 72,
+    SameFolder = 73,
+    DividerLeft = 74,
+    DividerRight = 75,
+    EvenSplit = 76,
 }
 
 /// The list order. Groups must stay together: the toolkit prints a header per run.
@@ -69,6 +76,13 @@ pub(super) const ALL: &[CommandId] = &[
     CommandId::ReopenClosedTab,
     CommandId::NextTab,
     CommandId::PreviousTab,
+    CommandId::Split,
+    CommandId::SwitchPane,
+    CommandId::SwapPanes,
+    CommandId::SameFolder,
+    CommandId::DividerLeft,
+    CommandId::DividerRight,
+    CommandId::EvenSplit,
     CommandId::ViewDetails,
     CommandId::ViewGrid,
     CommandId::GridSmall,
@@ -106,7 +120,7 @@ const GROUP_PLACES: u8 = 6;
 pub(super) const GROUPS: [(u8, &str); 7] = [
     (GROUP_RECENT, "Recent"),
     (GROUP_GO, "Go"),
-    (GROUP_TABS, "Tabs"),
+    (GROUP_TABS, "Tabs and panes"),
     (GROUP_VIEW, "View"),
     (GROUP_SELECT, "Select"),
     (GROUP_FILE, "File"),
@@ -124,7 +138,14 @@ impl CommandId {
             | Self::CloseTabsToRight
             | Self::ReopenClosedTab
             | Self::NextTab
-            | Self::PreviousTab => GROUP_TABS,
+            | Self::PreviousTab
+            | Self::Split
+            | Self::SwitchPane
+            | Self::SwapPanes
+            | Self::SameFolder
+            | Self::DividerLeft
+            | Self::DividerRight
+            | Self::EvenSplit => GROUP_TABS,
             Self::ViewDetails
             | Self::ViewGrid
             | Self::GridSmall
@@ -163,6 +184,13 @@ impl CommandId {
             Self::ReopenClosedTab => "Reopen closed tab",
             Self::NextTab => "Next tab",
             Self::PreviousTab => "Previous tab",
+            Self::Split => "Split",
+            Self::SwitchPane => "Switch pane",
+            Self::SwapPanes => "Swap panes",
+            Self::SameFolder => "Same folder in other pane",
+            Self::DividerLeft => "Move divider left",
+            Self::DividerRight => "Move divider right",
+            Self::EvenSplit => "Even split",
             Self::ViewDetails => "Details view",
             Self::ViewGrid => "Grid view",
             Self::ViewTree => "Tree view",
@@ -200,6 +228,13 @@ impl CommandId {
             Self::GoToFolder => &["address", "path", "location"],
             Self::DuplicateTab => &["copy tab", "clone"],
             Self::ReopenClosedTab => &["restore tab", "undo close"],
+            Self::Split => &["unsplit", "two panes", "side by side", "dual pane"],
+            Self::SwitchPane => &["other pane", "focus"],
+            Self::SwapPanes => &["exchange panes"],
+            Self::SameFolder => &["mirror", "sync panes"],
+            Self::DividerLeft => &["resize panes", "narrower"],
+            Self::DividerRight => &["resize panes", "wider"],
+            Self::EvenSplit => &["reset divider", "equal panes"],
             Self::ViewDetails => &["list", "columns"],
             Self::ViewGrid => &["icons", "thumbnails", "tiles"],
             Self::ViewTree => &["expand folders", "nested", "outline"],
@@ -240,6 +275,9 @@ impl CommandId {
             Self::ReopenClosedTab => "Ctrl+Shift+T",
             Self::NextTab => "Ctrl+Tab",
             Self::PreviousTab => "Ctrl+Shift+Tab",
+            Self::Split => "Ctrl+Shift+S",
+            Self::DividerLeft => "Alt+Shift+Left",
+            Self::DividerRight => "Alt+Shift+Right",
             Self::ViewDetails => "Ctrl+Shift+1",
             Self::ViewGrid => "Ctrl+Shift+2",
             Self::ViewTree => "Ctrl+Shift+3",
@@ -269,6 +307,13 @@ impl CommandId {
             Self::ReopenClosedTab => glyph::UNDO,
             Self::NextTab => glyph::RIGHT,
             Self::PreviousTab => glyph::BACK,
+            Self::Split
+            | Self::SwitchPane
+            | Self::SwapPanes
+            | Self::SameFolder
+            | Self::DividerLeft
+            | Self::DividerRight
+            | Self::EvenSplit => glyph::SPLIT,
             Self::ViewDetails => glyph::OUTLINE,
             Self::ViewGrid
             | Self::GridSmall
@@ -468,6 +513,8 @@ impl MdfileApp {
         let label = if id == CommandId::ToggleHidden {
             let state = if self.hidden_shown() { "on" } else { "off" };
             format!("{}: {state}", id.label()).into()
+        } else if id == CommandId::Split {
+            self.split_label().into()
         } else {
             id.label().into()
         };

@@ -700,6 +700,9 @@ impl Details {
         } else if !grid {
             self.paint_table(p, pal, pane, focus);
         }
+        if self.quiet {
+            return;
+        }
         let r = self.status;
         p.fill(r, pal.bar);
         p.fill(Rect::new(r.x, r.y, r.w, p.px()), pal.line);

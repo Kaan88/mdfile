@@ -1,7 +1,8 @@
-use super::{Preferences, Snapshot, Tab, TabSession, codec};
+use super::{Preferences, SavedSplit, Snapshot, Tab, TabSession, codec};
 use crate::state::TabDescriptor;
 use mdshared_app::settings;
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
@@ -221,14 +222,24 @@ impl Store {
     }
 
     pub fn set_tabs(&mut self, tabs: &[TabDescriptor], active_index: usize) -> io::Result<()> {
+        self.set_split_tabs(tabs, BTreeMap::new(), active_index)
+    }
+
+    pub fn set_split_tabs(
+        &mut self,
+        tabs: &[TabDescriptor],
+        splits: BTreeMap<usize, SavedSplit>,
+        active_index: usize,
+    ) -> io::Result<()> {
         if !tabs.is_empty()
             && active_index == self.current.active_index
             && tabs == self.current.tabs
+            && splits == self.current.splits
         {
             return Ok(());
         }
         let mut candidate = self.current.clone();
-        candidate.set_tabs(tabs, active_index)?;
+        candidate.set_split_tabs(tabs, splits, active_index)?;
         self.queue(candidate)
     }
 

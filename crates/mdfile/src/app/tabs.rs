@@ -5,7 +5,9 @@ use mdfile_core::{
     location::{FolderPath, PathRoot},
     session::Tab,
     sidebar::DriveUpdate,
-    state::{CloseOutcome, OpenMode, PaneState, ResidencyId, TabDescriptor, TabId, WindowState},
+    state::{
+        CloseOutcome, OpenMode, PaneId, PaneState, ResidencyId, TabDescriptor, TabId, WindowState,
+    },
 };
 use std::collections::BTreeMap;
 
@@ -91,8 +93,8 @@ pub(super) struct Runtime {
     pub(super) awaiting_paint: bool,
     parked: BTreeMap<ResidencyId, Resident>,
     // Keep the bookmark budget and FIFO with their history, never a listing.
-    cold: BTreeMap<TabId, Cold>,
-    restore: Option<Generation>,
+    cold: BTreeMap<PaneId, Cold>,
+    pub(super) restore: Option<Generation>,
     pub(super) file_pending: bool,
     pub(super) file_cancelled: bool,
     discard_ime: bool,
@@ -407,10 +409,9 @@ impl MdfileApp {
         let now = cx.now();
         // activate/close may expire a listing before the timer is delivered.
         self.settle_hidden(now);
-        self.commit_tab(true);
-        let blocked = self.details_disarmed || self.details.blocks_listing();
+        self.commit_for_departure();
+        self.on_other(Self::commit_for_departure);
         let window = self.window_mut();
-        window.set_activation_blocked(blocked);
         match cmd {
             TabCommand::New => {
                 window.open_tab(TabDescriptor::Home, OpenMode::Foreground, now);
@@ -452,6 +453,12 @@ impl MdfileApp {
         cx.request_redraw_all();
     }
 
+    fn commit_for_departure(&mut self) {
+        self.commit_tab(true);
+        let blocked = self.details_disarmed || self.details.blocks_listing();
+        self.window_mut().set_activation_blocked(blocked);
+    }
+
     fn hide_tab(&mut self, cx: &mut impl InputHost) {
         self.tabs.awaiting_paint = true;
         self.finish_initial_paint(cx);
@@ -466,15 +473,21 @@ impl MdfileApp {
         self.address.blur();
         cx.schedule_address(&self.address);
         self.history_menu = None;
-        let queued = self.queued_visit.take();
         self.toast = None;
         self.hover = None;
-        self.details_disarmed = false;
-        self.session.retire_visit();
         if self.tabs.file_pending {
             self.files.close();
             self.tabs.file_cancelled = true;
         }
+        self.park_pane(cx);
+        self.park_other(cx);
+    }
+
+    /// Put this pane away with its tab. The core may already be on another tab.
+    pub(super) fn park_pane(&mut self, cx: &mut impl InputHost) {
+        let queued = self.queued_visit.take();
+        self.details_disarmed = false;
+        self.session.retire_visit();
         self.pages.switch_tab();
         self.stop_tree(cx);
         self.thumbs.retire();
@@ -613,18 +626,18 @@ impl MdfileApp {
 
     fn release_tabs(&mut self, ids: Vec<ResidencyId>) {
         let window = self.state.window(self.window_key).unwrap();
-        let live = |id| window.tabs().iter().any(|tab| tab.id() == id);
+        let live = |id| window.tabs().iter().any(|tab| tab.holds_pane(id));
         self.tabs.cold.retain(|id, _| live(*id));
         for id in ids {
             if let Some(mut r) = self.tabs.parked.remove(&id)
-                && live(id.tab)
+                && live(id.pane)
             {
                 r.history.depart(&r.pane, &mut r.details);
                 let index = r.history.target_index(&r.address);
                 r.history.clear_request();
                 r.details.navigation();
                 self.tabs.cold.insert(
-                    id.tab,
+                    id.pane,
                     Cold {
                         index,
                         address: r.address,
@@ -639,15 +652,27 @@ impl MdfileApp {
 
     pub(super) fn sync_tabs(&mut self, cx: &mut impl InputHost, now: Instant, changed: bool) {
         let busy = self.settle_hidden(now);
-        let changes = self.window_mut().take_listing_changes(now);
-        let released = !changes.release.is_empty();
-        self.release_tabs(changes.release);
+        let released = self.show_pane(cx, now, changed);
+        self.sync_split(cx, now);
         let retry = (busy || released).then_some(now + mdshared_ui::dnd::FRAME);
         if let Some(at) = self.window().next_eviction().into_iter().chain(retry).min() {
             cx.timer_at("tab-eviction", at);
         } else {
             cx.cancel_timer("tab-eviction");
         }
+    }
+
+    /// Give the current pane its listing: a new one, or the one it had when it was put away.
+    /// Returns whether older ones were let go.
+    pub(super) fn show_pane(
+        &mut self,
+        cx: &mut impl InputHost,
+        now: Instant,
+        changed: bool,
+    ) -> bool {
+        let changes = self.window_mut().take_listing_changes(now);
+        let released = !changes.release.is_empty();
+        self.release_tabs(changes.release);
         if let Some((id, tab)) = changes.load {
             // A retired visit has lost its rollback rights. In particular,
             // don't fall back to the core copy of its old selection.
@@ -655,7 +680,7 @@ impl MdfileApp {
             let restart = self
                 .tabs
                 .cold
-                .remove(&id.tab)
+                .remove(&id.pane)
                 .and_then(|cold| {
                     restore = cold.history.origin().is_some();
                     self.history = cold.history;
@@ -746,6 +771,7 @@ impl MdfileApp {
                 .active_pane()
                 .is_some_and(|pane| pane.activation_blocked);
         }
+        released
     }
 
     fn resume_travel(&mut self, cx: &mut impl InputHost, travel: Travel, now: Instant) {

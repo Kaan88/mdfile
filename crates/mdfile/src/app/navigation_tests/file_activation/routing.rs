@@ -4,6 +4,7 @@ mod ownership;
 mod page_barrier;
 mod palette;
 mod reconcile;
+mod split;
 #[cfg(feature = "a11y")]
 mod tabs_a11y;
 mod tabs_live;

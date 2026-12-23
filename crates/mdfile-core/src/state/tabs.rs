@@ -2,10 +2,9 @@ use super::{FocusState, PopupState, WindowKey, WindowPlacement};
 use crate::{
     listing::{Column, Sort},
     location::FolderPath,
-    session::{Tab, View},
+    session::{SavedSplit, Tab, View},
 };
 use std::{
-    collections::BTreeMap,
     ffi::OsString,
     sync::Arc,
     time::{Duration, Instant},
@@ -16,6 +15,10 @@ const KEEP_INACTIVE: Duration = Duration::from_secs(60);
 /// Pair with the owning WindowKey when dispatching work across windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TabId(u64);
+
+/// One of the one or two panes of a tab. Never used twice in a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PaneId(u64);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TabDescriptor {
@@ -84,6 +87,7 @@ pub enum CloseOutcome {
 pub struct ResidencyId {
     pub window: WindowKey,
     pub tab: TabId,
+    pub pane: PaneId,
     generation: u64,
 }
 
@@ -100,28 +104,36 @@ pub struct ListingChanges {
     pub load: Option<(ResidencyId, Tab)>,
 }
 
+/// The left pane's share of a split tab, in thousandths.
+pub const EVEN_SPLIT: u16 = 500;
+
+/// What a pane has besides its [`PaneState`], in the same order.
 #[derive(Debug, PartialEq)]
-pub struct TabState {
-    id: TabId,
-    pub panes: Vec<PaneState>,
-    pub active_pane: usize,
+struct Slot {
+    id: PaneId,
     listing: Option<Listing>,
     // The live stream owns selection. Copies have no stream, so they must
     // not inherit permission to activate a row from its previous snapshot.
     uncommitted_input: bool,
+    /// The last good visit, while the current one is unconfirmed. Only the
+    /// session needs it.
+    deferred: Option<TabDescriptor>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct TabState {
+    id: TabId,
+    /// One, or two while split: left, then right.
+    pub panes: Vec<PaneState>,
+    /// The pane that `active_*` calls mean. See [`WindowState::visit_other_pane`].
+    pub active_pane: usize,
+    slots: Vec<Slot>,
+    ratio: u16,
+    /// Where the closed pane was, and what it showed. Splitting again brings it back.
+    closed_pane: Option<(usize, PaneState)>,
 }
 
 impl TabState {
-    fn new(id: TabId, pane: PaneState) -> Self {
-        Self {
-            id,
-            panes: vec![pane],
-            active_pane: 0,
-            listing: None,
-            uncommitted_input: false,
-        }
-    }
-
     pub fn id(&self) -> TabId {
         self.id
     }
@@ -130,18 +142,83 @@ impl TabState {
         self.panes.get(self.active_pane)
     }
 
+    pub fn is_split(&self) -> bool {
+        self.panes.len() == 2
+    }
+
+    pub fn pane_id(&self) -> PaneId {
+        self.slot().id
+    }
+
+    pub fn holds_pane(&self, id: PaneId) -> bool {
+        self.slots.iter().any(|slot| slot.id == id)
+    }
+
+    pub fn split_ratio(&self) -> u16 {
+        self.ratio
+    }
+
     pub fn is_resident(&self) -> bool {
-        self.listing.is_some()
+        self.slot().listing.is_some()
+    }
+
+    fn slot(&self) -> &Slot {
+        &self.slots[self.active_pane]
+    }
+
+    fn slot_mut(&mut self) -> &mut Slot {
+        &mut self.slots[self.active_pane]
+    }
+
+    fn position(&self, id: ResidencyId) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|slot| slot.listing.as_ref().map(|l| l.id) == Some(id))
+    }
+
+    /// Panes for a tab or a closed entry that does not share this one's rows.
+    fn copy(&self) -> SavedPanes {
+        let panes = self.panes.iter().zip(&self.slots);
+        SavedPanes {
+            panes: panes
+                .map(|(pane, slot)| {
+                    let mut pane = pane.clone();
+                    pane.activation_blocked |= slot.uncommitted_input;
+                    (pane, slot.deferred.clone())
+                })
+                .collect(),
+            active: self.active_pane,
+            ratio: self.ratio,
+            closed: self.closed_pane.clone(),
+        }
+    }
+
+    fn saved(&self, pane: usize) -> &TabDescriptor {
+        self.slots[pane]
+            .deferred
+            .as_ref()
+            .unwrap_or(&self.panes[pane].descriptor)
     }
 }
 
-// Only unconfirmed visits need extra session metadata. Live IDs survive
-// reorders; closed stack offsets stay stable until popped (including bulk
-// closes). Neither identity is serialized.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum VisitSlot {
-    Live(TabId),
-    Closed(usize),
+/// A tab's panes without their listings, each with its last good visit.
+#[derive(Debug, PartialEq)]
+struct SavedPanes {
+    panes: Vec<(PaneState, Option<TabDescriptor>)>,
+    active: usize,
+    ratio: u16,
+    closed: Option<(usize, PaneState)>,
+}
+
+impl From<PaneState> for SavedPanes {
+    fn from(pane: PaneState) -> Self {
+        Self {
+            panes: vec![(pane, None)],
+            active: 0,
+            ratio: EVEN_SPLIT,
+            closed: None,
+        }
+    }
 }
 
 /// One ordered strip per window. Closed entries retain metadata only.
@@ -153,8 +230,10 @@ pub struct WindowState {
     tabs: Vec<TabState>,
     active: TabId,
     last_id: u64,
-    closed_tabs: Vec<PaneState>,
-    deferred: BTreeMap<VisitSlot, TabDescriptor>,
+    last_pane: u64,
+    /// While the host works on the pane without the focus. Never seen by a session.
+    visiting: bool,
+    closed_tabs: Vec<SavedPanes>,
     pub focus: FocusState,
     pub popups: PopupState,
     pub placement: WindowPlacement,
@@ -162,19 +241,22 @@ pub struct WindowState {
 
 impl WindowState {
     pub fn new(key: WindowKey) -> Self {
-        Self {
+        let mut window = Self {
             key,
             last_generation: 0,
             pending_release: Vec::new(),
-            tabs: vec![TabState::new(TabId(1), PaneState::default())],
+            tabs: Vec::new(),
             active: TabId(1),
-            last_id: 1,
+            last_id: 0,
+            last_pane: 0,
+            visiting: false,
             closed_tabs: Vec::new(),
-            deferred: BTreeMap::new(),
             focus: FocusState::default(),
             popups: PopupState::default(),
             placement: WindowPlacement::default(),
-        }
+        };
+        window.append(PaneState::default());
+        window
     }
 
     /// Install startup descriptors before creating host listings. An explicit
@@ -188,10 +270,10 @@ impl WindowState {
         self.pending_release.extend(
             self.tabs
                 .drain(..)
-                .filter_map(|tab| tab.listing.map(|l| l.id)),
+                .flat_map(|tab| tab.slots)
+                .filter_map(|slot| slot.listing.map(|l| l.id)),
         );
         self.closed_tabs.clear();
-        self.deferred.clear();
         for descriptor in saved {
             self.append(PaneState {
                 descriptor,
@@ -203,8 +285,8 @@ impl WindowState {
                 descriptor: TabDescriptor::folder(folder),
                 ..Default::default()
             });
-            self.deferred
-                .insert(VisitSlot::Live(id), TabDescriptor::Home);
+            let tab = self.tabs.last_mut().expect("just added");
+            tab.slot_mut().deferred = Some(TabDescriptor::Home);
             id
         } else if self.tabs.is_empty() {
             self.append(PaneState::default())
@@ -213,10 +295,30 @@ impl WindowState {
         };
     }
 
-    fn append(&mut self, pane: PaneState) -> TabId {
+    fn slot(&mut self, deferred: Option<TabDescriptor>) -> Slot {
+        self.last_pane = self.last_pane.checked_add(1).expect("pane IDs exhausted");
+        Slot {
+            id: PaneId(self.last_pane),
+            listing: None,
+            uncommitted_input: false,
+            deferred,
+        }
+    }
+
+    fn append(&mut self, panes: impl Into<SavedPanes>) -> TabId {
         self.last_id = self.last_id.checked_add(1).expect("tab IDs exhausted");
         let id = TabId(self.last_id);
-        self.tabs.push(TabState::new(id, pane));
+        let saved = panes.into();
+        let (panes, deferred): (Vec<_>, Vec<_>) = saved.panes.into_iter().unzip();
+        let slots = deferred.into_iter().map(|d| self.slot(d)).collect();
+        self.tabs.push(TabState {
+            id,
+            panes,
+            active_pane: saved.active,
+            slots,
+            ratio: saved.ratio,
+            closed_pane: saved.closed,
+        });
         id
     }
 
@@ -224,29 +326,156 @@ impl WindowState {
         &self.tabs
     }
 
+    /// The pane with the focus, also while the host visits the other one.
+    fn focused_pane(&self, tab: &TabState) -> usize {
+        if self.visiting && tab.id == self.active {
+            1 - tab.active_pane
+        } else {
+            tab.active_pane
+        }
+    }
+
     /// Capture last good visits, never a failed or disconnected replacement.
+    /// Of a split tab, the pane with the focus.
     pub fn session_tabs(&self) -> impl Iterator<Item = &TabDescriptor> {
-        self.tabs.iter().map(|tab| {
-            self.deferred
-                .get(&VisitSlot::Live(tab.id))
-                .unwrap_or(&tab.panes[tab.active_pane].descriptor)
-        })
+        self.tabs
+            .iter()
+            .map(|tab| tab.saved(self.focused_pane(tab)))
+    }
+
+    /// The other half of every split tab, by the tab's position.
+    pub fn session_splits(&self) -> impl Iterator<Item = (usize, SavedSplit)> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.is_split())
+            .map(|(index, tab)| {
+                let focused = self.focused_pane(tab);
+                let split = SavedSplit {
+                    other: tab.saved(1 - focused).clone(),
+                    active_right: focused == 1,
+                    ratio: tab.ratio,
+                };
+                (index, split)
+            })
+    }
+
+    /// Give a restored tab its other half. Its folder is not read before the tab shows.
+    pub fn restore_split(&mut self, index: usize, split: SavedSplit) {
+        if self.tabs.get(index).is_none_or(TabState::is_split) {
+            return;
+        }
+        let slot = self.slot(None);
+        let tab = &mut self.tabs[index];
+        let at = usize::from(!split.active_right);
+        let pane = PaneState {
+            descriptor: split.other,
+            ..Default::default()
+        };
+        tab.panes.insert(at, pane);
+        tab.slots.insert(at, slot);
+        tab.active_pane = 1 - at;
+        tab.ratio = split.ratio;
+    }
+
+    fn active_tab_mut(&mut self) -> &mut TabState {
+        let index = self.active_index();
+        &mut self.tabs[index]
+    }
+
+    /// Divide the active tab. The new pane has the folder it last had in this tab, or this
+    /// pane's own, and takes the focus: the next thing to do is to choose where it goes.
+    pub fn split(&mut self) -> bool {
+        if self.active_tab().is_split() {
+            return false;
+        }
+        let slot = self.slot(None);
+        let tab = self.active_tab_mut();
+        let (at, pane) = tab.closed_pane.take().unwrap_or_else(|| {
+            let descriptor = tab.panes[0].descriptor.clone();
+            let pane = PaneState {
+                descriptor,
+                ..Default::default()
+            };
+            (1, pane)
+        });
+        tab.panes.insert(at, pane);
+        tab.slots.insert(at, slot);
+        tab.active_pane = at;
+        true
+    }
+
+    /// End the split by closing the pane without the focus, or this one.
+    pub fn unsplit(&mut self, close_focused: bool) -> bool {
+        debug_assert!(!self.visiting);
+        let tab = self.active_tab_mut();
+        if !tab.is_split() {
+            return false;
+        }
+        let at = if close_focused {
+            tab.active_pane
+        } else {
+            1 - tab.active_pane
+        };
+        let mut pane = tab.panes.remove(at);
+        let slot = tab.slots.remove(at);
+        tab.active_pane = 0;
+        pane.activation_blocked |= slot.uncommitted_input;
+        tab.closed_pane = Some((at, pane));
+        self.pending_release.extend(slot.listing.map(|l| l.id));
+        true
+    }
+
+    pub fn focus_other_pane(&mut self) -> bool {
+        debug_assert!(!self.visiting);
+        let tab = self.active_tab_mut();
+        if tab.is_split() {
+            tab.active_pane = 1 - tab.active_pane;
+        }
+        tab.is_split()
+    }
+
+    /// The panes change places. The focus stays with its folder.
+    pub fn swap_panes(&mut self) -> bool {
+        debug_assert!(!self.visiting);
+        let tab = self.active_tab_mut();
+        if tab.is_split() {
+            tab.panes.swap(0, 1);
+            tab.slots.swap(0, 1);
+            tab.active_pane = 1 - tab.active_pane;
+        }
+        tab.is_split()
+    }
+
+    pub fn set_split_ratio(&mut self, ratio: u16) {
+        self.active_tab_mut().ratio = ratio.min(1000);
+    }
+
+    /// Turn every `active_*` call to the pane without the focus, or back again. The host does
+    /// so for the length of one call, to give that pane its results. It is not a focus change.
+    pub fn visit_other_pane(&mut self) -> bool {
+        let tab = self.active_tab_mut();
+        if !tab.is_split() {
+            return false;
+        }
+        tab.active_pane = 1 - tab.active_pane;
+        self.visiting = !self.visiting;
+        true
     }
 
     /// Before committing interactive but disconnected rows, retain the
     /// original fallback across any number of unconfirmed replacements.
     pub fn defer_active_visit(&mut self) {
-        let tab = &self.tabs[self.active_index()];
-        self.deferred
-            .entry(VisitSlot::Live(tab.id))
-            .or_insert_with(|| tab.panes[tab.active_pane].descriptor.clone());
+        let tab = self.active_tab_mut();
+        let current = &tab.panes[tab.active_pane].descriptor;
+        tab.slots[tab.active_pane]
+            .deferred
+            .get_or_insert_with(|| current.clone());
     }
 
     /// Called only after the active residency has installed Ready rows.
     pub fn confirm_active_visit(&mut self) -> bool {
-        self.deferred
-            .remove(&VisitSlot::Live(self.active))
-            .is_some()
+        self.active_tab_mut().slot_mut().deferred.take().is_some()
     }
 
     fn index(&self, id: TabId) -> Option<usize> {
@@ -263,15 +492,13 @@ impl WindowState {
     }
 
     pub fn set_activation_blocked(&mut self, blocked: bool) {
-        let index = self.active_index();
-        let tab = &mut self.tabs[index];
+        let tab = self.active_tab_mut();
         tab.panes[tab.active_pane].activation_blocked = blocked;
     }
 
     pub fn invalidate_active_bookmark(&mut self) {
-        let index = self.active_index();
-        let tab = &mut self.tabs[index];
-        tab.uncommitted_input = true;
+        let tab = self.active_tab_mut();
+        tab.slot_mut().uncommitted_input = true;
         let pane = &mut tab.panes[tab.active_pane];
         pane.selection = SelectionState::default();
         pane.scroll = ScrollState::default();
@@ -284,10 +511,13 @@ impl WindowState {
             return false;
         };
         let tab = &mut self.tabs[index];
-        if tab.id == self.active || tab.listing.as_ref().map(|l| l.id) != Some(id) {
+        if tab.id == self.active {
             return false;
         }
-        let pane = &mut tab.panes[tab.active_pane];
+        let Some(at) = tab.position(id) else {
+            return false;
+        };
+        let pane = &mut tab.panes[at];
         if pane.descriptor != saved.descriptor || pane.descriptor == TabDescriptor::Home {
             return false;
         }
@@ -307,17 +537,28 @@ impl WindowState {
                 pane.requires_refresh |= live;
             }
         };
-        for pane in self.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
-            retire(pane, true);
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                retire(pane, true);
+            }
+            if let Some((_, pane)) = &mut tab.closed_pane {
+                retire(pane, false);
+            }
         }
-        for pane in &mut self.closed_tabs {
-            retire(pane, false);
+        for tab in &mut self.closed_tabs {
+            for (pane, _) in &mut tab.panes {
+                retire(pane, false);
+            }
+            if let Some((_, pane)) = &mut tab.closed {
+                retire(pane, false);
+            }
         }
     }
 
     /// Guard a foreground callback, including after a reload of the same path.
     pub fn is_active_residency(&self, id: ResidencyId) -> bool {
         self.active_tab()
+            .slot()
             .listing
             .as_ref()
             .is_some_and(|listing| listing.id == id)
@@ -330,13 +571,15 @@ impl WindowState {
         if !self.is_active_residency(id) {
             return false;
         }
-        let index = self.active_index();
-        let tab = &mut self.tabs[index];
         if pane.descriptor == TabDescriptor::Home {
             self.pending_release.push(id);
-            tab.listing = None;
         }
-        tab.uncommitted_input = false;
+        let tab = self.active_tab_mut();
+        let slot = tab.slot_mut();
+        if pane.descriptor == TabDescriptor::Home {
+            slot.listing = None;
+        }
+        slot.uncommitted_input = false;
         tab.panes[tab.active_pane] = pane;
         true
     }
@@ -344,18 +587,16 @@ impl WindowState {
     /// Home has no residency to commit against. Start a folder load by intent
     /// only; listing completions must use `commit_active_pane`.
     pub fn open_from_home(&mut self, id: TabId, folder: Tab) -> bool {
-        let index = self.active_index();
-        let tab = &mut self.tabs[index];
+        let tab = self.active_tab_mut();
         let pane = &mut tab.panes[tab.active_pane];
         if tab.id != id || pane.descriptor != TabDescriptor::Home {
             return false;
         }
-        self.deferred
-            .insert(VisitSlot::Live(id), TabDescriptor::Home);
         *pane = PaneState {
             descriptor: TabDescriptor::Folder(folder),
             ..Default::default()
         };
+        tab.slot_mut().deferred = Some(TabDescriptor::Home);
         true
     }
 
@@ -376,7 +617,7 @@ impl WindowState {
         };
         if self.active != id {
             let old = self.active_index();
-            if let Some(listing) = &mut self.tabs[old].listing {
+            for listing in self.tabs[old].slots.iter_mut().flat_map(|s| &mut s.listing) {
                 listing.deadline = Some(now + KEEP_INACTIVE);
             }
             self.show(next, now);
@@ -389,7 +630,7 @@ impl WindowState {
         self.expire(now);
         let tab = &mut self.tabs[index];
         self.active = tab.id;
-        if let Some(listing) = &mut tab.listing {
+        for listing in tab.slots.iter_mut().flat_map(|s| &mut s.listing) {
             listing.deadline = None;
         }
     }
@@ -422,12 +663,7 @@ impl WindowState {
 
     pub fn duplicate(&mut self, id: TabId, now: Instant) -> Option<TabId> {
         let index = self.index(id)?;
-        let mut pane = self.tabs[index].active_pane()?.clone();
-        pane.activation_blocked |= self.tabs[index].uncommitted_input;
-        let copy = self.append(pane);
-        if let Some(saved) = self.deferred.get(&VisitSlot::Live(id)).cloned() {
-            self.deferred.insert(VisitSlot::Live(copy), saved);
-        }
+        let copy = self.append(self.tabs[index].copy());
         self.reorder(copy, index + 1);
         self.activate(copy, now);
         Some(copy)
@@ -460,17 +696,10 @@ impl WindowState {
     // Close right-to-left so reopening a group visits it in strip order.
     fn close_range(&mut self, range: std::ops::Range<usize>, now: Instant) {
         let start = range.start;
-        for mut tab in self.tabs.drain(range).rev() {
-            if let Some(listing) = tab.listing {
-                self.pending_release.push(listing.id);
-            }
-            if let Some(saved) = self.deferred.remove(&VisitSlot::Live(tab.id)) {
-                self.deferred
-                    .insert(VisitSlot::Closed(self.closed_tabs.len()), saved);
-            }
-            let mut pane = tab.panes.swap_remove(tab.active_pane);
-            pane.activation_blocked |= tab.uncommitted_input;
-            self.closed_tabs.push(pane);
+        for tab in self.tabs.drain(range).rev() {
+            self.closed_tabs.push(tab.copy());
+            let listings = tab.slots.into_iter().filter_map(|slot| slot.listing);
+            self.pending_release.extend(listings.map(|l| l.id));
         }
         if self.index(self.active).is_none() {
             self.show(start.min(self.tabs.len() - 1), now);
@@ -482,14 +711,8 @@ impl WindowState {
     }
 
     pub fn reopen(&mut self, now: Instant) -> Option<TabId> {
-        let pane = self.closed_tabs.pop()?;
-        let id = self.append(pane);
-        if let Some(saved) = self
-            .deferred
-            .remove(&VisitSlot::Closed(self.closed_tabs.len()))
-        {
-            self.deferred.insert(VisitSlot::Live(id), saved);
-        }
+        let panes = self.closed_tabs.pop()?;
+        let id = self.append(panes);
         self.activate(id, now);
         Some(id)
     }
@@ -520,17 +743,19 @@ impl WindowState {
         let id = ResidencyId {
             window: self.key,
             tab: tab.id,
+            pane: tab.pane_id(),
             generation: self.last_generation,
         };
         let request = (id, folder.clone());
-        tab.listing = Some(Listing { id, deadline: None });
+        tab.slot_mut().listing = Some(Listing { id, deadline: None });
         Some(request)
     }
 
     pub fn next_eviction(&self) -> Option<Instant> {
         self.tabs
             .iter()
-            .filter_map(|tab| tab.listing.as_ref()?.deadline)
+            .flat_map(|tab| &tab.slots)
+            .filter_map(|slot| slot.listing.as_ref()?.deadline)
             .min()
     }
 
@@ -538,8 +763,8 @@ impl WindowState {
     /// No effect on a new residency, active listing or unexpired deadline.
     pub fn defer_eviction(&mut self, id: ResidencyId, now: Instant, retry: Instant) {
         if let Some(index) = self.index(id.tab)
-            && let Some(listing) = &mut self.tabs[index].listing
-            && listing.id == id
+            && let Some(at) = self.tabs[index].position(id)
+            && let Some(listing) = &mut self.tabs[index].slots[at].listing
             && listing.deadline.is_some_and(|at| at <= now)
         {
             listing.deadline = Some(retry);
@@ -547,8 +772,8 @@ impl WindowState {
     }
 
     fn expire(&mut self, now: Instant) {
-        for tab in &mut self.tabs {
-            if let Some(listing) = tab
+        for slot in self.tabs.iter_mut().flat_map(|tab| &mut tab.slots) {
+            if let Some(listing) = slot
                 .listing
                 .take_if(|l| l.deadline.is_some_and(|d| now >= d))
             {

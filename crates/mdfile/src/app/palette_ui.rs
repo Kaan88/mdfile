@@ -24,7 +24,7 @@ use mdfile_core::listing::{Generation, PanePhase};
 use mdfile_core::location::{FolderPath, PathRoot};
 use mdfile_core::session::View;
 use mdfile_core::sidebar::DriveUpdate;
-use mdfile_core::state::{TabDescriptor, TabId};
+use mdfile_core::state::{PaneId, TabDescriptor};
 #[cfg(feature = "a11y")]
 use mdshared_ui::a11y::{self, accesskit};
 use mdshared_ui::cursor::Cursor;
@@ -79,14 +79,14 @@ pub(super) struct CommandPalette {
     resume: Option<Resume>,
     /// The rows as they were when the card closed. Enter opens no file there until the user
     /// has touched them again.
-    no_file: Option<(TabId, Option<Generation>, u64)>,
+    no_file: Option<(PaneId, Option<Generation>, u64)>,
     #[cfg(feature = "a11y")]
     serial: u64,
 }
 
 /// The pane as the card found it. If nothing changed when it closes, Enter works there as before.
 struct Resume {
-    rows: (TabId, Option<Generation>, u64),
+    rows: (PaneId, Option<Generation>, u64),
     armed: bool,
 }
 
@@ -133,6 +133,11 @@ impl CommandPalette {
 
     pub(super) fn busy(&self) -> bool {
         self.open || self.button_pressed
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(super) fn window_size(&self) -> (f32, f32) {
+        self.window_size
     }
 
     pub(super) fn set_window_size(&mut self, size: (f32, f32)) {
@@ -478,6 +483,13 @@ impl MdfileApp {
             | CommandId::CloseTab
             | CommandId::CloseOtherTabs
             | CommandId::CloseTabsToRight
+            | CommandId::Split
+            | CommandId::SwitchPane
+            | CommandId::SwapPanes
+            | CommandId::SameFolder
+            | CommandId::DividerLeft
+            | CommandId::DividerRight
+            | CommandId::EvenSplit
             | CommandId::ToggleSidebar
             | CommandId::ToggleHidden
             | CommandId::ResetWidths => false,
@@ -646,6 +658,13 @@ impl MdfileApp {
             CommandId::Cut | CommandId::Copy | CommandId::CopyPath | CommandId::CopyName => {
                 self.selection_ready()
             }
+            CommandId::Split
+            | CommandId::SwitchPane
+            | CommandId::SwapPanes
+            | CommandId::SameFolder
+            | CommandId::DividerLeft
+            | CommandId::DividerRight
+            | CommandId::EvenSplit => self.split_available(id),
             // A setting of the window. A folder that is loading applies it once it is in.
             CommandId::ToggleHidden => Ok(()),
             CommandId::SortNameAscending
@@ -847,10 +866,10 @@ impl MdfileApp {
         self.commands.no_file = Some(self.rows_state());
     }
 
-    /// Changes when the tab, its read or the user's own input on the rows does.
-    fn rows_state(&self) -> (TabId, Option<Generation>, u64) {
+    /// Changes when the pane, its read or the user's own input on the rows does.
+    fn rows_state(&self) -> (PaneId, Option<Generation>, u64) {
         (
-            self.window().active_tab().id(),
+            self.window().active_tab().pane_id(),
             self.pane.as_ref().map(|p| p.generation()),
             self.details.input_revision(),
         )
@@ -885,16 +904,21 @@ impl MdfileApp {
     fn toggle_hidden(&mut self, cx: &mut impl InputHost) {
         let next = !self.hidden_shown();
         self.show_hidden = next;
-        if let Some(pane) = &mut self.pane {
-            pane.set_show_hidden(next, cx.now());
-        }
-        self.history.forget_hidden(next);
-        if self.hidden_reveal.take().is_some() {
-            self.select_name = None;
-        }
-        self.select_parent_entry &= next;
+        let now = cx.now();
+        let mut follow = |app: &mut Self| {
+            if let Some(pane) = &mut app.pane {
+                pane.set_show_hidden(next, now);
+            }
+            app.history.forget_hidden(next);
+            if app.hidden_reveal.take().is_some() {
+                app.select_name = None;
+            }
+            app.select_parent_entry &= next;
+            app.schedule_listing(cx);
+        };
+        follow(self);
+        self.on_other(follow);
         self.hidden_changed_in_other_tabs(next);
-        self.schedule_listing(cx);
         cx.request_redraw_all();
     }
 
@@ -992,6 +1016,16 @@ impl MdfileApp {
                     self.take_selection(cx, take);
                 }
             }
+            CommandId::Split
+            | CommandId::SwitchPane
+            | CommandId::SwapPanes
+            | CommandId::SameFolder
+            | CommandId::DividerLeft
+            | CommandId::DividerRight
+            | CommandId::EvenSplit => {
+                self.leave_fields(cx);
+                self.split_command(cx, id);
+            }
             CommandId::ToggleSidebar => {
                 self.address.blur();
                 self.pages.blur();
@@ -1073,7 +1107,7 @@ impl MdfileApp {
     /// Commands with a key of their own. They leave the focus where it is; a text field keeps
     /// its keys.
     pub(super) fn command_key(&mut self, cx: &mut impl InputHost, event: &Event) -> bool {
-        if self.take_key(cx, event) {
+        if self.take_key(cx, event) || self.split_key(cx, event) {
             return true;
         }
         let Event::Key(k) = event else { return false };

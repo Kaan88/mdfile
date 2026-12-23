@@ -365,10 +365,11 @@ impl MdfileApp {
                 self.details.tree_settled();
             }
         }
-        if let Some(at) = runtime.next_deadline() {
-            cx.timer_at("tree", at);
+        let due = runtime.next_deadline();
+        if let Some(at) = due {
+            cx.timer_at(self.lane("tree"), at);
         } else {
-            cx.cancel_timer("tree");
+            cx.cancel_timer(self.lane("tree"));
         }
         if let Some(notice) = notice {
             self.toast = Some(notice);
@@ -376,7 +377,7 @@ impl MdfileApp {
             cx.request_redraw_all();
         }
         if self.details.blocks_listing() {
-            cx.timer_at("details", now + mdshared_ui::dnd::FRAME);
+            cx.timer_at(self.lane("details"), now + mdshared_ui::dnd::FRAME);
         }
     }
 
@@ -387,7 +388,7 @@ impl MdfileApp {
         {
             runtime.leave_tree(cx.now());
         }
-        cx.cancel_timer("tree");
+        cx.cancel_timer(self.lane("tree"));
     }
 
     /// A branch worker reported (`Some`), or a branch timer is due.

@@ -1,12 +1,12 @@
 //! Strict, complete records. No partial recovery into a writable snapshot.
-use super::{OpenIn, Preferences, Tab, TabSession, View};
+use super::{OpenIn, Preferences, SavedSplit, Tab, TabSession, View};
 use crate::{
     address::{NoEnv, parse_address},
     listing::{Column, Sort},
     location::{FolderPath, PathRoot},
     state::TabDescriptor,
 };
-use std::fmt::Write;
+use std::{collections::BTreeMap, fmt::Write};
 
 pub(super) const MAX_BYTES: usize = 64 * 1024;
 const MAX_FOLDER: usize = 32 * 1024;
@@ -86,18 +86,34 @@ fn write_record(text: &mut String, descriptor: &TabDescriptor) {
     .unwrap();
 }
 
-pub(super) fn valid_tabs(tabs: &[TabDescriptor]) -> bool {
-    if tabs.len() > MAX_TABS {
+fn write_split(text: &mut String, split: Option<&SavedSplit>) {
+    let Some(split) = split else {
+        text.push_str("split=none\n");
+        return;
+    };
+    let side = if split.active_right { "right" } else { "left" };
+    writeln!(text, "split={side}:{}", split.ratio).unwrap();
+    write_record(text, &split.other);
+}
+
+pub(super) fn valid_tabs(tabs: &[TabDescriptor], splits: &BTreeMap<usize, SavedSplit>) -> bool {
+    if tabs.len() > MAX_TABS || splits.keys().any(|&i| i >= tabs.len()) {
         return false;
     }
+    let valid = |descriptor: &TabDescriptor| match descriptor {
+        TabDescriptor::Folder(tab) => valid_tab(tab),
+        TabDescriptor::Home => true,
+    };
     let mut records = String::new();
-    for descriptor in tabs {
-        if let TabDescriptor::Folder(tab) = descriptor
-            && !valid_tab(tab)
-        {
+    for (i, descriptor) in tabs.iter().enumerate() {
+        let split = splits.get(&i);
+        if !valid(descriptor) || split.is_some_and(|s| s.ratio > 1000 || !valid(&s.other)) {
             return false;
         }
         write_record(&mut records, descriptor);
+        if !splits.is_empty() {
+            write_split(&mut records, split);
+        }
         if records.len() > MAX_RECORDS {
             return false;
         }
@@ -113,7 +129,13 @@ pub(super) fn encode(session: &TabSession) -> String {
     };
     let placement = snapshot.window.placement.as_deref().unwrap_or_default();
     let legacy = session.fits_single_visit();
-    let version = if legacy { "v1" } else { "v2" };
+    // Only a window with a split tab needs the third form, so everyone else keeps a file that
+    // an older mdfile reads.
+    let version = match (legacy, session.splits.is_empty()) {
+        (true, _) => "v1",
+        (_, true) => "v2",
+        _ => "v3",
+    };
     let mut text = format!("[mdfile-{version}]\nopen={open}\n[window]\nplacement={placement}\n");
     if session.tabs.is_empty() {
         text.push_str("view=none\n");
@@ -127,8 +149,11 @@ pub(super) fn encode(session: &TabSession) -> String {
             )
             .unwrap();
         }
-        for descriptor in &session.tabs {
+        for (i, descriptor) in session.tabs.iter().enumerate() {
             write_record(&mut text, descriptor);
+            if version == "v3" {
+                write_split(&mut text, session.splits.get(&i));
+            }
         }
     }
     text.push_str("[end]\n");
@@ -164,14 +189,34 @@ fn read_record(lines: &mut std::str::Split<'_, char>, legacy: bool) -> Option<Ta
     }))
 }
 
+fn read_split(lines: &mut std::str::Split<'_, char>) -> Option<Option<SavedSplit>> {
+    let value = lines.next()?.strip_prefix("split=")?;
+    if value == "none" {
+        return Some(None);
+    }
+    let (side, ratio) = value.split_once(':')?;
+    let active_right = match side {
+        "left" => false,
+        "right" => true,
+        _ => return None,
+    };
+    let ratio = u16::try_from(number(ratio)?).ok().filter(|&r| r <= 1000)?;
+    Some(Some(SavedSplit {
+        other: read_record(lines, false)?,
+        active_right,
+        ratio,
+    }))
+}
+
 pub(super) fn decode(text: &str, validate: fn(&str) -> bool) -> Option<TabSession> {
     if text.len() > MAX_BYTES {
         return None;
     }
     let mut lines = text.strip_suffix("\n[end]\n")?.split('\n');
-    let legacy = match lines.next()? {
-        "[mdfile-v1]" => true,
-        "[mdfile-v2]" => false,
+    let (legacy, split) = match lines.next()? {
+        "[mdfile-v1]" => (true, false),
+        "[mdfile-v2]" => (false, false),
+        "[mdfile-v3]" => (false, true),
         _ => return None,
     };
     let open_in = match lines.next()? {
@@ -206,8 +251,12 @@ pub(super) fn decode(text: &str, validate: fn(&str) -> bool) -> Option<TabSessio
         return None;
     }
     let mut tabs = Vec::with_capacity(count);
-    for _ in 0..count {
+    let mut splits = BTreeMap::new();
+    for i in 0..count {
         tabs.push(read_record(&mut lines, legacy)?);
+        if split {
+            splits.extend(read_split(&mut lines)?.map(|s| (i, s)));
+        }
     }
     if lines.next().is_some() {
         return None;
@@ -215,6 +264,6 @@ pub(super) fn decode(text: &str, validate: fn(&str) -> bool) -> Option<TabSessio
     let mut session = TabSession::default();
     session.snapshot.preferences = Preferences { open_in };
     session.snapshot.window.placement = placement;
-    session.install(tabs, active);
+    session.install(tabs, splits, active);
     Some(session)
 }

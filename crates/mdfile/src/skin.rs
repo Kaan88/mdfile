@@ -50,6 +50,9 @@ pub struct Skin {
     pub address_x: f32,
     pub nav_width: f32,
     pub nav_gap: f32,
+    /// A pane's own strip while the tab is split (mockup 08 `.pstrip`).
+    pub strip_h: f32,
+    pub strip_font: f32,
     pub nav_left: f32,
     pub address_h: f32,
     pub address_min: f32,
@@ -146,6 +149,8 @@ impl Skin {
             address_x: 164.0,
             nav_width: 36.,
             nav_gap: 2.,
+            strip_h: 28.,
+            strip_font: 12.5,
             nav_left: 8.,
             address_h: 32.0,
             address_min: 200.0,
