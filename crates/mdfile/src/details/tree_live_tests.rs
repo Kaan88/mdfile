@@ -156,6 +156,12 @@ fn status_rows_are_never_selected_or_stopped_at() {
     click(&mut d, &mut pane, 0, none);
     click(&mut d, &mut pane, 4, shift);
     assert_eq!(names(&d), ["0:a+", "0:b+", "0:c+"]);
+    // The palette's commands go by the same rule.
+    d.invert_selection();
+    assert_eq!(names(&d), ["1:one", "1:two", "0:d", "0:e"]);
+    d.select_all();
+    assert_eq!(d.selection().len(), 7);
+    assert!(!d.selection().contains(1) && !d.selection().contains(3));
 }
 
 #[test]

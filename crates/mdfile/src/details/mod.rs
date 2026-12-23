@@ -3,6 +3,7 @@
 mod accessible;
 #[cfg(feature = "a11y")]
 pub(crate) use accessible::PaneIds;
+mod commands;
 mod jump;
 #[cfg(feature = "measure-m1")]
 mod measurement;
@@ -377,7 +378,7 @@ impl Details {
             dimmed: false,
             previous_viewport: false,
             status: empty,
-            table: Table::new(widths::columns(skin)).with_deferred_resize(false),
+            table: widths::table(skin),
             widths: Default::default(),
             moved_edge: None,
             rows: Rows::new(skin.row_h, 0., 0),

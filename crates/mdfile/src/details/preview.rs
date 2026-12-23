@@ -1,5 +1,5 @@
 use super::*;
-use crate::gridview::{Anchor, Layout, Size, Style, Thumbnail, Thumbnails};
+use crate::gridview::{Anchor, Layout, Size, Style, Thumbnail, Thumbnails, thumbnail::Controller};
 use mdfile_core::listing::CompactEntry;
 use mdfile_core::session::View;
 use mdfile_core::state::ScrollState;
@@ -147,9 +147,18 @@ impl Details {
         }
     }
 
-    #[cfg(test)]
     pub fn grid_size(&self) -> Size {
         self.grid.size
+    }
+
+    pub fn set_grid_size(&mut self, pane: &RealPaneListing, size: Size) {
+        if self.grid.size != size {
+            self.grid.size = size;
+            if self.grid_view() {
+                self.sync_grid();
+                self.grid_scrolled(pane);
+            }
+        }
     }
 
     // A hidden-child reveal can still reset the viewport. Replace an
@@ -192,6 +201,7 @@ impl Details {
         p: &mut Painter,
         pal: &Palette,
         pane: Option<&RealPaneListing>,
+        thumbs: Option<&mut Controller>,
     ) -> bool {
         let rect = self.grid_area();
         let clip = p.clip(rect);
@@ -207,6 +217,12 @@ impl Details {
         };
         let layout = *self.sync_grid();
         let hover = layout.hit(self.pointer.0, self.pointer.1);
+        let mut icons = Icons;
+        let mut frame = thumbs.map(|c| c.frame(p.scale));
+        let thumbnails: &mut dyn Thumbnails = match &mut frame {
+            Some(frame) => frame,
+            None => &mut icons,
+        };
         layout.draw(
             p,
             &Style {
@@ -216,7 +232,7 @@ impl Details {
                 hover,
             },
             |i| pane.row(i),
-            &mut Icons,
+            thumbnails,
         );
         if full {
             self.grid.valid = true;
@@ -241,7 +257,6 @@ impl Details {
             && !k.repeat
         {
             let view = match k.name {
-                Some(KeyName::F(1)) if k.mods.none() => Some(View::Details),
                 Some(KeyName::F(2)) if k.mods.none() => Some(View::Grid),
                 // The host supplies logical characters, including shifted
                 // punctuation on US, UK and Turkish layouts.
@@ -382,6 +397,10 @@ impl Details {
                     return true;
                 }
                 let nav = match k.name {
+                    Some(KeyName::Char('a')) if k.mods.ctrl && !k.mods.shift => {
+                        self.select_all();
+                        return true;
+                    }
                     Some(KeyName::Left) => Nav::Left,
                     Some(KeyName::Right) => Nav::Right,
                     Some(KeyName::Up) => Nav::Up,

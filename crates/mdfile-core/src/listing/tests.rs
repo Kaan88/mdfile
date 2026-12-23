@@ -1054,6 +1054,33 @@ fn rereview2_complete_returns_provisional_to_final_remap_for_streaming_selection
     assert_eq!(u_direct.remaps[0].get(2), Some(1)); // z.txt shifted 2 -> 1
 }
 
+/// A watch event can start a read while a view is being prepared. That read brings the new
+/// settings in, so they are pending until it ends.
+#[test]
+fn a_view_taken_over_by_a_background_read_stays_pending() {
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    let dir = local_folder(&["Busy"]);
+    let rows = || vec![make_entry(&dir, "a", Kind::File)];
+    pane.navigate(dir.clone(), at_ms(0));
+    pane.reader().latest().complete_ok(rows());
+    pane.poll(at_ms(1));
+    assert!(!pane.view_pending());
+    // A plain refresh is no change of view.
+    pane.refresh_visible(at_ms(2));
+    assert!(!pane.view_pending());
+    pane.reader().latest().complete_ok(rows());
+    pane.poll(at_ms(3));
+
+    pane.set_show_hidden(true, at_ms(10));
+    pane.refresh_visible(at_ms(11));
+    assert!(!pane.displayed_view().unwrap().show_hidden);
+    assert!(pane.view_pending());
+    pane.reader().latest().complete_ok(rows());
+    pane.poll(at_ms(12));
+    assert!(pane.displayed_view().unwrap().show_hidden);
+    assert!(!pane.view_pending());
+}
+
 #[test]
 fn view_queue_pressure_backs_off_and_preserves_the_committed_rows() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
@@ -2944,4 +2971,123 @@ fn real_notify_error_wrapped_in_io_other_disconnects_remote_and_keeps_local_read
             WatchStatus::Failed { attempts: 1, .. }
         ));
     }
+}
+
+#[test]
+fn scan_changes_with_every_read_but_not_with_a_view_or_a_failed_refresh() {
+    let dir = local_folder(&["photos"]);
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    assert_eq!(pane.scan(), None);
+    let before = std::time::SystemTime::now();
+    pane.navigate(dir.clone(), at_ms(5));
+    let admitted = std::time::SystemTime::now();
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(pane.scan(), None);
+    let rows = || vec![make_entry(&dir, "a.png", Kind::File)];
+    pane.reader().latest().complete_ok(rows());
+    pane.poll(at_ms(90));
+    // The start of the read, not its completion.
+    let first = pane.scan().unwrap();
+    assert_eq!(first.started, at_ms(5));
+    assert!((before..=admitted).contains(&first.wall));
+
+    pane.set_filter("a", at_ms(100));
+    pane.poll(at_ms(110));
+    assert_eq!(pane.scan(), Some(first));
+
+    // Identical rows still count: the file behind them may be another one.
+    pane.refresh_visible(at_ms(200));
+    assert_eq!(pane.scan(), Some(first));
+    pane.reader().latest().complete_ok(rows());
+    pane.poll(at_ms(210));
+    let second = pane.scan().unwrap();
+    assert!(second.serial > first.serial);
+    assert_eq!(second.started, at_ms(200));
+
+    // Escape returns to the old rows and to the read they came from.
+    pane.navigate(local_folder(&["other"]), at_ms(300));
+    pane.poll(at_ms(500));
+    assert_eq!(pane.scan(), None);
+    pane.cancel(at_ms(510));
+    assert_eq!(pane.scan(), Some(second));
+}
+
+#[test]
+fn watch_names_are_kept_until_taken_and_uncertain_reports_cover_everything() {
+    let dir = local_folder(&["photos"]);
+    let entry = |name: &str| make_entry(&dir, name, Kind::File);
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    pane.navigate(dir.clone(), at_ms(0));
+    pane.reader().latest().complete_ok(vec![entry("a.png")]);
+    pane.poll(at_ms(1));
+    let watch = pane.watcher().latest();
+    let mut report = |signals: Vec<Signal>| {
+        for signal in signals {
+            watch.push_signal(signal);
+        }
+        pane.poll(at_ms(2));
+        let touched = pane.take_touched();
+        assert_eq!(pane.take_touched(), Touched::default());
+        touched
+    };
+    let changed = |change| Signal::Changed(change);
+    let path = |name: &str| entry(name).path;
+    assert_eq!(
+        report(vec![
+            changed(Change::Modified(entry("a.png"))),
+            changed(Change::Modified(entry("a.png"))),
+            changed(Change::Removed(path("b.png"))),
+            changed(Change::Renamed {
+                from: path("c.png"),
+                to: entry("d.png"),
+            }),
+        ]),
+        Touched {
+            all: false,
+            paths: ["a.png", "b.png", "c.png", "d.png"].map(path).to_vec(),
+        }
+    );
+    let everything = Touched {
+        all: true,
+        paths: vec![],
+    };
+    assert_eq!(report(vec![Signal::Rescan]), everything);
+    // Office and editor temporaries are not short names.
+    let temporaries = [
+        "~$report.docx",
+        "~WRL0003.tmp",
+        "notes~",
+        "notes.md~",
+        "~1.png",
+        "holiday~2024.png",
+        "a~1.jpeg",
+        "a~1.b.png",
+        "a~b1.png",
+    ];
+    for name in temporaries {
+        let reported = report(vec![changed(Change::Removed(path(name)))]);
+        assert_eq!(reported.paths, [path(name)], "{name}");
+        assert!(!reported.all);
+    }
+    for name in ["PHOTOS~1", "A~12.JPG", "ÖDEV~1.PNG", "photo~10.pn"] {
+        let reported = report(vec![changed(Change::Removed(path(name)))]);
+        assert_eq!(reported, everything, "{name}");
+    }
+    // A short name cannot be matched to its row.
+    assert_eq!(
+        report(vec![
+            changed(Change::Modified(entry("a.png"))),
+            changed(Change::Removed(path("PHOTOS~1.PNG"))),
+            changed(Change::Modified(entry("b.png"))),
+        ]),
+        everything
+    );
+    let many = (0..65).map(|i| changed(Change::Removed(path(&format!("{i}.png")))));
+    assert_eq!(report(many.collect()), everything);
+
+    // Names from the previous folder never reach the next one.
+    watch.push_signal(changed(Change::Modified(entry("a.png"))));
+    pane.poll(at_ms(3));
+    pane.navigate(local_folder(&["other"]), at_ms(4));
+    assert_eq!(pane.take_touched(), Touched::default());
 }

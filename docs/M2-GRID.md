@@ -1,7 +1,7 @@
 # M2 Grid: headless Look A slice
 
-`crates/mdfile/src/gridview` is a `cfg(test)` sibling of Details. `Layout`
-wraps `mdshared_ui::grid::Grid` at the existing `cd17c64e` pin. Construct it
+`crates/mdfile/src/gridview` is a sibling of Details, live since the M2 preview.
+`Layout` wraps `mdshared_ui::grid::Grid` at the existing `cd17c64e` pin. Construct it
 from the pane rectangle, size, displayed count and scroll. Pass the current
 listing's `row(i)` as a closure and borrow its owner's `Selection` in `Style`.
 `hit` and `navigate` return displayed indices; `navigate` also reveals the
@@ -33,9 +33,16 @@ backgrounds; hover takes precedence as in `kit.css`.
 The 100,000-entry test uses a generated row callback, one select-all run,
 and counts row reads and provider calls at an intermediate offset and the
 end for every size (at most 77 per paint at 1280 × 800). This checks work
-per viewport. It does not measure private commit. Live app routing, UIA,
-scroll controls, real async thumbnail work, identity and generation checks,
-cache accounting (24 MB cap) and the 50 MB private-commit trial remain open.
+per viewport. It does not measure private commit. Scroll controls and the
+50 MB private-commit trial remain open.
+
+## Thumbnails
+
+The live Grid passes [the controller](M2-THUMB-CACHE.md) as its provider.
+PNG and JPEG files of up to 4,000,000 bytes and 4,000,000 pixels in a local
+folder get a picture; a failed, refused or unsupported file keeps its type
+icon. Not shown: cloud folders, network folders, FAT and exFAT volumes
+([reader limits](M2-THUMB-READER.md#remaining-limits)).
 
 ## Local comparison, 2026-12-15
 

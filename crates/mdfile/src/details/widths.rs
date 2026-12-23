@@ -13,6 +13,11 @@ use std::{
     time::Duration,
 };
 
+/// Every table starts from here, so a reset keeps how the first one resizes.
+pub(super) fn table(skin: Skin) -> Table {
+    Table::new(columns(skin)).with_deferred_resize(false)
+}
+
 pub(super) fn columns(s: Skin) -> Vec<Column> {
     ["Name", "Date modified", "Type", "Size"]
         .into_iter()

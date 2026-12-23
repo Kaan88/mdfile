@@ -630,6 +630,7 @@ impl Details {
         self.paint_scrollbars(p, pal);
     }
 
+    #[cfg(test)]
     pub fn draw(
         &mut self,
         p: &mut Painter,
@@ -638,13 +639,26 @@ impl Details {
         focus: bool,
         notice: Option<&str>,
     ) {
+        self.draw_with(p, pal, pane, focus, notice, None);
+    }
+
+    /// Without a controller, the Grid draws type icons only.
+    pub fn draw_with(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        pane: Option<&RealPaneListing>,
+        focus: bool,
+        notice: Option<&str>,
+        thumbs: Option<&mut crate::gridview::thumbnail::Controller>,
+    ) {
         let s = self.skin;
         self.hits.clear();
         #[cfg(feature = "measure-m1")]
         {
             self.painted_files = 0;
         }
-        let grid = self.paint_grid(p, pal, pane);
+        let grid = self.paint_grid(p, pal, pane, thumbs);
         if let Some(frame) = self.tree.frame.clone().filter(|_| !grid) {
             let sort = pane.and_then(|p| p.displayed_view()).map(|v| v.sort);
             self.paint_tree(p, pal, &frame.projection(), sort, focus);

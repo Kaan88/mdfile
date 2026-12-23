@@ -104,7 +104,17 @@ fn grid_and_details_reject_actions_from_prior_view_epochs() {
     host.paint_rows(&mut app);
     host.event(&mut app, click(grid));
     assert_eq!(app.details.activation_row(), Some(1));
-    host.event(&mut app, key(KeyName::F(1), Mods::default()));
+    host.event(
+        &mut app,
+        key(
+            KeyName::Char('1'),
+            Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        ),
+    );
     host.paint_rows(&mut app);
     host.click(&mut app, 0, 1);
     host.event(&mut app, click(grid));

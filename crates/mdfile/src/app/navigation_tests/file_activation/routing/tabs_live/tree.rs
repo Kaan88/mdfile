@@ -1000,3 +1000,31 @@ fn accessibility_items_carry_level_and_state_and_can_be_expanded() {
     assert_eq!(selected(&app), ["0:alpha"]);
     no_launch(app, calls);
 }
+
+#[test]
+fn the_palette_offers_tree_and_works_on_its_rows() {
+    let (_fixture, mut app, mut host, _calls, _) = start("tree-palette");
+    let run = |app: &mut MdfileApp, host: &mut Host, words: &str| {
+        press(host, app, KeyName::F(1));
+        for c in words.chars() {
+            host.event(app, key(KeyName::Char(c), Mods::default()));
+        }
+        press(host, app, KeyName::Enter);
+        assert!(!app.commands.is_open(), "{words}");
+        host.paint_rows(app);
+    };
+    run(&mut app, &mut host, "details view");
+    assert_eq!(app.details.view(), View::Details);
+    run(&mut app, &mut host, "tree view");
+    assert_eq!(app.details.view(), View::Tree);
+    open(&mut host, &mut app, "0:alpha");
+    run(&mut app, &mut host, "select all");
+    assert_eq!(selected(&app), rows(&app));
+    // Already there: listed, but Enter does nothing.
+    press(&mut host, &mut app, KeyName::F(1));
+    for c in "tree view".chars() {
+        host.event(&mut app, key(KeyName::Char(c), Mods::default()));
+    }
+    press(&mut host, &mut app, KeyName::Enter);
+    assert!(app.commands.is_open());
+}
