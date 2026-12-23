@@ -80,7 +80,8 @@ operations across the whole process and the pane, other tabs and address
 completion need the other. A read that was cancelled, as when its folder is
 closed, counts until its worker ends (`HeldReads`), because it still holds its
 permit. A worker that has not ended after 15 s is no longer waited for. That is
-kept per read, so it never frees the permit of a later one.
+kept per read, so it never frees the permit of a later one, and the time also
+runs while another tab or view is in front.
 
 While the pane has lost its connection its open folders wait, so the folder on
 screen returns first and the open ones follow. They also let the pane finish a
@@ -93,7 +94,7 @@ During quarantine nothing is read. A folder whose own read timed out shows its
 message until F5. A folder that nobody has tried yet shows that the server
 cannot be reached and is read once the quarantine is over, without any input.
 A tab shown meanwhile keeps its saved cursor, selection and scroll until its
-folders have answered. A share folder
+folders have answered. A folder that timed out or lost its connection has not. A share folder
 without a watch is not polled. F5 and focus gain read it.
 
 Accessibility: the list is a tree and rows are tree items with level, expanded

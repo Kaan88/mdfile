@@ -2470,6 +2470,79 @@ fn a_worker_that_never_ends_does_not_stop_the_other_folders() {
 }
 
 #[test]
+fn a_stuck_worker_is_given_up_while_another_tab_is_in_front() {
+    for through_a_local_folder in [false, true] {
+        let mut share = Share::new("share-stuck-away", 2, 100);
+        share.cancel_ms = None;
+        share.hung = vec![share.path(0)];
+        share.open(0);
+        share.rt.leave_tree(at_ms(share.now));
+        if through_a_local_folder {
+            let local = PreparedTreeFixture::new("stuck-away-local");
+            let source = SyntheticSource::new(local.root_path().to_path_buf(), vec![]);
+            let generation = share.pane.generation();
+            let view = CompactView::default();
+            let root = ready_root(local.root_folder(), generation, &source, view);
+            share.now += 1_000;
+            share.rt.sync_root(Some(&root), at_ms(share.now));
+            share.rt.poll(Some(&root), at_ms(share.now));
+        }
+        // A minute later the user is back and opens the next folder.
+        share.now += 60_000;
+        share.settle();
+        share.open(1);
+        share.run(500);
+        assert_eq!(
+            share.ready(),
+            1,
+            "through a local folder: {through_a_local_folder}"
+        );
+    }
+}
+
+#[test]
+fn saved_rows_wait_for_folders_whose_share_does_not_answer() {
+    let mut share = Share::new("share-waiting", 2, 100);
+    share.open(0);
+    share.run(1_000);
+    assert!(!share.rt.waiting_for_rows());
+    // Lost: it waits for its reconnect, and then for that read.
+    share.signal(false, true, Signal::Lost);
+    share.settle();
+    assert_eq!(share.ready(), 0);
+    assert!(share.rt.waiting_for_rows());
+    share.hung = vec![share.path(0)];
+    share.run(35_000);
+    assert_eq!((share.ready(), share.env.borrow().in_flight()), (0, 1));
+    assert!(share.rt.waiting_for_rows());
+
+    // Its first read never answered. Only the user asks again.
+    let mut share = Share::new("share-waiting-first", 1, 100);
+    share.hung = vec![share.path(0)];
+    share.open(0);
+    share.run(16_000);
+    let status = share.rt.branch_status(&share.path(0));
+    assert!(matches!(status, Some(BranchStatus::Failed(_))));
+    assert!(share.rt.waiting_for_rows());
+    share.hung.clear();
+    share.run(30_000);
+    share.refresh();
+    share.run(1_000);
+    assert_eq!(share.ready(), 1);
+    assert!(!share.rt.waiting_for_rows());
+
+    // An answer, even a refusal, ends the wait.
+    let mut share = Share::new("share-refused", 1, 100);
+    share.open(0);
+    let read = share.env.borrow().latest_read_for(&share.path(0)).unwrap();
+    read.complete_err(io::ErrorKind::PermissionDenied.into());
+    share.settle();
+    let status = share.rt.branch_status(&share.path(0));
+    assert!(matches!(status, Some(BranchStatus::Failed(_))));
+    assert!(!share.rt.waiting_for_rows());
+}
+
+#[test]
 fn one_folder_opened_during_a_quarantine_is_read_when_it_ends() {
     let mut share = Share::new("share-quarantine-one", 2, 100);
     share.hung = vec![share.path(0)];

@@ -64,7 +64,7 @@ plus the recheck that follows, usually a few frames. Without a working watch
 that means until a manual refresh; the rows are then equally old. The reader's
 own limits, such as a swapped parent folder, apply as well.
 
-## Bounds at toolkit pin `cd17c64e`
+## Bounds at toolkit pin `480d3c9b`
 
 The 24,000,000-byte retained budget is split as follows, in decimal bytes:
 
@@ -105,7 +105,7 @@ aspect fit within the requested device square and the pinned `Picture::draw`
 rounding its device dimensions, with `gfx::prepare_image` using
 `try_reserve_exact(4*w*h)` on an empty vector. Recheck on toolkit changes.
 Rechecked 2026-12-23 at pin `480d3c9b`: `picture.rs`, `gfx/painted.rs` (`prepare_image`) and
-`mdshared_text::image` are unchanged since `c8e3eaee`, so the bound stands. Its JPEG decoder moved to
+`mdshared_text::image` are unchanged since `cd17c64e`, so the bound stands. Its JPEG decoder moved to
 `zune-jpeg` 0.5.17, which can return a partial picture for damaged data that used to be refused.
 Do not draw the borrowed picture into a larger destination. The counter is
 not a heap measurement: the 96,000 bytes are an allowance for slot, key and
