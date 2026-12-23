@@ -98,6 +98,7 @@ fn ready_folder(
     fs::write(fixture.0.join("alpha.txt"), b"hello").unwrap();
     fs::write(fixture.0.join("beta.txt"), b"world!").unwrap();
     fs::write(fixture.0.join(".hidden"), b"secret").unwrap();
+    hide(&fixture.0.join(".hidden"));
     app.begin_navigation(folder(base.clone()), None, Instant::now());
     finish(&mut app, &rx);
     let mut host = Host::new(&mut app);

@@ -104,6 +104,9 @@ rechecks one that did not decode. A retry that does not fit waits.
 aspect fit within the requested device square and the pinned `Picture::draw`
 rounding its device dimensions, with `gfx::prepare_image` using
 `try_reserve_exact(4*w*h)` on an empty vector. Recheck on toolkit changes.
+Rechecked 2026-12-23 at pin `480d3c9b`: `picture.rs`, `gfx/painted.rs` (`prepare_image`) and
+`mdshared_text::image` are unchanged since `c8e3eaee`, so the bound stands. Its JPEG decoder moved to
+`zune-jpeg` 0.5.17, which can return a partial picture for damaged data that used to be refused.
 Do not draw the borrowed picture into a larger destination. The counter is
 not a heap measurement: the 96,000 bytes are an allowance for slot, key and
 queue structures, not instrumentation of allocator rounding, closures,

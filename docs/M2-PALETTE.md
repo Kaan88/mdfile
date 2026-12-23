@@ -25,8 +25,9 @@ whose feature does not exist are not listed.
 Typing ranks with `mdshared_app::fuzzy`. The toolkit ranks labels only, so
 `search` scores the labels and the synonyms itself and hands over a literal list,
 best match first. A synonym matches from the start of any of its words; a label
-that holds the same word wins. Spaces around the query do not count. As in the toolkit's own ranking, there are no group
-headers while a query is typed. Mockup 12 draws them.
+that holds the same word wins. Spaces around the query and extra ones between its
+words do not count, and typing one keeps the chosen row. As in the toolkit's own
+ranking, there are no group headers while a query is typed. Mockup 12 draws them.
 
 Every key printed beside a command works without the palette, and a test compares
 the two. Two keys were missing and are added here: **Ctrl+H** (hidden items; ignored
@@ -71,8 +72,8 @@ need a new field in its format.
   The first Down chooses the row the highlight is on. Any other step, a hover that moves
   the highlight, a press on a row, wherever it ends, and a screen reader's focus choose
   too. A mouse press ends when the rows change under it.
-- A press on the ⋯ button that does not open the card changes nothing: Enter works on
-  the rows as before.
+- A press on the ⋯ button that does not open the card changes nothing: the focus stays
+  where it was, and Enter does there what it did before.
 - Only plain Enter chooses. Losing the window's focus closes the card and forgets held
   buttons, whose releases may go elsewhere.
 - A drive that changed while the card was open blocks commands and places that
@@ -125,10 +126,11 @@ cargo test --locked -p mdfile --bin mdfile --features measure-m1
 
 Each fix from the two reviews was also taken out on its own to see its test fail.
 
-The Windows run on `4b47e72` failed in `hidden_items_are_a_setting_of_the_window`. The
-likely cause: a watch event can hand a pending view to a background read, and
-`view_pending()` said false until that read ended. It now says true, which also keeps
-a reveal from giving up too early. Windows has not run since.
+The Windows runs on `4b47e72` and `d751b45` failed in tests, not in the app. Three
+hidden-item tests used a name with a leading dot, which hides a file only on Unix; the
+fixtures now set the hidden attribute on Windows (`hide`). The fourth,
+`retired_back_slot_cannot_restore_selection_scroll_or_hidden_view`, changed the pane
+behind the history's back; it now goes to a hidden target, as the app does.
 
 `completed_selection_survives_paused_remap_at_switch_and_expiry` and
 `page_review_empty_refresh_cancels_resize_and_scroll_capture` fail in some runs

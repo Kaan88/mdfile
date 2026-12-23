@@ -105,6 +105,7 @@ fn going_up_from_a_hidden_folder_shows_it_until_the_user_says_otherwise() {
     let (fixture, mut app, mut host, base, calls) = ready_folder("palette-hidden-up");
     let dot = base.join_segment(".dot");
     fs::create_dir(fixture.0.join(".dot")).unwrap();
+    hide(&fixture.0.join(".dot"));
     // Turned off while the parent is still being filtered: nothing is left to select.
     go(&mut app, &mut host, dot.clone());
     host.event(&mut app, chord(CommandId::Up));

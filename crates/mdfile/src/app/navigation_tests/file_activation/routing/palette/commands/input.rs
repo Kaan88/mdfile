@@ -43,6 +43,67 @@ fn a_space_after_the_word_finds_the_same_command() {
     no_launch(app, calls);
 }
 
+#[test]
+fn a_space_keeps_the_row_the_user_chose() {
+    let (_fixture, mut app, mut host, _base, calls) = ready_folder("palette-space-row");
+    host.event(&mut app, f1());
+    type_str(&mut app, &mut host, "sort");
+    let first = app.commands.selected_id();
+    host.event(&mut app, down());
+    host.event(&mut app, down());
+    let chosen = app.commands.selected_id();
+    assert_ne!(chosen, first);
+    // Typed, committed by an IME, and taken back.
+    type_str(&mut app, &mut host, " ");
+    assert_eq!(app.commands.selected_id(), chosen);
+    host.event(&mut app, Event::Text(" ".into()));
+    assert_eq!(app.commands.selected_id(), chosen);
+    host.event(&mut app, key(KeyName::Backspace, Mods::default()));
+    assert_eq!(app.commands.selected_id(), chosen);
+    // A letter makes it another search, which starts at its best match.
+    type_str(&mut app, &mut host, "b");
+    assert_eq!(app.commands.selected_id(), first);
+    host.event(&mut app, esc());
+
+    // The same in an empty box.
+    host.event(&mut app, f1());
+    host.event(&mut app, down());
+    let chosen = app.commands.selected_id();
+    type_str(&mut app, &mut host, " ");
+    assert_eq!(app.commands.selected_id(), chosen);
+    no_launch(app, calls);
+
+    // A row nobody chose stays that way: Enter does not run it.
+    let (_fixture, mut app, mut host, calls) = displaced("palette-space-displaced");
+    let landed = app.commands.selected_id();
+    type_str(&mut app, &mut host, " ");
+    assert_eq!(app.commands.selected_id(), landed);
+    host.event(&mut app, enter());
+    assert!(app.commands.is_open());
+    no_launch(app, calls);
+}
+
+#[test]
+fn spaces_between_words_count_once() {
+    let (_fixture, mut app, mut host, _base, calls) = ready_folder("palette-spaces");
+    for (once, twice) in [
+        ("new tab", "new  tab"),
+        ("select all", " select   all "),
+        ("hide sidebar", "hide  sidebar"),
+    ] {
+        host.event(&mut app, f1());
+        type_str(&mut app, &mut host, once);
+        let rows = app.commands.listed_ids();
+        assert!(!rows.is_empty(), "{once}");
+        host.event(&mut app, esc());
+        host.event(&mut app, f1());
+        type_str(&mut app, &mut host, twice);
+        assert_eq!(app.commands.listed_ids(), rows, "{twice:?}");
+        host.event(&mut app, esc());
+    }
+    no_launch(app, calls);
+}
+
 /// "grid" in Grid view: the best match is where the user already is, so it cannot run.
 fn displaced(tag: &str) -> (Fixture, MdfileApp, Host, mpsc::Receiver<PathBuf>) {
     let (fixture, mut app, mut host, _base, calls) = ready_folder(tag);
@@ -278,6 +339,59 @@ fn a_press_on_the_button_that_opens_nothing_leaves_enter_alone() {
             "{tag}"
         );
         no_launch(app, calls);
+    }
+}
+
+#[test]
+fn a_press_on_the_button_that_opens_nothing_leaves_the_focus_alone() {
+    for from in ["sidebar", "address"] {
+        for button in [Button::Right, Button::Middle, Button::Left] {
+            let (_fixture, mut app, mut host, base, calls) =
+                ready_folder(&format!("palette-button-{from}-{button:?}"));
+            // A file is selected, so an Enter that reached the rows would open it.
+            host.click(&mut app, 2, 1);
+            paint_all(&mut app, &mut host);
+            let child = base.join_segment("child");
+            if from == "sidebar" {
+                host.event(
+                    &mut app,
+                    key(
+                        KeyName::F(6),
+                        Mods {
+                            shift: true,
+                            ..Mods::default()
+                        },
+                    ),
+                );
+                assert_eq!(app.region(), Region::Sidebar);
+            } else {
+                host.edit_address(&mut app);
+                type_str(&mut app, &mut host, &child.to_path_buf().to_string_lossy());
+            }
+            paint_all(&mut app, &mut host);
+            let before = (app.region(), app.address.active(), app.details_disarmed);
+            let r = app.command_button_rect(host.size.0).unwrap();
+            host.event(&mut app, press(r.cx(), r.cy(), button));
+            // The left button is let go elsewhere; the others open nothing anyway.
+            let x = if button == Button::Left {
+                r.cx() - 200.
+            } else {
+                r.cx()
+            };
+            host.event(&mut app, release(x, r.cy(), button));
+            paint_all(&mut app, &mut host);
+            assert!(!app.commands.is_open() && !app.commands.busy());
+            let after = (app.region(), app.address.active(), app.details_disarmed);
+            assert_eq!(after, before, "{from} {button:?}");
+            host.event(&mut app, enter());
+            assert!(!app.tabs.file_pending, "{from} {button:?}");
+            if from == "address" {
+                assert!(address_closes(&mut app, &mut host, Duration::from_secs(5)));
+                settle(&mut app, &mut host);
+                assert_eq!(app.address.base().as_folder(), Some(&child));
+            }
+            no_launch(app, calls);
+        }
     }
 }
 
