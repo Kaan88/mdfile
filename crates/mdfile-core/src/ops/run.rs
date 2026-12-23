@@ -141,6 +141,8 @@ pub struct Outcome {
     pub renamed: usize,
     pub created_dirs: usize,
     pub deleted_sources: usize,
+    /// Items that went to the Recycle Bin, each with a ticket in the journal.
+    pub recycled: usize,
     pub skipped: Vec<Skipped>,
     /// What planning refused, with its reasons. An item another selected folder
     /// already covers is not listed: it was done with that folder.
@@ -149,7 +151,8 @@ pub struct Outcome {
     pub losses: Vec<Loss>,
     pub failed: Vec<Failed>,
     /// Real-name files whose ownership or contents could not be established.
-    /// Kept and reported, never deleted on metadata alone (review §4).
+    /// Kept and reported, never deleted on metadata alone (review §4). For the Recycle
+    /// Bin: items that are neither at their place nor known to be in the bin.
     pub uncertain: Vec<PathBuf>,
     /// Sources that planned to move but remain (their verified copies may
     /// exist at the destination).
@@ -278,6 +281,9 @@ impl<'a> Engine<'a> {
         now: Instant,
         control: &mut dyn JobControl,
     ) -> Result<Outcome, RunError> {
+        if plan.kind == super::OpKind::Recycle {
+            return super::recycle::execute(self.fs, plan, journal_path, now, control);
+        }
         let mut steps: Vec<(usize, Step)> = plan.steps.iter().cloned().enumerate().collect();
         let mut outcome = Outcome::default();
         self.resuming = false;
@@ -481,6 +487,11 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
+                Step::Recycle { source, .. } => fail_item(
+                    &mut outcome,
+                    source,
+                    "only a delete to the Recycle Bin has such a step",
+                ),
                 Step::RemoveDirIfEmpty { path, times, attrs } => {
                     if run_remove_dir_if_empty(
                         self.fs,
@@ -672,6 +683,9 @@ impl<'a> Engine<'a> {
             return Err(RunError::Plan(
                 "the job was cancelled by request; start it again instead of resuming".to_string(),
             ));
+        }
+        if reconciliation.kind == super::OpKind::Recycle {
+            return super::recycle::resume(self.fs, reconciliation, journal_path, now, control);
         }
         self.resuming = true;
         self.not_ours.clear();
@@ -935,6 +949,7 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
+                Step::Recycle { .. } => ResumeAction::Run,
                 Step::RemoveDirIfEmpty { .. } => match found.verdict {
                     StepVerdict::Completed => ResumeAction::Recorded,
                     _ => ResumeAction::Run,
@@ -1351,6 +1366,11 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
+                (_, Step::Recycle { source, .. }) => fail_item(
+                    &mut outcome,
+                    source,
+                    "only a delete to the Recycle Bin has such a step",
+                ),
                 (_, Step::RemoveDirIfEmpty { path, times, attrs }) => {
                     if run_remove_dir_if_empty(
                         self.fs,
@@ -3150,7 +3170,7 @@ fn report_unflushed(outcome: &mut Outcome, unflushed_copies: &mut Vec<PathBuf>) 
 
 /// What the run leaves out and what it will lose, for its journal: a recovery or an
 /// undo must know it too.
-fn left_out_records(outcome: &Outcome) -> Vec<Record> {
+pub(super) fn left_out_records(outcome: &Outcome) -> Vec<Record> {
     let left_out = |items: &[Skipped], by_choice| {
         items
             .iter()
@@ -3175,7 +3195,7 @@ fn left_out_records(outcome: &Outcome) -> Vec<Record> {
 /// `Done` line, and the final flush. A failure anywhere here leaves
 /// `completed` false — a caller must never see a completed claim the journal
 /// cannot prove.
-fn finish_run(
+pub(super) fn finish_run(
     fs: &mut dyn Fs,
     journal: &mut JournalWriter,
     mut outcome: Outcome,
@@ -3283,7 +3303,7 @@ fn keep_both_destination(fs: &mut dyn Fs, destination: &Path) -> Option<PathBuf>
     None
 }
 
-fn journal_error(error: io::Error) -> RunError {
+pub(super) fn journal_error(error: io::Error) -> RunError {
     RunError::Journal(error.to_string())
 }
 
@@ -3291,14 +3311,14 @@ fn plan_error(error: PlanError) -> RunError {
     RunError::Plan(error.to_string())
 }
 
-fn fail_item(outcome: &mut Outcome, path: &Path, reason: &str) {
+pub(super) fn fail_item(outcome: &mut Outcome, path: &Path, reason: &str) {
     outcome.failed.push(Failed {
         path: path.to_path_buf(),
         reason: reason.to_string(),
     });
 }
 
-fn fail_journal(outcome: &mut Outcome, path: &Path, error: io::Error) {
+pub(super) fn fail_journal(outcome: &mut Outcome, path: &Path, error: io::Error) {
     // A journal write or flush failure stops destructive work; the failed
     // item carries the reason, and the failed writer makes every later
     // journal boundary fail the same way.

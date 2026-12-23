@@ -51,6 +51,8 @@ pub enum Request {
     Rename { path: PathBuf, new_name: String },
     /// Create one new folder.
     NewFolder { parent: PathBuf, name: String },
+    /// Send the items to the Recycle Bin. What it does not take stays where it is.
+    Recycle { items: Vec<PathBuf> },
 }
 
 impl Request {
@@ -61,6 +63,7 @@ impl Request {
             Request::Move { .. } => super::OpKind::Move,
             Request::Rename { .. } => super::OpKind::Rename,
             Request::NewFolder { .. } => super::OpKind::NewFolder,
+            Request::Recycle { .. } => super::OpKind::Recycle,
         }
     }
 
@@ -69,6 +72,7 @@ impl Request {
             Request::Copy { sources, .. } | Request::Move { sources, .. } => sources.clone(),
             Request::Rename { path, .. } => vec![path.clone()],
             Request::NewFolder { parent, .. } => vec![parent.clone()],
+            Request::Recycle { items } => items.clone(),
         }
     }
 }
@@ -133,6 +137,17 @@ pub enum Step {
         times: Times,
         attrs: Attrs,
     },
+    /// Send one item, with all it holds, to the Recycle Bin of its volume.
+    Recycle {
+        /// The item's real path, links and `subst` drives resolved.
+        source: PathBuf,
+        source_identity: FileIdentity,
+        /// Everything in it, for the bin's quota.
+        size: u64,
+        /// A file's modified date, to see on restoring whether it changed in the bin.
+        /// `None` for a folder.
+        modified: Option<i64>,
+    },
 }
 
 impl Step {
@@ -145,7 +160,7 @@ impl Step {
             | Step::RemoveDirIfEmpty { path, .. } => path,
             Step::CopyFile { destination, .. } => destination,
             Step::Rename { to, .. } => to,
-            Step::DeleteSource { source, .. } => source,
+            Step::DeleteSource { source, .. } | Step::Recycle { source, .. } => source,
         }
     }
 
@@ -172,7 +187,7 @@ impl Step {
             }
             | Step::Rename { to: path, .. }
             | Step::RemoveDirIfEmpty { path, .. } => path.starts_with(root),
-            Step::DeleteSource { .. } => false,
+            Step::DeleteSource { .. } | Step::Recycle { .. } => false,
         }
     }
 
@@ -237,7 +252,7 @@ impl Step {
                 moved
             }
             Step::RemoveDirIfEmpty { path, .. } => swap(path, old_prefix, new_prefix),
-            Step::DeleteSource { .. } => false,
+            Step::DeleteSource { .. } | Step::Recycle { .. } => false,
         }
     }
 
@@ -303,6 +318,18 @@ impl Step {
                 times.modified,
                 attrs.only(Attrs::KEPT_BY_FOLDERS).bits()
             ),
+            Step::Recycle {
+                source,
+                source_identity,
+                size,
+                modified,
+            } => format!(
+                "{{\"t\":\"bin\",\"src\":{},\"srcid\":{},\"size\":{},\"modified\":{}}}",
+                json_path(source)?,
+                identity_field(Some(*source_identity)),
+                size,
+                modified.map_or_else(|| "null".to_string(), |time| time.to_string())
+            ),
         })
     }
 
@@ -350,6 +377,12 @@ impl Step {
                 path: path("path")?,
                 times: times()?,
                 attrs: attrs(),
+            }),
+            "bin" => Some(Step::Recycle {
+                source: path("src")?,
+                source_identity: super::journal::field_identity_public(json, "srcid")?,
+                size: super::journal::field_u64_public(json, "size")?,
+                modified: super::journal::field_i64_public(json, "modified"),
             }),
             _ => None,
         }
@@ -401,6 +434,55 @@ pub enum Refusal {
     NameNotUnicode,
     /// The file is larger than the destination volume can hold in one file.
     TooLargeForVolume,
+    /// The Recycle Bin would not, or might not, take it. It stays; deleting it for good
+    /// is a different request with its own question (PLAN §3.8).
+    NotRecyclable(NotRecyclable),
+}
+
+/// Why an item is not sent to the Recycle Bin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotRecyclable {
+    /// The volume has no bin.
+    NoBin,
+    /// The bin is turned off there.
+    BinOff,
+    /// Larger than everything the bin may hold.
+    TooLarge { size: u64, capacity: u64 },
+    /// More than what is left of the bin. Windows would make room by deleting what has
+    /// been in it longest, for good.
+    NoRoom { size: u64, room: u64 },
+    /// A link: whether the bin takes the link or what it leads to is not established.
+    Link,
+    /// A cloud placeholder, or a folder with one in it: its content is not on this PC.
+    Placeholder,
+    /// A whole volume.
+    Volume,
+    /// In a Recycle Bin already.
+    InTheBin,
+    /// Something needed to answer could not be read.
+    Unclear(String),
+}
+
+impl NotRecyclable {
+    fn reason(&self) -> String {
+        match self {
+            NotRecyclable::NoBin => "this drive has no Recycle Bin".to_string(),
+            NotRecyclable::BinOff => "the Recycle Bin is turned off on this drive".to_string(),
+            NotRecyclable::TooLarge { size, capacity } => {
+                format!("it has {size} bytes, and the Recycle Bin holds {capacity} at most")
+            }
+            NotRecyclable::NoRoom { size, room } => {
+                format!("it has {size} bytes, and the Recycle Bin has room for {room} more")
+            }
+            NotRecyclable::Link => "it is a link".to_string(),
+            NotRecyclable::Placeholder => {
+                "it is, or holds, a cloud file that is not on this PC".to_string()
+            }
+            NotRecyclable::Volume => "it is a whole drive".to_string(),
+            NotRecyclable::InTheBin => "it is in a Recycle Bin already".to_string(),
+            NotRecyclable::Unclear(what) => format!("it is not clear that this can work: {what}"),
+        }
+    }
 }
 
 impl Refusal {
@@ -447,6 +529,9 @@ impl Refusal {
             }
             Refusal::TooLargeForVolume => {
                 "refused: the destination's file system cannot hold a file this large".to_string()
+            }
+            Refusal::NotRecyclable(why) => {
+                format!("not sent to the Recycle Bin: {}", why.reason())
             }
         }
     }
@@ -629,7 +714,7 @@ impl Plan {
 /// and once per file only where the destination cannot hold named streams, which an
 /// enumeration does not report (review §11).
 pub struct Planner<'a> {
-    fs: &'a mut dyn Fs,
+    pub(super) fs: &'a mut dyn Fs,
 }
 
 impl<'a> Planner<'a> {
@@ -657,6 +742,7 @@ impl<'a> Planner<'a> {
             } => self.plan_copy_or_move(sources, destination_dir, Mode::Move),
             Request::Rename { path, new_name } => self.plan_rename(path, new_name),
             Request::NewFolder { parent, name } => self.plan_new_folder(parent, name),
+            Request::Recycle { items } => self.plan_recycle(items),
         }
     }
 
@@ -1294,7 +1380,7 @@ impl<'a> Planner<'a> {
     /// was selected first (review §6: deduplicate overlapping selections). The folder a
     /// source is in is resolved through links and aliases; the source itself is not,
     /// because a selected link does not contain what it points at.
-    fn covering_sources(&mut self, sources: &[PathBuf]) -> Vec<Option<PathBuf>> {
+    pub(super) fn covering_sources(&mut self, sources: &[PathBuf]) -> Vec<Option<PathBuf>> {
         if sources.len() < 2 {
             return vec![None; sources.len()];
         }

@@ -43,6 +43,12 @@
 //! none of it is durable. A later [`FakeFs::crash`] still takes it away, which is how
 //! the suites tell a flushed copy from one that only looked finished.
 //!
+//! The Recycle Bin ([`Bin`]) is a folder of its volume, `$Recycle.Bin`, as on Windows:
+//! an item in it is a `$R…` entry with a `$I…` file beside it that names where it came
+//! from. A volume has one only after [`FakeFs::add_bin`]. [`FakeFs::bin_does`] makes
+//! Windows misbehave for one item. A process that dies halfway through a batch
+//! ([`FakeFs::kill_mid_copy_at`]) has moved the first half of it.
+//!
 //! Determinism: `BTreeMap` everywhere and never a `HashMap`, no threads, no real
 //! clock. Fixture entries created without an explicit time get
 //! `Times { created: 1000, modified: 1000 }`. What the operation itself creates, and
@@ -55,6 +61,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use super::bin::{Bin, BinFault, BinRoom, BinState, BinTicket, RecycleItem, Recycled};
 use super::fs::{
     Attrs, ContentFingerprint, CopyProgress, DirEntry, FileIdentity, FileInfo, Flow, Fs, Hold,
     JournalLine, Reparse, Times, VolumeCaps, VolumeId, VolumeInfo,
@@ -187,6 +194,33 @@ struct Mutation {
     apply: Box<dyn FnOnce(&mut FakeFs)>,
 }
 
+/// The bin of one volume.
+#[derive(Clone, Copy, Debug)]
+struct FakeBin {
+    capacity: u64,
+    on: bool,
+}
+
+/// How Windows misbehaves with one item sent to the bin; see [`FakeFs::bin_does`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinTrouble {
+    /// It says no, and the item stays.
+    Refuses,
+    /// It deletes the item for good and names nothing in the bin.
+    Destroys,
+    /// It moves the item and says that it failed.
+    LiesAboutFailing,
+    /// It moves the item and says that it never got to it.
+    LiesAboutNotStarting,
+    /// The helper stops answering before it touches the item, and is ended.
+    HangsBefore,
+    /// The helper stops answering once the item is in the bin, and is ended.
+    HangsAfter,
+    /// The helper stops answering and cannot be ended: it moves the item only later, with
+    /// [`FakeFs::late_recycle`].
+    Lingers,
+}
+
 /// One entry of [`FakeFs::tree`], in path-sorted order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FakePathInfo {
@@ -245,6 +279,13 @@ pub struct FakeFs {
     approximate: BTreeSet<String>,
     /// Set while a call armed with [`FakeFs::kill_mid_copy_at`] runs.
     cut_copy: bool,
+    /// The volumes with a Recycle Bin, by root.
+    bins: BTreeMap<String, FakeBin>,
+    /// See [`FakeFs::bin_does`].
+    bin_trouble: BTreeMap<String, BinTrouble>,
+    next_payload: usize,
+    /// How many items each call to the bin carried.
+    batches: Vec<usize>,
     next_volume_id: u64,
 }
 
@@ -278,6 +319,10 @@ impl FakeFs {
             open_elsewhere: BTreeSet::new(),
             approximate: BTreeSet::new(),
             cut_copy: false,
+            bins: BTreeMap::new(),
+            bin_trouble: BTreeMap::new(),
+            next_payload: 1,
+            batches: Vec::new(),
             crashed: false,
             next_volume_id: 1,
         }
@@ -510,6 +555,92 @@ impl FakeFs {
             self.open_elsewhere.insert(key);
         } else {
             self.open_elsewhere.remove(&key);
+        }
+    }
+    // ---- the Recycle Bin ----
+    /// Give the volume at `root` a Recycle Bin that holds `capacity` bytes.
+    pub fn add_bin(&mut self, root: &str, capacity: u64) {
+        let root = fixture_norm(root);
+        self.create_dir(&format!("{root}/{BIN}"));
+        self.bins.insert(root, FakeBin { capacity, on: true });
+    }
+    /// Turn the bin at `root` on or off, as its properties do.
+    pub fn switch_bin(&mut self, root: &str, on: bool) {
+        self.fixture_bin(root).on = on;
+    }
+    /// Change how much the bin at `root` holds.
+    pub fn resize_bin(&mut self, root: &str, capacity: u64) {
+        self.fixture_bin(root).capacity = capacity;
+    }
+    fn fixture_bin(&mut self, root: &str) -> &mut FakeBin {
+        self.bins
+            .get_mut(&fixture_norm(root))
+            .unwrap_or_else(|| panic!("fake fixture: no bin on {root}"))
+    }
+    /// Delete everything in the bin at `root` for good.
+    pub fn empty_bin(&mut self, root: &str) {
+        let inside = format!("{}/{BIN}/", fixture_norm(root));
+        self.nodes.retain(|key, _| !key.starts_with(&inside));
+    }
+    /// What Windows does the next time `path` is sent to the bin. Once.
+    pub fn bin_does(&mut self, path: &str, trouble: BinTrouble) {
+        self.bin_trouble.insert(fixture_norm(path), trouble);
+    }
+    /// The move that a helper which could not be ended makes after all.
+    pub fn late_recycle(&mut self, path: &str) {
+        let key = self.fixture_key(path);
+        self.move_to_bin(&key, Path::new(path));
+    }
+    /// What is in the bin at `root`: each item's name there and where it came from.
+    pub fn in_the_bin(&self, root: &str) -> Vec<(String, String)> {
+        let inside = format!("{}/{BIN}/", fixture_norm(root));
+        self.nodes
+            .keys()
+            .filter_map(|key| key.strip_prefix(&inside))
+            .filter(|name| name.starts_with("$R") && !name.contains('/'))
+            .map(|name| {
+                let record = self.nodes.get(&format!("{inside}{}", record_name(name)));
+                let from = record.map(|node| String::from_utf8_lossy(&node.content).into_owned());
+                (name.to_string(), from.unwrap_or_default())
+            })
+            .collect()
+    }
+    /// How many items each call to the bin carried.
+    pub fn batches(&self) -> &[usize] {
+        &self.batches
+    }
+    fn move_to_bin(&mut self, key: &str, original: &Path) -> BinTicket {
+        let root = volume_of_key(key).to_string();
+        let extension = Path::new(key)
+            .extension()
+            .map(|extension| format!(".{}", extension.to_string_lossy()))
+            .unwrap_or_default();
+        let payload = format!("$R{:06}{extension}", self.next_payload);
+        self.next_payload += 1;
+        let identity = self.nodes[key].identity;
+        self.move_subtree(key, &format!("{root}/{BIN}/{payload}"));
+        if let Some((parent, _)) = split_last(key) {
+            self.touch(parent);
+        }
+        let deleted = self.tick();
+        let mut record = Node::file(
+            self.alloc_identity(&root),
+            original.to_string_lossy().as_bytes().to_vec(),
+            None,
+            Times {
+                created: deleted,
+                modified: deleted,
+            },
+            Attrs::default(),
+        );
+        record.durable = Some(record.content.clone());
+        self.nodes
+            .insert(format!("{root}/{BIN}/{}", record_name(&payload)), record);
+        BinTicket {
+            identity,
+            original: original.to_path_buf(),
+            payload,
+            deleted: Some(deleted),
         }
     }
     // ---- fault injection ----
@@ -886,11 +1017,13 @@ impl FakeFs {
         self.resolve_norm(&norm)
             .unwrap_or_else(|| panic!("fake fixture: {path:?} does not resolve"))
     }
-    /// Every content byte held on a volume; directories hold nothing.
+    /// Every content byte held at or below `key`, a volume's root or any other entry;
+    /// directories hold nothing.
     fn used_bytes(&self, root: &str) -> u64 {
         let mut total = 0u64;
+        let inside = format!("{root}/");
         for (key, node) in &self.nodes {
-            if volume_of_key(key) == root && !node.is_dir {
+            if (key == root || key.starts_with(&inside)) && !node.is_dir {
                 let streams: u64 = node.streams.iter().map(|(_, c)| c.len() as u64).sum();
                 total += node.content.len() as u64 + streams;
             }
@@ -1345,6 +1478,132 @@ impl FakeFs {
             .union(attrs.only(Attrs::KEPT_BY_FOLDERS));
         Ok(())
     }
+    fn bin_room_impl(&mut self, path: &Path) -> io::Result<BinRoom> {
+        let key = self
+            .resolve(path)
+            .and_then(|key| self.follow(key))
+            .ok_or_else(not_found)?;
+        let root = volume_of_key(&key);
+        let state = match self.bins.get(root) {
+            None => BinState::Missing,
+            Some(bin) if !bin.on => BinState::Off,
+            Some(bin) => BinState::Open {
+                capacity: bin.capacity,
+                held: self.used_bytes(&format!("{root}/{BIN}")),
+            },
+        };
+        Ok(BinRoom {
+            volume: self.volumes[root].id,
+            state,
+        })
+    }
+    fn recycle_impl(&mut self, items: &[RecycleItem]) -> Result<Vec<Recycled>, BinFault> {
+        self.batches.push(items.len());
+        let half = items.len().div_ceil(2);
+        let mut results = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            if self.cut_copy && index == half {
+                return Err(BinFault::NotSent("the process died".to_string()));
+            }
+            if results
+                .iter()
+                .any(|result| !matches!(result, Recycled::Done(_)))
+            {
+                results.push(Recycled::NotReached);
+                continue;
+            }
+            let key = self
+                .resolve(&item.path)
+                .filter(|key| self.nodes[key].identity == item.identity);
+            let Some(key) = key else {
+                results.push(Recycled::Refused("it is another item now".to_string()));
+                continue;
+            };
+            // Windows would delete these for good; the guard says no in its name.
+            let bin = self.bins.get(volume_of_key(&key)).copied();
+            let size = self.used_bytes(&key);
+            if !bin.is_some_and(|bin| bin.on && size <= bin.capacity) {
+                results.push(Recycled::Refused("it would be permanent".to_string()));
+                continue;
+            }
+            let trouble = normalize(&item.path).and_then(|path| self.bin_trouble.remove(&path));
+            let unanswered = |ended| BinFault::Unknown {
+                reason: "Windows stopped answering".to_string(),
+                ended,
+            };
+            results.push(match trouble {
+                None => Recycled::Done(self.move_to_bin(&key, &item.path)),
+                Some(BinTrouble::Refuses) => Recycled::Refused("the file is in use".to_string()),
+                Some(BinTrouble::Destroys) => {
+                    let inside = format!("{key}/");
+                    self.nodes
+                        .retain(|other, _| *other != key && !other.starts_with(&inside));
+                    Recycled::Unknown("Windows named no item in the bin".to_string())
+                }
+                Some(BinTrouble::LiesAboutFailing) => {
+                    self.move_to_bin(&key, &item.path);
+                    Recycled::Refused("it failed".to_string())
+                }
+                Some(BinTrouble::LiesAboutNotStarting) => {
+                    self.move_to_bin(&key, &item.path);
+                    Recycled::NotReached
+                }
+                Some(BinTrouble::HangsBefore) => return Err(unanswered(true)),
+                Some(BinTrouble::HangsAfter) => {
+                    self.move_to_bin(&key, &item.path);
+                    return Err(unanswered(true));
+                }
+                Some(BinTrouble::Lingers) => return Err(unanswered(false)),
+            });
+        }
+        Ok(results)
+    }
+    fn find_recycled_impl(&mut self, item: &RecycleItem) -> io::Result<Option<BinTicket>> {
+        let from = normalize(&item.path).ok_or_else(not_found)?;
+        let root = volume_of_key(&from).to_string();
+        let found = self.in_the_bin(&root).into_iter().find(|(name, original)| {
+            self.nodes[&format!("{root}/{BIN}/{name}")].identity == item.identity
+                && normalize(Path::new(original)).as_ref() == Some(&from)
+        });
+        Ok(found.map(|(payload, _)| BinTicket {
+            identity: item.identity,
+            original: item.path.clone(),
+            deleted: self
+                .nodes
+                .get(&format!("{root}/{BIN}/{}", record_name(&payload)))
+                .map(|record| record.times.created),
+            payload,
+        }))
+    }
+    /// The key of the ticket's item, while the bin holds it.
+    fn payload_key(&self, ticket: &BinTicket) -> Option<String> {
+        let original = normalize(&ticket.original)?;
+        let key = format!("{}/{BIN}/{}", volume_of_key(&original), ticket.payload);
+        (self.nodes.get(&key)?.identity == ticket.identity).then_some(key)
+    }
+    fn restore_impl(&mut self, ticket: &BinTicket, to: &Path) -> io::Result<()> {
+        let key = self.payload_key(ticket).ok_or_else(not_found)?;
+        self.rename_noreplace_impl(Path::new(&key), to)
+    }
+    fn clear_record_impl(&mut self, ticket: &BinTicket) -> io::Result<()> {
+        let original = normalize(&ticket.original).ok_or_else(not_found)?;
+        let folder = format!("{}/{BIN}", volume_of_key(&original));
+        if self
+            .nodes
+            .contains_key(&format!("{folder}/{}", ticket.payload))
+        {
+            return Err(io::Error::other("the bin still has an item of that name"));
+        }
+        let record = format!("{folder}/{}", record_name(&ticket.payload));
+        let ours = self
+            .nodes
+            .get(&record)
+            .is_some_and(|node| Some(node.times.created) == ticket.deleted);
+        if ours {
+            self.nodes.remove(&record);
+        }
+        Ok(())
+    }
     fn journal_open_impl(&mut self, path: &Path) -> io::Result<()> {
         let key = normalize(path).ok_or_else(not_found)?;
         if self.journals.get(&key).is_some_and(|store| store.elsewhere) {
@@ -1379,7 +1638,40 @@ impl FakeFs {
     }
 }
 /// Every disk call, counted and guarded: faults fire before any mutation.
+impl Bin for FakeFs {
+    fn bin_room(&mut self, path: &Path) -> io::Result<BinRoom> {
+        self.guarded(|fs| fs.bin_room_impl(path))
+    }
+    fn recycle(&mut self, items: &[RecycleItem]) -> Result<Vec<Recycled>, BinFault> {
+        let mut answer = None;
+        let sent = self.guarded(|fs| {
+            answer = Some(fs.recycle_impl(items));
+            Ok(())
+        });
+        // An injected failure hits before anything is sent.
+        answer.unwrap_or_else(|| {
+            let error = sent.expect_err("fake: the bin gave no answer");
+            Err(BinFault::NotSent(error.to_string()))
+        })
+    }
+    fn find_recycled(&mut self, item: &RecycleItem) -> io::Result<Option<BinTicket>> {
+        self.guarded(|fs| fs.find_recycled_impl(item))
+    }
+    fn in_bin(&mut self, ticket: &BinTicket) -> io::Result<bool> {
+        self.guarded(|fs| Ok(fs.payload_key(ticket).is_some()))
+    }
+    fn restore(&mut self, ticket: &BinTicket, to: &Path) -> io::Result<()> {
+        self.guarded(|fs| fs.restore_impl(ticket, to))
+    }
+    fn clear_record(&mut self, ticket: &BinTicket) -> io::Result<()> {
+        self.guarded(|fs| fs.clear_record_impl(ticket))
+    }
+}
+
 impl Fs for FakeFs {
+    fn bin(&mut self) -> Option<&mut dyn Bin> {
+        Some(self)
+    }
     fn stat(&mut self, path: &Path) -> io::Result<FileInfo> {
         self.guarded(|fs| fs.stat_impl(path))
     }
@@ -1502,6 +1794,14 @@ fn fnv_bytes(hash: &mut u64, bytes: &[u8]) {
         *hash ^= u64::from(byte);
         *hash = hash.wrapping_mul(0x100_0000_01b3);
     }
+}
+
+/// The Recycle Bin's folder on every volume that has one.
+const BIN: &str = "$Recycle.Bin";
+
+/// The bin's own record of the item called `payload` there.
+fn record_name(payload: &str) -> String {
+    format!("$I{}", payload.strip_prefix("$R").unwrap_or(payload))
 }
 
 /// The error every absent path produces.

@@ -15,6 +15,8 @@
 //! - **Rename** — rename back, if it is still the file the plan renamed. An old name
 //!   that is taken again is kept and listed (the "ask" of the table is the caller's
 //!   next step).
+//! - **Delete to the Recycle Bin** — put back exactly the journalled item; see
+//!   [`super::recycle`].
 //! - **New folder** — delete it if still empty; otherwise kept and listed.
 //!
 //! An interrupted run may have done more than its journal shows. What the disk proves
@@ -241,6 +243,12 @@ pub fn undo(
         )));
     }
     let earlier = EarlierUndo::read(fs, original_journal)?;
+    let recycled = entries.first().is_some_and(
+        |entry| matches!(&entry.record, Record::Header { kind } if *kind == super::OpKind::Recycle),
+    );
+    if recycled {
+        return super::recycle::undo(fs, original_journal, undo_journal, &entries, now);
+    }
     let mut header_kind = None;
     let mut plan_steps: Vec<Step> = Vec::new();
     let mut steps: Vec<ForwardStep> = Vec::new();
@@ -732,7 +740,7 @@ fn find_unrecorded(
                     found.removed_dirs.push((path.clone(), (*times, *attrs)));
                 }
             }
-            Step::ApplyDirTimes { .. } | Step::DeleteSource { .. } => {}
+            Step::ApplyDirTimes { .. } | Step::DeleteSource { .. } | Step::Recycle { .. } => {}
         }
     }
     found
@@ -1172,6 +1180,6 @@ impl Undoing<'_> {
     }
 }
 
-fn format_io(path: &Path, error: &io::Error) -> String {
+pub(super) fn format_io(path: &Path, error: &io::Error) -> String {
     format!("{}: {error}", path.display())
 }

@@ -50,6 +50,7 @@
 //! what keep a reused identity from being mistaken for the same file.
 
 use super::OpKind;
+use super::bin::BinTicket;
 use super::fs::{Attrs, FileIdentity, Fs, TIME_TOLERANCE_SECS, Times};
 use super::journal::{JournalEnd, Record, read_journal_checked, takeovers};
 use super::plan::{Loss, Step};
@@ -199,6 +200,9 @@ pub struct Reconciliation {
     /// source the intent already consumed (verdict `Completed`) still carries
     /// its record here: it is the proof of what authorized the deletion.
     pub delete_intents: BTreeMap<usize, DeleteIntentRecord>,
+    /// The items that are in the Recycle Bin, by step index: those the journal has a
+    /// ticket for, and those this pass found there.
+    pub tickets: BTreeMap<usize, BinTicket>,
 }
 
 /// Why a journal could not be reconciled.
@@ -354,6 +358,9 @@ struct StepFold {
     delete_intent: Option<DeleteIntentRecord>,
     cancelled: bool,
     failed: Option<String>,
+    /// The item was handed to Windows, and no later line says what came of it.
+    recycle_open: bool,
+    ticket: Option<BinTicket>,
 }
 
 /// Read-only against the world: stats, fingerprints and journal reads only.
@@ -480,6 +487,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
     }
 
     let mut steps = Vec::with_capacity(working.len());
+    let mut tickets = BTreeMap::new();
     // The names earlier steps have put something at, as most volumes compare them.
     let name_of = |path: &Path| path.to_string_lossy().to_lowercase();
     let mut used: BTreeSet<String> = BTreeSet::new();
@@ -537,6 +545,21 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
             }
             Step::ApplyDirTimes { path, times, attrs } => {
                 classify_dir_times(fs, path, *times, *attrs)
+            }
+            Step::Recycle {
+                source,
+                source_identity,
+                ..
+            } => {
+                let (verdict, ticket) = super::recycle::classify(
+                    fs,
+                    source,
+                    *source_identity,
+                    fold.recycle_open,
+                    &fold.ticket,
+                );
+                tickets.extend(ticket.map(|ticket| (index, ticket)));
+                verdict
             }
             _ if state == StepState::Completed => StepVerdict::Completed,
             // The name was taken before this step's turn, and both files are to be kept:
@@ -609,6 +632,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
         retargets,
         journal_path: journal_path.to_path_buf(),
         delete_intents: journal_facts.delete_intents,
+        tickets,
     })
 }
 
@@ -731,6 +755,19 @@ fn fold_record(
         Record::ItemFailed { step, reason } => {
             if let Some(fold) = folds.get_mut(*step) {
                 fold.failed = Some(reason.clone());
+                fold.recycle_open = false;
+            }
+        }
+        // What is not known stays open: the next look may find it.
+        Record::RecycleIntent { step } | Record::RecycleUnknown { step, .. } => {
+            if let Some(fold) = folds.get_mut(*step) {
+                fold.recycle_open = true;
+            }
+        }
+        Record::Recycled { step, ticket } => {
+            if let Some(fold) = folds.get_mut(*step) {
+                fold.recycle_open = false;
+                fold.ticket = Some(ticket.clone());
             }
         }
         Record::UncertainFile { path, .. } => {
@@ -766,6 +803,7 @@ fn fold_record(
         | Record::Plan { .. }
         | Record::Continues { .. }
         | Record::Undoes { .. }
+        | Record::Restored { .. }
         | Record::TakenOver { .. } => {}
     }
 }
@@ -806,6 +844,7 @@ fn step_completed(step: &Step, fold: &StepFold) -> bool {
         Step::DeleteSource { .. } => fold.source_deleted,
         Step::RemoveDirIfEmpty { .. } => fold.dir_removed,
         Step::ApplyDirTimes { .. } => fold.dir_times_applied,
+        Step::Recycle { .. } => fold.ticket.is_some(),
     }
 }
 
@@ -901,6 +940,20 @@ fn classify_step(
             source_identity,
         } => classify_delete_source(fs, source, *source_identity, fold, paired_copy_destination),
         Step::RemoveDirIfEmpty { path, .. } => classify_remove_dir(fs, path),
+        Step::Recycle {
+            source,
+            source_identity,
+            ..
+        } => {
+            super::recycle::classify(
+                fs,
+                source,
+                *source_identity,
+                fold.recycle_open,
+                &fold.ticket,
+            )
+            .0
+        }
     }
 }
 

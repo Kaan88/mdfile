@@ -342,6 +342,11 @@ pub trait CopyProgress {
 /// sits behind the same trait so a fault can hit the journal and the disk alike,
 /// and a journal write or flush failure stops destructive work.
 pub trait Fs {
+    /// The Recycle Bin of the volumes this reaches, if it can use one.
+    fn bin(&mut self) -> Option<&mut dyn super::bin::Bin> {
+        None
+    }
+
     // ---- reads (planning, execution rechecks, verification) ----
 
     /// One entry's metadata and identity: a link's own, never its target's.

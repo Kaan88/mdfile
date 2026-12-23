@@ -155,6 +155,19 @@ pub enum Record {
     /// A real-name file whose ownership or contents could not be established.
     /// It is kept and reported, never deleted on metadata alone (review §4).
     UncertainFile { step: usize, path: String },
+    /// Written and flushed before an item is handed to Windows for the Recycle Bin. A
+    /// step with this line and none of the next three may be anywhere: at its place, or
+    /// in the bin. Recovery looks before anything else happens.
+    RecycleIntent { step: usize },
+    /// The item is in the bin, under this ticket.
+    Recycled {
+        step: usize,
+        ticket: super::bin::BinTicket,
+    },
+    /// The item is neither at its place nor in the bin, or nobody could look.
+    RecycleUnknown { step: usize, reason: String },
+    /// An undo took the item with this ticket out of the bin and put it back.
+    Restored { ticket: super::bin::BinTicket },
     /// Last line. `completed` is true only when every planned step finished.
     Done { completed: bool },
 }
@@ -173,6 +186,8 @@ impl Record {
                 | Record::DirTimesApplied { .. }
                 | Record::Lost { .. }
                 | Record::ItemFailed { .. }
+                | Record::RecycleIntent { .. }
+                | Record::Recycled { .. }
         )
     }
 
@@ -201,6 +216,10 @@ impl Record {
             Record::Cancelled { .. } => "K",
             Record::ItemFailed { .. } => "!",
             Record::UncertainFile { .. } => "U",
+            Record::RecycleIntent { .. } => "O",
+            Record::Recycled { .. } => "Y",
+            Record::RecycleUnknown { .. } => "Q",
+            Record::Restored { .. } => "+",
             Record::Done { .. } => "Z",
         }
     }
@@ -424,11 +443,51 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
                 json_string(path)
             ));
         }
+        Record::RecycleIntent { step } => {
+            body.push_str(&format!("{{\"step\":{}}}", step));
+        }
+        Record::Recycled { step, ticket } => {
+            body.push_str(&format!("{{\"step\":{},{}}}", step, ticket_fields(ticket)?));
+        }
+        Record::RecycleUnknown { step, reason } => {
+            body.push_str(&format!(
+                "{{\"step\":{},\"reason\":{}}}",
+                step,
+                json_string(reason)
+            ));
+        }
+        Record::Restored { ticket } => {
+            body.push_str(&format!("{{{}}}", ticket_fields(ticket)?));
+        }
         Record::Done { completed } => {
             body.push_str(&format!("{{\"completed\":{}}}", completed));
         }
     }
     Ok(body)
+}
+
+fn ticket_fields(ticket: &super::bin::BinTicket) -> Result<String, NameNotRepresentable> {
+    Ok(format!(
+        "\"identity\":{},\"original\":{},\"payload\":{},\"deleted\":{}",
+        identity_json(ticket.identity),
+        path_to_json(&ticket.original)?,
+        json_string(&ticket.payload),
+        ticket
+            .deleted
+            .map_or_else(|| "null".to_string(), |time| time.to_string())
+    ))
+}
+
+fn field_ticket(payload: &str) -> Option<super::bin::BinTicket> {
+    Some(super::bin::BinTicket {
+        identity: field_identity(payload, "identity")?,
+        original: field_str(payload, "original")?.into(),
+        payload: field_str(payload, "payload")?,
+        deleted: match field_raw(payload, "deleted")?.as_str() {
+            "null" => None,
+            time => Some(time.parse().ok()?),
+        },
+    })
 }
 
 fn optional_identity(identity: Option<FileIdentity>) -> String {
@@ -788,6 +847,20 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
         "U" => Some(Record::UncertainFile {
             step: field_usize(payload, "step")?,
             path: field_str(payload, "path")?,
+        }),
+        "O" => Some(Record::RecycleIntent {
+            step: field_usize(payload, "step")?,
+        }),
+        "Y" => Some(Record::Recycled {
+            step: field_usize(payload, "step")?,
+            ticket: field_ticket(payload)?,
+        }),
+        "Q" => Some(Record::RecycleUnknown {
+            step: field_usize(payload, "step")?,
+            reason: field_str(payload, "reason")?,
+        }),
+        "+" => Some(Record::Restored {
+            ticket: field_ticket(payload)?,
         }),
         "Z" => Some(Record::Done {
             completed: field_bool(payload, "completed")?,

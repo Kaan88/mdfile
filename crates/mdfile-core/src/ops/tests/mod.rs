@@ -1894,4 +1894,5 @@ pub mod links_and_metadata;
 pub mod mutations;
 pub mod ownership;
 pub mod recovery;
+pub mod recycle;
 pub mod sweeps;
