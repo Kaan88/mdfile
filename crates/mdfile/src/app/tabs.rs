@@ -458,6 +458,7 @@ impl MdfileApp {
             self.tabs.file_cancelled = true;
         }
         self.pages.switch_tab();
+        self.thumbs.retire();
         self.details.suspend();
         if let (Some(id), Some(mut pane)) = (self.tabs.active.take(), self.pane.take()) {
             let address = self.address.base().as_folder().unwrap().clone();

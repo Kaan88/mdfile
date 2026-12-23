@@ -3,10 +3,12 @@
 A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-20):
 M0, M1 and the finished part of M2 (tabs, lazy restore, Details and Grid, status-bar view buttons,
 headless Tree projection and renderer) merge into `main` through #35. App code `d32b55e` passed
-`test.ps1` through `windows-ci`: 493 tests, the manual SMB probe ignored. Toolkit pin `c8e3eaee`.
+`test.ps1` through `windows-ci`: 493 tests, the manual SMB probe ignored. Toolkit pin `480d3c9b`
+(2026-12-23; that run and the M1 measurements used `c8e3eaee`).
 See [M1 measurements](docs/measurements/m1.md) for the startup misses and the outstanding cold
 boots. Not merged: the command palette (`m2/command-palette`), the live Tree controller
-(`m2/tree-runtime`, `m2/tree-snapshot`) and the thumbnail reader (#31).
+(`m2/tree-runtime`, `m2/tree-snapshot`). Grid thumbnails are live on `claude/m2-thumbnails`
+([reader](docs/M2-THUMB-READER.md), [controller](docs/M2-THUMB-CACHE.md)).
 For `test.ps1` use a temporary profile/settings,
 `MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, `MDFILE_SKIP_DISCOVERY=1`, Cargo offline.
 See README for the preview.**
@@ -250,7 +252,9 @@ was run and what was not, with the Windows version and the display scale. Result
   `markdown-shared-rs`, `sprawl` and `markdown-viewer-rs` (all public). For the toolkit, fetch
   and check out the pin: `git -C ref/markdown-shared-rs fetch --depth 400 origin main` then
   `git -C ref/markdown-shared-rs checkout 745a073`. Never edit, build or run cargo inside `ref/`.
-- M1 product code pins toolkit `c8e3eaee` for allocation-free numbered-name comparison; the spikes stay on `745a073`.
+- Product code pins toolkit `480d3c9b` (`main`, 2026-12-23); the spikes stay on `745a073`. Since that pin a
+  restored window on Windows resizes from outside its left, right and bottom edges (toolkit #393); only the
+  top 8 px (`window::EDGE`) is an in-client band, so edge scrollbars and the status bar keep the pointer.
   Read the toolkit's `docs/CHANGES.md` when moving the pin.
 - CI (`.github/workflows/ci.yml`) runs `test.ps1` on a hosted Windows runner for every branch push;
   a pull request shows its branch's run. The run summary names the tests that did not run. A test

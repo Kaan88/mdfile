@@ -1,18 +1,19 @@
 //! One FIFO for both workers: a blocked read owns only its own thread.
 //! The controller reserves every job through drain, including its pixels.
 
-use super::{Arc, AtomicBool, Image, Key, Ordering, Reader, VecDeque};
+use super::{Arc, AtomicBool, Done, Epoch, Job, Key, Ordering, Source, VecDeque};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Condvar, Mutex},
     thread,
 };
 
-type Result = (Arc<Key>, Option<Image>);
+/// With the number of the scan it was admitted under.
+type Result = (Arc<Key>, u64, Done);
 
 #[derive(Default)]
 struct State {
-    queue: VecDeque<Arc<Key>>,
+    queue: VecDeque<Job>,
     active: Vec<(Arc<Key>, Arc<AtomicBool>)>,
     done: Vec<Result>,
     closed: bool,
@@ -20,8 +21,8 @@ struct State {
 
 impl State {
     fn cancel(&mut self, matches: impl Fn(&Arc<Key>) -> bool) {
-        self.queue.retain(|key| !matches(key));
-        self.done.retain(|(key, _)| !matches(key));
+        self.queue.retain(|job| !matches(&job.key));
+        self.done.retain(|(key, ..)| !matches(key));
         for (key, stop) in &self.active {
             if matches(key) {
                 stop.store(true, Ordering::Relaxed);
@@ -33,7 +34,7 @@ impl State {
 struct Shared {
     state: Mutex<State>,
     ready: Condvar,
-    read: Arc<Reader>,
+    source: Arc<dyn Source>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -45,12 +46,12 @@ pub(super) struct Workers {
 }
 
 impl Workers {
-    pub(super) fn new(read: Arc<Reader>, wake: impl Fn() + Send + Sync + 'static) -> Self {
+    pub(super) fn new(source: Arc<dyn Source>, wake: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::default(),
                 ready: Condvar::new(),
-                read,
+                source,
                 wake: Box::new(wake),
             }),
             started: 0,
@@ -71,7 +72,7 @@ impl Workers {
             .is_ok()
     }
 
-    pub(super) fn submit(&mut self, key: Arc<Key>) -> bool {
+    pub(super) fn submit(&mut self, job: Job) -> bool {
         let mut state = self.shared.state.lock().unwrap();
         // Count queued demand even before an idle worker has woken to claim
         // the first job. Cancelled reads still occupy their physical thread.
@@ -82,13 +83,23 @@ impl Workers {
                 return false;
             }
         }
-        state.queue.push_back(key);
+        state.queue.push_back(job);
         self.shared.ready.notify_one();
         true
     }
 
     pub(super) fn cancel(&self, matches: impl Fn(&Arc<Key>) -> bool) {
         self.shared.state.lock().unwrap().cancel(matches);
+    }
+
+    /// A new scan. Whatever it does not keep is cancelled; what has not started
+    /// yet starts under the new one.
+    pub(super) fn renew(&self, scan: &Arc<Epoch>, keep: impl Fn(&Arc<Key>) -> bool) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.cancel(|key| !keep(key));
+        for job in &mut state.queue {
+            job.epoch = scan.clone();
+        }
     }
 
     pub(super) fn clear(&self) {
@@ -122,23 +133,31 @@ impl Shared {
             while state.queue.is_empty() && !state.closed {
                 state = self.ready.wait(state).unwrap();
             }
-            let Some(key) = state.queue.pop_front() else {
+            let Some(job) = state.queue.pop_front() else {
                 return;
             };
             let stop = Arc::new(AtomicBool::new(false));
-            state.active.push((key.clone(), stop.clone()));
+            state.active.push((job.key.clone(), stop.clone()));
             drop(state);
 
             // A reader panic must not strand a reservation or lose a worker.
-            let image =
-                catch_unwind(AssertUnwindSafe(|| key.load(&*self.read, &stop))).unwrap_or(None);
+            let mut done = Done::Refused;
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                let source = &*self.source;
+                source.run(&mut || done = job.load(source, &stop))
+            }));
+            if !matches!(ran, Ok(Ok(()))) {
+                done = Done::Refused;
+            }
+            let (key, scan) = (job.key, job.epoch.number);
             let mut state = self.state.lock().unwrap();
-            state.active.retain(|(k, _)| !Arc::ptr_eq(k, &key));
+            // By flag, not key: a cancelled recheck shares its key with the next.
+            state.active.retain(|(_, s)| !Arc::ptr_eq(s, &stop));
             if stop.load(Ordering::Relaxed) {
                 continue;
             }
             let wake = state.done.is_empty();
-            state.done.push((key, image));
+            state.done.push((key, scan, done));
             drop(state);
             if wake {
                 let _ = catch_unwind(AssertUnwindSafe(|| (self.wake)()));

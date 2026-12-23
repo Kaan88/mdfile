@@ -10,6 +10,7 @@ pub mod open;
 #[cfg(windows)]
 pub mod ops;
 pub mod shell_address;
+pub mod thumbnail;
 
 pub use io_cancel::WinSyncIoCanceller;
 
