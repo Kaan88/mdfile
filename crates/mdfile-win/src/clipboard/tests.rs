@@ -14,6 +14,10 @@ struct Shared {
     text: Option<String>,
     refuse: Option<&'static str>,
     empties: bool,
+    /// So often nobody can look whose content it is.
+    too_busy: usize,
+    /// How long a write takes.
+    slow: Duration,
     /// Cuts that their source was told are done.
     reported: Vec<PathBuf>,
 }
@@ -32,6 +36,8 @@ impl Backend for Fake {
             Content::Files { paths, .. } => hdrop::decode(&hdrop::encode(paths)?, |_| None)?,
             Content::Text(_) => vec![],
         };
+        let slow = self.shared.lock().unwrap().slow;
+        thread::sleep(slow);
         let mut shared = self.shared.lock().unwrap();
         if let Some(why) = shared.refuse {
             if shared.empties {
@@ -49,8 +55,13 @@ impl Backend for Fake {
         Ok(())
     }
 
-    fn ours(&mut self) -> bool {
-        self.shared.lock().unwrap().owner == self.writes
+    fn ours(&mut self) -> Option<bool> {
+        let mut shared = self.shared.lock().unwrap();
+        if shared.too_busy > 0 {
+            shared.too_busy -= 1;
+            return None;
+        }
+        Some(shared.owner == self.writes)
     }
 
     fn take(&mut self) -> io::Result<Option<Taken<Self::Cut>>> {
@@ -71,8 +82,8 @@ impl Backend for Fake {
         }
     }
 
-    fn wait(&mut self, bell: &Bell) {
-        bell.wait();
+    fn wait(&mut self, bell: &Bell, limit: Option<Duration>) {
+        bell.wait(limit);
     }
 }
 
@@ -171,6 +182,59 @@ fn a_cut_is_marked_until_another_program_copies() {
 }
 
 #[test]
+fn a_clipboard_too_busy_to_look_at_is_looked_at_again() {
+    let mut rig = Rig::new();
+    rig.put(Effect::Move, &[r"C:\a"]);
+    assert!(matches!(rig.event(), Event::Wrote { .. }));
+    rig.quiet();
+    // The one announcement of the other program's copy finds it busy, and so does the
+    // second look. Nothing else wakes the worker after that.
+    rig.shared.lock().unwrap().too_busy = 2;
+    rig.another_program_copies(Effect::Copy, r"D:\x");
+    assert!(matches!(rig.event(), Event::Lost));
+    assert_eq!(rig.shared.lock().unwrap().too_busy, 0);
+}
+
+#[test]
+fn closing_waits_for_the_last_copy_but_not_for_ever() {
+    let mut rig = Rig::new();
+    assert!(rig.clipboard.close(Duration::ZERO), "nothing was started");
+
+    let mut rig = Rig::new();
+    rig.shared.lock().unwrap().slow = Duration::from_millis(100);
+    rig.put(Effect::Copy, &[r"C:\a"]);
+    rig.put(Effect::Copy, &[r"C:\b"]);
+    assert!(rig.clipboard.close(Duration::from_secs(10)));
+    let last = rig.shared.lock().unwrap().files.clone();
+    assert_eq!(last, Some((vec![r"C:\b".into()], Effect::Copy)));
+    let error = rig.clipboard.read(|| {}).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+
+    let mut rig = Rig::new();
+    rig.shared.lock().unwrap().slow = Duration::from_secs(2);
+    rig.put(Effect::Copy, &[r"C:\a"]);
+    let before = Instant::now();
+    assert!(!rig.clipboard.close(Duration::from_millis(50)));
+    assert!(before.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn a_failure_says_what_was_asked() {
+    let mut rig = Rig::new();
+    rig.shared.lock().unwrap().refuse = Some("in use");
+    for wanted in [Some(Effect::Move), Some(Effect::Copy), None] {
+        match wanted {
+            Some(effect) => rig.put(effect, &[r"C:\a"]),
+            None => rig.clipboard.put_text(|| "a".into(), || {}).unwrap(),
+        }
+        let Event::Failed { effect, .. } = rig.event() else {
+            panic!()
+        };
+        assert_eq!(effect, wanted);
+    }
+}
+
+#[test]
 fn our_own_text_also_ends_the_cut() {
     let mut rig = Rig::new();
     rig.put(Effect::Move, &[r"C:\a"]);
@@ -188,11 +252,11 @@ fn a_refused_write_keeps_the_marks_only_while_the_files_are_there() {
     rig.event();
     rig.shared.lock().unwrap().refuse = Some("in use");
     rig.put(Effect::Copy, &[r"C:\b"]);
-    assert!(matches!(rig.event(), Event::Failed(_)));
+    assert!(matches!(rig.event(), Event::Failed { .. }));
     rig.quiet();
     rig.shared.lock().unwrap().empties = true;
     rig.put(Effect::Copy, &[r"C:\b"]);
-    assert!(matches!(rig.event(), Event::Failed(_)));
+    assert!(matches!(rig.event(), Event::Failed { .. }));
     assert!(matches!(rig.event(), Event::Lost));
 }
 
@@ -200,9 +264,9 @@ fn a_refused_write_keeps_the_marks_only_while_the_files_are_there() {
 fn a_selection_that_cannot_be_written_never_reaches_the_clipboard() {
     let mut rig = Rig::new();
     rig.put(Effect::Move, &["relative"]);
-    assert!(matches!(rig.event(), Event::Failed(_)));
+    assert!(matches!(rig.event(), Event::Failed { .. }));
     rig.put(Effect::Move, &[]);
-    assert!(matches!(rig.event(), Event::Failed(_)));
+    assert!(matches!(rig.event(), Event::Failed { .. }));
     assert_eq!(rig.read(), None);
 }
 

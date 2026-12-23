@@ -28,6 +28,7 @@ struct Host {
     listing_timers: usize,
     closing: bool,
     forgotten: usize,
+    cursor: Cursor,
 }
 
 impl InputHost for Host {
@@ -58,6 +59,10 @@ impl InputHost for Host {
     }
     fn address_input(&mut self, address: &mut AddressBar, event: &Event) -> (bool, Option<Action>) {
         let (taken, _, action) = address.route(&mut self.gfx, 1., self.mods, event, Instant::now());
+        // As the real one does on every move.
+        if let Event::PointerMove { x, y } = event {
+            self.cursor = address.cursor_at(*x, *y);
+        }
         (taken, action)
     }
     fn schedule_address(&mut self, _: &AddressBar) {}
@@ -76,7 +81,9 @@ impl InputHost for Host {
     fn forget_click(&mut self) {
         self.forgotten += 1;
     }
-    fn set_cursor(&mut self, _: Cursor) {}
+    fn set_cursor(&mut self, cursor: Cursor) {
+        self.cursor = cursor;
+    }
     fn set_dark(&mut self, _: bool) {}
     fn timer_at(&mut self, name: &str, _: Instant) {
         self.closing |= name == "close";
@@ -118,6 +125,7 @@ impl Host {
             listing_timers: 0,
             closing: false,
             forgotten: 0,
+            cursor: Cursor::Default,
         }
     }
 

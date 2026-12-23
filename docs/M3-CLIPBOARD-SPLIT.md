@@ -15,11 +15,13 @@ pane" have no key, button or palette row yet. What they need is ready below.
 
 **Threads.** The first copy starts one worker. Nothing runs before that, and nothing here waits on
 the window's thread, not even spelling out the selected paths. A clipboard that another program
-holds is tried 25 times, 20 ms apart. Then the status bar says that nothing was copied.
+holds is tried 25 times, 20 ms apart. Then the status bar says that nothing was cut or copied.
+A closing window waits up to a second for its last copy to arrive.
 
 **Writing.** The files go out with their effect (2 for a cut, 5 for a copy, as Explorer does) and a
 private mark. The mark is how the worker knows that the clipboard is still ours when Windows says
-that it changed. When it is not, the cut rows go back to full strength. Our own "Copy path" ends a
+that it changed. When it is not, the cut rows go back to full strength. If another program keeps the
+clipboard too busy to look, the worker looks again every second. Our own "Copy path" ends a
 cut too. A list that Windows refuses half way is taken off again, so a cut can never arrive as
 something else. A name that ends in a dot or a space is refused: other programs would act on a
 different file.
@@ -49,17 +51,31 @@ cannot reach the address bar, the sidebar, composition, the status bar or the pa
 belongs to a pane has to go through `lane` for a timer, and new state of a pane has to be added to
 `Side` and `swap_sides`.
 
+**What floats over the panes.** The menus of the tabs, Back's list and the palette take their events
+before the split sees them. The address bar comes after it, so `under_address` asks first: whatever
+is on its suggestions, its message or its menus goes there, and nothing below is hovered, scrolled or
+pressed. New things that float over a pane need the same.
+
+**Open folders in Tree.** The window remembers them for all its tabs (`Live.open`). While a tab is
+split each pane has a copy, because both can show the same folder with different ones open. When the
+tab hides or the split ends, the window learns what the panes showed, the focused one last, and each
+pane of a hidden split tab gets its own back.
+
 - Ctrl+Shift+S and the Split button divide the tab and end the split. ✕ closes its own pane. The
   new pane takes the focus, and shows the folder it last had in this tab.
 - A click gives a pane the focus and does what a click does. The wheel scrolls the pane under the
   pointer without that. Tab and F6 go through the panes from left to right.
-- The divider drags, a double click makes it even, and Alt+Shift+Left and Right move it by 5%.
-  Neither pane gets narrower than 180 px.
+- A press that closes the address editor or leaves the sidebar means the same in either pane: it
+  selects, and is never half of a double click. Text still being composed is dropped with the focus.
+- The divider drags until the button, a key or a lost window lets it go. A double click makes it
+  even, and Alt+Shift+Left and Right move it by 5%. Neither pane gets narrower than 180 px.
 - Column widths and hidden items stay settings of the window and reach both panes. Two panes share
   the 24 MB of one pane's thumbnails.
 - A tab keeps both panes when it is hidden, duplicated, closed and reopened. A session with a split
   tab is written as `[mdfile-v3]`. Every other session is still written as before, and v1 and v2
-  still load.
+  still load. **A build from before the split cannot read v3**, and shows no notice: it says "session
+  disabled" on stderr only, starts without the saved tabs and window place, and saves nothing in that
+  run. The file stays as it was, so the newer build finds its tabs again.
 - Each pane is a group for a screen reader, with its folders and its close button. The divider is a
   splitter that can be moved from there.
 
@@ -87,6 +103,8 @@ replaces what was copied. By hand:
    are at full strength and the files are gone here.
 2. Cut in mdfile, then copy text in another program: the rows come back.
 3. Copy while a clipboard manager is running, and with the Windows clipboard history on.
-4. Split with a mouse at 125% and 150%, and with Narrator.
+4. Close mdfile right after Ctrl+C, then paste in Explorer.
+5. Compose with an IME in one pane and click the other: nothing of it arrives there.
+6. Split with a mouse at 125% and 150%, and with Narrator.
 
 `MDFILE_SPLIT_RENDERS=<folder>` keeps the six pictures of `the_split_window_looks_like_the_mockup`.

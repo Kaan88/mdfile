@@ -19,6 +19,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, mpsc},
     thread,
+    time::{Duration, Instant},
 };
 
 pub type Files = Box<dyn FnOnce() -> Vec<PathBuf> + Send>;
@@ -41,8 +42,11 @@ pub enum Event {
     WroteText,
     /// The clipboard no longer holds the files last reported by `Wrote`.
     Lost,
-    /// Nothing was copied.
-    Failed(io::Error),
+    /// Nothing was put there. `effect` is that of the files, or `None` for text.
+    Failed {
+        effect: Option<Effect>,
+        error: io::Error,
+    },
     /// The answer to one `read`. `None` if there are no files on the clipboard.
     Read(io::Result<Option<Offer>>),
 }
@@ -67,13 +71,14 @@ pub trait Backend {
     type Cut;
     /// Replace the clipboard's content. On failure it is either as it was or empty.
     fn put(&mut self, content: Content<'_>) -> io::Result<()>;
-    /// Whether the clipboard still has what `put` last put there.
-    fn ours(&mut self) -> bool;
+    /// Whether the clipboard still has what `put` last put there. `None` if another program
+    /// kept it too busy to look.
+    fn ours(&mut self) -> Option<bool>;
     fn take(&mut self) -> io::Result<Option<Taken<Self::Cut>>>;
     /// The whole cut was moved: tell its source, and take it off the clipboard.
     fn moved(&mut self, cut: Self::Cut);
-    /// Sleep until the bell rings or the clipboard may have changed.
-    fn wait(&mut self, bell: &Bell);
+    /// Sleep until the bell rings, the clipboard may have changed, or `limit` is over.
+    fn wait(&mut self, bell: &Bell, limit: Option<Duration>);
 }
 
 /// Wakes the worker. On Windows an event, so that it can wait for messages at the same time.
@@ -97,9 +102,16 @@ impl Bell {
         self.rung.1.notify_one();
     }
 
-    pub fn wait(&self) {
+    pub fn wait(&self, limit: Option<Duration>) {
         let rung = self.rung.0.lock().unwrap();
-        *self.rung.1.wait_while(rung, |rung| !*rung).unwrap() = false;
+        let mut rung = match limit {
+            Some(limit) => {
+                let woken = self.rung.1.wait_timeout_while(rung, limit, |rung| !*rung);
+                woken.unwrap().0
+            }
+            None => self.rung.1.wait_while(rung, |rung| !*rung).unwrap(),
+        };
+        *rung = false;
     }
 }
 
@@ -109,11 +121,17 @@ struct Worker {
     bell: Arc<Bell>,
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
+impl Worker {
+    fn hang_up(&mut self) {
         // Close the channel before ringing, or the worker could look, find it open and sleep.
         self.jobs = mpsc::channel().0;
         self.bell.ring();
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.hang_up();
     }
 }
 
@@ -212,6 +230,27 @@ impl Clipboard {
         Ok(())
     }
 
+    /// The window closes. The process may end right after this, and with it a copy that is
+    /// still on its way, so wait for the worker, but no longer than `limit`. Nothing is
+    /// asked of the clipboard after this. False if the worker was not done in time.
+    pub fn close(&mut self, limit: Duration) -> bool {
+        self.run = None;
+        let Some(mut worker) = self.worker.take() else {
+            return true;
+        };
+        worker.hang_up();
+        let end = Instant::now() + limit;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match worker.events.recv_timeout(left) {
+                Ok(_) => {}
+                // It is gone, and did everything it was asked before that.
+                Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+                Err(mpsc::RecvTimeoutError::Timeout) => return false,
+            }
+        }
+    }
+
     /// Drain on every wake. A worker that died says so once and is started again on the
     /// next request; whatever it was watching is no longer ours to vouch for.
     pub fn poll(&mut self) -> Option<Event> {
@@ -229,6 +268,10 @@ impl Clipboard {
 /// Cuts read but not yet reported on. More than this many unfinished moves of cuts at once
 /// is not real use; the oldest is then never reported, which loses nothing.
 const OPEN_CUTS: usize = 16;
+
+/// When to look again at a clipboard that was too busy to say whose content it has. The
+/// change that made it busy has been announced already, and may never be again.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 fn run<B: Backend>(
     make: &dyn Fn() -> io::Result<B>,
@@ -252,15 +295,27 @@ fn run<B: Backend>(
             Err(mpsc::TryRecvError::Disconnected) => return,
             Err(mpsc::TryRecvError::Empty) => match &mut backend {
                 Some(backend) => {
-                    if held && !backend.ours() {
-                        held = false;
-                        tell(Event::Lost);
+                    let mut limit = None;
+                    if held {
+                        match backend.ours() {
+                            Some(true) => {}
+                            Some(false) => {
+                                held = false;
+                                tell(Event::Lost);
+                            }
+                            None => limit = Some(LOOK_AGAIN),
+                        }
                     }
-                    backend.wait(bell);
+                    backend.wait(bell, limit);
                 }
-                None => bell.wait(),
+                None => bell.wait(None),
             },
             Ok(job) => {
+                let effect = match &job {
+                    Job::Files(effect, _) => Some(*effect),
+                    _ => None,
+                };
+                let failed = |error| Event::Failed { effect, error };
                 let ready = match &mut backend {
                     Some(backend) => Ok(backend),
                     None => make().map(|made| backend.insert(made)),
@@ -272,7 +327,7 @@ fn run<B: Backend>(
                         continue;
                     }
                     (Err(error), _) => {
-                        tell(Event::Failed(error));
+                        tell(failed(error));
                         continue;
                     }
                 };
@@ -292,7 +347,7 @@ fn run<B: Backend>(
                                 });
                                 tell(Event::Wrote { effect, marks });
                             }
-                            Err(error) => tell(Event::Failed(error)),
+                            Err(error) => tell(failed(error)),
                         }
                     }
                     Job::Text(text) => match backend.put(Content::Text(&text())) {
@@ -302,7 +357,7 @@ fn run<B: Backend>(
                             }
                             tell(Event::WroteText);
                         }
-                        Err(error) => tell(Event::Failed(error)),
+                        Err(error) => tell(failed(error)),
                     },
                     Job::Read => tell(Event::Read(backend.take().map(|taken| {
                         taken.map(|taken| {

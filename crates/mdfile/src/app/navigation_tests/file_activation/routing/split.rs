@@ -706,6 +706,446 @@ fn both_panes_can_be_read_and_worked_without_a_pointer() {
     no_launch(app, calls);
 }
 
+/// The address with `comp1` and `comp2` suggested below it, both over the left pane.
+fn suggest(app: &mut MdfileApp, host: &mut Host, base: &FolderPath) -> Rect {
+    host.edit_address(app);
+    let draft = base.join_segment("comp").edit_text();
+    host.event(app, Event::Text(draft));
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.route_message(host, Msg::Address);
+        paint_all(app, host);
+        match app.address.card() {
+            Some(card) if card.h > 60. => return card,
+            _ => assert!(Instant::now() < end, "no suggestions"),
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn suggestion(app: &MdfileApp, card: Rect, row: usize) -> (f32, f32) {
+    let look = app.skin.address_menu();
+    let y = card.y + look.pad + look.row * (row as f32 + 0.5);
+    (card.x + 200., y)
+}
+
+#[test]
+fn an_address_suggestion_over_a_pane_is_pressed_not_the_pane() {
+    for focus in [0, 1] {
+        for row in [0, 1] {
+            let (fixture, mut app, mut host, base, calls) =
+                start(&format!("split-suggest-{focus}{row}"));
+            for name in ["comp1", "comp2"] {
+                fs::create_dir(fixture.0.join(name)).unwrap();
+            }
+            split(&mut app, &mut host, &base);
+            if focus == 0 {
+                app.split_command(&mut host, Id::SwitchPane);
+                paint_all(&mut app, &mut host);
+            }
+            let card = suggest(&mut app, &mut host, &base);
+            let left = app.half_for_test(0);
+            assert!(card.y < left.y + 28. && card.bottom() > left.y + 28.);
+            let at = suggestion(&app, card, row);
+            host.event(&mut app, Event::PointerMove { x: at.0, y: at.1 });
+            press(&mut app, &mut host, at, 1);
+            settle(&mut app, &mut host);
+            let mut want = vec!["left".to_owned(), "right".into()];
+            want[focus] = format!("comp{}", row + 1);
+            assert_eq!(shown(&mut app), (want, focus), "row {row}");
+            no_launch(app, calls);
+        }
+    }
+}
+
+#[test]
+fn the_suggestions_also_keep_the_wheel_the_hover_and_the_close_button() {
+    let (fixture, mut app, mut host, base, calls) = start("split-suggest-wheel");
+    for name in ["comp1", "comp2"] {
+        fs::create_dir(fixture.0.join(name)).unwrap();
+    }
+    for i in 0..60 {
+        fs::write(fixture.0.join(format!("left/row{i:02}")), []).unwrap();
+    }
+    split(&mut app, &mut host, &base);
+    app.on_other(|app| app.control(&mut host, Control::Refresh));
+    while app.on_other(|app| names(app).len()) != Some(63) {
+        app.on_other(|app| app.poll_listing(&mut host));
+        settle(&mut app, &mut host);
+    }
+    // As narrow as it gets, so that its close button is under the card.
+    host.event(
+        &mut app,
+        Event::Press {
+            x: 761.,
+            y: 400.,
+            button: Button::Left,
+            clicks: 1,
+        },
+    );
+    host.event(&mut app, Event::PointerMove { x: 0., y: 400. });
+    host.event(
+        &mut app,
+        Event::Release {
+            x: 0.,
+            y: 400.,
+            button: Button::Left,
+        },
+    );
+    paint_all(&mut app, &mut host);
+    let close = app.part_center(Part::Close(0)).unwrap();
+    // Hovered before the card comes, and no longer under it.
+    host.event(
+        &mut app,
+        Event::PointerMove {
+            x: close.0,
+            y: close.1,
+        },
+    );
+    assert_eq!(app.hovered_part_for_test(), Some(Part::Close(0)));
+    let card = suggest(&mut app, &mut host, &base);
+    assert!(card.contains(close.0, close.1), "{card:?} {close:?}");
+    host.event(
+        &mut app,
+        Event::PointerMove {
+            x: close.0,
+            y: close.1,
+        },
+    );
+    assert_eq!(app.hovered_part_for_test(), None);
+    let below = suggestion(&app, card, 1);
+    host.event(
+        &mut app,
+        Event::PointerMove {
+            x: below.0,
+            y: below.1,
+        },
+    );
+    host.event(
+        &mut app,
+        Event::Wheel {
+            dx: 0.,
+            dy: -280.,
+            precise: true,
+        },
+    );
+    let scroll = app.on_other(|app| app.details.scroll_for_test());
+    assert_eq!(scroll, Some(0.), "the pane is under the card");
+    press(&mut app, &mut host, close, 1);
+    assert_eq!(shown(&mut app).0.len(), 2, "the pane stays");
+    assert_eq!(shown(&mut app).1, 1);
+    no_launch(app, calls);
+}
+
+#[test]
+fn menus_over_the_other_pane_keep_their_presses() {
+    let (_fixture, mut app, mut host, base, calls) = start("split-menus");
+    split(&mut app, &mut host, &base);
+    let left = app.half_for_test(0);
+    let before = shown(&mut app);
+    let strip = |x: f32| (x, left.y + 14.);
+    let over = |app: &mut MdfileApp, host: &mut Host, name: &str| {
+        // Neither the wheel nor a press there is for the strip below.
+        let at = strip(left.x + 500.);
+        host.event(app, Event::PointerMove { x: at.0, y: at.1 });
+        host.event(
+            app,
+            Event::Wheel {
+                dx: 0.,
+                dy: -280.,
+                precise: true,
+            },
+        );
+        press(app, host, at, 1);
+        paint_all(app, host);
+        assert_eq!(shown(app), before, "{name}");
+    };
+    // Back's list, which hangs over the left strip.
+    app.open_history(&mut host);
+    assert!(app.history_menu.is_some());
+    paint_all(&mut app, &mut host);
+    let menu = app.history_menu.as_ref().unwrap().rect();
+    assert!(menu.bottom() > left.y, "{menu:?}");
+    over(&mut app, &mut host, "history");
+    assert!(app.history_menu.is_none());
+
+    // The tab's own menu.
+    host.event(
+        &mut app,
+        Event::Press {
+            x: 100.,
+            y: 23.,
+            button: Button::Right,
+            clicks: 1,
+        },
+    );
+    host.event(
+        &mut app,
+        Event::Release {
+            x: 100.,
+            y: 23.,
+            button: Button::Right,
+        },
+    );
+    paint_all(&mut app, &mut host);
+    assert!(app.title.modal());
+    over(&mut app, &mut host, "tab menu");
+    assert!(!app.title.modal());
+
+    // The address field's edit menu.
+    host.edit_address(&mut app);
+    host.event(
+        &mut app,
+        Event::MenuKey {
+            mods: Mods::default(),
+            repeat: false,
+        },
+    );
+    paint_all(&mut app, &mut host);
+    assert!(app.address.modal_popup());
+    over(&mut app, &mut host, "edit menu");
+    assert!(!app.address.modal_popup());
+
+    host.event(&mut app, super::palette::f1());
+    paint_all(&mut app, &mut host);
+    assert!(app.commands.busy());
+    // The card itself is there. Beside it, a press closes it.
+    over(&mut app, &mut host, "palette");
+    assert!(app.commands.busy());
+    press(&mut app, &mut host, (left.x + 20., 700.), 1);
+    assert!(!app.commands.busy());
+    assert_eq!(shown(&mut app), before);
+    no_launch(app, calls);
+}
+
+/// In Tree view on `base`, with `open` opened by key.
+fn open_in_tree(app: &mut MdfileApp, host: &mut Host, base: &FolderPath, open: &str, rows: usize) {
+    app.navigate(host, folder(base.clone()));
+    settle(app, host);
+    if !app.details.tree_view() {
+        host.event(app, chord(Id::ViewTree));
+        settle(app, host);
+    }
+    let row = names(app).iter().position(|n| n == open).unwrap();
+    let click = at(app, row);
+    press(app, host, click, 1);
+    host.event(app, key(KeyName::Right, Mods::default()));
+    tree_until(app, host, |app| tree_rows(app).len() == rows);
+}
+
+fn tree_rows(app: &MdfileApp) -> Vec<String> {
+    app.details.tree_rows_for_test()
+}
+
+fn tree_until(app: &mut MdfileApp, host: &mut Host, done: impl Fn(&mut MdfileApp) -> bool) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !done(app) || tree_rows(app).iter().any(|r| r.contains("Loading")) {
+        assert!(Instant::now() < end, "stalled at {:?}", tree_rows(app));
+        while let Ok(msg) = host.rx.try_recv() {
+            app.route_message(host, msg);
+        }
+        settle(app, host);
+    }
+}
+
+const LEFT: [&str; 6] = ["0:child", "0:left+", "1:one", "1:three", "1:two", "0:right"];
+const RIGHT: [&str; 5] = ["0:child", "0:left", "0:right+", "1:five", "1:four"];
+
+#[test]
+fn a_split_leaves_the_open_folders_of_other_tabs_alone() {
+    let (_fixture, mut app, mut host, base, calls) = start("split-tree-tabs");
+    open_in_tree(&mut app, &mut host, &base, "left", 6);
+    let first = app.window().active_tab().id();
+    app.tab_command(&mut host, TabCommand::New);
+    paint_all(&mut app, &mut host);
+    app.navigate(&mut host, folder(base.join_segment("left")));
+    settle(&mut app, &mut host);
+    split(&mut app, &mut host, &base);
+    app.tab_command(&mut host, TabCommand::Activate(first));
+    tree_until(&mut app, &mut host, |app| tree_rows(app) == LEFT);
+    no_launch(app, calls);
+}
+
+#[test]
+fn both_panes_keep_their_open_folders_while_the_tab_is_hidden() {
+    let (_fixture, mut app, mut host, base, calls) = start("split-tree-hidden");
+    split(&mut app, &mut host, &base);
+    open_in_tree(&mut app, &mut host, &base, "right", 5);
+    app.split_command(&mut host, Id::SwitchPane);
+    open_in_tree(&mut app, &mut host, &base, "left", 6);
+    let tab = app.window().active_tab().id();
+    app.tab_command(&mut host, TabCommand::New);
+    paint_all(&mut app, &mut host);
+    app.tab_command(&mut host, TabCommand::Activate(tab));
+    tree_until(&mut app, &mut host, |app| {
+        tree_rows(app) == LEFT && app.on_other(|app| tree_rows(app)).unwrap() == RIGHT
+    });
+    // The same after the panes changed places.
+    app.split_command(&mut host, Id::SwapPanes);
+    app.tab_command(&mut host, TabCommand::Next);
+    paint_all(&mut app, &mut host);
+    app.tab_command(&mut host, TabCommand::Activate(tab));
+    tree_until(&mut app, &mut host, |app| {
+        tree_rows(app) == LEFT && app.on_other(|app| tree_rows(app)).unwrap() == RIGHT
+    });
+    no_launch(app, calls);
+}
+
+#[test]
+fn ending_a_split_from_the_new_pane_keeps_what_was_open_before() {
+    let (_fixture, mut app, mut host, base, calls) = start("split-tree-end");
+    open_in_tree(&mut app, &mut host, &base, "left", 6);
+    let first = app.window().active_tab().id();
+    app.tab_command(&mut host, TabCommand::Duplicate(first));
+    settle(&mut app, &mut host);
+    split(&mut app, &mut host, &base);
+    host.event(&mut app, chord(Id::Split));
+    assert!(app.split.is_none());
+    settle(&mut app, &mut host);
+    app.tab_command(&mut host, TabCommand::Activate(first));
+    tree_until(&mut app, &mut host, |app| tree_rows(app) == LEFT);
+
+    // What the closed pane had open is there again too.
+    host.event(&mut app, chord(Id::Split));
+    settle(&mut app, &mut host);
+    tree_until(&mut app, &mut host, |app| tree_rows(app) == LEFT);
+    no_launch(app, calls);
+}
+
+#[test]
+fn a_key_ends_a_drag_of_the_divider_whatever_it_does_next() {
+    let (_fixture, mut app, mut host, base, calls) = start("split-divider-key");
+    split(&mut app, &mut host, &base);
+    let hold = |app: &mut MdfileApp, host: &mut Host, from: f32, to: f32| {
+        host.event(
+            app,
+            Event::Press {
+                x: from,
+                y: 400.,
+                button: Button::Left,
+                clicks: 1,
+            },
+        );
+        assert!(app.divider_held());
+        host.event(app, Event::PointerMove { x: to, y: 400. });
+    };
+    hold(&mut app, &mut host, 761., 601.);
+    host.event(&mut app, super::palette::f1());
+    assert!(app.commands.busy() && !app.divider_held());
+    host.event(
+        &mut app,
+        Event::Release {
+            x: 601.,
+            y: 400.,
+            button: Button::Left,
+        },
+    );
+    host.event(&mut app, key(KeyName::Escape, Mods::default()));
+    let left = |app: &MdfileApp| app.details.pane_rect((1280., 800.)).x;
+    assert_eq!(left(&app), 600.);
+    host.event(&mut app, Event::PointerMove { x: 900., y: 400. });
+    assert_eq!(left(&app), 600.);
+    paint_all(&mut app, &mut host);
+
+    // Another tab: the place it was dragged to is kept.
+    let tab = app.window().active_tab().id();
+    app.tab_command(&mut host, TabCommand::New);
+    app.tab_command(&mut host, TabCommand::Activate(tab));
+    settle(&mut app, &mut host);
+    hold(&mut app, &mut host, 601., 501.);
+    let ctrl = Mods {
+        ctrl: true,
+        ..Mods::default()
+    };
+    host.event(&mut app, key(KeyName::Tab, ctrl));
+    assert!(app.split.is_none());
+    host.event(&mut app, key(KeyName::Tab, ctrl));
+    settle(&mut app, &mut host);
+    assert_eq!(app.window().active_tab().split_ratio(), 250);
+    no_launch(app, calls);
+}
+
+#[test]
+fn a_press_that_closes_the_address_editor_is_not_half_a_double_click() {
+    let (_fixture, mut app, mut host, base, calls) = start("split-dismiss");
+    split(&mut app, &mut host, &base);
+    let row = app.on_other(|app| at(app, 1)).unwrap();
+    for other in [false, true] {
+        if other {
+            app.split_command(&mut host, Id::SwitchPane);
+            app.split_command(&mut host, Id::SwitchPane);
+            paint_all(&mut app, &mut host);
+        }
+        let row = if other { row } else { at(&app, 1) };
+        host.edit_address(&mut app);
+        press(&mut app, &mut host, row, 1);
+        assert!(!app.address.active());
+        assert_eq!(selected(&app).len(), 1);
+        paint_all(&mut app, &mut host);
+        press(&mut app, &mut host, row, 2);
+        assert!(calls.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+    assert_eq!(shown(&mut app).1, 0);
+    // An ordinary double click there still opens.
+    press(&mut app, &mut host, row, 1);
+    press(&mut app, &mut host, row, 2);
+    assert!(
+        calls
+            .recv_timeout(STORE_WAIT)
+            .unwrap()
+            .ends_with("left/three")
+    );
+    no_launch(app, calls);
+}
+
+#[test]
+fn text_composed_in_one_pane_never_reaches_the_other() {
+    for by_click in [true, false] {
+        let (_fixture, mut app, mut host, base, calls) = start("split-ime");
+        split(&mut app, &mut host, &base);
+        host.event(&mut app, Event::ImeEnabled);
+        host.event(&mut app, preedit());
+        assert!(app.details.composing());
+        let row = app.on_other(|app| at(app, 0)).unwrap();
+        if by_click {
+            press(&mut app, &mut host, row, 1);
+        } else {
+            app.split_command(&mut host, Id::SwitchPane);
+            paint_all(&mut app, &mut host);
+            press(&mut app, &mut host, row, 1);
+        }
+        paint_all(&mut app, &mut host);
+        assert_eq!((shown(&mut app).1, selected(&app)), (0, vec!["one".into()]));
+        host.event(&mut app, Event::Text("tw".into()));
+        assert_eq!(selected(&app), ["one"], "late text");
+        // The next composition is this pane's own.
+        host.event(&mut app, Event::ImeEnabled);
+        host.event(&mut app, preedit());
+        host.event(&mut app, Event::Text("tw".into()));
+        assert_eq!(selected(&app), ["two"]);
+        no_launch(app, calls);
+    }
+}
+
+#[test]
+fn a_column_edge_shows_the_resize_cursor_in_both_panes() {
+    use mdshared_ui::cursor::Cursor;
+    let (_fixture, mut app, mut host, base, calls) = start("split-cursor");
+    split(&mut app, &mut host, &base);
+    let edge = |app: &MdfileApp| {
+        let y = app.details.pane_rect((1280., 800.)).y + 14.;
+        (app.details.header_edge_for_test(1), y)
+    };
+    let there = app.on_other(|app| edge(app)).unwrap();
+    for (x, y) in [edge(&app), there] {
+        host.event(&mut app, Event::PointerMove { x, y });
+        assert_eq!(host.cursor, Cursor::ResizeEw, "at {x}");
+        host.event(&mut app, Event::PointerMove { x, y: y + 200. });
+        assert_eq!(host.cursor, Cursor::Default);
+    }
+    no_launch(app, calls);
+}
+
 /// Set `MDFILE_SPLIT_RENDERS` to a folder to keep the pictures (mockup 08).
 #[test]
 fn the_split_window_looks_like_the_mockup() {

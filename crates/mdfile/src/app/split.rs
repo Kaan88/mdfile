@@ -335,6 +335,7 @@ impl MdfileApp {
     }
 
     fn install_split(&mut self) {
+        self.lend_folders();
         let other = self.new_side();
         let ratio = self.window().active_tab().split_ratio();
         self.split = Some(Split {
@@ -358,12 +359,14 @@ impl MdfileApp {
         }
         if self.split.is_none() {
             self.install_split();
+            self.divide_folders();
             self.on_other(|app| app.show_pane(cx, now, true));
         }
     }
 
     fn drop_split(&mut self) {
-        if self.split.take().is_some() {
+        if let Some(split) = self.split.take() {
+            self.unite_folders(split.other.tree);
             self.thumbs.share(false);
             self.parts.pressed = None;
             self.parts.hover = None;
@@ -408,6 +411,7 @@ impl MdfileApp {
         }
         self.install_split();
         self.swap_focus();
+        self.divide_folders();
         self.show_pane(cx, now, true);
         self.settle_focus(cx);
     }
@@ -448,8 +452,16 @@ impl MdfileApp {
             .capture(self.state.window(self.window_key).expect("live window"));
     }
 
+    /// What Windows still sends of a composition that is about to be cancelled is for
+    /// nobody, least of all for the pane that has the focus by then.
+    fn abandon_composition(&mut self) {
+        self.tabs
+            .abandon_composition(self.details.composing() || self.address.composing());
+    }
+
     /// The pane loses the focus but stays on screen.
     fn leave_pane(&mut self) {
+        self.abandon_composition();
         self.queued_visit = None;
         self.pages.blur();
         self.details.blur();
@@ -510,6 +522,7 @@ impl MdfileApp {
 
     fn focus_side(&mut self, cx: &mut impl InputHost, side: usize) {
         if self.split.is_some() && self.side() != side {
+            self.abandon_composition();
             self.address.blur();
             self.sidebar.blur();
             self.switch_pane();
@@ -622,6 +635,16 @@ impl MdfileApp {
         Some((rect.cx(), rect.cy()))
     }
 
+    #[cfg(test)]
+    pub(super) fn half_for_test(&self, side: usize) -> Rect {
+        self.half((1280., 800.), side).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn hovered_part_for_test(&self) -> Option<Part> {
+        self.parts.hover
+    }
+
     fn act_on(&mut self, cx: &mut impl InputHost, part: Part) {
         match part {
             Part::Button => self.split_command(cx, palette_ui::CommandId::Split),
@@ -648,6 +671,63 @@ impl MdfileApp {
         }
     }
 
+    /// A key, a command or a lost window lets go of the divider where it is, and then does
+    /// its own work.
+    pub(super) fn interrupt_divider(&mut self, cx: &mut impl InputHost, event: &Event) {
+        let ends = match event {
+            Event::Key(_) | Event::MenuKey { .. } | Event::CloseRequested => true,
+            #[cfg(feature = "a11y")]
+            Event::Action(_) => true,
+            _ => press::is_lost(event),
+        };
+        if ends && self.divider_held() {
+            self.let_go(cx);
+        }
+    }
+
+    fn let_go(&mut self, cx: &mut impl InputHost) {
+        if let Some(split) = &mut self.split {
+            split.splitter.release();
+        }
+        self.divider_moved(cx, true);
+    }
+
+    /// The address bar has something open over the panes, and this event is for that.
+    pub(super) fn under_address(&self, event: &Event) -> bool {
+        let point = match event {
+            Event::Press { x, y, .. }
+            | Event::Release { x, y, .. }
+            | Event::PointerMove { x, y } => Some((*x, *y)),
+            Event::Wheel { .. } => self.parts.pointer,
+            _ => return false,
+        };
+        // An open menu also takes the press that closes it.
+        self.address.modal_popup() || point.is_some_and(|(x, y)| self.address.covers(x, y))
+    }
+
+    /// Nothing below the pointer is hovered or pressed any more.
+    pub(super) fn pointer_covered(&mut self, cx: &mut impl InputHost, event: &Event) {
+        match event {
+            Event::PointerMove { x, y } => {
+                self.parts.pointer = Some((*x, *y));
+                self.hover_parts(cx, -1., -1.);
+                self.on_other(|app| app.dispatch_details(cx, &Event::PointerLeave, false));
+            }
+            Event::Release {
+                button: Button::Left,
+                ..
+            } if self.parts.pressed.take().is_some() => cx.request_redraw_all(),
+            _ => {}
+        }
+    }
+
+    /// Over the column edges of the pane without the focus.
+    pub(super) fn other_cursor(&mut self, cx: &mut impl InputHost) {
+        if let Some(cursor) = self.other_view().and_then(|view| view.details.cursor()) {
+            cx.set_cursor(cursor);
+        }
+    }
+
     /// A gesture on the divider owns the pointer, before any pane sees it.
     pub(super) fn divider_input(&mut self, cx: &mut impl InputHost, event: &Event) -> bool {
         if !self.divider_held() {
@@ -670,22 +750,10 @@ impl MdfileApp {
                 button: Button::Left,
                 ..
             } => {
-                split.splitter.release();
-                self.divider_moved(cx, true);
+                self.let_go(cx);
                 true
             }
             Event::Press { .. } | Event::Wheel { .. } | Event::PointerLeave => true,
-            // A key or a lost window ends it where it is, and then does its own work.
-            Event::Key(_) => {
-                split.splitter.release();
-                self.divider_moved(cx, true);
-                false
-            }
-            _ if press::is_lost(event) => {
-                split.splitter.release();
-                self.divider_moved(cx, true);
-                false
-            }
             _ => false,
         }
     }

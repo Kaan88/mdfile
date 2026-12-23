@@ -221,6 +221,7 @@ pub struct MdfileApp {
     select_parent_entry: bool,
     details: Details,
     tree: tree::Live,
+    folders: tree::Folders,
     thumbs: thumbs::Thumbs,
     pages: pages::Pages,
     toast: Option<String>,
@@ -475,6 +476,7 @@ impl MdfileApp {
             select_parent_entry: false,
             details: Details::new(skin),
             tree: Default::default(),
+            folders: Default::default(),
             thumbs: Default::default(),
             pages: Default::default(),
             toast: None,
@@ -906,6 +908,9 @@ impl MdfileApp {
         if let Err(error) = self.details.close() {
             eprintln!("mdfile: column widths: {error}");
         }
+        if !self.clip.clipboard.close(clip::CLOSE_WAIT) {
+            eprintln!("mdfile: the last copy may not have reached the clipboard");
+        }
         self.state.close_window(self.window_key);
         cx.exit();
     }
@@ -1092,6 +1097,7 @@ impl MdfileApp {
     fn retire_drives(&mut self, update: &mdfile_core::sidebar::DriveUpdate, now: Instant) {
         self.files.retire(update);
         self.tabs.retire(update, now);
+        self.folders.retire(update);
         self.on_focused(|app| app.retire_pane(update, now));
         self.on_other(|app| app.retire_pane(update, now));
     }
@@ -1814,6 +1820,8 @@ impl MdfileApp {
         if !self.accepts_input(event, |node| cx.accessibility_accepts(node)) {
             return true;
         }
+        // A tab, a menu or the palette may take over next, and would never see it let go.
+        self.interrupt_divider(cx, event);
         // First, so a key that opens the palette also ends a held view button.
         if self.interrupt_view_press(cx, event) || self.command_palette_input(cx, event) {
             return true;
@@ -1925,16 +1933,20 @@ impl MdfileApp {
             if self.command_button_input(cx, event) || self.view_button_input(cx, event) {
                 return true;
             }
-            // An open address list takes the press that closes it.
-            if !self.address.modal_popup() && self.split_input(cx, event) {
+            // A press on the other pane takes the focus from these. What it means there
+            // still depends on who had it.
+            let address_before = self.address.active();
+            let sidebar_before = self.sidebar.has_focus();
+            if self.under_address(event) {
+                self.pointer_covered(cx, event);
+            } else if self.split_input(cx, event) {
                 return true;
             }
-            if matches!(event, Event::Press { .. }) && self.sidebar.has_focus() {
+            if matches!(event, Event::Press { .. }) && sidebar_before {
                 self.details_disarmed = true;
                 self.sidebar.blur();
                 cx.request_redraw_all();
             }
-            let address_before = self.address.active();
             #[cfg(feature = "a11y")]
             if let Event::Action(req) = event
                 && matches!(
@@ -1975,6 +1987,10 @@ impl MdfileApp {
             }
             if taken && matches!(event, Event::PointerMove { .. }) && self.details.clear_hover() {
                 cx.request_redraw_all();
+            }
+            if !taken && matches!(event, Event::PointerMove { .. }) {
+                // The address bar has just set the cursor of a point outside it.
+                self.other_cursor(cx);
             }
             if taken && !(motion && self.pressed.held().is_some()) {
                 return true;

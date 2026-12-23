@@ -14,7 +14,7 @@ use windows_sys::{
     Win32::{
         Foundation::{
             CLIPBRD_E_CANT_OPEN, CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, S_OK,
-            WAIT_OBJECT_0,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Globalization::{CP_ACP, MB_ERR_INVALID_CHARS, MultiByteToWideChar},
         System::{
@@ -68,10 +68,16 @@ impl Bell {
         unsafe { SetEvent(self.event) };
     }
 
-    pub fn wait(&self) {
+    pub fn wait(&self, limit: Option<Duration>) {
         // SAFETY: the event lives as long as `self`.
-        unsafe { WaitForSingleObject(self.event, INFINITE) };
+        unsafe { WaitForSingleObject(self.event, millis(limit)) };
     }
+}
+
+fn millis(limit: Option<Duration>) -> u32 {
+    limit.map_or(INFINITE, |limit| {
+        u32::try_from(limit.as_millis()).map_or(INFINITE - 1, |ms| ms.min(INFINITE - 1))
+    })
 }
 
 impl Drop for Bell {
@@ -403,7 +409,8 @@ impl System {
         if !available(CF_HDROP as u32) {
             return Ok(None);
         }
-        let ours = self.ours().then_some(self.writes);
+        // Not to know would mean telling the wrong program, or none, about the move.
+        let ours = self.ours().ok_or_else(busy)?.then_some(self.writes);
         let object = Object::from_clipboard()?;
         let effect = hdrop::effect_of(object.read(self.effect)?.as_deref());
         let Some(list) = object.read(CF_HDROP as u32)? else {
@@ -489,24 +496,21 @@ impl Backend for System {
         Ok(())
     }
 
-    fn ours(&mut self) -> bool {
+    fn ours(&mut self) -> Option<bool> {
         if self.sequence != 0 && sequence() == self.sequence {
-            return true;
+            return Some(true);
         }
         // Closing the clipboard, or a clipboard tool that adds a note, also counts as a
         // change. Look for our own mark before giving up.
         if self.writes == 0 || !available(self.marker) {
-            return false;
+            return Some(false);
         }
-        let Ok(open) = Open::new(self.listener.0) else {
-            // Somebody is busy with it. Their change, if any, brings another message.
-            return true;
-        };
+        let open = Open::new(self.listener.0).ok()?;
         let ours = self.carries(&open, self.writes);
         if ours {
             self.sequence = sequence();
         }
-        ours
+        Some(ours)
     }
 
     fn take(&mut self) -> io::Result<Option<Taken<Cut>>> {
@@ -565,18 +569,18 @@ impl Backend for System {
         }
     }
 
-    fn wait(&mut self, bell: &Bell) {
+    fn wait(&mut self, bell: &Bell, limit: Option<Duration>) {
         loop {
             // SAFETY: one live event handle; the message buffer is a local.
             unsafe {
                 let woke = MsgWaitForMultipleObjectsEx(
                     1,
                     &bell.event,
-                    INFINITE,
+                    millis(limit),
                     QS_ALLINPUT,
                     MWMO_INPUTAVAILABLE,
                 );
-                if woke == WAIT_OBJECT_0 {
+                if woke == WAIT_OBJECT_0 || woke == WAIT_TIMEOUT {
                     return;
                 }
                 if woke != WAIT_OBJECT_0 + 1 {

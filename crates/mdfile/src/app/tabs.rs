@@ -101,6 +101,11 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
+    /// Late text of a cancelled composition is dropped.
+    pub(super) fn abandon_composition(&mut self, composing: bool) {
+        self.discard_ime |= composing;
+    }
+
     #[cfg(test)]
     pub(super) fn has_hidden_read(&self) -> bool {
         self.parked
@@ -466,7 +471,8 @@ impl MdfileApp {
         for timer in ["details", "listing", "recovery", "toast", "page-status"] {
             cx.cancel_timer(timer);
         }
-        self.tabs.discard_ime |= self.details.composing() || self.address.composing();
+        let composing = self.details.composing() || self.address.composing();
+        self.tabs.abandon_composition(composing);
         cx.cancel_ime_composition();
         cx.clear_ime_focus();
         self.sidebar.blur();

@@ -10,6 +10,10 @@ use super::*;
 use mdfile_core::clipboard::{Clip, Effect, name_text, path_text};
 use mdfile_win::clipboard::{Clipboard, Event as Answer};
 
+/// How long a closing window waits for its last copy. Longer than the worker tries to open
+/// a clipboard that another program holds.
+pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Take {
     Files(Effect),
@@ -129,7 +133,10 @@ impl MdfileApp {
             match answer {
                 Answer::Wrote { effect, marks } => changed |= self.clip.clip.wrote(effect, marks),
                 Answer::Lost => changed |= self.clip.clip.lost(),
-                Answer::Failed(error) => self.clip_error(cx, Take::Paths, &error),
+                Answer::Failed { effect, error } => {
+                    let take = effect.map_or(Take::Paths, Take::Files);
+                    self.clip_error(cx, take, &error);
+                }
                 Answer::WroteText | Answer::Read(_) => {}
             }
         }

@@ -32,15 +32,15 @@ impl Backend for Fake {
         };
         Ok(())
     }
-    fn ours(&mut self) -> bool {
-        *self.board.lock().unwrap() != Board::Theirs
+    fn ours(&mut self) -> Option<bool> {
+        Some(*self.board.lock().unwrap() != Board::Theirs)
     }
     fn take(&mut self) -> io::Result<Option<Taken<()>>> {
         Ok(None)
     }
     fn moved(&mut self, (): ()) {}
-    fn wait(&mut self, bell: &Bell) {
-        bell.wait();
+    fn wait(&mut self, bell: &Bell, limit: Option<Duration>) {
+        bell.wait(limit);
     }
 }
 
@@ -267,17 +267,28 @@ fn a_busy_clipboard_or_a_folder_still_loading_says_that_nothing_was_copied() {
         Some("Could not copy: another program is using the clipboard")
     );
     assert!(has_cut(&app), "the cut is still what a paste would bring");
+    app.toast = None;
+    host.event(&mut app, chord(CommandId::Cut));
+    until(&mut host, &mut app, |app| app.toast.is_some());
+    assert_eq!(
+        app.toast.as_deref(),
+        Some("Could not cut: another program is using the clipboard")
+    );
 
     app.toast = None;
     *rig.busy.lock().unwrap() = false;
-    host.event(&mut app, key(KeyName::F(5), Mods::default()));
-    if app.selection_ready().is_err() {
-        host.event(&mut app, chord(CommandId::Copy));
-        assert_eq!(
-            app.toast.as_deref(),
-            Some("Could not copy: folder is loading")
-        );
-    }
+    let before = rig.board();
+    // New rows are on their way, and the selection is still that of the old ones.
+    let release = app.details.pause_worker();
+    app.details.queue_current_selection();
+    assert_eq!(app.selection_ready(), Err("folder is loading"));
+    host.event(&mut app, chord(CommandId::Copy));
+    assert_eq!(
+        app.toast.as_deref(),
+        Some("Could not copy: folder is loading")
+    );
+    release.send(()).unwrap();
+    assert_eq!(rig.board(), before);
     paint_all(&mut app, &mut host);
     no_launch(app, calls);
 }
