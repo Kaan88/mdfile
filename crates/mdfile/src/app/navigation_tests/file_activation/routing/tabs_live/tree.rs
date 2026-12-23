@@ -1,4 +1,5 @@
 //! Tree through the production router: real folders, real branch workers.
+use super::super::palette::type_str;
 use super::grid::view_button;
 use super::*;
 use mdfile_core::{
@@ -1006,9 +1007,7 @@ fn the_palette_offers_tree_and_works_on_its_rows() {
     let (_fixture, mut app, mut host, _calls, _) = start("tree-palette");
     let run = |app: &mut MdfileApp, host: &mut Host, words: &str| {
         press(host, app, KeyName::F(1));
-        for c in words.chars() {
-            host.event(app, key(KeyName::Char(c), Mods::default()));
-        }
+        type_str(app, host, words);
         press(host, app, KeyName::Enter);
         assert!(!app.commands.is_open(), "{words}");
         host.paint_rows(app);
@@ -1022,9 +1021,7 @@ fn the_palette_offers_tree_and_works_on_its_rows() {
     assert_eq!(selected(&app), rows(&app));
     // Already there: listed, but Enter does nothing.
     press(&mut host, &mut app, KeyName::F(1));
-    for c in "tree view".chars() {
-        host.event(&mut app, key(KeyName::Char(c), Mods::default()));
-    }
+    type_str(&mut app, &mut host, "tree view");
     press(&mut host, &mut app, KeyName::Enter);
     assert!(app.commands.is_open());
 }
