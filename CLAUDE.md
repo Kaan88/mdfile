@@ -11,30 +11,16 @@ For `test.ps1` use a temporary profile/settings,
 `MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, `MDFILE_SKIP_DISCOVERY=1`, Cargo offline.
 See README for the preview.**
 
-**On this branch (`m3/02-crash-recovery`, 2026-12-21):** M3 task 2 — crash recovery
-(PLAN §9 task 2; the §5.4 reconciliation table) — lives in `crates/mdfile-core/src/ops/`:
-`recover.rs` classifies a crashed run's journal against the world (ownership by the
-recorded identity; complete-content survivors; uncertain real-name files kept and
-reported; foreign identities untouched; size never proof), and `Engine::resume`
-finishes the job through the engine's ordinary paths (redo over mdfile's own
-hold-proven partial, verified deletions on the journal's flushed intents or freshly
-derived, accepted survivors recorded so undo can account for them, every
-recorded-done step re-recorded into the fresh journal). The fresh journal never
-replaces the crashed one (retention, enforced); cancelled jobs are refused. The
-fake's crash now STOPS the process: every later call fails at the door, so sweeps
-rest on a real power cut. `FaultFs`-style invariant sweeps run resume over every
-crash point of every operation kind with per-cell pinned classes (no-ask cells must
-complete onto the clean tree; ask cells keep their survivors byte-identical).
-Full gate: fmt, clippy `-D warnings`, 593 tests, 0 failed (task 1's 534 + 44
-recovery + fixture-fidelity fixes). Independent GLM-5.4 (low) review: **READY**
-(round 2; round 1 NOT READY with 4 HIGH — retarget-safe resume, journal-path
-refusal, honest crash model, sweep pinning — all fixed in 7656b16). Round 2's
-residual MEDIUMs, accepted as follow-ups, recorded here: (1) the fresh journal
-carries no DestIdentity for re-recorded/accepted copies, so undo on a
-resume-produced journal falls back to content-proof (still hold-gated); (2) the
-sweep pinning lacks a per-kind completion floor and Foreign/SourceChanged path
-snapshots. Plus LOWs: journal-path refusal is lexical, stale doc fragments
-(cleaned). Do not merge without the owner.
+**M3 (file operations), 2026-12-23:** the engine is `crates/mdfile-core/src/ops/`: plan, journalled
+run, undo and crash recovery (`Engine::resume`), every disk call behind the `Fs` trait, proven on
+`FakeFs` by failing and crashing every call in turn. The real Windows implementation is
+`crates/mdfile-win/src/ops/` (`WinFs`), run against the same sweep driver through `FaultFs`. The
+engine is **not wired to the window yet**. Rules that cost real bugs: links and placeholder folders
+are never walked into; a directory listing cannot report alternate streams, so ask `stat` before a
+destination that cannot hold them; a verified move also compares attributes and modified time before
+its source may go; when unsure who owns a file, keep it and report it. Still open: replace, the
+Recycle Bin, the queue, permanent delete, the clipboard and real SMB/USB/power-loss acceptance
+(PLAN §9, M3 tasks 4-9).
 
 ## Read first
 

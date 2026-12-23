@@ -3,7 +3,12 @@
 //! Every `unsafe` line and COM call of the application lives in this crate (PLAN §5.1).
 
 pub mod io_cancel;
+
 pub mod open;
+/// The real-disk operation-engine adapter (M3 task 3). Windows-only: every
+/// line of it is Windows API surface.
+#[cfg(windows)]
+pub mod ops;
 pub mod shell_address;
 
 pub use io_cancel::WinSyncIoCanceller;
