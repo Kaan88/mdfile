@@ -36,8 +36,12 @@ beyond #39, pushing anything else, and every merge still need the owner's word.
    `RtlSetProcessPlaceholderCompatibilityMode` or its thread form with
    `PHCM_EXPOSE_PLACEHOLDERS`, or Windows may hide that a file is a placeholder.
 3. PRs: #39 awaits the owner's merge; task-2/task-3 PRs await the owner's word.
-4. Then PLAN §9 M3 tasks 4-9: replace flow, Recycle Bin, the queue, permanent
-   delete, clipboard, real-filesystem acceptance. One branch + review each.
+4. Then PLAN §9 M3. Task 5 (Recycle Bin, `claude/m3-recycle`) and task 4 (replace,
+   `claude/m3-replace`, stacked on it) are built headless. Task 4 still needs its
+   review and its first Windows run: the sweeps on NTFS, on a second volume and on
+   FAT, and `a_replaced_file_goes_to_the_bin_and_comes_back`. Tasks 6-9 are next:
+   the queue with the conflict sheet, permanent delete (also of a replaced file
+   where there is no bin), clipboard, real-filesystem acceptance.
 
 **How reviews were run** (recreate the pattern): builders are `general-purpose`
 subagents with exact API contracts; the independent reviewer is **GLM-5.4 at

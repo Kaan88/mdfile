@@ -12,14 +12,14 @@
 //!
 //! What this slice covers: plan → ask (decisions) → run for Copy, Move
 //! (same-volume renames and the verified cross-volume flow), Rename (case-only
-//! included), New folder and Delete to the Recycle Bin ([`recycle`]), with undo running the journal backwards. Every
+//! included), New folder and Delete to the Recycle Bin ([`recycle`]), with undo running the
+//! journal backwards; a copy or a move also replaces files ([`replace`]). Every
 //! transition is journalled; what ordinary copies say is flushed in batches; nothing
 //! destructive runs before the journal is flushed; a journal failure stops
 //! destructive work.
 //!
-//! What this slice does **not** cover yet, recorded honestly: the replace flow
-//! (unique temporary name, private backup, recycle afterwards — a conflict
-//! decision of Replace is refused rather than improvised), permanent delete, pause and resume, the parallel device budgets and the queue. Crash
+//! What this slice does **not** cover yet, recorded honestly: permanent delete, pause and
+//! resume, the parallel device budgets and the queue. Crash
 //! recovery (the §5.4 reconciliation table, `Engine::resume`) is covered by
 //! [`recover`] on the fake; the real-filesystem acceptance and gate 18 (unusual UTF-16 names) are later slices.
 

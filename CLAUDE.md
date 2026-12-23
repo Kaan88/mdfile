@@ -29,7 +29,11 @@ it. FAT rejects `FileAttributeTagInfo`, so read attributes from
 `FileBasicInfo`. FAT32 and exFAT give files no identity: copies work there, moves away from them are refused.
 Tests that need a second or a FAT volume use `MDFILE_TEST_SECOND_VOLUME` and
 `MDFILE_TEST_FAT_VOLUME` (a folder on each); CI makes both (`.github/ci/test-volumes.ps1`).
-Still open: replace, the Recycle Bin, the queue, permanent delete, the clipboard and real
+Replace (`ops/replace.rs`): the new file waits under `~mdfile-*.tmp`, the old one is renamed to
+`name (replaced xxxxxx).ext`, the new one takes the name, and backups go to the bin at the job's end
+(where there is none they stay and are reported, `Outcome::backups`). `Record::Moving` is flushed
+before each of those renames. A name taken since the plan is never replaced.
+Still open: the queue, permanent delete, the clipboard, wiring (the Recycle Bin too) and real
 SMB/USB/power-loss acceptance (PLAN §9, M3 tasks 4-9).
 
 ## Read first
