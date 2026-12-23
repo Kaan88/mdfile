@@ -10,45 +10,63 @@ Update the "State" section when the project checkpoint changes.
 
 ### Current handoff (2026-12-24)
 
-On 2026-12-23 the owner asked to stop, merge what was built and take over. Everything built is on
-one branch, `claude/handover`. Nothing exists only on a worker's machine.
+On 2026-12-23 the owner asked to stop, merge what was built and take over. `main` holds what passed
+on Windows. The Recycle Bin and replace did not pass, so they wait on **`claude/handover`**, which is
+`main` plus those two, joined and with the conflicts resolved. Nothing exists only on a worker's machine.
 
-**In use in the window:** tabs, Details, Grid with thumbnails of local pictures (#45), Tree (#44, #47),
-the command palette (#43), cut and copy of files, copy path and name, and two panes in one tab. Toolkit pin
-`480d3c9b` (#46).
+**In `main` and in use:** tabs, Details, Grid with thumbnails of local pictures (#45), Tree (#44, #47),
+the command palette (#43), cut and copy of files, copy path and name, and two panes in one tab. Toolkit
+pin `480d3c9b` (#46).
 
-**Built and tested, not wired to the window** (nothing in mdfile moves or deletes a file yet):
+**In `main`, not wired to the window** (nothing in mdfile moves or deletes a file yet):
 
-| Piece | Where | Reviews |
-|---|---|---|
-| Copy, move, undo, crash recovery, the Windows adapter (#39, #40, #42) | `mdfile-core/src/ops/`, `mdfile-win/src/ops/` | five rounds, clean |
-| Delete to the Recycle Bin, [how](docs/M3-RECYCLE.md) | `ops/recycle.rs`, `ops/bin.rs`, `mdfile-win/src/shell_host/` | three rounds, findings fixed; the last fixes have no review on record |
-| Replace a file on a conflict | `ops/replace.rs` | one round (1 high, 6 medium, 7 low), all changed; **those fixes have no review** |
-| Clipboard offer for paste, "to other pane" request, [how](docs/M3-CLIPBOARD-SPLIT.md) | `mdfile-core/src/clipboard.rs`, `app/clip.rs`, `app/split.rs` | one round (1 high, 1 medium, 9 low), all changed; **those fixes have no review** |
+- Copy, move, undo and crash recovery with the Windows adapter (#39, #40, #42): `mdfile-core/src/ops/`,
+  `mdfile-win/src/ops/`. Five review rounds, clean.
+- What paste and "to other pane" need from the clipboard and the split:
+  [how](docs/M3-CLIPBOARD-SPLIT.md).
 
-**Not built:** M3 tasks 6 (queue, conflict sheet, Operations panel, toasts), 7 (permanent delete), paste and "to other pane" (task 8, wait for the queue), 9 (acceptance on real drives). In M2: the
+**On `claude/handover`, not in `main`:** Delete to the Recycle Bin (`docs/M3-RECYCLE.md` there) and
+replacing a file on a conflict (`ops/replace.rs`). Both are headless.
+
+**Not built:** M3 tasks 6 (queue, conflict sheet, Operations panel, toasts), 7 (permanent delete), paste
+and "to other pane" (task 8, wait for the queue), 9 (acceptance on real drives). In M2: the
 sidebar's folder tree, the key editor, rename and new folder.
 
 ### Known findings
 
-No high or medium finding is known to be open. What is open:
+In `main`, no high or medium finding is known to be open:
 
-- **Unreviewed fixes** (treat as medium until someone else has read them): the replace fixes, which
-  also changed how the merged engine renames (`rename_durably`) and recovers from a rename the
-  drive lost; the split fixes (a click on an address suggestion used to reach the pane under it; Tree's open folders were lost); the last Recycle Bin fixes.
-- **Unproven:** that a rename survives a real power cut. It is asked to write through, and a resume
-  looks at the disk again, but nobody has cut the power.
-- **Low:** after "keep both" lost its name twice across two crashes, the file can be called
-  `f1 (2) (2).txt` instead of `f1 (3).txt` (`names_for_both_are_looked_at_again_after_every_cut`).
+- **Unreviewed:** the fixes after the split and clipboard review (1 high: a click on an address suggestion
+  reached the pane under it; 1 medium: Tree's open folders were lost; 9 low) are tested, but nobody has
+  read them since.
 - **Low:** closing a stuck Tree folder starts its 15 s limit only at the next input (`tree.rs`, `collapse`).
 - **Low:** an older build starts without the saved tabs, and says so only on stderr, once a session
   with a split was saved.
-- **Gap:** a replaced file's new version gets the folder's access rights, not the old file's.
-- The rest of what is not known about Windows' bin: [Not known yet](docs/M3-RECYCLE.md#not-known-yet).
+- **Low, engine:** a move on one volume is journalled as done without asking the drive to write the rename.
+  After a power cut the file can be back at its old place while the journal says it moved. The file itself is
+  not at risk. `rename_durably` on `claude/handover` is the fix, unreviewed.
+
+On `claude/handover`, from its Windows run 51447794766 (three tests failed) and the reviews:
+
+- **High, Recycle Bin, cause unknown:** in `windows_deletes_what_is_larger_than_the_bin_and_stops_when_told`,
+  with the helper's size check off, Windows reported success for the first, 10-byte file, and it was neither
+  at its place nor in the bin. The engine calls that "unknown" and sends nothing more, but the file is gone.
+  A guess: Windows still used older settings of that test drive. Find out before anything is wired.
+- **Medium, replace:** `sweep_replacing_between_stand_in_volumes_on_the_disk` (call 3): after an undo on
+  NTFS a file is back with another creation date, and the undo does not say so.
+- **Medium, replace:** `a_file_of_the_job_is_not_replaced_by_another_one_of_it`: moving `x/x` up into its
+  parent works on Linux, and on Windows leaves an inner file behind with "the source changed since
+  planning". A guess: paths with mixed `/` and `\` are compared as text.
+- **Unreviewed:** the replace fixes (1 high, 6 medium, 7 low), which also change how the engine in `main`
+  renames and recovers, and the last Recycle Bin fixes.
+- **Low, replace:** after "keep both" lost its name twice across two crashes, the file can be called
+  `f1 (2) (2).txt` instead of `f1 (3).txt`. A replaced file's new version gets the folder's access rights.
+- That run also showed that Windows stops the batch once the helper returns the error.
 
 ### Next work, in order
 
-1. An independent review of the replace, split and last Recycle Bin fixes.
+1. On `claude/handover`: the three findings above, an independent review, a green run, then into `main`.
+   In `main`: a review of the last split and clipboard fixes.
 2. Before the engine is wired, call `RtlSetProcessPlaceholderCompatibilityMode` or its thread form with
    `PHCM_EXPOSE_PLACEHOLDERS`, or Windows may hide that a file is a placeholder. With it on, folders
    that OneDrive manages are refused for the bin until there is a test for "wholly on this PC".
@@ -58,7 +76,8 @@ No high or medium finding is known to be open. What is open:
 4. Tasks 7, the rest of 8, then 9. Each moved file is read up to four times: measure that in task 9.
 
 PR #31 (thumbnail reader) is contained in #45 and can be closed. The branches `m2/*` and
-`m1/browse-sidebar` are the owner's and were not touched.
+`m1/browse-sidebar` are the owner's and were not touched. The other `claude/*` branches are merged or
+contained in `claude/handover`.
 
 ### Questions for the owner
 
