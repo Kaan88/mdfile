@@ -11,6 +11,7 @@ use mdshared_ui::{
     select::Selection,
     theme::Palette,
 };
+use std::{collections::HashSet, ffi::OsString};
 
 #[cfg(test)]
 mod tests;
@@ -306,6 +307,10 @@ impl Layout {
             };
             let label = Rect::new(cell.x + 6., slot.bottom() + 6., cell.w - 12., LINE);
             draw_label(p, label, &entry.name.to_string_lossy(), ink);
+            if style.cut.is_some_and(|names| names.contains(entry.name)) {
+                // Half of what is under it shows: opacity 0.5 without a second layer.
+                p.fill_a(cell.inset(4.), fill, 0.5);
+            }
         }
         p.restore(clip);
     }
@@ -316,6 +321,8 @@ pub struct Style<'a> {
     pub pal: &'a Palette,
     pub selected: &'a Selection,
     pub hover: Option<usize>,
+    /// Names in this folder that are cut to the clipboard.
+    pub cut: Option<&'a HashSet<OsString>>,
 }
 
 pub enum Thumbnail<'a> {

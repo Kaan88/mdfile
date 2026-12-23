@@ -2,7 +2,7 @@ use super::*;
 use crate::app::palette_ui::CommandId;
 mod commands;
 
-fn paint_all(app: &mut MdfileApp, host: &mut Host) -> Option<Rect> {
+pub(super) fn paint_all(app: &mut MdfileApp, host: &mut Host) -> Option<Rect> {
     let mut image = mdshared_text::Bitmap::new(host.size.0 as _, host.size.1 as _);
     let mut p = Painter::new(&mut image, &mut host.gfx, 1.);
     app.draw_title(&mut p, host.size.0, "Files", host.focused);
@@ -38,7 +38,7 @@ fn ctrl_p() -> Event {
     )
 }
 
-fn f1() -> Event {
+pub(super) fn f1() -> Event {
     key(KeyName::F(1), Mods::default())
 }
 

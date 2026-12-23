@@ -317,6 +317,31 @@ impl Details {
         })
     }
 
+    /// The selected items' paths, for a worker to spell out: a selection can be very large.
+    /// Something inside a selected folder goes with that folder and is not listed again.
+    pub fn selected_paths(
+        &self,
+        pane: &RealPaneListing,
+    ) -> Option<impl FnOnce() -> Vec<PathBuf> + Send + 'static> {
+        let selection = self.selection().clone();
+        let frame = self.tree.frame.clone();
+        let rows = pane.listing()?.clone();
+        Some(move || {
+            let Some(frame) = frame else {
+                return selection.iter().filter_map(|i| rows.path_at(i)).collect();
+            };
+            let projection = frame.projection();
+            let mut paths: Vec<PathBuf> = vec![];
+            // A folder comes right before everything shown inside it.
+            for path in selection.iter().filter_map(|i| projection.path_at(i)) {
+                if !paths.last().is_some_and(|last| path.starts_with(last)) {
+                    paths.push(path);
+                }
+            }
+            paths
+        })
+    }
+
     /// The row in the pane's own listing.
     pub fn listing_row(&self, row: usize) -> Option<usize> {
         match &self.tree.frame {

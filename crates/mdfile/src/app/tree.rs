@@ -64,7 +64,7 @@
 
 mod live;
 mod validate;
-pub(super) use live::Live;
+pub(super) use live::{Folders, Live};
 
 #[cfg(test)]
 mod harness;
@@ -1695,10 +1695,9 @@ impl<F: BranchFactory> TreeRuntime<F> {
 
     fn clear_scope(&mut self, now: Instant) -> TreeUpdate {
         let pruned = self.drop_all_branches(now);
-        if pruned > 0 {
-            // Their time runs from here, not from the next look at Tree.
-            self.watch_abandoned(now);
-        }
+        // The time of reads cancelled here or just before runs from now, not
+        // from the next look at Tree.
+        self.watch_abandoned(now);
         let had_root = self.root.take().is_some();
         if had_root || pruned > 0 {
             let _ = self.alloc_scope_id();

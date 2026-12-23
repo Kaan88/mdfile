@@ -2471,11 +2471,16 @@ fn a_worker_that_never_ends_does_not_stop_the_other_folders() {
 
 #[test]
 fn a_stuck_worker_is_given_up_while_another_tab_is_in_front() {
-    for through_a_local_folder in [false, true] {
+    for (through_a_local_folder, closed_first) in [(false, false), (true, false), (false, true)] {
         let mut share = Share::new("share-stuck-away", 2, 100);
         share.cancel_ms = None;
         share.hung = vec![share.path(0)];
         share.open(0);
+        if closed_first {
+            // No branch is left to leave, only its worker.
+            let path = share.path(0);
+            share.rt.collapse(&path, at_ms(share.now));
+        }
         share.rt.leave_tree(at_ms(share.now));
         if through_a_local_folder {
             let local = PreparedTreeFixture::new("stuck-away-local");
@@ -2495,7 +2500,7 @@ fn a_stuck_worker_is_given_up_while_another_tab_is_in_front() {
         assert_eq!(
             share.ready(),
             1,
-            "through a local folder: {through_a_local_folder}"
+            "through a local folder: {through_a_local_folder}, closed first: {closed_first}"
         );
     }
 }

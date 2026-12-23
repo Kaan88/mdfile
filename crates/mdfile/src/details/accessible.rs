@@ -78,6 +78,14 @@ impl Details {
         self.pane_ids().scope(a11y::id(author))
     }
 
+    /// Whether a node is one of this pane's, whatever can be done with it.
+    pub fn owns_node(&self, pane: Option<&RealPaneListing>, target: NodeId) -> bool {
+        self.id(LIST) == target
+            || self.is_header(target)
+            || self.paging(target).is_some()
+            || pane.is_some_and(|pane| self.row_of_node(pane, target).is_some())
+    }
+
     fn paging(&self, target: NodeId) -> Option<Action> {
         PAGES
             .iter()
@@ -334,7 +342,11 @@ impl Details {
                 children.push(id);
             }
         }
-        let container = a11y::id("Details");
+        // The same for every tab, but not for the two panes of one.
+        let container = match self.owner >> 32 {
+            0 => a11y::id("Details"),
+            split => a11y::item_id(a11y::id("Details"), split as usize),
+        };
         let area = Rect {
             h: self.body.bottom() - self.header.y,
             ..self.header

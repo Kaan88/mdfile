@@ -2,14 +2,16 @@
 //! whether it can run now, and the ranking against the query.
 
 use super::*;
+use crate::app::clip::Take;
 use crate::gridview::Size;
 use crate::sidebar::Target as Place;
+use mdfile_core::clipboard::Effect;
 use mdfile_core::listing::{Column, Sort};
 use mdshared_app::fuzzy;
 use std::borrow::Cow;
 
 /// Permanent command identities passed as `palette::Entry::id`. 26 stays free for sorting by
-/// type.
+/// type, 55 for Paste.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CommandId {
@@ -43,9 +45,20 @@ pub(crate) enum CommandId {
     SelectNone = 41,
     InvertSelection = 42,
     OpenInNewTab = 50,
+    Cut = 51,
+    Copy = 52,
+    CopyPath = 53,
+    CopyName = 54,
     SortNameDescending = 60,
     SortOldest = 61,
     SortSmallest = 62,
+    Split = 70,
+    SwitchPane = 71,
+    SwapPanes = 72,
+    SameFolder = 73,
+    DividerLeft = 74,
+    DividerRight = 75,
+    EvenSplit = 76,
 }
 
 /// The list order. Groups must stay together: the toolkit prints a header per run.
@@ -63,6 +76,13 @@ pub(super) const ALL: &[CommandId] = &[
     CommandId::ReopenClosedTab,
     CommandId::NextTab,
     CommandId::PreviousTab,
+    CommandId::Split,
+    CommandId::SwitchPane,
+    CommandId::SwapPanes,
+    CommandId::SameFolder,
+    CommandId::DividerLeft,
+    CommandId::DividerRight,
+    CommandId::EvenSplit,
     CommandId::ViewDetails,
     CommandId::ViewGrid,
     CommandId::GridSmall,
@@ -83,6 +103,10 @@ pub(super) const ALL: &[CommandId] = &[
     CommandId::SelectNone,
     CommandId::InvertSelection,
     CommandId::OpenInNewTab,
+    CommandId::Cut,
+    CommandId::Copy,
+    CommandId::CopyPath,
+    CommandId::CopyName,
 ];
 
 pub(super) const GROUP_RECENT: u8 = 0;
@@ -96,7 +120,7 @@ const GROUP_PLACES: u8 = 6;
 pub(super) const GROUPS: [(u8, &str); 7] = [
     (GROUP_RECENT, "Recent"),
     (GROUP_GO, "Go"),
-    (GROUP_TABS, "Tabs"),
+    (GROUP_TABS, "Tabs and panes"),
     (GROUP_VIEW, "View"),
     (GROUP_SELECT, "Select"),
     (GROUP_FILE, "File"),
@@ -114,7 +138,14 @@ impl CommandId {
             | Self::CloseTabsToRight
             | Self::ReopenClosedTab
             | Self::NextTab
-            | Self::PreviousTab => GROUP_TABS,
+            | Self::PreviousTab
+            | Self::Split
+            | Self::SwitchPane
+            | Self::SwapPanes
+            | Self::SameFolder
+            | Self::DividerLeft
+            | Self::DividerRight
+            | Self::EvenSplit => GROUP_TABS,
             Self::ViewDetails
             | Self::ViewGrid
             | Self::GridSmall
@@ -132,7 +163,9 @@ impl CommandId {
             | Self::SortSmallest
             | Self::ResetWidths => GROUP_VIEW,
             Self::SelectAll | Self::SelectNone | Self::InvertSelection => GROUP_SELECT,
-            Self::OpenInNewTab => GROUP_FILE,
+            Self::OpenInNewTab | Self::Cut | Self::Copy | Self::CopyPath | Self::CopyName => {
+                GROUP_FILE
+            }
         }
     }
 
@@ -151,6 +184,13 @@ impl CommandId {
             Self::ReopenClosedTab => "Reopen closed tab",
             Self::NextTab => "Next tab",
             Self::PreviousTab => "Previous tab",
+            Self::Split => "Split",
+            Self::SwitchPane => "Switch pane",
+            Self::SwapPanes => "Swap panes",
+            Self::SameFolder => "Same folder in other pane",
+            Self::DividerLeft => "Move divider left",
+            Self::DividerRight => "Move divider right",
+            Self::EvenSplit => "Even split",
             Self::ViewDetails => "Details view",
             Self::ViewGrid => "Grid view",
             Self::ViewTree => "Tree view",
@@ -171,6 +211,10 @@ impl CommandId {
             Self::SelectNone => "Select none",
             Self::InvertSelection => "Invert selection",
             Self::OpenInNewTab => "Open in new tab",
+            Self::Cut => "Cut",
+            Self::Copy => "Copy",
+            Self::CopyPath => "Copy path",
+            Self::CopyName => "Copy name",
         }
     }
 
@@ -184,6 +228,13 @@ impl CommandId {
             Self::GoToFolder => &["address", "path", "location"],
             Self::DuplicateTab => &["copy tab", "clone"],
             Self::ReopenClosedTab => &["restore tab", "undo close"],
+            Self::Split => &["unsplit", "two panes", "side by side", "dual pane"],
+            Self::SwitchPane => &["other pane", "focus"],
+            Self::SwapPanes => &["exchange panes"],
+            Self::SameFolder => &["mirror", "sync panes"],
+            Self::DividerLeft => &["resize panes", "narrower"],
+            Self::DividerRight => &["resize panes", "wider"],
+            Self::EvenSplit => &["reset divider", "equal panes"],
             Self::ViewDetails => &["list", "columns"],
             Self::ViewGrid => &["icons", "thumbnails", "tiles"],
             Self::ViewTree => &["expand folders", "nested", "outline"],
@@ -204,6 +255,10 @@ impl CommandId {
             Self::SelectNone => &["deselect", "clear selection"],
             Self::InvertSelection => &["reverse selection"],
             Self::OpenInNewTab => &["background tab"],
+            Self::Cut => &["move files"],
+            Self::Copy => &["clipboard", "duplicate files"],
+            Self::CopyPath => &["copy as path", "full path"],
+            Self::CopyName => &["file name"],
             _ => &[],
         }
     }
@@ -220,6 +275,9 @@ impl CommandId {
             Self::ReopenClosedTab => "Ctrl+Shift+T",
             Self::NextTab => "Ctrl+Tab",
             Self::PreviousTab => "Ctrl+Shift+Tab",
+            Self::Split => "Ctrl+Shift+S",
+            Self::DividerLeft => "Alt+Shift+Left",
+            Self::DividerRight => "Alt+Shift+Right",
             Self::ViewDetails => "Ctrl+Shift+1",
             Self::ViewGrid => "Ctrl+Shift+2",
             Self::ViewTree => "Ctrl+Shift+3",
@@ -227,6 +285,9 @@ impl CommandId {
             Self::ToggleHidden => "Ctrl+H",
             Self::SelectAll => "Ctrl+A",
             Self::OpenInNewTab => "Ctrl+Enter",
+            Self::Cut => "Ctrl+X",
+            Self::Copy => "Ctrl+C",
+            Self::CopyPath => "Ctrl+Shift+C",
             _ => "",
         }
     }
@@ -246,6 +307,13 @@ impl CommandId {
             Self::ReopenClosedTab => glyph::UNDO,
             Self::NextTab => glyph::RIGHT,
             Self::PreviousTab => glyph::BACK,
+            Self::Split
+            | Self::SwitchPane
+            | Self::SwapPanes
+            | Self::SameFolder
+            | Self::DividerLeft
+            | Self::DividerRight
+            | Self::EvenSplit => glyph::SPLIT,
             Self::ViewDetails => glyph::OUTLINE,
             Self::ViewGrid
             | Self::GridSmall
@@ -264,6 +332,8 @@ impl CommandId {
             Self::ResetWidths => glyph::TABLE,
             Self::SelectAll | Self::SelectNone | Self::InvertSelection => glyph::SELECT_ALL,
             Self::OpenInNewTab => glyph::OPEN,
+            Self::Cut => glyph::CUT,
+            Self::Copy | Self::CopyPath | Self::CopyName => glyph::COPY,
         }
     }
 
@@ -279,6 +349,16 @@ impl CommandId {
             _ => return None,
         };
         Some(Sort { column, descending })
+    }
+
+    pub(super) fn take(self) -> Option<Take> {
+        match self {
+            Self::Cut => Some(Take::Files(Effect::Move)),
+            Self::Copy => Some(Take::Files(Effect::Copy)),
+            Self::CopyPath => Some(Take::Paths),
+            Self::CopyName => Some(Take::Names),
+            _ => None,
+        }
     }
 
     pub(super) fn grid_size(self) -> Option<Size> {
@@ -433,6 +513,8 @@ impl MdfileApp {
         let label = if id == CommandId::ToggleHidden {
             let state = if self.hidden_shown() { "on" } else { "off" };
             format!("{}: {state}", id.label()).into()
+        } else if id == CommandId::Split {
+            self.split_label().into()
         } else {
             id.label().into()
         };

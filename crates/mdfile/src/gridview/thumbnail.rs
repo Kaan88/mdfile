@@ -207,6 +207,7 @@ pub(crate) struct Controller {
     folder: Option<PathBuf>,
     slots: VecDeque<Slot>,
     retained: usize,
+    budget: usize,
     /// Reads and rechecks that have not been drained.
     pending: usize,
     /// A frame drained results that its own clip may have hidden.
@@ -229,6 +230,7 @@ impl Controller {
             folder: None,
             slots: VecDeque::new(),
             retained: 0,
+            budget: BUDGET,
             pending: 0,
             unseen: false,
         }
@@ -409,9 +411,15 @@ impl Controller {
         sent
     }
 
+    /// Halve what may be kept while another controller works beside this one.
+    pub(crate) fn share(&mut self, shared: bool) {
+        self.budget = if shared { BUDGET / 2 } else { BUDGET };
+        self.make_room(usize::MAX, 0);
+    }
+
     /// Evict pictures that this paint does not show until `charge` fits.
     fn make_room(&mut self, slots: usize, charge: usize) -> bool {
-        while self.slots.len() > slots || self.retained + charge > BUDGET {
+        while self.slots.len() > slots || self.retained + charge > self.budget {
             let Some(i) = self.slots.iter().position(|s| !s.visible) else {
                 return false;
             };

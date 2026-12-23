@@ -103,6 +103,11 @@ impl Session {
         self.state_enabled
     }
 
+    /// Which visit is awaited belongs to a pane. The panes of a split tab take turns.
+    pub fn exchange_visit(&mut self, other: &mut Option<Generation>) {
+        std::mem::swap(&mut self.awaiting_ready, other);
+    }
+
     pub fn retire_visit(&mut self) {
         self.awaiting_ready = None;
     }
@@ -152,6 +157,9 @@ impl Session {
             if invalid { tabs.len() } else { active },
             folder,
         );
+        for (&index, split) in saved.iter().flat_map(|s| s.splits()) {
+            window.restore_split(index, split.clone());
+        }
         if self.trace {
             eprintln!(
                 "mdfile: tabs={} active={} home={}",
@@ -184,7 +192,8 @@ impl Session {
     pub fn capture(&mut self, window: &Tabs) {
         let Some(store) = &mut self.store else { return };
         let tabs: Vec<_> = window.session_tabs().cloned().collect();
-        if let Err(e) = store.set_tabs(&tabs, window.active_index()) {
+        let splits = window.session_splits().collect();
+        if let Err(e) = store.set_split_tabs(&tabs, splits, window.active_index()) {
             self.queue_failed("session", e);
         }
     }

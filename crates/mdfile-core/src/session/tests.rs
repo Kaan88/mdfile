@@ -396,7 +396,11 @@ fn windows_refuses_posix_folder_on_read_and_save() {
     let mut visit = tab();
     visit.folder = FolderPath::new(PathRoot::Posix, vec!["Users".into(), "example".into()]);
     let mut state = TabSession::default();
-    state.install(vec![TabDescriptor::Folder(visit.clone())], 0);
+    state.install(
+        vec![TabDescriptor::Folder(visit.clone())],
+        BTreeMap::new(),
+        0,
+    );
     let decoded = TabSession::decode(&state.encode(), validate);
     let save = store.set_committed(Some(visit));
     store.shutdown(BUDGET).unwrap();
@@ -518,4 +522,89 @@ fn stalled_read_and_shutdown_do_not_join_the_worker() {
         io::ErrorKind::TimedOut
     );
     release.send(()).unwrap();
+}
+
+fn split(active_right: bool, ratio: u16) -> SavedSplit {
+    SavedSplit {
+        other: TabDescriptor::Folder(tab()),
+        active_right,
+        ratio,
+    }
+}
+
+#[test]
+fn split_tabs_round_trip_and_only_they_need_the_third_form() {
+    let tabs = [TabDescriptor::Home, TabDescriptor::Folder(tab())];
+    let mut session = TabSession::default();
+    session
+        .set_split_tabs(&tabs, [(1, split(true, 333))].into(), 1)
+        .unwrap();
+    let text = session.encode();
+    assert!(text.starts_with("[mdfile-v3]\n"));
+    assert!(text.contains("split=none\n") && text.contains("split=right:333\n"));
+    assert_eq!(TabSession::decode(&text, validate), Some(session.clone()));
+
+    // One split tab alone is not a single visit.
+    session
+        .set_split_tabs(&tabs[1..], [(0, split(false, 500))].into(), 0)
+        .unwrap();
+    assert!(!session.fits_single_visit());
+    let text = session.encode();
+    assert_eq!(TabSession::decode(&text, validate), Some(session.clone()));
+
+    session.set_tabs(&tabs, 1).unwrap();
+    assert!(session.encode().starts_with("[mdfile-v2]\n"));
+    session.set_tabs(&tabs[1..], 0).unwrap();
+    assert!(session.encode().starts_with("[mdfile-v1]\n"));
+}
+
+#[test]
+fn a_damaged_split_refuses_the_whole_session() {
+    let mut session = TabSession::default();
+    session
+        .set_split_tabs(&[TabDescriptor::Home], [(0, split(true, 333))].into(), 0)
+        .unwrap();
+    let good = session.encode();
+    for (from, to) in [
+        ("split=right:333", "split=middle:333"),
+        ("split=right:333", "split=right:0333"),
+        ("split=right:333", "split=right:1001"),
+        ("split=right:333", "split=right"),
+        ("split=right:333", "split=none"),
+        ("split=right:333\n", ""),
+        ("[mdfile-v3]", "[mdfile-v2]"),
+        ("folder=", "folder=relative"),
+    ] {
+        let bad = good.replacen(from, to, 1);
+        assert_ne!(bad, good);
+        assert_eq!(TabSession::decode(&bad, validate), None, "{to}");
+    }
+    let before = session.clone();
+    for splits in [
+        BTreeMap::from([(1, split(true, 500))]),
+        BTreeMap::from([(0, split(true, 1001))]),
+    ] {
+        assert!(
+            session
+                .set_split_tabs(&[TabDescriptor::Home], splits, 0)
+                .is_err()
+        );
+        assert_eq!(session, before);
+    }
+}
+
+#[test]
+fn a_store_saves_a_change_of_the_other_pane_alone() {
+    let dir = Temp::new();
+    let tabs = [TabDescriptor::Home];
+    let mut store = Store::open(dir.file(), validate, BUDGET).unwrap();
+    store
+        .set_split_tabs(&tabs, [(0, split(true, 500))].into(), 0)
+        .unwrap();
+    store
+        .set_split_tabs(&tabs, [(0, split(true, 700))].into(), 0)
+        .unwrap();
+    store.shutdown(BUDGET).unwrap();
+    let store = Store::open(dir.file(), validate, BUDGET).unwrap();
+    assert_eq!(store.session().splits()[&0].ratio, 700);
 }

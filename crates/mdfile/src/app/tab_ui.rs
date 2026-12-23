@@ -288,15 +288,25 @@ impl MdfileApp {
         let labels: Vec<_> = window
             .tabs()
             .iter()
-            .map(|t| match t.active_pane().map(|p| &p.descriptor) {
-                Some(TabDescriptor::Folder(t)) => (
-                    t.folder
-                        .leaf_name()
-                        .map(std::borrow::Cow::Borrowed)
-                        .unwrap_or_else(|| t.folder.root().display_string().into()),
-                    glyph::FOLDER,
-                ),
-                _ => ("Home".into(), glyph::HOME),
+            .map(|tab| {
+                let name = |descriptor: &'_ TabDescriptor| match descriptor {
+                    TabDescriptor::Folder(t) => match t.folder.leaf_name() {
+                        Some(name) => name.to_owned(),
+                        None => t.folder.root().display_string(),
+                    },
+                    TabDescriptor::Home => "Home".into(),
+                };
+                match &tab.panes[..] {
+                    // Both folders, left one first (mockup 08).
+                    [left, right] => (
+                        format!("{} ∣ {}", name(&left.descriptor), name(&right.descriptor)),
+                        glyph::SPLIT,
+                    ),
+                    [pane, ..] if pane.descriptor != TabDescriptor::Home => {
+                        (name(&pane.descriptor), glyph::FOLDER)
+                    }
+                    _ => ("Home".into(), glyph::HOME),
+                }
             })
             .collect();
         let tabs: Vec<_> = window

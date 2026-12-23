@@ -230,6 +230,7 @@ impl Details {
                 pal,
                 selected: self.selection(),
                 hover,
+                cut: self.cut.as_deref().and_then(|marks| cut_here(marks, pane)),
             },
             |i| pane.row(i),
             thumbnails,
