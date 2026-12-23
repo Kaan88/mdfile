@@ -50,7 +50,7 @@ jobs:
             'passed=true' >> $env:GITHUB_OUTPUT
           }
           exit 0
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         if: steps.earlier.outputs.passed != 'true'
       - uses: dtolnay/rust-toolchain@stable
         if: steps.earlier.outputs.passed != 'true'
