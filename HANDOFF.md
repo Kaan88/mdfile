@@ -42,8 +42,9 @@ In `main`, no high or medium finding is known to be open:
 - **Low:** closing a stuck Tree folder starts its 15 s limit only at the next input (`tree.rs`, `collapse`).
 - **Low:** an older build starts without the saved tabs, and says so only on stderr, once a session
   with a split was saved.
-- **Medium until shown:** a rename is not asked to reach the device before the source goes. If the power
-  fails, the drive may have lost it (`run.rs`). The fix is on `claude/handover` (`rename_durably`), unreviewed.
+- **Low, engine:** a move on one volume is journalled as done without asking the drive to write the rename.
+  After a power cut the file can be back at its old place while the journal says it moved. The file itself is
+  not at risk. `rename_durably` on `claude/handover` is the fix, unreviewed.
 
 On `claude/handover`, from its Windows run 51447794766 (three tests failed) and the reviews:
 
