@@ -45,8 +45,9 @@ every row index in Details is a projected row; without one it is a row of the
 pane's own listing. A new frame moves selection, cursor and scroll by native
 path, on the Details worker above 256 selected rows. It waits while Details
 still owns the old rows. A press on rows that moved but have not been painted is
-ignored and disarms Enter. A row that disappears by itself moves the cursor to
-its folder without selecting it, so Enter opens nothing that nobody chose.
+ignored and disarms Enter. When an open folder fails or loses its connection, a
+cursor inside it moves to the folder without selecting it, so Enter opens
+nothing that nobody chose. A deleted file leaves no cursor, as in Details.
 
 A tab or a Back bookmark stores nested rows by relative path. They return as
 their folders load, unless the user has chosen another row or scrolled since.
