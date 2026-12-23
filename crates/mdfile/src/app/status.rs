@@ -1,12 +1,13 @@
 use super::*;
 
-const VIEWS: [(View, &str, &str); 2] = [
+const VIEWS: [(View, &str, &str); 3] = [
     (View::Details, "Details view", glyph::OUTLINE),
     (
         View::Grid,
         "Grid view",
         "M2.5 2.5h4.5v4.5H2.5zM9 2.5h4.5v4.5H9zM2.5 9h4.5v4.5H2.5zM9 9h4.5v4.5H9z",
     ),
+    (View::Tree, "Tree view", glyph::TREE_VIEW),
 ];
 
 #[derive(Clone, Copy)]
@@ -240,6 +241,7 @@ impl MdfileApp {
         } else {
             self.details.focus_rows();
         }
+        self.sync_tree(cx);
         cx.cancel_ime_composition();
         cx.clear_ime_focus();
         cx.request_redraw_all();

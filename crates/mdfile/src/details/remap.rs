@@ -21,6 +21,8 @@ const INLINE: usize = 256;
 pub(super) enum SaveRows {
     Committed(Snapshot),
     Stream(StreamRows),
+    /// Only the pane's own rows have a plain name. Nested ones go in a mark.
+    Tree(Arc<super::tree::Frame>),
 }
 
 impl SaveRows {
@@ -28,6 +30,7 @@ impl SaveRows {
         match self {
             Self::Committed(rows) => rows.entry(i).map(|entry| entry.name),
             Self::Stream(rows) => rows.name(i),
+            Self::Tree(frame) => frame.root_name(i),
         }
     }
 }
@@ -340,6 +343,25 @@ impl Selected {
         }
         let value = std::mem::take(&mut self.value);
         self.background(move |cancelled| mapped(value, maps, cancelled));
+    }
+
+    /// Apply an arbitrary remap, off the UI thread for a large selection.
+    pub(super) fn remap_with(&mut self, map: impl FnOnce(&mut Selection) + Send + 'static) {
+        self.tight = false;
+        self.count.set(None);
+        debug_assert!(!self.pending());
+        if self.value.iter().nth(INLINE).is_none() {
+            map(&mut self.value);
+            return;
+        }
+        let mut value = std::mem::take(&mut self.value);
+        self.background(move |cancelled| {
+            if cancelled() {
+                return None;
+            }
+            map(&mut value);
+            Some(value)
+        });
     }
 
     pub fn save(&mut self, rows: &Snapshot) -> Saved {

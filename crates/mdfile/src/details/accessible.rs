@@ -1,5 +1,7 @@
 //! Virtual list: materialize the viewport and at most one off-screen cursor.
+use super::tree::{Toggle, expandable};
 use super::*;
+use mdfile_core::treelist::{Projection, Row, Status};
 use mdshared_ui::a11y::{
     self,
     accesskit::{Action, Node, NodeId, Role},
@@ -33,6 +35,26 @@ const HEADERS: [&str; 4] = [
     "Details.Type",
     "Details.Size",
 ];
+
+/// A nested row is named by its folder too. Two open folders can hold the
+/// same name.
+fn tree_row_id(
+    list: NodeId,
+    pane: Option<&RealPaneListing>,
+    projection: &Projection<'_>,
+    i: usize,
+) -> NodeId {
+    let mut h = DefaultHasher::new();
+    pane.map(|pane| pane.generation().get()).hash(&mut h);
+    match projection.row(i) {
+        Some(Row::Entry {
+            directory, entry, ..
+        }) => (directory, entry.name).hash(&mut h),
+        Some(Row::Status { directory, .. }) => (directory, "status").hash(&mut h),
+        None => i.hash(&mut h),
+    }
+    a11y::item_id(list, h.finish() as usize)
+}
 
 fn row_id(list: NodeId, pane: Option<&RealPaneListing>, i: usize) -> NodeId {
     let mut h = DefaultHasher::new();
@@ -117,6 +139,83 @@ impl Details {
         visible.chain(extra)
     }
 
+    /// The interactive row behind a node, in this frame's order.
+    fn row_of_node(&self, pane: &RealPaneListing, target: NodeId) -> Option<usize> {
+        let list = self.id(LIST);
+        let frame = self.tree.frame.as_ref();
+        let projection = frame.map(|frame| frame.projection());
+        self.accessible_rows()
+            .filter(|&i| !self.is_status_row(i))
+            .find(|&i| {
+                target
+                    == match &projection {
+                        Some(projection) => tree_row_id(list, Some(pane), projection, i),
+                        None => row_id(list, Some(pane), i),
+                    }
+            })
+    }
+
+    /// Expand or Collapse for a node, when it would change something.
+    fn node_toggle(
+        &self,
+        pane: &RealPaneListing,
+        target: NodeId,
+        action: Action,
+    ) -> Option<Toggle> {
+        let open = match action {
+            Action::Expand => true,
+            Action::Collapse => false,
+            _ => return None,
+        };
+        let row = self.row_of_node(pane, target)?;
+        let projection = self.tree.frame.as_ref()?.projection();
+        let Row::Entry {
+            entry, expanded, ..
+        } = projection.row(row)?
+        else {
+            return None;
+        };
+        (!self.dimmed && expanded != open && expandable(&entry)).then_some(Toggle {
+            path: projection.path_at(row)?,
+            open,
+        })
+    }
+
+    fn tree_node(&self, projection: &Projection<'_>, i: usize) -> Option<Node> {
+        Some(match projection.row(i)? {
+            Row::Entry {
+                entry,
+                depth,
+                expanded,
+                ..
+            } => {
+                let mut row = Node::new(Role::TreeItem);
+                row.set_label(entry.name.to_string_lossy().as_ref());
+                row.set_level(depth);
+                if expandable(&entry) {
+                    row.set_expanded(expanded);
+                    if !self.dimmed {
+                        row.add_action(if expanded {
+                            Action::Collapse
+                        } else {
+                            Action::Expand
+                        });
+                    }
+                }
+                row
+            }
+            Row::Status { depth, status, .. } => {
+                let mut row = Node::new(Role::Label);
+                row.set_label(match status {
+                    Status::Loading => "Loading…",
+                    Status::Failed(message) => message,
+                });
+                row.set_level(depth);
+                row
+            }
+        })
+    }
+
     pub fn nodes(&self, tree: &mut a11y::Tree, pane: Option<&RealPaneListing>) -> (NodeId, NodeId) {
         let list = self.id(LIST);
         let mut focus = list;
@@ -151,15 +250,33 @@ impl Details {
             children.push(id);
         }
         let mut ids = vec![];
+        let frame = self.tree.frame.as_ref();
+        let projection = frame.map(|frame| frame.projection());
         for i in self.accessible_rows() {
-            let id = row_id(list, pane, i);
-            let mut row = Node::new(Role::ListBoxOption);
-            if let Some(entry) = pane.and_then(|p| p.row(i)) {
-                row.set_label(entry.name.to_string_lossy().as_ref());
-            }
+            let (id, mut row) = if let Some(projection) = &projection {
+                let Some(row) = self.tree_node(projection, i) else {
+                    continue;
+                };
+                (tree_row_id(list, pane, projection, i), row)
+            } else {
+                let mut row = Node::new(if self.tree_view() {
+                    Role::TreeItem
+                } else {
+                    Role::ListBoxOption
+                });
+                if let Some(entry) = pane.and_then(|p| p.row(i)) {
+                    row.set_label(entry.name.to_string_lossy().as_ref());
+                }
+                (row_id(list, pane, i), row)
+            };
             let rect = grid.map_or_else(|| self.rows.rect(self.body, i), |g| g.cell(i));
             if let Some(r) = a11y::clip(rect, body) {
                 row.set_bounds(a11y::bounds(r));
+            }
+            if self.is_status_row(i) {
+                tree.add(id, row);
+                ids.push(id);
+                continue;
             }
             row.set_position_in_set(i);
             row.set_selected(self.selection().contains(i));
@@ -172,8 +289,13 @@ impl Details {
             tree.add(id, row);
             ids.push(id);
         }
-        let mut node = Node::new(Role::ListBox);
-        node.set_label(format!("{} items", self.rows.count));
+        let mut node = Node::new(if self.tree_view() {
+            Role::Tree
+        } else {
+            Role::ListBox
+        });
+        let count = frame.map_or(self.rows.count, |frame| frame.entry_count());
+        node.set_label(format!("{count} items"));
         node.set_author_id(LIST);
         node.set_bounds(a11y::bounds(body));
         node.set_multiselectable();
@@ -217,7 +339,13 @@ impl Details {
             h: self.body.bottom() - self.header.y,
             ..self.header
         };
-        let label = if grid.is_some() { "Grid" } else { "Details" };
+        let label = if grid.is_some() {
+            "Grid"
+        } else if self.tree_view() {
+            "Tree"
+        } else {
+            "Details"
+        };
         tree.add(container, a11y::group(label, "Details", area, children));
         (container, focus)
     }
@@ -242,12 +370,12 @@ impl Details {
                 && self.table.columns()[k].sortable
                 && matches!(action, Action::Click | Action::Focus);
         }
-        matches!(
-            action,
-            Action::Click | Action::Focus | Action::ScrollIntoView
-        ) && self
-            .accessible_rows()
-            .any(|i| row_id(list, Some(pane), i) == target)
+        match action {
+            Action::Click | Action::Focus | Action::ScrollIntoView => {
+                self.row_of_node(pane, target).is_some()
+            }
+            _ => self.node_toggle(pane, target, action).is_some(),
+        }
     }
 
     pub(super) fn action(
@@ -275,11 +403,12 @@ impl Details {
                 return true;
             }
             self.focus_rows();
+        } else if let Some(toggle) = self.node_toggle(pane, target, action) {
+            // The control stays where it is; only the rows below it move.
+            self.tree.toggle = Some(toggle);
+            return true;
         } else {
-            let Some(i) = self
-                .accessible_rows()
-                .find(|&i| row_id(list, Some(pane), i) == target)
-            else {
+            let Some(i) = self.row_of_node(pane, target) else {
                 return false;
             };
             self.rows.scroll = self.rows.reveal(i);

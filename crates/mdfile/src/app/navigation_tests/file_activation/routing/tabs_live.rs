@@ -4,6 +4,7 @@ mod grid;
 mod lifetime;
 mod ownership;
 mod review;
+mod tree;
 
 fn ctrl(host: &mut Host, app: &mut MdfileApp, name: KeyName, shift: bool) {
     host.event(

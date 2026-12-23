@@ -325,6 +325,16 @@ impl<'a> Projection<'a> {
         self.spans.len()
     }
 
+    /// Where the root listing's own rows sit: `(projected start, local rows)`,
+    /// in order. Everything between two spans belongs to an expanded folder.
+    pub fn root_spans(&self) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+        self.listings
+            .first()
+            .into_iter()
+            .flat_map(|root| &root.offsets)
+            .map(|offset| (offset.projected, offset.local.clone()))
+    }
+
     /// The projected row at this visual position, including branch status rows.
     pub fn row(&self, index: usize) -> Option<Row<'a>> {
         let span = self.span_at(index)?;

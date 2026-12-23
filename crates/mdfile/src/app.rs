@@ -42,7 +42,7 @@ mod pages;
 mod status;
 mod tab_ui;
 mod tabs;
-#[allow(dead_code)]
+#[allow(dead_code)] // Retry, collapse-all and counters: only tests call them yet.
 mod tree;
 use input_host::InputHost;
 
@@ -53,6 +53,7 @@ pub enum Msg {
     Address,
     Listing,
     Resident(mdfile_core::state::ResidencyId),
+    Tree(tree::BranchWake),
     FileOpen(String),
     Recovery(Option<mdfile_core::state::ResidencyId>),
     Places,
@@ -206,6 +207,7 @@ pub struct MdfileApp {
     select_name: Option<String>,
     select_parent_entry: bool,
     details: Details,
+    tree: tree::Live,
     pages: pages::Pages,
     toast: Option<String>,
     state: AppState,
@@ -445,6 +447,7 @@ impl MdfileApp {
             select_name: None,
             select_parent_entry: false,
             details: Details::new(skin),
+            tree: Default::default(),
             pages: Default::default(),
             toast: None,
             state,
@@ -840,6 +843,7 @@ impl MdfileApp {
     fn cancel_launches(&mut self) {
         self.pages.cancel();
         self.files.close();
+        self.tree.close();
         self.address.blur();
     }
 
@@ -893,6 +897,7 @@ impl MdfileApp {
             cx.timer_at("details", now + mdshared_ui::dnd::FRAME);
         }
         self.schedule_listing(cx);
+        self.sync_tree(cx);
     }
 
     fn begin_navigation(&mut self, dest: Destination, index: Option<usize>, now: Instant) {
@@ -958,9 +963,11 @@ impl MdfileApp {
             }
             if let Some(pane) = &mut self.pane {
                 pane.refresh_visible(cx.now());
+                self.tree.refresh(pane, cx.now());
                 self.pages.observe_transition(pane, &mut self.details);
                 self.history.retry(pane, self.details.input_revision());
                 self.schedule_listing(cx);
+                self.sync_tree(cx);
                 cx.request_redraw_all();
             }
         } else if let Some(base) = self.address.base().as_folder()
@@ -1026,6 +1033,7 @@ impl MdfileApp {
 
     fn retire_drives(&mut self, update: &mdfile_core::sidebar::DriveUpdate, now: Instant) {
         self.files.retire(update);
+        self.tree.retire(update, now);
         self.tabs.retire(update, now);
         self.address.drives_changed(|c| update.changed(c));
         let affected = |folder: &mdfile_core::location::FolderPath| matches!(folder.root(),mdfile_core::location::PathRoot::Drive(c) if update.changed(*c));
@@ -1296,7 +1304,8 @@ impl MdfileApp {
             && let Some(pane) = &self.pane
             && let Some(row) = self.details.activation_row()
             && self.details.current_hit(&intent)
-            && intent.matches(pane, Some(row))
+            && self.details.holds(&intent, pane, Some(row))
+            && let Some((pane, row)) = self.tree.target(pane, &self.details, &intent, row)
         {
             // Each admitted wake owns its label. A rejected second request
             // cannot overwrite the first, even if the pane has since changed.
@@ -1353,15 +1362,17 @@ impl MdfileApp {
             && self.queued_visit.is_none()
             && let Some(pane) = &self.pane
             && self.details.current_hit(&intent)
-            && intent.matches(pane, self.details.activation_row())
+            && self
+                .details
+                .holds(&intent, pane, self.details.activation_row())
             && intent.kind == mdshared_app::dirlist::Kind::Folder
             && let Some(base) = pane.content_location().and_then(|l| l.as_folder())
         {
-            if let Some(name) = intent.name.to_str() {
+            if let Some(folder) = intent.folder(base) {
                 self.navigate(
                     cx,
                     Destination {
-                        folder: base.join_segment(name),
+                        folder,
                         select: None,
                     },
                 );
@@ -1371,6 +1382,7 @@ impl MdfileApp {
             }
         }
         self.schedule_listing(cx);
+        self.sync_tree(cx);
     }
 
     fn finish_initial_paint(&mut self, cx: &mut impl InputHost) {
@@ -1928,10 +1940,12 @@ impl MdfileApp {
         if matches!(event, Event::Focus(true)) {
             if let Some(pane) = &mut self.pane {
                 pane.recover_remote(cx.now());
+                self.tree.recover(pane, cx.now());
                 self.pages.observe_transition(pane, &mut self.details);
                 self.history.retry(pane, self.details.input_revision());
             }
             self.schedule_listing(cx);
+            self.sync_tree(cx);
             cx.request_redraw_all();
             return true;
         }
@@ -2038,6 +2052,7 @@ impl MdfileApp {
                 }
             }
             Msg::Listing => self.poll_listing(cx),
+            Msg::Tree(wake) => self.poll_tree(cx, Some(wake)),
             Msg::Resident(id) => {
                 if self.tabs.active == Some(id) {
                     self.poll_listing(cx);
@@ -2134,6 +2149,7 @@ impl App for MdfileApp {
                 self.message(cx, Msg::Address);
             }
             "listing" => self.message(cx, Msg::Listing),
+            "tree" => self.poll_tree(cx, None),
             "initial-paint" => self.initial_paint_due(cx),
             "recovery" => self.poll_recovery(cx),
             "page-status" => cx.request_redraw_all(),

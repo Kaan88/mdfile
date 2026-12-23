@@ -461,6 +461,8 @@ pub(super) struct SharedFakeEnv {
     pub(super) server_busy_watch_paths: HashSet<PathBuf>,
     pub(super) quarantined_servers: HashMap<String, Instant>,
     pub(super) remote_drives: HashSet<char>,
+    /// Treats POSIX paths as one share, so remote rules also run off Windows.
+    pub(super) remote_posix: bool,
     pub(super) start_read_errors: BTreeMap<PathBuf, io::ErrorKind>,
 }
 
@@ -599,6 +601,7 @@ impl FakeReachability {
             PathRoot::Drive(letter) if self.env.borrow().remote_drives.contains(letter) => {
                 Some(format!("drive:{}", letter.to_ascii_uppercase()))
             }
+            PathRoot::Posix if self.env.borrow().remote_posix => Some("posix".into()),
             _ => None,
         }
     }

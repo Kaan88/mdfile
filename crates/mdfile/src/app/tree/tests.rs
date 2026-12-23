@@ -1029,7 +1029,12 @@ fn ineligible_entries_fail_closed_with_zero_reads_started() {
 #[test]
 fn root_refresh_turning_expanded_folder_into_reparse_or_offline_prunes_branch() {
     let view = CompactView::default();
-    let root_folder = FolderPath::new(PathRoot::Drive('C'), vec!["root".into()]);
+    let drive = if cfg!(windows) {
+        PathRoot::Drive('C')
+    } else {
+        PathRoot::Posix
+    };
+    let root_folder = FolderPath::new(drive, vec!["root".into()]);
     let root_path = root_folder.to_path_buf();
     let gen1 = Generation::from_raw_for_test(1);
 
@@ -1233,7 +1238,12 @@ fn collapsing_queued_branch_drops_it_without_ever_starting_a_read() {
 #[test]
 fn remote_quarantine_and_watch_loss_follow_pane_listing_policies() {
     let view = CompactView::default();
-    let unc_root = FolderPath::new(PathRoot::unc("nas", "share"), vec![]);
+    // Backslash paths have no parent on other systems.
+    let unc_root = if cfg!(windows) {
+        FolderPath::new(PathRoot::unc("nas", "share"), vec![])
+    } else {
+        FolderPath::new(PathRoot::Posix, vec!["share".into()])
+    };
     let unc_root_path = unc_root.to_path_buf();
     let branch_a = unc_root.join_segment("a").to_path_buf();
     let branch_b = unc_root.join_segment("b").to_path_buf();
@@ -1243,6 +1253,7 @@ fn remote_quarantine_and_watch_loss_follow_pane_listing_policies() {
     );
 
     let (factory, env) = FakeBranchFactory::new();
+    env.borrow_mut().remote_posix = true;
     let mut rt = TreeRuntime::with_factory(factory, TreeLimits::default());
     let root = ready_root(&unc_root, Generation::from_raw_for_test(1), &root_src, view);
     let _ = rt.sync_root(Some(&root), at_secs(0));
@@ -1297,6 +1308,7 @@ fn remote_branch_watch_loss_disconnects_drops_descendants_and_recovers_on_explic
     if let PathRoot::Drive(letter) = *fx.root_folder().root() {
         env.borrow_mut().remote_drives.insert(letter);
     }
+    env.borrow_mut().remote_posix = true;
 
     let mut rt = TreeRuntime::with_factory(factory, TreeLimits::default());
     let root = ready_root(
@@ -1975,4 +1987,101 @@ impl GenerationExt for Generation {
         }
         pane.generation()
     }
+}
+
+#[test]
+fn a_full_server_lane_queues_the_branch_instead_of_failing_it() {
+    let fx = PreparedTreeFixture::new("busy");
+    fx.create_dir(&["a"]);
+    fx.create_dir(&["b"]);
+    let view = CompactView::default();
+    let root_snap = fx.snapshot(&[], view.clone());
+    let (factory, env) = FakeBranchFactory::new();
+    let mut rt = TreeRuntime::with_factory(factory, TreeLimits::default());
+    let root = ready_root(
+        fx.root_folder(),
+        Generation::from_raw_for_test(1),
+        &root_snap,
+        view,
+    );
+    let (a, b) = (fx.path(&["a"]), fx.path(&["b"]));
+    let refuse = || {
+        let busy = std::io::ErrorKind::WouldBlock;
+        env.borrow_mut().start_read_errors.insert(a.clone(), busy);
+    };
+    refuse();
+    assert!(matches!(
+        rt.expand(&root, &a, at_ms(0)),
+        ExpandOutcome::Expanded { queued: true, .. }
+    ));
+    assert_eq!(rt.next_deadline(), Some(at_ms(200)));
+    // Nothing overtakes it, and nothing spins before the lane is tried again.
+    let _ = rt.expand(&root, &b, at_ms(50));
+    let _ = rt.poll(Some(&root), at_ms(100));
+    assert!(env.borrow().reads_for(&b).is_empty());
+    refuse();
+    let _ = rt.poll(Some(&root), at_ms(200));
+    assert_eq!(rt.branch_status(&a), Some(BranchStatus::Queued));
+    assert_eq!(rt.next_deadline(), Some(at_ms(400)));
+    let update = rt.poll(Some(&root), at_ms(400));
+    assert_eq!(update.started_branches, 2);
+    assert_eq!(env.borrow().reads_for(&a).len(), 1);
+    assert_eq!(env.borrow().reads_for(&b).len(), 1);
+
+    // A lane that never clears ends in an error row, not an endless wait.
+    let _ = rt.collapse(&a, at_ms(500));
+    refuse();
+    let _ = rt.expand(&root, &a, at_ms(1_000));
+    for ms in (1_200..=16_200).step_by(200) {
+        refuse();
+        let _ = rt.poll(Some(&root), at_ms(ms));
+    }
+    assert!(matches!(
+        rt.branch_status(&a),
+        Some(BranchStatus::Failed(failure))
+            if failure.kind == BranchFailureKind::Listing(ListingErrorKind::Busy)
+    ));
+}
+
+#[test]
+fn refresh_reads_open_folders_within_the_load_limit() {
+    let fx = PreparedTreeFixture::new("refresh-lane");
+    let names = ["a", "b", "c"];
+    for name in names {
+        fx.create_dir(&[name]);
+    }
+    let view = CompactView::default();
+    let root_snap = fx.snapshot(&[], view.clone());
+    let (factory, env) = FakeBranchFactory::new();
+    let mut rt = TreeRuntime::with_factory(factory, TreeLimits::default());
+    let root = ready_root(
+        fx.root_folder(),
+        Generation::from_raw_for_test(1),
+        &root_snap,
+        view.clone(),
+    );
+    let finish = |name: &str| {
+        let read = env.borrow().latest_read_for(&fx.path(&[name])).unwrap();
+        read.complete_ok(fx.snapshot(&[name], view.clone()));
+    };
+    for name in names {
+        let _ = rt.expand(&root, &fx.path(&[name]), at_ms(0));
+        finish(name);
+    }
+    let _ = rt.poll(Some(&root), at_ms(10));
+    let reads = || names.map(|name| env.borrow().reads_for(&fx.path(&[name])).len());
+    assert_eq!(reads(), [1, 1, 1]);
+    rt.set_load_limit(1);
+    let _ = rt.refresh_visible(&root, at_ms(20));
+    assert_eq!(reads(), [2, 1, 1]);
+    let _ = rt.poll(Some(&root), at_ms(30));
+    assert_eq!(reads(), [2, 1, 1]);
+    finish("a");
+    let _ = rt.poll(Some(&root), at_ms(40));
+    assert_eq!(reads(), [2, 2, 1]);
+    // A closed folder gives up its turn.
+    let _ = rt.collapse(&fx.path(&["c"]), at_ms(45));
+    finish("b");
+    let _ = rt.poll(Some(&root), at_ms(50));
+    assert_eq!(reads(), [2, 2, 1]);
 }

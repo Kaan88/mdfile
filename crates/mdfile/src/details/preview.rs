@@ -7,7 +7,7 @@ use mdshared_ui::{gfx::Painter, grid::Nav, theme::Palette};
 
 #[derive(Default)]
 pub(super) struct Preview {
-    // Tree falls back to Details painting until it has its own renderer.
+    // Tree shares the Details table and paints it with open folders inline.
     view: View,
     size: Size,
     // Accumulate keyboard and wheel input here. Only a complete pane paint
@@ -108,6 +108,7 @@ impl Details {
         match *event {
             Event::Press { button, x, y, .. } => {
                 self.grid_transition(pane)
+                    || self.unpainted_tree_press(event)
                     || (self.grid_ready(pane)
                         && (button != Button::Left || !self.grid_area().contains(x, y)))
             }
@@ -127,6 +128,11 @@ impl Details {
         }
         self.blur();
         self.focus_rows();
+        if self.tree_view() {
+            // The other views know only the pane's own rows.
+            self.drop_frame();
+            self.tree = Default::default();
+        }
         // Retire both extracted activations and served accessibility IDs,
         // even on a round trip to the same view in the same listing.
         self.owner = self.owner.checked_add(1).expect("pane epochs exhausted");
@@ -234,19 +240,25 @@ impl Details {
             && !self.composing
             && !k.repeat
         {
-            let enabled = match k.name {
-                Some(KeyName::F(n @ (1 | 2))) if k.mods.none() => Some(n == 2),
+            let view = match k.name {
+                Some(KeyName::F(1)) if k.mods.none() => Some(View::Details),
+                Some(KeyName::F(2)) if k.mods.none() => Some(View::Grid),
                 // The host supplies logical characters, including shifted
                 // punctuation on US, UK and Turkish layouts.
-                Some(KeyName::Char(c @ ('1' | '2' | '!' | '@' | '"' | '\'')))
+                Some(KeyName::Char(c))
                     if k.mods.ctrl && k.mods.shift && !k.mods.alt && !k.mods.control =>
                 {
-                    Some(!matches!(c, '1' | '!'))
+                    match c {
+                        '1' | '!' => Some(View::Details),
+                        '2' | '@' | '"' | '\'' => Some(View::Grid),
+                        '3' | '#' | '£' | '^' => Some(View::Tree),
+                        _ => None,
+                    }
                 }
                 _ => None,
             };
-            if let Some(on) = enabled {
-                self.set_view(if on { View::Grid } else { View::Details });
+            if let Some(view) = view {
+                self.set_view(view);
                 return true;
             }
         }

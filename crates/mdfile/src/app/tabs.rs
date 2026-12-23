@@ -96,6 +96,13 @@ impl Runtime {
     }
 
     #[cfg(test)]
+    pub(super) fn has_hidden_tree(&self) -> bool {
+        self.parked
+            .values()
+            .any(|r| r.details.holds_tree_rows_for_test())
+    }
+
+    #[cfg(test)]
     pub(super) fn has_hidden_worker(&self) -> bool {
         self.parked.values().any(|r| r.details.has_worker())
             || self.cold.values().any(|r| r.details.has_worker())
@@ -458,6 +465,7 @@ impl MdfileApp {
             self.tabs.file_cancelled = true;
         }
         self.pages.switch_tab();
+        self.stop_tree(cx);
         self.details.suspend();
         if let (Some(id), Some(mut pane)) = (self.tabs.active.take(), self.pane.take()) {
             let address = self.address.base().as_folder().unwrap().clone();
