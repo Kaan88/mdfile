@@ -111,7 +111,7 @@ through #35. `d32b55e` passed the full serial Windows gate through `windows-ci` 
 registered there). Branch new work from `main`. **2026-12-23:** the note that stood here about
 uncommitted work in the `m2-*` worktrees is outdated (the owner's word). The palette, the live Tree
 and Grid thumbnails were finished from the pushed branches and are in `main` through #43, #44 and
-#45. The stack and worktree tables below are history.
+#45.
 
 ## 2. Workflow the owner expects
 
