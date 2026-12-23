@@ -370,8 +370,8 @@ mod tests {
     use super::*;
     use mdfile_core::ops::journal::JournalEntry;
     use mdfile_core::ops::{
-        ConflictChoice, Decisions, Engine, FakeFs, ItemOutcome, JournalLine, NTFS, OpKind, Outcome,
-        Record, Request, RunError, Step, UndoError, VolumeId, read_journal, retarget_from,
+        ConflictChoice, Decisions, Engine, FAT32, FakeFs, ItemOutcome, JournalLine, NTFS, OpKind,
+        Outcome, Record, Request, RunError, Step, UndoError, VolumeId, read_journal, retarget_from,
         run::RunAll, undo,
     };
     use std::collections::BTreeMap;
@@ -771,12 +771,43 @@ mod tests {
         }
     }
 
+    /// The name that [`one_skipped`] leaves alone is replaced: the sentinel makes way for
+    /// another file, and has to be found beside it, for this suite's volumes have no bin.
+    fn one_replaced(roots: &Roots, kind: OpKind) -> Scenario {
+        Scenario {
+            taken: ConflictChoice::Replace,
+            worked_in: &["again"],
+            ..scenario_of(
+                roots,
+                "sweep_one_replaced",
+                kind,
+                &["again/sentinel.txt", "f2.txt", "sub"],
+                &["sentinel.txt", "f2.txt", "sub/s1.txt", "sub/deep/d1.txt"],
+            )
+        }
+    }
+
+    /// The same without anything that FAT cannot keep.
+    fn one_replaced_on_fat(roots: &Roots) -> Scenario {
+        Scenario {
+            taken: ConflictChoice::Replace,
+            ..scenario_of(
+                roots,
+                "sweep_one_replaced_on_fat",
+                OpKind::Copy,
+                &["again/sentinel.txt", "f1.txt"],
+                &["sentinel.txt", "f1.txt"],
+            )
+        }
+    }
+
     fn between_volumes(roots: &Roots) -> Vec<Scenario> {
         vec![
             move_file(roots),
             move_folder(roots),
             one_skipped(roots, OpKind::Move),
             same_names(roots, OpKind::Move),
+            one_replaced(roots, OpKind::Move),
         ]
     }
 
@@ -803,6 +834,8 @@ mod tests {
             move_folder(roots),
             one_skipped(roots, OpKind::Copy),
             same_names(roots, OpKind::Copy),
+            one_replaced(roots, OpKind::Copy),
+            one_replaced(roots, OpKind::Move),
             rename(roots, "sweep_rename", "renamed.txt"),
             rename(roots, "sweep_case_only_rename", "F1.TXT"),
         ]
@@ -865,6 +898,18 @@ mod tests {
         print: Option<ContentFingerprint>,
     }
 
+    /// A replaced file's name without the number it was given: a name the disk would
+    /// not answer for is passed over for the next one.
+    fn without_number(name: &str) -> String {
+        const MARK: &str = " (replaced ";
+        match name.split_once(MARK) {
+            Some((stem, rest)) if rest.get(6..7) == Some(")") => {
+                format!("{stem}{MARK}#{}", &rest[6..])
+            }
+            _ => name.to_string(),
+        }
+    }
+
     /// Everything under `root`, by its path from there. `root` itself is left out:
     /// its own date moves whenever a child comes or goes.
     fn tree_of(fs: &mut dyn Fs, root: &str) -> BTreeMap<String, Kept> {
@@ -874,7 +919,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("listing {}: {error}", dir.display()));
             for entry in entries {
                 let path = dir.join(&entry.name);
-                let name = format!("{prefix}{}", entry.name);
+                let name = format!("{prefix}{}", without_number(&entry.name));
                 let info = fs
                     .stat(&path)
                     .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
@@ -882,7 +927,7 @@ mod tests {
                     fs.fingerprint(&path)
                         .unwrap_or_else(|error| panic!("hashing {}: {error}", path.display()))
                 });
-                tree.insert(
+                let twice = tree.insert(
                     name.clone(),
                     Kept {
                         attrs: info.attrs.only(Attrs::KEPT_BY_FOLDERS),
@@ -890,6 +935,7 @@ mod tests {
                         print,
                     },
                 );
+                assert!(twice.is_none(), "two entries are {name}");
                 if info.is_dir() {
                     walk(fs, &path, &format!("{name}/"), tree);
                 }
@@ -946,8 +992,15 @@ mod tests {
             )
         });
         assert!(
-            outcome.completed || !outcome.skipped.is_empty(),
+            outcome.completed || !outcome.skipped.is_empty() || !outcome.backups.is_empty(),
             "{}: the clean run must do all but what was skipped",
+            scenario.name
+        );
+        let replaced = usize::from(scenario.taken == ConflictChoice::Replace);
+        assert_eq!(
+            (outcome.replaced, outcome.backups.len()),
+            (replaced, replaced),
+            "{}: {outcome:?}",
             scenario.name
         );
         let total_calls = fault.calls();
@@ -976,9 +1029,23 @@ mod tests {
 
     // ---- the shared invariant assertions (trait reads only) ----
 
-    /// The planned steps under the names a keep-both decision gave them.
+    /// The planned steps under the names a keep-both decision gave them, and with what
+    /// replaced a file under that file's name.
     fn with_actual_names(mut steps: Vec<Step>, records: &[JournalEntry]) -> Vec<Step> {
         for entry in records {
+            // A lost `Renamed` line changes nothing about where the file is; the line before
+            // the rename names it too.
+            if let Record::Renamed { step, from, to } | Record::Moving { step, from, to } =
+                &entry.record
+                && let Some(Step::Replace {
+                    temporary: Some(temporary),
+                    ..
+                }) = steps.get(*step).cloned()
+                && temporary == Path::new(from)
+                && let Some(Step::CopyFile { destination, .. }) = steps.get_mut(*step - 1)
+            {
+                *destination = PathBuf::from(to);
+            }
             if let Record::Retargeted { step, from, to } = &entry.record {
                 retarget_from(steps.iter_mut().skip(*step), Path::new(from), Path::new(to));
             }
@@ -1014,7 +1081,13 @@ mod tests {
                 Some(now) => assert_eq!(&now, was, "{context}: {norm_path} changed in place"),
                 None => {
                     let renamed = plan_steps.iter().find_map(|step| match step {
-                        Step::Rename { from, to, .. } => path.strip_prefix(from).ok().map(|rest| {
+                        Step::Rename { from, to, .. }
+                        | Step::Replace {
+                            source: from,
+                            destination: to,
+                            temporary: None,
+                            ..
+                        } => path.strip_prefix(from).ok().map(|rest| {
                             (
                                 norm(from),
                                 if rest.as_os_str().is_empty() {
@@ -1161,11 +1234,26 @@ mod tests {
                 "{context}: the journal opens with the wrong header"
             );
         }
-        assert_eq!(
-            fingerprint_of(fs, Path::new(&scenario.sentinel)),
-            Some(probe.sentinel_print.clone()),
-            "{context}: the destination sentinel changed"
-        );
+        if scenario.taken == ConflictChoice::Replace {
+            // It may have made way, and then there is one of it beside its old place.
+            let at: Vec<String> = child_names(fs, &scenario.dest_dir)
+                .into_iter()
+                .filter(|child| {
+                    let path = Path::new(&scenario.dest_dir).join(child);
+                    fingerprint_of(fs, &path) == Some(probe.sentinel_print.clone())
+                })
+                .collect();
+            assert!(
+                matches!(&at[..], [name] if name == "sentinel.txt" || name.contains("(replaced ")),
+                "{context}: the replaced file is at {at:?}"
+            );
+        } else {
+            assert_eq!(
+                fingerprint_of(fs, Path::new(&scenario.sentinel)),
+                Some(probe.sentinel_print.clone()),
+                "{context}: the destination sentinel changed"
+            );
+        }
         // Reported as uncertain or as the entry the journal failed on, or journalled
         // under a name in between: a case-only rename that stops halfway leaves the
         // file at its intermediate name.
@@ -1175,6 +1263,7 @@ mod tests {
                     .is_some_and(|name| name.to_string_lossy() == child)
             };
             outcome.uncertain.iter().any(|path| named(path))
+                || outcome.backups.iter().any(|backup| named(&backup.path))
                 || outcome
                     .failed
                     .iter()
@@ -1197,6 +1286,18 @@ mod tests {
                     context,
                 );
                 let children = child_names(fs, &scenario.dest_dir);
+                let all_but_the_bin = scenario.taken == ConflictChoice::Replace
+                    && outcome.replaced == 1
+                    && outcome.failed.is_empty()
+                    && outcome.uncertain.is_empty()
+                    && outcome.sources_left.is_empty();
+                if all_but_the_bin {
+                    assert_eq!(
+                        tree_of(fs, &scenario.dest_dir),
+                        probe.dest_tree,
+                        "{context}: something about the result differs"
+                    );
+                }
                 if outcome.completed {
                     assert_eq!(
                         children, probe.dest_after,
@@ -1395,6 +1496,22 @@ mod tests {
         for scenario in between_volumes(&roots) {
             sweep_fail_every_call(&scenario, &mut fake_move_cross_fixture);
         }
+    }
+
+    /// A volume like a FAT stick: no identities to go by, no streams, dates that are rounded.
+    fn fake_stick_fixture() -> FakeFs {
+        let mut fake = fake_copy_fixture();
+        fake.mount("N:", FAT32, 1_000_000_000);
+        fake.create_dir("N:/dst");
+        fake.write_file("N:/dst/sentinel.txt", b"keep me".to_vec());
+        fake
+    }
+
+    #[test]
+    fn sweep_replacing_without_identities_on_the_fake() {
+        let scenario = one_replaced_on_fat(&Roots::fake("N:/dst"));
+        sweep_fail_every_call(&scenario, &mut fake_stick_fixture);
+        ordinals_match(&scenario, fake_stick_fixture);
     }
 
     /// The stand-in for a second volume behaves like one.
@@ -1902,6 +2019,117 @@ mod tests {
             sweep(|roots| one_skipped(roots, OpKind::Copy), "copy_skip");
             sweep(|roots| one_skipped(roots, OpKind::Move), "move_skip");
             sweep(|roots| same_names(roots, OpKind::Copy), "copy_twins");
+        }
+
+        #[test]
+        fn sweep_replacing_on_the_disk() {
+            sweep(|roots| one_replaced(roots, OpKind::Copy), "copy_replace");
+            sweep(|roots| one_replaced(roots, OpKind::Move), "move_replace");
+        }
+
+        #[test]
+        fn sweep_replacing_between_stand_in_volumes_on_the_disk() {
+            sweep_apart(|roots| one_replaced(roots, OpKind::Move), "apart_replace");
+        }
+
+        #[test]
+        fn sweep_replacing_on_fat() {
+            let Some(volume) = std::env::var_os(FAT_VOLUME) else {
+                eprintln!("skipping the replacing on FAT: {FAT_VOLUME} is not set");
+                return;
+            };
+            let source = Root::temp("fat_replace_src");
+            let destination = Root::new(Path::new(&volume), "fat_replace_dst");
+            let disk = Disk {
+                source: source.path.join("a"),
+                destination: destination.path.join("b"),
+            };
+            sweep_fail_every_call(&one_replaced_on_fat(&disk.roots()), &mut || disk.build());
+        }
+
+        /// The capitals of the old name are its own, a program that has it open keeps it, and
+        /// one with a second name keeps its content there.
+        #[test]
+        fn a_replaced_file_is_the_one_that_was_there() {
+            let root = Root::temp("replace_names");
+            let (from, to) = (root.path.join("from"), root.path.join("to"));
+            for folder in [&from, &to] {
+                std::fs::create_dir(folder).expect("a folder");
+            }
+            std::fs::write(from.join("report.txt"), b"new").expect("the new file");
+            let old = to.join("Report.TXT");
+            std::fs::write(&old, b"old").expect("the old file");
+            settle(
+                &old,
+                1_600_000_000,
+                FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN,
+            );
+            std::fs::hard_link(&old, root.path.join("second name.txt")).expect("a hard link");
+            let mut fs = WinFs::new();
+            let identity = fs.stat(&old).expect("the old file").identity;
+            let journal = |n: usize| root.path.join(format!("{n}.journal"));
+            let replace = |fs: &mut WinFs, n: usize| {
+                // Without a bin: a delete there needs the program itself as its helper.
+                let volume = identity.expect("this volume has identities").volume;
+                let decisions = Decisions {
+                    default: Some(ConflictChoice::Replace),
+                    untrusted_bins: [volume].into(),
+                    ..Decisions::default()
+                };
+                Engine::new(fs)
+                    .execute_request(
+                        &Request::Copy {
+                            sources: vec![from.join("report.txt")],
+                            destination_dir: to.clone(),
+                        },
+                        &decisions,
+                        &journal(n),
+                        Instant::now(),
+                        &mut RunAll,
+                    )
+                    .expect("the copy runs")
+            };
+
+            let open = std::fs::File::open(&old).expect("another program");
+            let held = fs.hold_to_read(&old).expect("one that shares no deletion");
+            let outcome = replace(&mut fs, 1);
+            assert_eq!(outcome.replaced, 0, "{outcome:?}");
+            assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
+            assert_eq!(child_names(&mut fs, &string_of(&to)), ["Report.TXT"]);
+            fs.release_hold(held);
+            drop(open);
+
+            let outcome = replace(&mut fs, 2);
+            assert_eq!(outcome.replaced, 1, "{outcome:?}");
+            let [backup] = &outcome.backups[..] else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(
+                fs.stat(&backup.path).expect("the backup").identity,
+                identity
+            );
+            let names = child_names(&mut fs, &string_of(&to));
+            assert!(names.contains(&"report.txt".to_string()), "{names:?}");
+            assert_eq!(std::fs::read(to.join("report.txt")).expect("it"), b"new");
+            assert_eq!(
+                std::fs::metadata(to.join("report.txt"))
+                    .expect("it")
+                    .file_attributes()
+                    & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN),
+                0
+            );
+            assert_eq!(
+                std::fs::read(root.path.join("second name.txt")).expect("the other name"),
+                b"old"
+            );
+
+            let undone =
+                undo(&mut fs, &journal(2), &journal(3), Instant::now()).expect("the undo runs");
+            assert!(undone.completed, "{undone:?}");
+            assert_eq!(child_names(&mut fs, &string_of(&to)), ["Report.TXT"]);
+            assert_eq!(fs.stat(&old).expect("the old file").identity, identity);
+            // The folder can go only without it.
+            settle(&old, 1_600_000_000, 0);
         }
 
         #[test]

@@ -9,8 +9,8 @@
 use mdfile_core::ops::recover::reconcile;
 use mdfile_core::ops::run::{JobControl, RunAll};
 use mdfile_core::ops::{
-    Bin, BinState, BinTicket, Decisions, Engine, Flow, Fs, NotRecyclable, Outcome, Plan, Record,
-    RecycleItem, Recycled, Refusal, Request, UndoOutcome, read_journal, undo,
+    Bin, BinState, BinTicket, ConflictChoice, Decisions, Engine, Flow, Fs, NotRecyclable, Outcome,
+    Plan, Record, RecycleItem, Recycled, Refusal, Request, UndoOutcome, read_journal, undo,
 };
 use mdfile_win::ops::WinFs;
 use mdfile_win::shell_host::protocol::{Item, Message};
@@ -191,6 +191,58 @@ fn one_helper_does_every_batch_and_ends_with_its_owner() {
         std::fs::read(place.path.join("folder/in/deep.txt")).unwrap(),
         b"deep"
     );
+}
+
+/// What a copy or a move replaces goes to the bin through the same helper, and undo takes it
+/// out again to its own name.
+#[test]
+fn a_replaced_file_goes_to_the_bin_and_comes_back() {
+    let place = Place::temp("replaced");
+    for (n, is_move) in [(1, false), (3, true)] {
+        let new = place.write(&format!("new {n}/report.txt"), b"new");
+        let old = place.write(&format!("old {n}/Report.TXT"), b"old");
+        let folder = old.parent().expect("a folder").to_path_buf();
+        let was = item(&old);
+        let (sources, destination_dir) = (vec![new.clone()], folder.clone());
+        let request = if is_move {
+            Request::Move {
+                sources,
+                destination_dir,
+            }
+        } else {
+            Request::Copy {
+                sources,
+                destination_dir,
+            }
+        };
+        let decisions = Decisions {
+            default: Some(ConflictChoice::Replace),
+            ..Decisions::default()
+        };
+        let journal = place.journal(n);
+        let mut fs = disk();
+        let outcome = Engine::new(&mut fs)
+            .execute_request(&request, &decisions, &journal, Instant::now(), &mut RunAll)
+            .expect("the run ends by itself");
+        assert!(outcome.completed, "{outcome:?}");
+        assert_eq!((outcome.replaced, outcome.recycled), (1, 1), "{outcome:?}");
+        assert_eq!(new.exists(), !is_move);
+        let names = |folder: &Path| -> Vec<_> {
+            std::fs::read_dir(folder)
+                .expect("the folder")
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect()
+        };
+        assert_eq!(names(&folder), ["report.txt"]);
+        assert_eq!(std::fs::read(&old).expect("the new file"), b"new");
+
+        let back = undone(&mut fs, &journal, &place.journal(n + 1));
+        assert!(back.completed, "{back:?}");
+        assert_eq!(names(&folder), ["Report.TXT"]);
+        assert_eq!(std::fs::read(&old).expect("the old file"), b"old");
+        assert_eq!(item(&old).identity, was.identity);
+        assert_eq!(std::fs::read(&new).expect("the new file"), b"new");
+    }
 }
 
 /// Gate 28: the helper is ended at any moment, before, between and after the callbacks.

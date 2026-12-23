@@ -71,6 +71,7 @@ use std::ffi::c_void;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::time::Duration;
 
 use super::WinFs;
 use super::journal::write_from_copy;
@@ -83,8 +84,8 @@ use mdfile_core::ops::{Attrs, CopyProgress, FileIdentity, Flow, Hold, Times};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, ERROR_DIR_NOT_EMPTY,
     ERROR_FILE_EXISTS, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SAME_DEVICE,
-    ERROR_NOT_SUPPORTED, ERROR_REQUEST_ABORTED, FILETIME, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_NOT_SUPPORTED, ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION, FILETIME, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_CALLBACK_STREAM_FINISHED,
@@ -137,6 +138,29 @@ pub(super) fn io_error_from_win32_write(code: u32) -> io::Error {
         ),
         code => io_error_from_win32(code),
     }
+}
+
+/// How long a file that has just been written may be kept from being renamed: a virus scanner
+/// opens it as soon as it is closed, and is done in a moment (the review's gate 34).
+const SCANNED: [Duration; 3] = [
+    Duration::from_millis(10),
+    Duration::from_millis(40),
+    Duration::from_millis(100),
+];
+
+/// Try again while another program has the file open, [`SCANNED`] long. It is never forced:
+/// what is still open then stays where it is.
+fn patiently<T>(
+    mut wait: impl FnMut(Duration),
+    mut attempt: impl FnMut() -> Result<T, u32>,
+) -> Result<T, u32> {
+    for pause in SCANNED {
+        match attempt() {
+            Err(ERROR_SHARING_VIOLATION) => wait(pause),
+            done => return done,
+        }
+    }
+    attempt()
 }
 
 /// Read the thread's last-error slot set by the immediately preceding failing
@@ -651,24 +675,30 @@ impl WinFs {
     /// `Fs::rename_noreplace`'s body (mod.rs's trait impl delegates here).
     pub(super) fn rename_noreplace_impl(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         let from_name = to_wide(from);
-        // SAFETY: null-terminated UTF-16 buffer outliving the call; DELETE
-        // access is what a rename needs, FILE_FLAG_BACKUP_SEMANTICS makes the
-        // same open work for directories, and FILE_FLAG_OPEN_REPARSE_POINT
-        // renames a link itself instead of what it points at.
-        let handle = unsafe {
-            CreateFileW(
-                from_name.as_ptr(),
-                DELETE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                core::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                core::ptr::null_mut(),
-            )
-        };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return Err(io_error_from_last_error_write());
-        }
+        let handle = patiently(std::thread::sleep, || {
+            // SAFETY: null-terminated UTF-16 buffer outliving the call; DELETE
+            // access is what a rename needs, FILE_FLAG_BACKUP_SEMANTICS makes the
+            // same open work for directories, and FILE_FLAG_OPEN_REPARSE_POINT
+            // renames a link itself instead of what it points at.
+            let handle = unsafe {
+                CreateFileW(
+                    from_name.as_ptr(),
+                    DELETE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    core::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    core::ptr::null_mut(),
+                )
+            };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                // SAFETY: no pointers; read right after the call that failed.
+                Err(unsafe { GetLastError() })
+            } else {
+                Ok(handle)
+            }
+        })
+        .map_err(io_error_from_win32_write)?;
         let guard = HandleGuard(handle);
 
         match set_rename_info(guard.0, to, false) {
@@ -888,7 +918,6 @@ mod tests {
     use crate::ops::reads::filetime_to_unix_seconds;
     use mdfile_core::ops::{Fs, VolumeId};
     use std::path::{Path, PathBuf};
-    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows_sys::Win32::Storage::FileSystem::GetFileTime;
 
     /// A fresh temp directory per test, removed on drop. Local NTFS system
@@ -1187,6 +1216,39 @@ mod tests {
             std::fs::metadata(&destination).is_err(),
             "CopyFile2 deleted the partial destination"
         );
+    }
+
+    #[test]
+    fn a_file_in_use_is_waited_for_and_never_forced() {
+        // Free again after so many tries, with what they wait in between.
+        for (busy, waited, freed) in [(0, 0, true), (2, 50, true), (3, 150, true), (4, 150, false)]
+        {
+            let mut tries = 0;
+            let mut slept = Duration::ZERO;
+            let ended = patiently(
+                |pause| slept += pause,
+                || {
+                    tries += 1;
+                    if tries > busy {
+                        Ok(tries)
+                    } else {
+                        Err(ERROR_SHARING_VIOLATION)
+                    }
+                },
+            );
+            assert_eq!(ended.is_ok(), freed, "busy for {busy}");
+            assert_eq!(slept, Duration::from_millis(waited), "busy for {busy}");
+        }
+        // Another failure is final.
+        let mut tries = 0;
+        let ended: Result<(), u32> = patiently(
+            |_| unreachable!(),
+            || {
+                tries += 1;
+                Err(ERROR_ALREADY_EXISTS)
+            },
+        );
+        assert_eq!((ended, tries), (Err(ERROR_ALREADY_EXISTS), 1));
     }
 
     #[test]
