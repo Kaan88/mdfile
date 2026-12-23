@@ -137,7 +137,7 @@ the last look are opened, so a long job does not get slower with what it has put
 **Cloud files.** A file that a cloud service marks and that is on this PC is an ordinary
 item and counts with its size. A file that is not on this PC is refused, and so is a folder
 the service looks after: listing it could make the service fetch what it should show. That
-starts to matter once mdfile sees placeholders at all (HANDOFF, "Next work", 2). From then
+starts to matter once mdfile sees placeholders at all (HANDOFF.md, "Next work", 2). From then
 on every OneDrive folder is refused, so whether a folder that is wholly on this PC can be
 told apart safely has to be settled first.
 
@@ -229,7 +229,7 @@ antivirus locks, a real reboot in the middle, and the time per batch on a full b
   reasons in it.
 - Run it on a worker. `WinFs` is one job's, so each would start its own helper: the queue
   (task 6) should keep one and pass it on.
-- Tell the process to see cloud placeholders (HANDOFF, "Next work", 2).
+- Tell the process to see cloud placeholders (HANDOFF.md, "Next work", 2).
 
 ## Questions for the owner
 
