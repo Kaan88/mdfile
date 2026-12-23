@@ -4,10 +4,14 @@
 use super::super::*;
 use super::*;
 use crate::details::{Activation, Content, OpenBranch, Toggle};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 /// Folders whose open branches are remembered, least recently used first out.
 const REMEMBERED: usize = 64;
+
+/// Remembered folders below one of those. More than can be open at once,
+/// because closing a folder keeps the ones below it.
+const REMEMBERED_BELOW: usize = 96;
 
 /// A share serves two blocking operations at a time. Leave one for the pane's
 /// own refresh, other tabs and address completion.
@@ -17,15 +21,27 @@ const REMOTE_LOADS: usize = 1;
 #[derive(Default)]
 struct OpenFolders {
     clock: u64,
-    roots: HashMap<FolderPath, (u64, BTreeSet<PathBuf>)>,
+    /// When the root was last shown, and each folder last opened by hand.
+    roots: HashMap<FolderPath, (u64, BTreeMap<PathBuf, u64>)>,
 }
 
 impl OpenFolders {
-    fn open(&mut self, root: &FolderPath, path: PathBuf) {
+    /// `shown` says which folders are open now. Those are never forgotten here.
+    fn open(&mut self, root: &FolderPath, path: PathBuf, shown: impl Fn(&Path) -> bool) {
         self.clock += 1;
         let entry = self.roots.entry(root.clone()).or_default();
         entry.0 = self.clock;
-        entry.1.insert(path);
+        entry.1.insert(path, self.clock);
+        if entry.1.len() > REMEMBERED_BELOW
+            && let Some(oldest) = entry
+                .1
+                .iter()
+                .filter(|(path, _)| !shown(path))
+                .min_by_key(|(_, opened)| **opened)
+                .map(|(path, _)| path.clone())
+        {
+            entry.1.remove(&oldest);
+        }
         if self.roots.len() > REMEMBERED
             && let Some(oldest) = self
                 .roots
@@ -48,7 +64,7 @@ impl OpenFolders {
     /// of the same name starts closed.
     fn forget(&mut self, root: &FolderPath, path: &Path) {
         if let Some((_, open)) = self.roots.get_mut(root) {
-            open.retain(|other| !other.starts_with(path));
+            open.retain(|other, _| !other.starts_with(path));
         }
     }
 
@@ -60,7 +76,7 @@ impl OpenFolders {
             .get_mut(root)
             .map(|(used, open)| {
                 *used = clock;
-                open.iter().cloned().collect()
+                open.keys().cloned().collect()
             })
             .unwrap_or_default()
     }
@@ -209,11 +225,15 @@ impl Live {
     }
 
     /// Open remembered folders whose parent is listed. Everything else waits
-    /// for a later poll.
-    fn reopen(&mut self, pane: &RealPaneListing, root: &FolderPath, now: Instant) {
-        let Some(runtime) = &mut self.runtime else {
-            return;
-        };
+    /// for a later poll. Returns what to say about folders beyond the limit.
+    fn reopen(
+        &mut self,
+        pane: &RealPaneListing,
+        root: &FolderPath,
+        now: Instant,
+    ) -> Option<String> {
+        let runtime = self.runtime.as_mut()?;
+        let mut left_closed = false;
         for path in self.open.wanted(root) {
             if runtime.branch_id(&path).is_some() || !runtime.parent_ready(&path) {
                 continue;
@@ -228,9 +248,20 @@ impl Live {
                 {
                     self.open.forget(root, &path);
                 }
+                // Forgotten, or it would open by itself when another closes.
+                ExpandOutcome::Rejected(ExpandReject::MaxBranchesReached) => {
+                    self.open.forget(root, &path);
+                    left_closed = true;
+                }
                 _ => {}
             }
         }
+        left_closed.then(|| {
+            format!(
+                "Some folders stayed closed · Tree view keeps up to {} open",
+                runtime.limits().max_expanded_branches
+            )
+        })
     }
 
     #[cfg(test)]
@@ -243,7 +274,7 @@ impl Live {
         self.open
             .roots
             .get(root)
-            .map(|(_, open)| open.iter().cloned().collect())
+            .map(|(_, open)| open.keys().cloned().collect())
             .unwrap_or_default()
     }
 }
@@ -295,11 +326,15 @@ impl MdfileApp {
             } else {
                 match runtime.expand_for_pane(pane, &path, now) {
                     ExpandOutcome::Rejected(reject) => notice = refusal(reject, runtime.limits()),
-                    _ => self.tree.open.open(&root, path),
+                    _ => self
+                        .tree
+                        .open
+                        .open(&root, path, |path| runtime.branch_id(path).is_some()),
                 }
             }
         }
-        self.tree.reopen(pane, &root, now);
+        let left_closed = self.tree.reopen(pane, &root, now);
+        let notice = notice.or(left_closed);
         let runtime = self.tree.runtime.as_ref().unwrap();
         // A remap still owns the old rows. The Details timer comes back here.
         if !self.details.blocks_listing() {

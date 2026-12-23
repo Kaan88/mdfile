@@ -587,13 +587,13 @@ fn until_settled(host: &mut Host, app: &mut MdfileApp) {
 #[test]
 fn the_open_folder_limit_is_explained() {
     let (fixture, mut app, mut host, calls, base) = start("tree-limit");
-    for n in 0..70 {
+    for n in 0..30 {
         fs::create_dir(fixture.0.join(format!("a{n:02}"))).unwrap();
     }
     app.control(&mut host, Control::Refresh);
-    until(&mut host, &mut app, |app| rows(app).len() == 74);
+    until(&mut host, &mut app, |app| rows(app).len() == 34);
     press(&mut host, &mut app, KeyName::Home);
-    for n in 0..65 {
+    for n in 0..25 {
         assert_eq!(app.toast, None, "after {n}");
         press(&mut host, &mut app, KeyName::Right);
         host.paint_rows(&mut app);
@@ -604,10 +604,80 @@ fn the_open_folder_limit_is_explained() {
     }
     assert_eq!(
         app.toast.as_deref(),
-        Some("64 folders are already open here · Close one first")
+        Some("24 folders are already open here · Close one first")
     );
-    assert_eq!(app.tree.runtime().unwrap().branch_count(), 64);
-    assert_eq!(app.tree.remembered(&base).len(), 64);
+    assert_eq!(app.tree.runtime().unwrap().branch_count(), 24);
+    assert_eq!(app.tree.remembered(&base).len(), 24);
+    no_launch(app, calls);
+}
+
+#[test]
+fn remembered_folders_beyond_the_limit_stay_closed_and_say_so_once() {
+    let (fixture, mut app, mut host, calls, base) = start("tree-remember-limit");
+    for n in 0..20 {
+        fs::create_dir_all(fixture.0.join(format!("alpha/in{n:02}"))).unwrap();
+        fs::create_dir(fixture.0.join(format!("b{n:02}"))).unwrap();
+    }
+    app.control(&mut host, Control::Refresh);
+    until(&mut host, &mut app, |app| rows(app).len() == 24);
+    open(&mut host, &mut app, "0:alpha");
+    for n in 0..20 {
+        open(&mut host, &mut app, &format!("1:in{n:02}"));
+    }
+    // Closing `alpha` keeps its folders in mind and makes room for others.
+    chevron(&mut host, &mut app, 0, 1);
+    host.paint_rows(&mut app);
+    for n in 0..20 {
+        open(&mut host, &mut app, &format!("0:b{n:02}"));
+    }
+    assert_eq!(
+        (app.toast.take(), app.tree.remembered(&base).len()),
+        (None, 40)
+    );
+    chevron(&mut host, &mut app, 0, 1);
+    until(&mut host, &mut app, |app| {
+        app.tree.runtime().unwrap().branch_count() == 24
+            && !rows(app).iter().any(|row| row.ends_with('…'))
+    });
+    let notice = "Some folders stayed closed · Tree view keeps up to 24 open";
+    assert_eq!(app.toast.take().as_deref(), Some(notice));
+    assert_eq!(app.tree.remembered(&base).len(), 24);
+    // Room for one more: nothing opens by itself, and nothing is said again.
+    let row = at(&app, "1:in00+");
+    chevron(&mut host, &mut app, row, 1);
+    for _ in 0..20 {
+        step(&mut host, &mut app);
+    }
+    assert_eq!(app.tree.runtime().unwrap().branch_count(), 23);
+    assert_eq!(app.toast, None);
+    no_launch(app, calls);
+}
+
+#[test]
+fn the_remembered_set_of_one_folder_is_bounded() {
+    let (fixture, mut app, mut host, calls, base) = start("tree-remember-cap");
+    // Few enough rows at a time to click on each.
+    for n in 0..108 {
+        fs::create_dir_all(fixture.0.join(format!("a{:02}/in{n:03}", n / 9))).unwrap();
+    }
+    app.control(&mut host, Control::Refresh);
+    until(&mut host, &mut app, |app| rows(app).len() == 16);
+    for group in 0..12 {
+        open(&mut host, &mut app, &format!("0:a{group:02}"));
+        for n in group * 9..group * 9 + 9 {
+            open(&mut host, &mut app, &format!("1:in{n:03}"));
+        }
+        assert_eq!(app.tree.runtime().unwrap().branch_count(), 10);
+        let row = at(&app, &format!("0:a{group:02}+"));
+        chevron(&mut host, &mut app, row, 1);
+        host.paint_rows(&mut app);
+    }
+    let remembered = app.tree.remembered(&base);
+    assert_eq!(remembered.len(), 95, "96 and then `a11` was closed");
+    // The ones opened longest ago went first.
+    assert!(!remembered.contains(&fixture.0.join("a01/in012")));
+    assert!(remembered.contains(&fixture.0.join("a01/in013")));
+    assert!(remembered.contains(&fixture.0.join("a11/in107")));
     no_launch(app, calls);
 }
 

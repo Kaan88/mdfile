@@ -1653,6 +1653,7 @@ fn root_disconnected_blocks_new_expansions_but_preserves_ready_projection() {
         phase: super::RootPhase::Disconnected,
         view,
         source: Some(&root_snap),
+        reading_share: false,
     };
     let upd = rt.sync_root(Some(&root_disc), at_ms(30));
     assert!(upd.changed);
@@ -2084,4 +2085,255 @@ fn refresh_reads_open_folders_within_the_load_limit() {
     finish("b");
     let _ = rt.poll(Some(&root), at_ms(50));
     assert_eq!(reads(), [2, 2, 1]);
+}
+
+/// Folders of one share, a server that takes `read_ms` per read, and a clock.
+struct Share {
+    fx: PreparedTreeFixture,
+    root: mdfile_core::listing::Snapshot,
+    env: std::rc::Rc<std::cell::RefCell<super::harness::SharedFakeEnv>>,
+    rt: TreeRuntime<FakeBranchFactory>,
+    names: Vec<String>,
+    generation: Generation,
+    read_ms: u64,
+    started: std::collections::HashMap<mdfile_core::listing::ReaderId, u64>,
+    watches: Vec<super::harness::FakeWatchControl>,
+    now: u64,
+    root_reading: bool,
+}
+
+impl Share {
+    fn new(label: &str, folders: usize, read_ms: u64) -> Self {
+        let fx = PreparedTreeFixture::new(label);
+        let names: Vec<_> = (0..folders).map(|n| format!("d{n}")).collect();
+        for name in &names {
+            fx.create_dir(&[name]);
+        }
+        let (factory, env) = FakeBranchFactory::new();
+        {
+            let mut env = env.borrow_mut();
+            env.remote_posix = true;
+            env.permits = Some(2);
+            if let PathRoot::Drive(letter) = *fx.root_folder().root() {
+                env.remote_drives.insert(letter);
+            }
+        }
+        let mut rt = TreeRuntime::with_factory(factory, TreeLimits::default());
+        rt.set_load_limit(1);
+        Self {
+            root: fx.snapshot(&[], CompactView::default()),
+            fx,
+            env,
+            rt,
+            names,
+            generation: Generation::from_raw_for_test(1),
+            read_ms,
+            started: Default::default(),
+            watches: vec![],
+            now: 0,
+            root_reading: false,
+        }
+    }
+
+    fn with_root<T>(
+        &mut self,
+        f: impl FnOnce(&mut TreeRuntime<FakeBranchFactory>, &RootSnapshot<'_>, Instant) -> T,
+    ) -> T {
+        let mut root = ready_root(
+            self.fx.root_folder(),
+            self.generation,
+            &self.root,
+            CompactView::default(),
+        );
+        root.reading_share = self.root_reading;
+        f(&mut self.rt, &root, at_ms(self.now))
+    }
+
+    fn open_all(&mut self) {
+        for name in self.names.clone() {
+            let path = self.fx.path(&[&name]);
+            self.with_root(|rt, root, now| rt.expand(root, &path, now));
+        }
+    }
+
+    fn step(&mut self, step_ms: u64) {
+        self.now += step_ms;
+        let reads = self.env.borrow().reads.clone();
+        for read in reads.iter().filter(|read| read.in_flight()) {
+            let since = *self.started.entry(read.id).or_insert(self.now);
+            if self.now - since >= self.read_ms {
+                let path = read.path.to_path_buf();
+                let name = path.file_name().unwrap().to_str().unwrap();
+                read.complete_ok(self.fx.snapshot(&[name], read.view.clone()));
+            }
+        }
+        let pending = std::mem::take(&mut self.env.borrow_mut().pending_watches);
+        self.watches
+            .extend(pending.iter().map(|pending| pending.finish_ready()));
+        self.with_root(|rt, root, now| rt.poll(Some(root), now));
+    }
+
+    fn run(&mut self, ms: u64) {
+        let end = self.now + ms;
+        while self.now < end {
+            self.step(50);
+        }
+    }
+
+    fn ready(&self) -> usize {
+        let ready = Some(BranchStatus::Ready);
+        self.names
+            .iter()
+            .filter(|name| self.rt.branch_status(&self.fx.path(&[name])) == ready)
+            .count()
+    }
+
+    fn drop_connection(&mut self) {
+        for watch in self.watches.drain(..) {
+            watch.emit(Signal::Lost);
+        }
+        self.step(50);
+        assert_eq!(self.ready(), 0);
+    }
+}
+
+#[test]
+fn every_open_folder_returns_after_a_dropped_share() {
+    for read_ms in [100, 300, 1_000] {
+        let mut share = Share::new("share-return", 8, read_ms);
+        share.open_all();
+        share.run(20 * read_ms + 2_000);
+        assert_eq!((share.ready(), share.env.borrow().in_flight()), (8, 0));
+        let before = share.env.borrow().reads.len();
+        share.drop_connection();
+        share.run(29_000);
+        assert_eq!(share.env.borrow().reads.len(), before, "no early probe");
+        share.run(1_000 + 10 * read_ms + 20 * 100);
+        assert_eq!(share.ready(), 8, "{read_ms} ms per read");
+        assert_eq!(share.env.borrow().most_in_flight, 1);
+    }
+}
+
+#[test]
+fn a_full_server_does_not_use_up_a_reconnect() {
+    let mut share = Share::new("share-busy-return", 4, 100);
+    share.open_all();
+    share.run(5_000);
+    share.drop_connection();
+    // Other tabs hold both permits long after the reconnect is due.
+    share.env.borrow_mut().permits = Some(0);
+    share.run(40_000);
+    assert_eq!(share.ready(), 0);
+    let wait = share.rt.next_deadline().unwrap() - at_ms(share.now);
+    assert!((1..=200).contains(&wait.as_millis()), "{wait:?}");
+    share.env.borrow_mut().permits = Some(2);
+    share.run(3_000);
+    assert_eq!(share.ready(), 4);
+}
+
+#[test]
+fn opening_folders_on_a_share_leaves_one_permit_free() {
+    let mut share = Share::new("share-permit", 6, 300);
+    share.open_all();
+    share.run(10_000);
+    assert_eq!(share.ready(), 6);
+    let env = share.env.borrow();
+    for name in &share.names {
+        // The first read and the catch-up after its watch started.
+        assert_eq!(env.reads_for(&share.fx.path(&[name])).len(), 2);
+    }
+    assert_eq!(env.most_in_flight, 1);
+}
+
+#[test]
+fn live_changes_on_a_share_take_turns_and_the_root_reads_first() {
+    let mut share = Share::new("share-live", 4, 100);
+    share.open_all();
+    share.run(5_000);
+    let before = share.env.borrow().reads.len();
+    for watch in &share.watches {
+        watch.emit(Signal::Rescan);
+    }
+    share.root_reading = true;
+    share.run(1_000);
+    assert_eq!(share.env.borrow().reads.len(), before, "root still reads");
+    share.root_reading = false;
+    share.run(2_000);
+    assert_eq!(share.env.borrow().reads.len(), before + 4);
+    assert_eq!(share.env.borrow().most_in_flight, 1);
+}
+
+#[test]
+fn f5_on_a_failed_share_folder_waits_for_the_server_and_keeps_its_message() {
+    let mut share = Share::new("share-f5", 1, 100);
+    let path = share.fx.path(&["d0"]);
+    share.open_all();
+    let read = share.env.borrow().latest_read_for(&path).unwrap();
+    read.complete_err(io::ErrorKind::TimedOut.into());
+    share.step(0);
+    let failed = share.rt.branch_status(&path);
+    assert!(matches!(failed, Some(BranchStatus::Failed(_))));
+    // The timeout quarantined the server for 30 s. F5 is kept, not lost.
+    share.with_root(|rt, root, now| rt.refresh_visible(root, now));
+    share.run(29_000);
+    assert_eq!(share.env.borrow().reads.len(), 1);
+    share.env.borrow_mut().permits = Some(0);
+    share.run(3_000);
+    assert_eq!(share.rt.branch_status(&path), failed);
+    share.env.borrow_mut().permits = Some(2);
+    share.run(1_000);
+    assert_eq!(share.ready(), 1);
+}
+
+#[test]
+fn a_folder_without_a_watch_is_still_kept_up_to_date() {
+    let fx = PreparedTreeFixture::new("unwatched");
+    fx.create_dir(&["a"]);
+    let view = CompactView::default();
+    let root_snap = fx.snapshot(&[], view.clone());
+    let (factory, env) = FakeBranchFactory::new();
+    let mut rt = TreeRuntime::with_factory(factory, TreeLimits::default());
+    let generation = Generation::from_raw_for_test(1);
+    let root = ready_root(fx.root_folder(), generation, &root_snap, view.clone());
+    let a = fx.path(&["a"]);
+    let _ = rt.expand(&root, &a, at_ms(0));
+    let mut reads = vec![];
+    for sec in 1..=100 {
+        let env = env.borrow();
+        if let Some(read) = env.latest_read_for(&a).filter(|read| read.in_flight()) {
+            reads.push(sec);
+            read.complete_ok(fx.snapshot(&["a"], view.clone()));
+        }
+        for watch in env.watches_for(&a) {
+            watch.finish_err(io::Error::new(io::ErrorKind::WouldBlock, "limit reached"));
+        }
+        drop(env);
+        let _ = rt.poll(Some(&root), at_secs(sec));
+    }
+    assert!(reads.len() >= 3, "read at {reads:?}");
+    // One registration attempt goes with each later scan, not a busy loop.
+    assert!(env.borrow().watches_for(&a).len() <= 3 + reads.len());
+    assert_eq!(rt.branch_status(&a), Some(BranchStatus::Ready));
+    // It is watched again once a slot is free.
+    env.borrow().latest_watch_for(&a).unwrap();
+    for sec in 101..=140 {
+        let env = env.borrow();
+        if let Some(read) = env.latest_read_for(&a).filter(|read| read.in_flight()) {
+            read.complete_ok(fx.snapshot(&["a"], view.clone()));
+        }
+        if let Some(watch) = env.latest_watch_for(&a) {
+            watch.finish_ready();
+        }
+        drop(env);
+        let _ = rt.poll(Some(&root), at_secs(sec));
+    }
+    assert_eq!(rt.branch_watch_status(&a), Some(&WatchStatus::Active));
+}
+
+#[test]
+fn open_folders_leave_watches_for_renewal_and_other_tabs() {
+    // `MAX_OWNERS` in the toolkit's dirwatch backend.
+    const PROCESS_WATCHES: usize = 64;
+    let limit = TreeLimits::default().max_expanded_branches;
+    assert!(2 * limit + 16 <= PROCESS_WATCHES);
 }

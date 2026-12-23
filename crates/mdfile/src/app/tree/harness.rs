@@ -262,6 +262,7 @@ impl ListingSource for SyntheticSource {
 struct FakeReadInner {
     events: VecDeque<ReaderEvent>,
     cancelled: bool,
+    finished: bool,
 }
 
 #[derive(Clone)]
@@ -279,7 +280,14 @@ impl FakeReadControl {
         self.inner.borrow().cancelled
     }
 
+    /// Holds a server permit.
+    pub(super) fn in_flight(&self) -> bool {
+        let inner = self.inner.borrow();
+        !inner.finished && !inner.cancelled
+    }
+
     pub(super) fn complete_ok(&self, snapshot: Snapshot) {
+        self.inner.borrow_mut().finished = true;
         self.inner
             .borrow_mut()
             .events
@@ -464,6 +472,9 @@ pub(super) struct SharedFakeEnv {
     /// Treats POSIX paths as one share, so remote rules also run off Windows.
     pub(super) remote_posix: bool,
     pub(super) start_read_errors: BTreeMap<PathBuf, io::ErrorKind>,
+    /// Reads the server admits at once. Unlimited when `None`.
+    pub(super) permits: Option<usize>,
+    pub(super) most_in_flight: usize,
 }
 
 impl SharedFakeEnv {
@@ -472,6 +483,10 @@ impl SharedFakeEnv {
             next_read_id: 1,
             ..Self::default()
         }))
+    }
+
+    pub(super) fn in_flight(&self) -> usize {
+        self.reads.iter().filter(|read| read.in_flight()).count()
     }
 
     pub(super) fn reads_for(&self, path: &Path) -> Vec<FakeReadControl> {
@@ -526,6 +541,12 @@ impl FolderReader for FakeReader {
         if let Some(kind) = env.start_read_errors.remove(&path.to_path_buf()) {
             return Err(io::Error::new(kind, "injected start_read error"));
         }
+        if env
+            .permits
+            .is_some_and(|permits| env.in_flight() >= permits)
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         let id = ReaderId::new(env.next_read_id);
         env.next_read_id += 1;
         let inner = Rc::new(RefCell::new(FakeReadInner::default()));
@@ -538,6 +559,7 @@ impl FolderReader for FakeReader {
             wakes: Arc::clone(&env.wakes),
         };
         env.reads.push(ctrl);
+        env.most_in_flight = env.most_in_flight.max(env.in_flight());
         Ok(FakeReadHandle { id, inner })
     }
 
@@ -700,5 +722,6 @@ pub(super) fn ready_root<'a>(
         phase: RootPhase::Ready,
         view,
         source: Some(source),
+        reading_share: false,
     }
 }

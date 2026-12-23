@@ -4,6 +4,14 @@ use super::*;
 
 const RECONCILE_AFTER: Duration = Duration::from_secs(30);
 
+/// Between attempts of a managed listing that its server refused.
+const QUEUED_RETRY: Duration = Duration::from_millis(200);
+/// While the server is quarantined. No I/O, only the cache is asked.
+const QUARANTINE_CHECK: Duration = Duration::from_secs(1);
+/// Refusals in a row (about 15 s) before the listing says that it is stale.
+/// It keeps trying.
+const REFUSALS_SHOWN: u8 = 75;
+
 impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
     /// Time of the last successful scan, unaffected by sorting, watch loss or retries.
     pub fn scanned_at(&self) -> Option<Instant> {
@@ -55,6 +63,60 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
         self.refresh_error.as_ref()
     }
 
+    /// Hand scheduling to an owner of many listings. On a share this listing
+    /// then never starts a background scan itself: catch-up after a watch
+    /// starts, reconnect, live changes and F5 only set [`Self::read_due`], and
+    /// a refusal by a busy server does not use up the reconnect. A local
+    /// listing whose watch could not be registered is scanned every 30 s.
+    pub fn set_managed(&mut self) {
+        self.managed = true;
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.target_location()
+            .is_some_and(|location| self.reachability.is_remote(location))
+    }
+
+    /// When the owner should next call [`Self::start_due_read`], if at all.
+    pub fn read_due(&self) -> Option<Instant> {
+        self.read_due.filter(|_| self.active_read.is_none())
+    }
+
+    /// Start the scan that is due. It stays due after a refusal by a busy
+    /// server and during quarantine, with a later time.
+    pub fn start_due_read(&mut self, now: Instant) {
+        if self.read_due().is_none_or(|at| now < at) {
+            return;
+        }
+        match &self.phase {
+            PanePhase::Ready { .. } => {
+                self.read_due = None;
+                self.start_background_read(now);
+            }
+            PanePhase::Disconnected { location, .. } => {
+                if self.reachability.check(location, now).is_some() {
+                    self.read_due = Some(now + QUARANTINE_CHECK);
+                } else {
+                    self.read_due = None;
+                    self.start_background_read(now);
+                }
+            }
+            PanePhase::Failed(error) => {
+                if self.reachability.check(&error.location, now).is_some() {
+                    self.read_due = Some(now + QUARANTINE_CHECK);
+                    return;
+                }
+                let shown = error.clone();
+                self.navigate(shown.location.clone(), now);
+                if matches!(&self.phase, PanePhase::Failed(e) if e.kind == ListingErrorKind::Busy) {
+                    self.phase = PanePhase::Failed(shown);
+                    self.read_due = Some(now + QUEUED_RETRY);
+                }
+            }
+            _ => self.read_due = None,
+        }
+    }
+
     /// Shared by focus gain, remote watch activation (including reconnect)
     /// and explicit reconnect notifications. No polling of idle shares.
     pub fn recover_remote(&mut self, now: Instant) {
@@ -72,6 +134,9 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
     pub fn refresh_visible(&mut self, now: Instant) {
         match &self.phase {
             PanePhase::Ready { .. } | PanePhase::Disconnected { .. } => self.invalidate(now),
+            PanePhase::Failed(_) if self.managed && self.is_remote() => {
+                self.read_due.get_or_insert(now);
+            }
             PanePhase::Failed(error) if self.reachability.check(&error.location, now).is_none() => {
                 self.navigate(error.location.clone(), now);
             }
@@ -189,6 +254,14 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
                 // during bounded registration retries.
                 if self.watch_status == WatchStatus::Active {
                     self.begin_watch_registration(&location, now, 1);
+                } else if self.managed
+                    && let WatchStatus::Failed {
+                        next_retry_at: None,
+                        ..
+                    } = self.watch_status
+                {
+                    // One attempt per scan: other watches may have closed.
+                    self.begin_watch_registration(&location, now, MAX_WATCH_START_ATTEMPTS);
                 }
                 self.schedule_reconcile(now);
                 self.invalidate(now);
@@ -229,6 +302,15 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
             self.dirty = true;
             return;
         }
+        if self.managed && self.is_remote() {
+            self.reconnect_at = None;
+            self.read_due.get_or_insert(now);
+            return;
+        }
+        self.start_background_read(now);
+    }
+
+    fn start_background_read(&mut self, now: Instant) {
         let (PanePhase::Ready { location } | PanePhase::Disconnected { location, .. }) =
             &self.phase
         else {
@@ -285,8 +367,13 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
             // Both a saturated server permit and exhausted compact disposal
             // credit can clear without touching the current rows or watch.
             self.dirty = false;
-            self.refresh_failures += 1;
-            if self.refresh_failures < 4 {
+            self.refresh_failures = self.refresh_failures.saturating_add(1);
+            if self.managed && remote {
+                self.read_due = Some(now + QUEUED_RETRY);
+                if self.refresh_failures >= REFUSALS_SHOWN {
+                    self.refresh_error = Some(ListingError::from_io(location, &error, remote));
+                }
+            } else if self.refresh_failures < 4 {
                 self.refresh_retry = Some(now + Duration::from_millis(50 << self.refresh_failures));
             } else {
                 self.refresh_failures = 0;
