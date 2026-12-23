@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::palette_ui::CommandId;
+mod commands;
 
 fn paint_all(app: &mut MdfileApp, host: &mut Host) -> Option<Rect> {
     let mut image = mdshared_text::Bitmap::new(host.size.0 as _, host.size.1 as _);

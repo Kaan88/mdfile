@@ -3,6 +3,7 @@
 mod accessible;
 #[cfg(feature = "a11y")]
 pub(crate) use accessible::PaneIds;
+mod commands;
 mod jump;
 #[cfg(feature = "measure-m1")]
 mod measurement;

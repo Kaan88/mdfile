@@ -1380,6 +1380,7 @@ impl MdfileApp {
             }
         }
         self.schedule_listing(cx);
+        self.sync_open_command_palette(cx);
     }
 
     fn finish_initial_paint(&mut self, cx: &mut impl InputHost) {
@@ -1439,7 +1440,6 @@ impl MdfileApp {
                     cx.timer_at("toast", cx.now() + Duration::from_secs(3));
                 }
                 self.schedule_details(cx);
-                self.sync_open_command_palette(cx);
                 if let Some((initial, deadline)) = self.initial_paint
                     && cx.now() < deadline
                     && self
@@ -1873,6 +1873,9 @@ impl MdfileApp {
                 cx.request_redraw_all();
             }
             if taken && !(motion && self.pressed.held().is_some()) {
+                return true;
+            }
+            if !taken && self.command_key(cx, event) {
                 return true;
             }
             if !taken

@@ -141,9 +141,18 @@ impl Details {
         }
     }
 
-    #[cfg(test)]
     pub fn grid_size(&self) -> Size {
         self.grid.size
+    }
+
+    pub fn set_grid_size(&mut self, pane: &RealPaneListing, size: Size) {
+        if self.grid.size != size {
+            self.grid.size = size;
+            if self.grid_view() {
+                self.sync_grid();
+                self.grid_scrolled(pane);
+            }
+        }
     }
 
     // A hidden-child reveal can still reset the viewport. Replace an
@@ -367,6 +376,10 @@ impl Details {
                     return true;
                 }
                 let nav = match k.name {
+                    Some(KeyName::Char('a')) if k.mods.ctrl && !k.mods.shift => {
+                        self.select_all();
+                        return true;
+                    }
                     Some(KeyName::Left) => Nav::Left,
                     Some(KeyName::Right) => Nav::Right,
                     Some(KeyName::Up) => Nav::Up,
