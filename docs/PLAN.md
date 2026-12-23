@@ -379,7 +379,7 @@ across restarts.
 | Rename | Rename back | The old name is taken again: ask |
 | Move | Move back | A source folder is gone: recreate it |
 | Copy | Delete the copies that are still unchanged since we wrote them | Changed copies are kept and listed. So are copies whose original is gone (2026-12-23, the safer reading): each may be the last one. An original counts as there only when it is the file that was copied, edited or not, or another with the same content; a link back to the copy is neither. Many programs save by putting a new file in the old one's place: that cannot be told from a stranger, so the copy stays, and the reason says that the original was replaced or saved anew, not that it is gone |
-| Replace | The replaced file went to the Recycle Bin first; restore it | No bin on that volume: the question said "cannot be undone" and offered Keep both |
+| Replace | The new file goes (or goes back, after a move) and the replaced one returns from the Recycle Bin. A new file that was changed since is kept; then the old one stays in the bin or beside it, and the report says where | No bin on that volume, or it refused: until permanent delete exists (M3 task 7) the replaced file stays beside the new one as `name (replaced 1a2b3c).ext` and is reported, so undo still works. After that, the question says "cannot be undone" and offers Keep both |
 | Delete to the bin | Restore the exact journalled ticket. If the destination is occupied, use the conflict sheet before restoring. [S7 bin results](spikes/s7-bin-pins.md#deletion-and-restore) | The bin was emptied: say so |
 | New folder / file | Delete it if still empty / unchanged | — |
 | Delete permanently; delete where there is no bin | Not undoable; confirmed beforehand in those words | — |
@@ -681,6 +681,14 @@ its four trade-offs (BRIEF, "Follow-up: file operation safety").
   took the name meanwhile, keep all versions and ask. Never force a replace through a sharing
   violation. `ReplaceFileW` with a backup is worth testing for ordinary local files, but it can
   carry over the old file's streams, encryption and security, so it needs its own tests first.
+  *As built (2026-12-23):* the temporary name is `~mdfile-xxxxxxxx.tmp`. The backup's name is one
+  its owner can recognise, `report (replaced 1a2b3c).docx`, because the bin shows it and because
+  it stays where there is no bin. The backups go to the bin together at the end of the job. On one
+  volume a move needs no temporary: the source itself takes the name. The old file is checked
+  again right before it moves, and an edited or swapped one keeps its place. Only a name that the
+  plan asked about is replaced: one that was taken since is reported, with all versions kept.
+  Between the two renames the name is free for a moment. The new file gets the folder's access
+  rights, not the old file's. A move onto a folder of the same name merges on one volume too.
 - **Cancel, pause, crash.** `COPYFILE2_PROGRESS_CANCEL` deletes the partial file;
   `COPYFILE2_PROGRESS_STOP` and `PAUSE` leave it, and `PAUSE` cannot be combined with
   `COPY_FILE_RESTARTABLE`. Each in-flight file ends in one recorded state: cancelled, completed,
@@ -708,9 +716,14 @@ its four trade-offs (BRIEF, "Follow-up: file operation safety").
   overwriting a file that appeared since.
 - **The bin: Windows' engine, not our own writer** (2026-12-20). Recycle with `IFileOperation` in
   the helper process (`FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NO_UI | FOFX_EARLYFAILURE`, as
-  Yazi does), in small batches until the callbacks are proven at scale. Its progress sink rejects
+  Yazi does, and `FOF_NO_CONNECTED_ELEMENTS`: without it Windows takes `page_files` along with
+  `page.htm` and does not say so, seen on 2026-12-23), in small batches until the callbacks are
+  proven at scale. Its progress sink rejects
   an item in `PreDeleteItem` when `TSF_DELETE_RECYCLE_IF_POSSIBLE` is not set (Microsoft documents
-  that flag only as "recycle if possible", so this is a guard, not a guarantee), and the item
+  that flag only as "recycle if possible", so this is a guard, not a guarantee: Windows sets it for
+  an item larger than its bin, then deletes that for good and reports success, seen on
+  2026-12-23), measures the item against the bin there once more, with a margin, and holds a file
+  against writers until it has moved. An item
   counts as recycled only when `PostDeleteItem` reports success and returns the new bin item. Also
   check `GetAnyOperationsAborted`, even when `PerformOperations` fails: S7's locked fixture
   returned a per-item failure although the top-level call succeeded. Uncertain, oversized or
@@ -1252,8 +1265,8 @@ Gate 1 of [the review's acceptance tests](research/astra-fileops-review-20261220
 | 1 | F3 core on the fake file system (branch `m3/01-ops-fake-core`, merged through #35-style review): the `Fs` trait (every disk call behind a trait), `FakeFs` with exhaustive fault injection (`fail_at`/`crash_at`/`crash`), the journalled executor (transitions, batching, flush-before-destructive, cancel, execution-time revalidation), the planner (identities, ancestry, conflicts, refusals, copy losses reported), undo running the journal backwards, and the invariant suite: fail the n-th call for every n per operation kind, undo after any prefix, crash durability, torn journals, refusals and decisions. Covers copy, move (same-volume rename and the verified cross-volume flow), rename (case-only through an intermediate) and new folder. | — |
 | 2 | Crash recovery: the reconciliation table of §5.4 run against the fake (destination identity matches, complete-content survivors, uncertain real-name files), idempotent recovery, the resume invariant ("a resumed job ends where an uninterrupted one would"), unfinished-journal retention. | 1 |
 | 3 | T: the real Windows adapter over `Fs`: `CopyFile2` with its callback, holds via `CreateFileW` sharing, checked `FlushFileBuffers`, identity by volume + file id, fingerprints by BCrypt SHA-256 (§5.6); the fake and the real adapter proven equivalent against the same suite. | 1 |
-| 4 | The replace flow (unique short temporary name, private same-volume backup, rename in, bin afterwards, every transition journalled first) and the conflict sheet's Replace decision. | 3 |
-| 5 | T: the Recycle Bin through `IFileOperation` in the helper process (replacing `trash` on Windows), durable tickets, per-volume policy and quota checks. [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | 3 |
+| 4 | The replace flow (unique short temporary name, private same-volume backup, rename in, bin afterwards, every transition journalled first) and the conflict sheet's Replace decision. Built headless on `claude/m3-replace` for Copy and Move, with resume and undo, in the sweeps on the fake and in the driver that CI runs on NTFS and FAT; the sheet comes with task 6. | 3 |
+| 5 | T: the Recycle Bin through `IFileOperation` in the helper process (replacing `trash` on Windows), durable tickets, per-volume policy and quota checks. Built headless on `claude/m3-recycle` and run on Windows in CI; not wired: [M3 recycle](M3-RECYCLE.md). [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | 3 |
 | 6 | The queue: job scheduling, per-device budgets, pause and resume, the status-bar pill, the Operations panel, toasts, and the conflict sheet wired to the planner's conflicts. | 2–5 |
 | 7 | Permanent delete (bounded parallel, folders deepest first, never a child outside the approved plan) and the no-bin warning path of §3.8. | 5 |
 | 8 | Clipboard files (`CF_HDROP`, preferred drop effect) and split with "to other pane". | 3 |

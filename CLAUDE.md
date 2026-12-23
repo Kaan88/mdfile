@@ -29,9 +29,15 @@ it. FAT rejects `FileAttributeTagInfo`, so read attributes from
 `FileBasicInfo`. FAT32 and exFAT give files no identity: copies work there, moves away from them are refused.
 Tests that need a second or a FAT volume use `MDFILE_TEST_SECOND_VOLUME` and
 `MDFILE_TEST_FAT_VOLUME` (a folder on each); CI makes both (`.github/ci/test-volumes.ps1`).
-Task 8 is built up to the queue: cut and copy of files, and two panes in one tab. See
-[clipboard and split](docs/M3-CLIPBOARD-SPLIT.md), also for how the panes share `MdfileApp`'s fields.
-Still open: replace, the Recycle Bin, the queue, permanent delete, paste and "to other pane", and real
+Replace (`ops/replace.rs`): the new file waits under `~mdfile-*.tmp`, the old one is renamed to
+`name (replaced xxxxxx).ext`, the new one takes the name, and backups go to the bin at the job's end
+(where there is none they stay and are reported, `Outcome::backups`). `Record::Moving` is flushed
+before each of those renames, and the renames themselves write through (`rename_durably`). A name
+taken since the plan is never replaced. Delete to the Recycle Bin: [how](docs/M3-RECYCLE.md). Cut and
+copy of files, and two panes in one tab: [clipboard and split](docs/M3-CLIPBOARD-SPLIT.md), also for
+how the panes share `MdfileApp`'s fields.
+Open findings, owner questions and the next steps are in [HANDOFF.md](HANDOFF.md).
+Still open: the queue, permanent delete, paste and "to other pane", wiring the engine and the bin, and real
 SMB/USB/power-loss acceptance (PLAN §9, M3 tasks 4-9).
 
 ## Read first

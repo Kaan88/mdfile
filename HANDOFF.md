@@ -18,6 +18,7 @@ checkpoint" block is M0-M2 history, kept for context.
 | `C:\Users\kaank\Desktop\mdfile-z` (main checkout) | `m3/02-crash-recovery`, tip `af3fce9`, **pushed** | M3 task 2, crash recovery (`ops/recover.rs` + `Engine::resume` + sweeps). GLM-5.4 (low) review round 2: **READY**, residual MEDIUMs recorded as follow-ups in the branch's CLAUDE.md. Gate: fmt, clippy `-D warnings`, 593 tests, 0 failed. No PR yet. |
 | same tree | `m3/01-ops-fake-core` | M3 task 1, the F3 engine core on the fake. **PR #39 open**, owner not yet merged. Tasks 2 and 3 stack on it (`2e86a03`). |
 | none | `claude/m3-file-operations-tlzx1e` | M3 task 3, the real Windows adapter over `Fs` (`crates/mdfile-win/src/ops/`), merged from `m3/03-win-fs-adapter` with its review findings fixed. Windows tests run in CI (`.github/workflows/ci.yml`). Needs a new review. |
+| none | `claude/m3-recycle` | M3 task 5, the Recycle Bin through the helper process, headless, stacked on task 3: [docs/M3-RECYCLE.md](docs/M3-RECYCLE.md). Two reviews, all findings fixed. Its Windows tests have run in part and not yet green: the Actions budget was spent on 2026-12-23. Needs a green run and a third review. |
 
 The owner approved pushing exactly these two branches on 2026-12-21. Opening PRs
 beyond #39, pushing anything else, and every merge still need the owner's word.
@@ -35,8 +36,12 @@ beyond #39, pushing anything else, and every merge still need the owner's word.
    `RtlSetProcessPlaceholderCompatibilityMode` or its thread form with
    `PHCM_EXPOSE_PLACEHOLDERS`, or Windows may hide that a file is a placeholder.
 3. PRs: #39 awaits the owner's merge; task-2/task-3 PRs await the owner's word.
-4. Then PLAN §9 M3 tasks 4-9: replace flow, Recycle Bin, the queue, permanent
-   delete, clipboard, real-filesystem acceptance. One branch + review each.
+4. Then PLAN §9 M3. Task 5 (Recycle Bin, `claude/m3-recycle`) and task 4 (replace,
+   `claude/m3-replace`, stacked on it) are built headless. Task 4 still needs its
+   review and its first Windows run: the sweeps on NTFS, on a second volume and on
+   FAT, and `a_replaced_file_goes_to_the_bin_and_comes_back`. Tasks 6-9 are next:
+   the queue with the conflict sheet, permanent delete (also of a replaced file
+   where there is no bin), clipboard, real-filesystem acceptance.
 
 **How reviews were run** (recreate the pattern): builders are `general-purpose`
 subagents with exact API contracts; the independent reviewer is **GLM-5.4 at

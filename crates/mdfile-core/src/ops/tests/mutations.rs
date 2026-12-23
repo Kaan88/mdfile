@@ -174,7 +174,7 @@ fn destination_taken_between_plan_and_execute() {
     fake.write_file("C:/dst/f1.txt", b"last second".to_vec());
     let keep_both = Decisions {
         default: Some(ConflictChoice::KeepBoth),
-        per_destination: Default::default(),
+        ..Decisions::default()
     };
     let outcome = {
         let mut engine = Engine::new(&mut fake);
@@ -260,7 +260,7 @@ fn folder_keep_both_suffix_and_undo() {
     fake.write_file("C:/dst/sub", b"occupying file".to_vec());
     let keep_both = Decisions {
         default: Some(ConflictChoice::KeepBoth),
-        per_destination: Default::default(),
+        ..Decisions::default()
     };
     let outcome = do_run(
         &mut fake,

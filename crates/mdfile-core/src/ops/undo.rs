@@ -18,6 +18,11 @@
 //! - **Rename** — rename back, if it is still the file the plan renamed. An old name
 //!   that is taken again is kept and listed (the "ask" of the table is the caller's
 //!   next step).
+//! - **Replace** — take the new file away by the rule for its copy or move, then bring the
+//!   old one back from its backup or the bin. Where the new one stays, so does the old one, and
+//!   both are named; see [`super::replace`].
+//! - **Delete to the Recycle Bin** — put back exactly the journalled item; see
+//!   [`super::recycle`].
 //! - **New folder** — delete it if still empty; otherwise kept and listed.
 //!
 //! An interrupted run may have done more than its journal shows. What the disk proves
@@ -40,15 +45,18 @@
 //! carry its own plan record first. A rename on a volume without file identities is
 //! renamed back unchecked.
 
+use super::bin::BinTicket;
 use super::fs::{
-    Attrs, ContentFingerprint, FileIdentity, FileInfo, Fs, Reparse, Times, folder_info_lost,
-    same_file, same_time,
+    Attrs, ContentFingerprint, FileIdentity, FileInfo, Fs, Patience, Reparse, Times, VolumeId,
+    folder_info_lost, same_file, same_time,
 };
 use super::journal::{
     JournalWriter, Record, Standing, hand_over, read_journal, read_journal_checked, standing,
     takeovers,
 };
-use super::plan::{Loss, Step, retarget_from};
+use super::plan::{Loss, Replaced, Step, retarget_from};
+use super::recover::Taken;
+use super::replace::{OldFile, SwapFacts, Swaps, find_old, hold_temporary, is_gone, volume_of};
 use super::run::{DeleteSourceError, RunAll, RunProgress};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -171,6 +179,35 @@ enum UndoAction {
         path: PathBuf,
         identity: Option<FileIdentity>,
     },
+    /// Remove a copy that never got further than its temporary name.
+    ClearTemporary {
+        path: PathBuf,
+        source: PathBuf,
+        volume: Option<VolumeId>,
+    },
+    /// Take a new file away and bring back the one it replaced.
+    Unreplace(Box<Unreplace>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Unreplace {
+    /// How the new file goes. `None` when it is not there, or stays for a reason of its own.
+    new: Option<UndoAction>,
+    old: Replaced,
+    backup: PathBuf,
+    /// The replacement's step, and what the journal says of it.
+    swap: Step,
+    facts: SwapFacts,
+    /// The step that sent the old file to the bin, with the ticket if there is one.
+    sent: Option<(usize, Step, Option<BinTicket>)>,
+}
+
+impl Unreplace {
+    fn find_old(&self, fs: &mut dyn Fs) -> OldFile {
+        let sent = self.sent.as_ref();
+        let sent = sent.map(|(_, step, ticket)| (step, ticket.as_ref()));
+        find_old(fs, &self.swap, &self.facts, sent)
+    }
 }
 
 /// What an undo of the same journal that was cut had come to.
@@ -279,6 +316,12 @@ pub fn undo(
         Standing::PassedOver { by, .. } => return Err(UndoError::NeverTookOver(by)),
     }
     let earlier = EarlierUndo::read(fs, original_journal)?;
+    let recycled = entries.first().is_some_and(
+        |entry| matches!(&entry.record, Record::Header { kind } if *kind == super::OpKind::Recycle),
+    );
+    if recycled {
+        return super::recycle::undo(fs, original_journal, undo_journal, &entries, now);
+    }
     let mut header_kind = None;
     let mut plan_steps: Vec<Step> = Vec::new();
     let mut steps: Vec<ForwardStep> = Vec::new();
@@ -293,7 +336,9 @@ pub fn undo(
     // get to record.
     let mut working: Vec<Step> = Vec::new();
     let mut done_recorded = false;
-    let mut taken: BTreeMap<PathBuf, Option<FileIdentity>> = BTreeMap::new();
+    let mut taken: BTreeMap<PathBuf, Taken> = BTreeMap::new();
+    let mut swaps: BTreeMap<usize, SwapFacts> = BTreeMap::new();
+    let mut tickets: BTreeMap<usize, BinTicket> = BTreeMap::new();
 
     for entry in &entries {
         match &entry.record {
@@ -381,6 +426,20 @@ pub fn undo(
                     }
                 }
             }
+            Record::Renamed { step, from, to } | Record::Moving { step, from, to }
+                if matches!(plan_steps.get(*step), Some(Step::Replace { .. })) =>
+            {
+                let done = matches!(entry.record, Record::Renamed { .. });
+                if let Some(planned) = working.get(*step) {
+                    swaps
+                        .entry(*step)
+                        .or_default()
+                        .note(planned, from, to, done);
+                }
+            }
+            Record::Recycled { step, ticket } => {
+                tickets.insert(*step, ticket.clone());
+            }
             Record::Renamed { step, from, to } => {
                 // A real filesystem rename (a same-volume move, a rename
                 // request, or a case-only step): undo renames it back.
@@ -436,8 +495,13 @@ pub fn undo(
                     slot.recorded = true;
                 }
             }
-            Record::NameTaken { path, identity } => {
-                taken.insert(PathBuf::from(path), *identity);
+            Record::NameTaken {
+                path,
+                identity,
+                seen,
+            } => {
+                let (identity, seen) = (*identity, *seen);
+                taken.insert(PathBuf::from(path), Taken { identity, seen });
             }
             Record::UncertainFile { step, .. } => {
                 if let Some(slot) = steps.get_mut(*step) {
@@ -471,6 +535,45 @@ pub fn undo(
         return Err(UndoError::NothingToUndo(original_journal.to_path_buf()));
     }
 
+    // What is said of a copy that is to replace a file goes by the name it has now, and the
+    // two are taken back together.
+    let mut new_files: BTreeMap<usize, usize> = BTreeMap::new();
+    for (index, step) in working.clone().iter().enumerate() {
+        let Step::Replace { temporary, .. } = step else {
+            continue;
+        };
+        let copy = temporary.as_ref().and_then(|_| index.checked_sub(1));
+        let slot = copy.map(|copy| steps[copy].clone()).unwrap_or_default();
+        let facts = swaps.entry(index).or_default();
+        let made = (slot.destination_identity, slot.fingerprint.as_deref());
+        facts.settle(fs, step, made);
+        let Some(copy) = copy else {
+            continue;
+        };
+        new_files.insert(copy, index);
+        match &facts.placed {
+            Some(name) => {
+                steps[copy].actual_destination = Some(name.clone());
+                if let Step::CopyFile { destination, .. } = &mut working[copy] {
+                    *destination = name.clone();
+                }
+            }
+            // What is left of a moved file, when its rename was lost: its source was let go, and
+            // it went.
+            None if slot.deleted_source
+                || slot.source_path.is_some()
+                    && matches!(step, Step::Replace { source, .. } if is_gone(fs, source, None)) =>
+            {
+                steps[copy].deleted_source = true;
+            }
+            // It goes by itself; see `ClearTemporary`.
+            None => {
+                steps[copy].recorded = true;
+                steps[copy].actual_destination = None;
+            }
+        }
+    }
+
     let mut found = find_unrecorded(fs, &working, &steps, &taken, kind, done_recorded);
     actions.append(&mut found.actions);
     pre_kept.append(&mut found.kept);
@@ -479,7 +582,12 @@ pub fn undo(
     }
 
     // Copy and move steps: one action per completed copy, in forward order.
-    for slot in &steps {
+    let mut new_file_actions: BTreeMap<usize, UndoAction> = BTreeMap::new();
+    for (index, slot) in steps.iter().enumerate() {
+        let mut push = |action| match new_files.get(&index) {
+            Some(swap) => drop(new_file_actions.insert(*swap, action)),
+            None => actions.push(action),
+        };
         let Some(destination) = slot.actual_destination.clone() else {
             continue;
         };
@@ -489,7 +597,7 @@ pub fn undo(
                     "a step deleted a source the plan never named".to_string(),
                 )
             })?;
-            actions.push(UndoAction::MoveBack {
+            push(UndoAction::MoveBack {
                 copy: destination,
                 source,
                 identity: slot.destination_identity,
@@ -511,7 +619,7 @@ pub fn undo(
             // deletion is NOT recorded, the source decides: gone or changed, the
             // verified copy is possibly the only surviving data and stays, kept and
             // reported (review §4).
-            actions.push(UndoAction::DeleteCopy {
+            push(UndoAction::DeleteCopy {
                 path: destination,
                 identity: slot.destination_identity,
                 fingerprint: slot.fingerprint.clone(),
@@ -520,6 +628,63 @@ pub fn undo(
                 moved: slot.is_move,
             });
         }
+    }
+
+    let pairs = Swaps::of(working.iter());
+    let mut sent_by: BTreeMap<usize, usize> = BTreeMap::new();
+    for index in 0..working.len() {
+        sent_by.extend(pairs.sent_by(index).map(|swap| (swap, index)));
+    }
+    for (index, facts) in swaps {
+        let step = working[index].clone();
+        let Step::Replace {
+            source,
+            source_identity,
+            temporary,
+            old,
+            backup,
+            ..
+        } = &step
+        else {
+            continue;
+        };
+        let new = match (&facts.placed, temporary) {
+            (None, Some(temporary)) => new_file_actions.remove(&index).or_else(|| {
+                let gone = is_gone(fs, temporary, volume_of(&step));
+                (!gone).then(|| UndoAction::ClearTemporary {
+                    path: temporary.clone(),
+                    source: source.clone(),
+                    volume: volume_of(&step),
+                })
+            }),
+            (None, None) => None,
+            (Some(name), None) => Some(UndoAction::RenameBack {
+                from: name.clone(),
+                to: source.clone(),
+                identity: *source_identity,
+            }),
+            (Some(name), Some(_)) => new_file_actions.remove(&index).or_else(|| {
+                // A copy that was made again and cut is found on the disk.
+                let is_it = |action: &UndoAction| matches!(action, UndoAction::DeleteCopy { path, .. } if path == name);
+                let position = actions.iter().position(is_it)?;
+                Some(actions.remove(position))
+            }),
+        };
+        let ticket = sent_by.get(&index).and_then(|sent| tickets.get(sent));
+        if new.is_none() && !facts.aside && ticket.is_none() {
+            continue;
+        }
+        actions.push(UndoAction::Unreplace(Box::new(Unreplace {
+            new,
+            old: old.clone(),
+            backup: backup.clone(),
+            swap: step.clone(),
+            facts,
+            sent: sent_by.get(&index).map(|sent| {
+                let ticket = tickets.get(sent).cloned();
+                (*sent, working[*sent].clone(), ticket)
+            }),
+        })));
     }
 
     // Reverse completion order: last thing done is the first thing undone.
@@ -562,19 +727,27 @@ pub fn undo(
             now,
             earlier: &earlier,
             recreated: &mut recreated,
+            refilled: &mut refilled,
             losses: &mut outcome.losses,
+            kept: &mut outcome.kept,
         };
+        if let UndoAction::Unreplace(item) = action {
+            match undoing.unreplace(item) {
+                Ok(whole) => outcome.restored += usize::from(whole),
+                Err(DeleteSourceError::Failed(reason)) => {
+                    let path = item.old.path.clone();
+                    outcome.kept.push(ItemOutcome::Kept { path, reason });
+                }
+                Err(DeleteSourceError::Journal(what)) => return Err(UndoError::Journal(what)),
+            }
+            continue;
+        }
         match undoing.execute(action) {
             Ok(Some(kept_reason)) => outcome.kept.push(ItemOutcome::Kept {
                 path: action_path(action),
                 reason: kept_reason,
             }),
-            Ok(None) => {
-                outcome.restored += 1;
-                if let UndoAction::MoveBack { source, .. } = action {
-                    refilled.extend(source.parent().map(Path::to_path_buf));
-                }
-            }
+            Ok(None) => outcome.restored += 1,
             Err(super::run::DeleteSourceError::Journal(what)) => {
                 return Err(UndoError::Journal(what));
             }
@@ -636,7 +809,7 @@ fn find_unrecorded(
     fs: &mut dyn Fs,
     working: &[Step],
     steps: &[ForwardStep],
-    taken: &BTreeMap<PathBuf, Option<FileIdentity>>,
+    taken: &BTreeMap<PathBuf, Taken>,
     kind: super::OpKind,
     done_recorded: bool,
 ) -> Unrecorded {
@@ -670,7 +843,7 @@ fn find_unrecorded(
                 let recorded_identity = slot.destination_identity;
                 if recorded_identity.is_none()
                     && info.identity.is_some()
-                    && taken.get(destination) == Some(&info.identity)
+                    && taken.get(destination).map(|taken| taken.identity) == Some(info.identity)
                 {
                     // The owner's file, there since before the job.
                     continue;
@@ -766,7 +939,11 @@ fn find_unrecorded(
                     found.removed_dirs.push((path.clone(), (*times, *attrs)));
                 }
             }
-            Step::ApplyDirTimes { .. } | Step::DeleteSource { .. } => {}
+            // What a replacement did is looked up by itself.
+            Step::Replace { .. }
+            | Step::ApplyDirTimes { .. }
+            | Step::DeleteSource { .. }
+            | Step::Recycle { .. } => {}
         }
     }
     found
@@ -883,7 +1060,10 @@ fn action_path(action: &UndoAction) -> PathBuf {
         } => copy.clone(),
         UndoAction::MoveBack { source, .. } => source.clone(),
         UndoAction::RenameBack { from, .. } => from.clone(),
-        UndoAction::RemoveCreatedDir { path, .. } => path.clone(),
+        UndoAction::RemoveCreatedDir { path, .. } | UndoAction::ClearTemporary { path, .. } => {
+            path.clone()
+        }
+        UndoAction::Unreplace(item) => item.old.path.clone(),
     }
 }
 
@@ -919,6 +1099,15 @@ fn keep(reason: &str) -> Undone {
     Ok(Some(reason.to_string()))
 }
 
+/// What to say of something an undo does not see. Only what is not found is gone.
+fn why_missing(error: &io::Error, what: &str) -> String {
+    if error.kind() == io::ErrorKind::NotFound {
+        format!("{what} is gone")
+    } else {
+        format!("{what} could not be looked at: {error}")
+    }
+}
+
 /// What reversing one item works with.
 struct Undoing<'a> {
     fs: &'a mut dyn Fs,
@@ -927,7 +1116,11 @@ struct Undoing<'a> {
     earlier: &'a EarlierUndo,
     /// Source folders brought back so far; they get their dates at the end.
     recreated: &'a mut BTreeSet<PathBuf>,
+    /// Folders that something went back into.
+    refilled: &'a mut BTreeSet<PathBuf>,
     losses: &'a mut Vec<Loss>,
+    /// For an action that keeps more than one file.
+    kept: &'a mut Vec<ItemOutcome>,
 }
 
 impl Undoing<'_> {
@@ -953,8 +1146,20 @@ impl Undoing<'_> {
                 identity,
                 fingerprint,
                 ours,
-            } => self.move_back(copy, source, *identity, fingerprint, *ours),
-            UndoAction::RenameBack { from, to, identity } => self.rename_back(from, to, *identity),
+            } => {
+                let undone = self.move_back(copy, source, *identity, fingerprint, *ours);
+                self.refill(source, undone)
+            }
+            UndoAction::RenameBack { from, to, identity } => {
+                let undone = self.rename_back(from, to, *identity);
+                self.refill(to, undone)
+            }
+            UndoAction::ClearTemporary {
+                path,
+                source,
+                volume,
+            } => self.clear_temporary(path, source, *volume),
+            UndoAction::Unreplace(item) => self.unreplace(item).map(|_| None),
             UndoAction::RemoveCreatedDir { path, identity } => {
                 self.remove_created_dir(path, *identity)
             }
@@ -965,6 +1170,177 @@ impl Undoing<'_> {
         self.writer
             .write_now(self.fs, record)
             .map_err(|error| DeleteSourceError::Journal(error.to_string()))
+    }
+
+    /// Note that something is back in the folder of `path`, if it is.
+    fn refill(&mut self, path: &Path, undone: Undone) -> Undone {
+        if let Ok(None) = undone {
+            self.refilled.extend(path.parent().map(Path::to_path_buf));
+        }
+        undone
+    }
+
+    /// Remove a copy from its temporary name, where nobody has worked in it and its source
+    /// holds everything in it.
+    fn clear_temporary(&mut self, path: &Path, source: &Path, volume: Option<VolumeId>) -> Undone {
+        let Some(hold) = hold_temporary(self.fs, source, path) else {
+            return if is_gone(self.fs, path, volume) {
+                Ok(None)
+            } else if self.fs.stat(path).is_err() {
+                keep("the unfinished copy cannot be looked at, so it stays if it is there")
+            } else {
+                keep(
+                    "this unfinished copy holds something its source does not, or its source is \
+                     gone",
+                )
+            };
+        };
+        let intent = Record::DeleteIntent {
+            step: 0,
+            source: path.to_string_lossy().to_string(),
+            identity: hold.identity,
+            fingerprint: Vec::new(),
+        };
+        if let Err(error) = self.write(&intent) {
+            self.fs.release_hold(hold);
+            return Err(error);
+        }
+        if let Err(error) = self.fs.remove_via(&hold) {
+            self.fs.release_hold(hold);
+            return Err(DeleteSourceError::Failed(format!(
+                "the unfinished copy could not be removed: {error}"
+            )));
+        }
+        self.write(&Record::SourceDeleted { step: 0 })?;
+        Ok(None)
+    }
+
+    /// Take a replacement back. The new file goes first; while it stays, its place is taken and
+    /// the old one stays where it is. `false` when something stays, which is on the list then.
+    fn unreplace(&mut self, item: &Unreplace) -> Result<bool, DeleteSourceError> {
+        let mut whole = true;
+        let place = &item.old.path;
+        // An undo before this one may have come this far.
+        let Step::Replace { source, .. } = &item.swap else {
+            return Ok(whole);
+        };
+        let back = item.facts.aside
+            && matches!(item.find_old(self.fs), OldFile::InPlace)
+            && (self.earlier.cut || self.fs.stat(source).is_ok());
+        if !back && let Some(new) = &item.new {
+            let stays = match self.execute(new) {
+                Ok(None) => None,
+                Ok(Some(reason)) | Err(DeleteSourceError::Failed(reason)) => Some(reason),
+                Err(error) => return Err(error),
+            };
+            match (stays, new) {
+                (None, _) => {}
+                // It is in nobody's way.
+                (Some(reason), UndoAction::ClearTemporary { path, .. }) => {
+                    self.stays(path, reason);
+                    whole = false;
+                }
+                // Someone has taken the new file away already, or this undo has once before. The
+                // old one's name is free, so it comes back all the same.
+                (Some(reason), _)
+                    if matches!(
+                        self.fs.stat(item.facts.placed.as_deref().unwrap_or(place)),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound
+                    ) =>
+                {
+                    if self.fs.stat(source).is_err() {
+                        self.stays(place, reason);
+                        whole = false;
+                    }
+                }
+                (Some(reason), _) => {
+                    let old = match item.find_old(self.fs) {
+                        OldFile::InPlace => String::new(),
+                        OldFile::Backup => {
+                            let reason = "it was replaced, and the file that has its name stays";
+                            self.stays(&item.backup, reason.to_string());
+                            format!("; the file it replaced is {}", item.backup.display())
+                        }
+                        OldFile::InBin(_) => {
+                            "; the file it replaced is in the Recycle Bin".to_string()
+                        }
+                        OldFile::Lost(why) => format!("; the file it replaced is {why}"),
+                    };
+                    let name = item.facts.placed.clone();
+                    self.stays(name.as_deref().unwrap_or(place), format!("{reason}{old}"));
+                    return Ok(false);
+                }
+            }
+        }
+        match item.find_old(self.fs) {
+            OldFile::InPlace => {
+                // The bin lists the file as long as its own record of it is there.
+                if let Some((index, _, Some(ticket))) = &item.sent {
+                    self.put_back(*index, ticket, place)?;
+                }
+                return Ok(whole);
+            }
+            OldFile::Lost(why) => {
+                self.stays(place, format!("the file that was replaced here is {why}"));
+                return Ok(false);
+            }
+            OldFile::InBin(ticket) => {
+                let index = item.sent.as_ref().map_or(0, |(index, ..)| *index);
+                if let Some(reason) = self.put_back(index, &ticket, place)? {
+                    self.stays(place, reason);
+                    return Ok(false);
+                }
+            }
+            OldFile::Backup => {
+                let from = item.backup.to_string_lossy().to_string();
+                let to = place.to_string_lossy().to_string();
+                self.write(&Record::Moving {
+                    step: 0,
+                    from: from.clone(),
+                    to: to.clone(),
+                })?;
+                let back = self
+                    .fs
+                    .rename_durably(&item.backup, place, Patience::ForAMoment);
+                if let Err(error) = back {
+                    let why = match error.kind() {
+                        io::ErrorKind::AlreadyExists => "something else has its name now".into(),
+                        _ => format!("it could not be given its name back: {error}"),
+                    };
+                    self.stays(&item.backup, format!("it was replaced, and {why}"));
+                    return Ok(false);
+                }
+                self.write(&Record::Renamed { step: 0, from, to })?;
+            }
+        }
+        // Another hard link of the file leads to the same content, wherever this one is.
+        let changed = self
+            .fs
+            .stat(place)
+            .is_ok_and(|info| info.times.modified != item.old.modified);
+        if changed {
+            let reason = "it is back with changes made after it was replaced".to_string();
+            note_loss(self.fs, self.writer, self.losses, place, reason)
+                .map_err(|error| DeleteSourceError::Journal(error.to_string()))?;
+        }
+        Ok(whole)
+    }
+
+    /// Bring an old file back from the bin to its own name. The bin works with real paths, and
+    /// the ticket has its folder's.
+    fn put_back(&mut self, index: usize, ticket: &BinTicket, place: &Path) -> Undone {
+        let to = ticket
+            .original
+            .with_file_name(place.file_name().unwrap_or_default());
+        super::recycle::put_back(self.fs, self.writer, index, ticket, &to, self.now)
+            .map_err(|error| DeleteSourceError::Journal(error.to_string()))
+    }
+
+    fn stays(&mut self, path: &Path, reason: String) {
+        self.kept.push(ItemOutcome::Kept {
+            path: path.to_path_buf(),
+            reason,
+        });
     }
 
     /// Recreate every folder above `path` that has gone since ("a source folder is gone:
@@ -985,14 +1361,15 @@ impl Undoing<'_> {
     }
 
     fn rename_back(&mut self, from: &Path, to: &Path, identity: Option<FileIdentity>) -> Undone {
-        let Ok(info) = self.fs.stat(from) else {
-            let back = self.earlier.cut
-                && identity.is_some()
-                && self.fs.stat(to).is_ok_and(|info| info.identity == identity);
+        let looked = self.fs.stat(from);
+        let Ok(info) = looked else {
+            // An undo that was cut did it, or a power cut took the rename itself back.
+            let back =
+                identity.is_some() && self.fs.stat(to).is_ok_and(|info| info.identity == identity);
             return if back {
                 Ok(None)
             } else {
-                keep("the entry is gone")
+                Ok(looked.err().map(|error| why_missing(&error, "the entry")))
             };
         };
         if let (Some(renamed), Some(actual)) = (identity, info.identity)
@@ -1001,7 +1378,7 @@ impl Undoing<'_> {
             return keep("a different file took the renamed one's name");
         }
         self.recreate_parents(to)?;
-        match self.fs.rename_noreplace(from, to) {
+        match self.fs.rename_durably(from, to, Patience::None) {
             Ok(()) => {
                 self.write(&Record::Renamed {
                     step: 0,
@@ -1021,7 +1398,7 @@ impl Undoing<'_> {
         let info = match self.fs.stat(path) {
             Ok(info) => info,
             Err(_) if self.earlier.cut => return Ok(None),
-            Err(_) => return keep("the folder is gone"),
+            Err(error) => return Ok(Some(why_missing(&error, "the folder"))),
         };
         if !info.is_dir() {
             return keep("a file took the folder's name");
@@ -1078,7 +1455,7 @@ impl Undoing<'_> {
         let info = match self.fs.stat(path) {
             Ok(info) => info,
             Err(_) if self.earlier.cut => return Ok(None),
-            Err(_) => return keep("the copy is gone"),
+            Err(error) => return Ok(Some(why_missing(&error, "the copy"))),
         };
         if let Some(reason) = self.changed_since(path, info.identity, identity, fingerprint) {
             return keep(reason);
@@ -1090,16 +1467,25 @@ impl Undoing<'_> {
         } else {
             // Any other file will do only while it holds the same, held through the deletion.
             let original = super::run::read_copy(self.fs, source);
-            let holds_it = self
-                .fs
-                .fingerprint(source)
+            let content = self.fs.fingerprint(source);
+            let holds_it = content
+                .as_ref()
                 .is_ok_and(|actual| fingerprint.as_ref() == Some(&actual.0));
             let apart = super::run::stands_apart(self.fs, source, path, info.identity);
+            if let (Ok(info), Err(error)) = (&original, &content)
+                && apart
+                && (source_identity.is_none() || info.identity == source_identity)
+            {
+                // It may well be as it was. Nothing is said of it that nobody saw.
+                return Ok(Some(format!(
+                    "the file it was copied from could not be read, so this copy stays: {error}"
+                )));
+            }
             if !holds_it || !apart {
                 return keep(if moved {
                     "its source is gone or has changed, so this copy stays"
                 } else {
-                    self.why_no_original(source, path, info.identity)
+                    self.why_no_original(source, path, info.identity, holds_it)
                 });
             }
             Some(original.map_err(DeleteSourceError::Failed)?)
@@ -1130,21 +1516,24 @@ impl Undoing<'_> {
         source: &Path,
         path: &Path,
         copy: Option<FileIdentity>,
+        holds_it: bool,
     ) -> &'static str {
-        match self.fs.stat(source) {
+        const UNSEEN: &str = "the file it was copied from cannot be looked at, so this copy stays";
+        let info = match self.fs.stat(source) {
+            Ok(info) => info,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                "the file it was copied from is gone, so this copy stays"
+                return "the file it was copied from is gone, so this copy stays";
             }
-            Err(_) => "the file it was copied from cannot be looked at, so this copy stays",
-            Ok(info)
-                if matches!(
-                    same_file(self.fs, (source, info.identity), (path, copy)),
-                    Ok(true)
-                ) =>
-            {
-                "the place it was copied from leads back to this copy, so it stays"
+            Err(_) => return UNSEEN,
+        };
+        match same_file(self.fs, (source, info.identity), (path, copy)) {
+            Ok(true) => "the place it was copied from leads back to this copy, so it stays",
+            // With the copy's content it is none of these. The look before this one failed.
+            Ok(false) if holds_it => UNSEEN,
+            Ok(false) => {
+                "the file it was copied from was replaced or saved anew, so this copy stays"
             }
-            Ok(_) => "the file it was copied from was replaced or saved anew, so this copy stays",
+            Err(_) => UNSEEN,
         }
     }
 
@@ -1188,7 +1577,7 @@ impl Undoing<'_> {
         // The copy must still be ours before anything is written back.
         let copy_info = match self.fs.stat(copy) {
             Ok(info) => info,
-            Err(_) => {
+            Err(error) => {
                 let back = self.earlier.cut
                     && self
                         .fs
@@ -1197,7 +1586,7 @@ impl Undoing<'_> {
                 return if back {
                     Ok(None)
                 } else {
-                    keep("the copy is gone")
+                    Ok(Some(why_missing(&error, "the copy")))
                 };
             }
         };
@@ -1298,6 +1687,6 @@ impl Undoing<'_> {
     }
 }
 
-fn format_io(path: &Path, error: &io::Error) -> String {
+pub(super) fn format_io(path: &Path, error: &io::Error) -> String {
     format!("{}: {error}", path.display())
 }

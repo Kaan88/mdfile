@@ -977,6 +977,13 @@ fn a_tab_shown_while_its_share_is_down_keeps_the_nested_row() {
     let mut cases = VecDeque::from(["folder down", "all down", "shown again while down"]);
     let mut taken_along = 0;
     while let Some(how) = cases.pop_front() {
+        // A watch that is still being set up asks the server again when the tab is
+        // hidden and shown, and then the outage takes the pane along.
+        wait(&mut host, &mut app, &|app| {
+            let pane = app.pane.as_ref().unwrap();
+            pane.is_watching() && pane.active_read_id().is_none()
+        });
+        host.paint_rows(&mut app);
         pick(&mut host, &mut app, "1:inner.txt");
         hide(&mut host, &mut app);
         if how == "folder down" {
@@ -988,10 +995,9 @@ fn a_tab_shown_while_its_share_is_down_keeps_the_nested_row() {
                 rows(app)[1].starts_with("1:!") || lost(app)
             });
             if lost(&app) {
-                // The pane reads its folder again when it is shown. Another
-                // change meanwhile has it ask once more, and then the outage
-                // takes the pane along. The row must survive that too, but it
-                // is not this case, so take that again.
+                // A change in the folder can still have the pane ask once more. The
+                // row must survive that too, but it is not this case, so take that
+                // again.
                 taken_along += 1;
                 assert!(taken_along < 20, "the pane never stayed");
                 cases.push_front(how);

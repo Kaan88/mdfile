@@ -310,6 +310,8 @@ pub struct DirEntry {
     /// built from it reaches the file, so the planner refuses the item by name.
     pub name_is_approximate: bool,
     pub info: FileInfo,
+    /// The bytes that the primary stream takes up on the disk, as the listing says.
+    pub on_disk: u64,
 }
 
 /// A content fingerprint: everything the operation must keep, digested. On the
@@ -376,6 +378,16 @@ pub trait CopyProgress {
     }
 }
 
+/// What a rename does about another program that has the file open. It is never forced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Patience {
+    /// It fails at once.
+    None,
+    /// It is given a moment: a virus scanner opens a file as soon as it is written, and is
+    /// done with it soon.
+    ForAMoment,
+}
+
 /// Every disk call the operation engine makes (PLAN §5.4: "every disk call behind
 /// a trait, the real disk as one implementation and a fake that can fail at any
 /// step as the other").
@@ -384,6 +396,11 @@ pub trait CopyProgress {
 /// sits behind the same trait so a fault can hit the journal and the disk alike,
 /// and a journal write or flush failure stops destructive work.
 pub trait Fs {
+    /// The Recycle Bin of the volumes this reaches, if it can use one.
+    fn bin(&mut self) -> Option<&mut dyn super::bin::Bin> {
+        None
+    }
+
     // ---- reads (planning, execution rechecks, verification) ----
 
     /// One entry's metadata and identity: a link's own, never its target's.
@@ -434,7 +451,14 @@ pub trait Fs {
     /// Rename without replacing (`FILE_RENAME_INFO` without `ReplaceIfExists`).
     /// A target name that any entry already occupies errors with `AlreadyExists`,
     /// except a case-only rename of the same entry on an insensitive volume.
+    ///
+    /// The volume writes it to the device in its own time: a power cut can still take it
+    /// back, long after a journal elsewhere said that it was done.
     fn rename_noreplace(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+
+    /// The same, and the new name is on the device before this returns. For a rename that
+    /// something rests on: the end of a source or of an old file.
+    fn rename_durably(&mut self, from: &Path, to: &Path, patience: Patience) -> io::Result<()>;
 
     /// Push a file's cached contents to the device; the result is checked
     /// (`FlushFileBuffers`). Ordinary copies do not call this.

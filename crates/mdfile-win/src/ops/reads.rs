@@ -317,6 +317,7 @@ impl WinFs {
                     entries.push(DirEntry {
                         name,
                         name_is_approximate,
+                        on_disk: entry.on_disk.max(0) as u64,
                         info: FileInfo {
                             identity,
                             size: entry.size.max(0) as u64,
@@ -523,6 +524,7 @@ struct ListedEntry<'a> {
     name: &'a [u16],
     file: Option<u128>,
     size: i64,
+    on_disk: i64,
     created: i64,
     modified: i64,
     attributes: u32,
@@ -544,6 +546,7 @@ impl<'a> ListedEntry<'a> {
             },
             file: Some(u128::from_le_bytes(entry.FileId.Identifier)),
             size: entry.EndOfFile,
+            on_disk: entry.AllocationSize,
             created: entry.CreationTime,
             modified: entry.LastWriteTime,
             attributes: entry.FileAttributes,
@@ -565,6 +568,7 @@ impl<'a> ListedEntry<'a> {
             },
             file: None,
             size: entry.EndOfFile,
+            on_disk: entry.AllocationSize,
             created: entry.CreationTime,
             modified: entry.LastWriteTime,
             attributes: entry.FileAttributes,
@@ -658,7 +662,7 @@ fn open_to_read(name: &[u16]) -> io::Result<HandleGuard> {
 /// `FILE_FLAG_BACKUP_SEMANTICS` lets directories open;
 /// `FILE_FLAG_OPEN_REPARSE_POINT` keeps reparse points unopened so the caller
 /// sees the link itself, never the target, and a placeholder is not hydrated.
-pub(super) fn open_query_handle(path: &Path) -> io::Result<HANDLE> {
+pub(crate) fn open_query_handle(path: &Path) -> io::Result<HANDLE> {
     let wide = to_wide(path);
     // SAFETY: `wide` is NUL-terminated UTF-16; the security descriptor and
     // template arguments are null because none are needed.
@@ -681,7 +685,7 @@ pub(super) fn open_query_handle(path: &Path) -> io::Result<HANDLE> {
 }
 
 /// Open where `path` leads, links followed, for attribute queries only.
-fn open_followed_handle(path: &Path) -> io::Result<HANDLE> {
+pub(super) fn open_followed_handle(path: &Path) -> io::Result<HANDLE> {
     let wide = to_wide(path);
     // SAFETY: `wide` is NUL-terminated UTF-16; the security descriptor and
     // template arguments are null because none are needed.
@@ -842,7 +846,7 @@ fn without_verbatim_prefix(wide: &[u16]) -> PathBuf {
 }
 
 /// Where an open handle really is, links, `subst` and mapped drives resolved.
-fn final_path_of(handle: HANDLE) -> io::Result<PathBuf> {
+pub(crate) fn final_path_of(handle: HANDLE) -> io::Result<PathBuf> {
     let mut error = None;
     // A normalized name needs rights on every parent; the opened name does not. A
     // volume mounted nowhere has no DOS name at all.
@@ -872,7 +876,7 @@ fn final_path_of(handle: HANDLE) -> io::Result<PathBuf> {
 }
 
 /// The root of the volume a real path is on, ending in a separator.
-fn volume_root(path: &Path) -> io::Result<PathBuf> {
+pub(super) fn volume_root(path: &Path) -> io::Result<PathBuf> {
     let wide = to_wide(path);
     // The root is a prefix of the path, plus a separator and the terminator.
     let mut buffer = vec![0u16; wide.len() + 2];
@@ -885,7 +889,7 @@ fn volume_root(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// Close an open handle exactly once, on every path including errors.
-pub(super) struct HandleGuard(pub HANDLE);
+pub(crate) struct HandleGuard(pub HANDLE);
 
 impl Drop for HandleGuard {
     fn drop(&mut self) {
@@ -921,7 +925,7 @@ pub(super) fn io_error_from_win32(code: u32) -> io::Error {
 /// The volume serial + 128-bit file id of an open handle, or `None` where the
 /// volume refuses the query (some network paths). `stat` reports what it got;
 /// `volume()` derives `identity_comparable` from the same probe.
-pub(super) fn identity_of_handle(handle: HANDLE) -> Option<FileIdentity> {
+pub(crate) fn identity_of_handle(handle: HANDLE) -> Option<FileIdentity> {
     let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is a valid out-buffer of exactly the documented size and
     // all-zero is a valid bit pattern for its integer/byte fields.

@@ -39,6 +39,17 @@
 //! u128::from_le_bytes(FileId.Identifier) }` — the 128-bit NTFS file id read
 //! little-endian, the volume serial number as the volume id.
 //!
+//! # Renames and the device
+//!
+//! `rename_durably` renames through a handle opened with `FILE_FLAG_WRITE_THROUGH` and
+//! `FILE_FLAG_NO_BUFFERING`. The first "also causes NTFS to flush any metadata changes, such
+//! as a time stamp update or a rename operation, that result from processing the request",
+//! and both together also ask the disk to write its own cache through (`CreateFileW`, "Caching
+//! Behavior"). A flush after the rename would need write access, which a read-only file, a
+//! folder or a file that a scanner reads does not give. What is not shown: nobody has cut the
+//! power to try it, not every disk heeds the request, and for FAT, exFAT and servers nothing
+//! is documented. The engine therefore looks at the disk again after a cut.
+//!
 //! # Honest gaps
 //!
 //! - Security descriptors are not copied: `CopyFile2` does not carry them and
@@ -71,6 +82,7 @@ use std::ffi::c_void;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::time::Duration;
 
 use super::WinFs;
 use super::journal::write_from_copy;
@@ -79,12 +91,12 @@ use super::reads::{
     named_stream_names, open_query_handle, refuse_followed_link, refuse_link, to_wide,
     wide_with_suffix,
 };
-use mdfile_core::ops::{Attrs, CopyProgress, FileIdentity, Flow, Hold, Times};
+use mdfile_core::ops::{Attrs, CopyProgress, FileIdentity, Flow, Hold, Patience, Times};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, ERROR_DIR_NOT_EMPTY,
     ERROR_FILE_EXISTS, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SAME_DEVICE,
-    ERROR_NOT_SUPPORTED, ERROR_REQUEST_ABORTED, FILETIME, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_NOT_SUPPORTED, ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION, FILETIME, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_CALLBACK_STREAM_FINISHED,
@@ -95,10 +107,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo,
-    FileDispositionInfoEx, FileRenameInfo, FlushFileBuffers, OPEN_EXISTING, ReOpenFile,
-    SetFileInformationByHandle, SetFileTime,
+    FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
+    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    FileRenameInfo, FlushFileBuffers, OPEN_EXISTING, ReOpenFile, SetFileInformationByHandle,
+    SetFileTime,
 };
 use windows_sys::Win32::System::WindowsProgramming::COPY_FILE_FAIL_IF_EXISTS;
 
@@ -115,7 +128,7 @@ const TICKS_PER_SECOND: i128 = 10_000_000;
 /// `DirectoryNotEmpty` for a child that appeared, an interruption for an
 /// aborted copy — then fall back to reads.rs's shared mapping for the kinds
 /// both surfaces name. The OS message rides along in every case.
-fn io_error_from_win32_write(code: u32) -> io::Error {
+pub(super) fn io_error_from_win32_write(code: u32) -> io::Error {
     match code {
         ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -137,6 +150,29 @@ fn io_error_from_win32_write(code: u32) -> io::Error {
         ),
         code => io_error_from_win32(code),
     }
+}
+
+/// How long a file that has just been written may be kept from being renamed: a virus scanner
+/// opens it as soon as it is closed, and is done in a moment (the review's gate 34).
+const SCANNED: [Duration; 3] = [
+    Duration::from_millis(10),
+    Duration::from_millis(40),
+    Duration::from_millis(100),
+];
+
+/// Try again while another program has the file open, [`SCANNED`] long. It is never forced:
+/// what is still open then stays where it is.
+fn patiently<T>(
+    mut wait: impl FnMut(Duration),
+    mut attempt: impl FnMut() -> Result<T, u32>,
+) -> Result<T, u32> {
+    for pause in SCANNED {
+        match attempt() {
+            Err(ERROR_SHARING_VIOLATION) => wait(pause),
+            done => return done,
+        }
+    }
+    attempt()
 }
 
 /// Read the thread's last-error slot set by the immediately preceding failing
@@ -242,7 +278,7 @@ impl Drop for ReadOnlyLifted<'_> {
 
 /// Open one entry with the given rights, sharing everything. `flags` decide whether
 /// a link is opened as itself.
-fn open_shared(path: &Path, access: u32, flags: u32) -> io::Result<HandleGuard> {
+pub(super) fn open_shared(path: &Path, access: u32, flags: u32) -> io::Result<HandleGuard> {
     let name = to_wide(path);
     // SAFETY: null-terminated UTF-16 buffer outliving the call.
     let handle = unsafe {
@@ -295,7 +331,7 @@ fn open_streams_for_write(path: &Path) -> io::Result<Vec<HandleGuard>> {
 /// Delete the entry an open handle holds, read-only or not. The handle needs DELETE
 /// access, and the caller closes it at once: without POSIX semantics that close is
 /// what takes the name away.
-fn delete_held(handle: HANDLE) -> io::Result<()> {
+pub(super) fn delete_held(handle: HANDLE) -> io::Result<()> {
     let set_disposition = |class, info: *const c_void, size: usize| {
         // SAFETY: the caller's live handle, and a stack struct of the exact size.
         if unsafe { SetFileInformationByHandle(handle, class, info, size as u32) } != 0 {
@@ -514,7 +550,11 @@ fn keep_creation_time(
 /// carries one `FileName` slot inline and the name continues it in memory, so
 /// the buffer is laid out by field offsets (`offset_of!`, exact because every
 /// field is at least 2-byte aligned). Returns the raw Win32 code on failure.
-fn set_rename_info(handle: HANDLE, to: &Path, replace_if_exists: bool) -> Result<(), u32> {
+pub(super) fn set_rename_info(
+    handle: HANDLE,
+    to: &Path,
+    replace_if_exists: bool,
+) -> Result<(), u32> {
     let name = to_wide(to);
     // offset_of is correct here: the Windows layout of FILE_RENAME_INFO is
     // exactly this `#[repr(C)]` struct's layout.
@@ -646,25 +686,57 @@ impl WinFs {
 
     /// `Fs::rename_noreplace`'s body (mod.rs's trait impl delegates here).
     pub(super) fn rename_noreplace_impl(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.rename_with(from, to, 0, Patience::None)
+    }
+
+    /// `Fs::rename_durably`'s body: the same through a handle that writes through. See the
+    /// module documentation for what that is known to do.
+    pub(super) fn rename_durably_impl(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        patience: Patience,
+    ) -> io::Result<()> {
+        let through = FILE_FLAG_WRITE_THROUGH | FILE_FLAG_NO_BUFFERING;
+        self.rename_with(from, to, through, patience)
+    }
+
+    fn rename_with(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        flags: u32,
+        patience: Patience,
+    ) -> io::Result<()> {
         let from_name = to_wide(from);
-        // SAFETY: null-terminated UTF-16 buffer outliving the call; DELETE
-        // access is what a rename needs, FILE_FLAG_BACKUP_SEMANTICS makes the
-        // same open work for directories, and FILE_FLAG_OPEN_REPARSE_POINT
-        // renames a link itself instead of what it points at.
-        let handle = unsafe {
-            CreateFileW(
-                from_name.as_ptr(),
-                DELETE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                core::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                core::ptr::null_mut(),
-            )
+        let open = || {
+            // SAFETY: null-terminated UTF-16 buffer outliving the call; DELETE
+            // access is what a rename needs, FILE_FLAG_BACKUP_SEMANTICS makes the
+            // same open work for directories, and FILE_FLAG_OPEN_REPARSE_POINT
+            // renames a link itself instead of what it points at.
+            let handle = unsafe {
+                CreateFileW(
+                    from_name.as_ptr(),
+                    DELETE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    core::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | flags,
+                    core::ptr::null_mut(),
+                )
+            };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                // SAFETY: no pointers; read right after the call that failed.
+                Err(unsafe { GetLastError() })
+            } else {
+                Ok(handle)
+            }
         };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return Err(io_error_from_last_error_write());
-        }
+        let opened = match patience {
+            Patience::None => open(),
+            Patience::ForAMoment => patiently(std::thread::sleep, open),
+        };
+        let handle = opened.map_err(io_error_from_win32_write)?;
         let guard = HandleGuard(handle);
 
         match set_rename_info(guard.0, to, false) {
@@ -884,7 +956,6 @@ mod tests {
     use crate::ops::reads::filetime_to_unix_seconds;
     use mdfile_core::ops::{Fs, VolumeId};
     use std::path::{Path, PathBuf};
-    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows_sys::Win32::Storage::FileSystem::GetFileTime;
 
     /// A fresh temp directory per test, removed on drop. Local NTFS system
@@ -1186,6 +1257,39 @@ mod tests {
     }
 
     #[test]
+    fn a_file_in_use_is_waited_for_and_never_forced() {
+        // Free again after so many tries, with what they wait in between.
+        for (busy, waited, freed) in [(0, 0, true), (2, 50, true), (3, 150, true), (4, 150, false)]
+        {
+            let mut tries = 0;
+            let mut slept = Duration::ZERO;
+            let ended = patiently(
+                |pause| slept += pause,
+                || {
+                    tries += 1;
+                    if tries > busy {
+                        Ok(tries)
+                    } else {
+                        Err(ERROR_SHARING_VIOLATION)
+                    }
+                },
+            );
+            assert_eq!(ended.is_ok(), freed, "busy for {busy}");
+            assert_eq!(slept, Duration::from_millis(waited), "busy for {busy}");
+        }
+        // Another failure is final.
+        let mut tries = 0;
+        let ended: Result<(), u32> = patiently(
+            |_| unreachable!(),
+            || {
+                tries += 1;
+                Err(ERROR_ALREADY_EXISTS)
+            },
+        );
+        assert_eq!((ended, tries), (Err(ERROR_ALREADY_EXISTS), 1));
+    }
+
+    #[test]
     fn rename_noreplace_renames_a_file() {
         let fixture = Fixture::new("rename_ok");
         let from = fixture.path().join("a.txt");
@@ -1241,6 +1345,62 @@ mod tests {
         fs.rename_noreplace(&from, &to).expect("directory rename");
         assert!(std::fs::metadata(&from).is_err());
         assert_eq!(std::fs::read(to.join("inside.txt")).unwrap(), b"inner");
+    }
+
+    /// The flags of a durable rename suit everything that is renamed.
+    #[test]
+    fn rename_durably_renames_files_and_folders() {
+        for patience in [Patience::None, Patience::ForAMoment] {
+            let fixture = Fixture::new("rename_durably");
+            let at = |name: &str| fixture.path().join(name);
+            std::fs::write(at("a.txt"), b"payload").unwrap();
+            std::fs::write(at("only.txt"), b"to read").unwrap();
+            let mut attributes = std::fs::metadata(at("only.txt")).unwrap().permissions();
+            attributes.set_readonly(true);
+            std::fs::set_permissions(at("only.txt"), attributes.clone()).unwrap();
+            std::fs::create_dir(at("dir")).unwrap();
+            std::fs::write(at("dir").join("inside.txt"), b"inner").unwrap();
+            let mut fs = WinFs::new();
+            for (from, to) in [("a.txt", "A.txt"), ("only.txt", "b.txt"), ("dir", "folder")] {
+                fs.rename_durably(&at(from), &at(to), patience).expect(from);
+            }
+            assert_eq!(std::fs::read(at("b.txt")).unwrap(), b"to read");
+            assert_eq!(
+                std::fs::read(at("folder").join("inside.txt")).unwrap(),
+                b"inner"
+            );
+            let taken = fs.rename_durably(&at("A.txt"), &at("b.txt"), patience);
+            assert_eq!(taken.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(at("A.txt")).unwrap(), b"payload");
+            #[allow(clippy::permissions_set_readonly_false)]
+            attributes.set_readonly(false);
+            std::fs::set_permissions(at("b.txt"), attributes).unwrap();
+        }
+    }
+
+    /// A file that stays in use costs a plain rename no time.
+    #[test]
+    fn only_a_patient_rename_waits_for_a_file_in_use() {
+        let fixture = Fixture::new("rename_in_use");
+        let (from, to) = (fixture.path().join("a.txt"), fixture.path().join("b.txt"));
+        std::fs::write(&from, b"payload").unwrap();
+        let mut fs = WinFs::new();
+        let hold = fs.hold_to_read(&from).unwrap();
+        let waited: Duration = SCANNED.iter().sum();
+        let mut timed = |patience: Option<Patience>| {
+            let start = std::time::Instant::now();
+            let renamed = match patience {
+                None => fs.rename_noreplace(&from, &to),
+                Some(patience) => fs.rename_durably(&from, &to, patience),
+            };
+            assert!(renamed.is_err());
+            start.elapsed()
+        };
+        assert!(timed(Some(Patience::ForAMoment)) >= waited);
+        assert!(timed(None) < waited);
+        assert!(timed(Some(Patience::None)) < waited);
+        fs.release_hold(hold);
+        fs.rename_noreplace(&from, &to).unwrap();
     }
 
     #[test]

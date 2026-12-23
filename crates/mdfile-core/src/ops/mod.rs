@@ -12,46 +12,48 @@
 //!
 //! What this slice covers: plan → ask (decisions) → run for Copy, Move
 //! (same-volume renames and the verified cross-volume flow), Rename (case-only
-//! included) and New folder, with undo running the journal backwards. Every
+//! included), New folder and Delete to the Recycle Bin ([`recycle`]), with undo running the
+//! journal backwards; a copy or a move also replaces files ([`replace`]). Every
 //! transition is journalled; what ordinary copies say is flushed in batches; nothing
 //! destructive runs before the journal is flushed; a journal failure stops
 //! destructive work.
 //!
-//! What this slice does **not** cover yet, recorded honestly: the replace flow
-//! (unique temporary name, private backup, recycle afterwards — a conflict
-//! decision of Replace is refused rather than improvised), the Recycle Bin and
-//! its durable tickets (Windows' engine through the helper, PLAN §5.4), permanent
-//! delete, pause and resume, the parallel device budgets and the queue. Crash
+//! What this slice does **not** cover yet, recorded honestly: permanent delete, pause and
+//! resume, the parallel device budgets and the queue. Crash
 //! recovery (the §5.4 reconciliation table, `Engine::resume`) is covered by
-//! [`recover`] on the fake; the real-filesystem acceptance and gates 18 (unusual UTF-16 names) and 26–29 (bin) are later slices.
+//! [`recover`] on the fake; the real-filesystem acceptance and gate 18 (unusual UTF-16 names) are later slices.
 
+pub mod bin;
 pub mod fake;
 pub mod fs;
 pub mod journal;
 pub mod plan;
 pub mod recover;
+pub mod recycle;
+pub mod replace;
 pub mod run;
 pub mod undo;
 
 #[cfg(test)]
 mod tests;
 
-pub use fake::FakeFs;
+pub use bin::{Bin, BinFault, BinRoom, BinState, BinTicket, MAX_BATCH, RecycleItem, Recycled};
+pub use fake::{BinTrouble, FakeFs, LostRenames, Unplugged};
 pub use fs::{
     Attrs, ContentFingerprint, CopyProgress, DirEntry, FAT32, FileIdentity, FileInfo, Flow, Fs,
-    Hold, JournalLine, NTFS, OPAQUE_SHARE, Reparse, SMB_SHARE, Times, VolumeCaps, VolumeId,
-    VolumeInfo,
+    Hold, JournalLine, NTFS, OPAQUE_SHARE, Patience, Reparse, SMB_SHARE, Times, VolumeCaps,
+    VolumeId, VolumeInfo,
 };
 pub use journal::{BATCH_LINES, BATCH_MILLIS, FORMAT_VERSION, Record, read_journal};
 pub use plan::{
-    Conflict, ConflictChoice, Decisions, Loss, MAX_NAME_CHARS, Plan, PlanError, Planner, Refusal,
-    RefusedItem, Request, Step, retarget_from,
+    Conflict, ConflictChoice, Decisions, Loss, MAX_NAME_CHARS, NotRecyclable, Plan, PlanError,
+    Planner, Refusal, RefusedItem, Replaced, Request, Step, retarget_from,
 };
 pub use recover::{
     DeleteIntentRecord, Reconciliation, RecoverError, StepReconciliation, StepState, StepVerdict,
-    reconcile,
+    Taken, reconcile,
 };
-pub use run::{Engine, JobControl, Outcome, RunError};
+pub use run::{Backup, Engine, JobControl, Outcome, RunError};
 pub use undo::{ItemOutcome, UndoError, UndoOutcome, undo};
 
 /// The operation kinds the engine runs. An undo journal carries the kind of the
@@ -62,6 +64,8 @@ pub enum OpKind {
     Move,
     Rename,
     NewFolder,
+    /// Delete to the Recycle Bin.
+    Recycle,
 }
 
 impl OpKind {
@@ -72,6 +76,7 @@ impl OpKind {
             OpKind::Move => "move",
             OpKind::Rename => "rename",
             OpKind::NewFolder => "new-folder",
+            OpKind::Recycle => "recycle",
         }
     }
 
@@ -82,6 +87,7 @@ impl OpKind {
             "move" => Some(OpKind::Move),
             "rename" => Some(OpKind::Rename),
             "new-folder" => Some(OpKind::NewFolder),
+            "recycle" => Some(OpKind::Recycle),
             _ => None,
         }
     }
@@ -93,6 +99,7 @@ impl OpKind {
             OpKind::Move => "move",
             OpKind::Rename => "rename",
             OpKind::NewFolder => "new folder",
+            OpKind::Recycle => "delete to the Recycle Bin",
         }
     }
 }

@@ -50,9 +50,11 @@
 //! what keep a reused identity from being mistaken for the same file.
 
 use super::OpKind;
-use super::fs::{Attrs, FileIdentity, Fs, TIME_TOLERANCE_SECS, Times, same_file};
+use super::bin::BinTicket;
+use super::fs::{Attrs, FileIdentity, FileInfo, Fs, TIME_TOLERANCE_SECS, Times, same_file};
 use super::journal::{JournalEnd, Record, Standing, read_journal_checked, standing, takeovers};
 use super::plan::{ConflictChoice, Loss, Step, retarget_from};
+use super::replace::{SwapFacts, Swaps, in_backup, is_gone, volume_of};
 use super::run::Skipped;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -63,7 +65,8 @@ use std::path::{Path, PathBuf};
 pub enum StepVerdict {
     /// The journal records this step finished.
     Completed,
-    /// Nothing of this step is on disk; resume may simply run it.
+    /// Nothing of this step is on disk; resume may simply run it. A replacement may have
+    /// put the old file aside: see [`Reconciliation::set_aside`].
     NotStarted,
     /// The destination's identity matches the DestIdentity recorded while our
     /// stream held it, and nothing is in it that its source does not have: mdfile's
@@ -132,6 +135,25 @@ pub struct StepReconciliation {
     /// The folder was there already and only took in what was planned; the value is the
     /// record's [`in_doubt`](Record::FolderMerged).
     pub merged: Option<bool>,
+    /// How far a [`Step::Replace`] got.
+    pub swap: SwapFacts,
+}
+
+impl StepReconciliation {
+    /// A step that is new to the job.
+    pub(super) fn not_started(step: usize) -> Self {
+        StepReconciliation {
+            step,
+            state: StepState::Unwritten,
+            verdict: StepVerdict::NotStarted,
+            dest_identity: None,
+            proven: None,
+            accepted: false,
+            created: None,
+            merged: None,
+            swap: SwapFacts::default(),
+        }
+    }
 }
 
 /// A flushed `DeleteIntent`, carried to the resume executor verbatim: the
@@ -145,6 +167,21 @@ pub struct DeleteIntentRecord {
     pub source: PathBuf,
     pub identity: Option<FileIdentity>,
     pub fingerprint: Vec<u8>,
+}
+
+/// What had a name that was taken when the job was planned; see [`Record::NameTaken`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Taken {
+    pub identity: Option<FileIdentity>,
+    /// Its size and modified date. `None` where an older version wrote the journal.
+    pub seen: Option<(u64, i64)>,
+}
+
+impl Taken {
+    /// Whether `info` shows that very file, unchanged.
+    pub(super) fn is_still(&self, info: &FileInfo) -> bool {
+        info.identity == self.identity && self.seen == Some((info.size, info.times.modified))
+    }
 }
 
 /// The whole reconciliation of one crashed run.
@@ -173,7 +210,7 @@ pub struct Reconciliation {
     pub losses: Vec<Loss>,
     /// The names that were taken at planning time and both files were to be kept, with
     /// what had them.
-    pub taken: BTreeMap<PathBuf, Option<FileIdentity>>,
+    pub taken: BTreeMap<PathBuf, Taken>,
     /// Every other name that turns out to be taken was to be answered the same way
     /// ([`Record::KeepsBoth`]).
     pub keeps_both: bool,
@@ -204,6 +241,38 @@ pub struct Reconciliation {
     /// source the intent already consumed (verdict `Completed`) still carries
     /// its record here: it is the proof of what authorized the deletion.
     pub delete_intents: BTreeMap<usize, DeleteIntentRecord>,
+    /// The items that are in the Recycle Bin, by step index: those the journal has a
+    /// ticket for, and those this pass found there.
+    pub tickets: BTreeMap<usize, BinTicket>,
+    /// The steps whose items were handed over for the Recycle Bin and never heard of
+    /// again; see [`Self::sent_before`]. False: whoever had it may not have ended.
+    pub handed_over: BTreeMap<usize, bool>,
+    /// Old files that a replacement has put aside and that are in their backups still: where
+    /// each one was, and where it is. A resume sends those whose new file is in place to the
+    /// bin, and goes on with the others. A cancelled job has no resume: there they stay until
+    /// the job is undone or the owner deletes them.
+    pub set_aside: Vec<(PathBuf, PathBuf)>,
+    /// New files at the temporary names they were copied to. A resume uses or removes them,
+    /// and an undo removes them; a cancelled job has only the latter.
+    pub temporaries: Vec<PathBuf>,
+}
+
+impl Reconciliation {
+    /// Items that are at their place although they were sent to the Recycle Bin before,
+    /// with no answer. A resume sends them again. Most never left; but the owner may also
+    /// have put one back by hand, and nothing on the disk tells the two apart, so a resume
+    /// has to be offered with these named.
+    pub fn sent_before(&self) -> Vec<&Path> {
+        self.handed_over
+            .keys()
+            .filter(|step| {
+                self.steps
+                    .get(**step)
+                    .is_some_and(|found| found.verdict == StepVerdict::NotStarted)
+            })
+            .map(|step| self.working[*step].primary_path())
+            .collect()
+    }
 }
 
 /// Why a journal could not be reconciled.
@@ -338,7 +407,7 @@ struct JournalFacts {
     refused: Vec<Skipped>,
     skipped: Vec<Skipped>,
     losses: Vec<Loss>,
-    taken: BTreeMap<PathBuf, Option<FileIdentity>>,
+    taken: BTreeMap<PathBuf, Taken>,
     keeps_both: bool,
     answers: BTreeMap<PathBuf, ConflictChoice>,
 }
@@ -361,6 +430,11 @@ struct StepFold {
     delete_intent: Option<DeleteIntentRecord>,
     cancelled: bool,
     failed: Option<String>,
+    /// The item was handed to Windows, and no later line says what came of it. False
+    /// inside: whoever had it may not have ended.
+    recycle_open: Option<bool>,
+    ticket: Option<BinTicket>,
+    swap: SwapFacts,
 }
 
 /// Read-only against the world: stats, fingerprints and journal reads only.
@@ -489,7 +563,75 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
         return Err(RecoverError::NoJournal);
     }
 
+    let mut set_aside = Vec::new();
+    let mut temporaries = Vec::new();
+    for index in 0..working.len() {
+        let step = working[index].clone();
+        let Step::Replace {
+            destination,
+            temporary,
+            old,
+            backup,
+            ..
+        } = &step
+        else {
+            continue;
+        };
+        let copy = match (temporary, index.checked_sub(1)) {
+            (Some(_), Some(copy)) => {
+                let copy = &folds[copy];
+                (copy.dest_identity, copy.copied_fingerprint.clone())
+            }
+            _ => (None, None),
+        };
+        let swap = &mut folds[index].swap;
+        swap.settle(fs, &step, (copy.0, copy.1.as_deref()));
+        let placed = swap.placed.clone();
+        if in_backup(fs, &step) {
+            set_aside.push((old.path.clone(), backup.clone()));
+        }
+        let Some(temporary) = temporary else {
+            continue;
+        };
+        for loss in &mut journal_facts.losses {
+            if loss.path == *temporary {
+                loss.path = destination.clone();
+            }
+        }
+        if fs.stat(temporary).is_ok() {
+            temporaries.push(temporary.clone());
+        } else if is_gone(fs, temporary, volume_of(&step)) {
+            journal_facts
+                .uncertain
+                .retain(|(path, _)| path != temporary);
+        }
+        // From here on the copy is known by the name it has now.
+        if let (Some(name), Step::CopyFile { destination, .. }) = (placed, &mut working[index - 1])
+        {
+            *destination = name;
+        }
+    }
+
+    // The journal says that a rename was done as soon as it was. Its volume may never have
+    // written it down, and then the power went.
+    let mut taken_back = working.iter().enumerate().any(|(index, step)| {
+        matches!(step, Step::Replace { .. })
+            && folds[index].renamed
+            && folds[index].swap.placed.is_none()
+    });
+    for index in 0..working.len() {
+        if matches!(working[index], Step::Rename { .. })
+            && folds[index].renamed
+            && !rename_stands(fs, &working, &folds, index)
+        {
+            folds[index].renamed = false;
+            taken_back = true;
+        }
+    }
+
+    let swaps = Swaps::of(working.iter());
     let mut steps = Vec::with_capacity(working.len());
+    let mut tickets = BTreeMap::new();
     // The names earlier steps have put something at, as most volumes compare them.
     let name_of = |path: &Path| path.to_string_lossy().to_lowercase();
     let mut used: BTreeSet<String> = BTreeSet::new();
@@ -548,6 +690,33 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
             Step::ApplyDirTimes { path, times, attrs } => {
                 classify_dir_times(fs, path, *times, *attrs)
             }
+            // The backup of a file that has not been replaced yet, or never will be.
+            Step::Recycle { .. }
+                if fold.recycle_open.is_none()
+                    && fold.ticket.is_none()
+                    && swaps
+                        .sent_by(index)
+                        .is_some_and(|swap| !folds[swap].swap.replaces(&working[swap])) =>
+            {
+                StepVerdict::NotStarted
+            }
+            Step::Recycle {
+                source,
+                source_identity,
+                ..
+            } => {
+                let (verdict, ticket) = super::recycle::classify(
+                    fs,
+                    source,
+                    *source_identity,
+                    fold.recycle_open.is_some(),
+                    &fold.ticket,
+                );
+                tickets.extend(ticket.map(|ticket| (index, ticket)));
+                verdict
+            }
+            // What was in it is back, so the folder is.
+            Step::RemoveDirIfEmpty { path, .. } if taken_back => classify_remove_dir(fs, path),
             _ if state == StepState::Completed => StepVerdict::Completed,
             // The name was taken before this step's turn, and both files are to be kept:
             // it would have noted a name of its own before it wrote anything.
@@ -583,12 +752,13 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
                 reason.clone(),
             );
         }
-        if matches!(step, Step::CopyFile { .. } | Step::Rename { .. })
-            && !matches!(
-                verdict,
-                StepVerdict::NotStarted | StepVerdict::LeftOut { .. }
-            )
-        {
+        if matches!(
+            step,
+            Step::CopyFile { .. } | Step::Rename { .. } | Step::Replace { .. }
+        ) && !matches!(
+            verdict,
+            StepVerdict::NotStarted | StepVerdict::LeftOut { .. }
+        ) {
             used.insert(name_of(step.primary_path()));
         }
         steps.push(StepReconciliation {
@@ -600,6 +770,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
             accepted: fold.accepted,
             created: fold.folder_created,
             merged: fold.folder_merged,
+            swap: fold.swap.clone(),
         });
     }
 
@@ -621,6 +792,14 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
         retargets,
         journal_path: journal_path.to_path_buf(),
         delete_intents: journal_facts.delete_intents,
+        tickets,
+        handed_over: folds
+            .iter()
+            .enumerate()
+            .filter_map(|(index, fold)| Some((index, fold.recycle_open?)))
+            .collect(),
+        set_aside,
+        temporaries,
     })
 }
 
@@ -658,9 +837,11 @@ fn fold_record(
                 fold.verified = true;
             }
         }
-        Record::Renamed { step, .. } => {
-            if let Some(fold) = folds.get_mut(*step) {
-                fold.renamed = true;
+        Record::Renamed { step, from, to } | Record::Moving { step, from, to } => {
+            let done = matches!(record, Record::Renamed { .. });
+            if let (Some(fold), Some(planned)) = (folds.get_mut(*step), working.get(*step)) {
+                fold.renamed |= done;
+                fold.swap.note(planned, from, to, done);
             }
         }
         Record::FolderCreated { step, identity, .. } => {
@@ -743,6 +924,27 @@ fn fold_record(
         Record::ItemFailed { step, reason } => {
             if let Some(fold) = folds.get_mut(*step) {
                 fold.failed = Some(reason.clone());
+                fold.recycle_open = None;
+            }
+        }
+        // What is not known stays open: the next look may find it.
+        Record::RecycleIntent { step, modified } => {
+            if let Some(fold) = folds.get_mut(*step) {
+                fold.recycle_open = Some(true);
+            }
+            if let Some(Step::Recycle { modified: seen, .. }) = working.get_mut(*step) {
+                *seen = *modified;
+            }
+        }
+        Record::RecycleUnknown { step, ended, .. } => {
+            if let Some(fold) = folds.get_mut(*step) {
+                fold.recycle_open = Some(*ended);
+            }
+        }
+        Record::Recycled { step, ticket } => {
+            if let Some(fold) = folds.get_mut(*step) {
+                fold.recycle_open = None;
+                fold.ticket = Some(ticket.clone());
             }
         }
         Record::UncertainFile { path, .. } => {
@@ -770,8 +972,14 @@ fn fold_record(
             journal_facts.done_recorded = true;
             journal_facts.done_completed = *completed;
         }
-        Record::NameTaken { path, identity } => {
-            journal_facts.taken.insert(path.into(), *identity);
+        Record::NameTaken {
+            path,
+            identity,
+            seen,
+        } => {
+            let (identity, seen) = (*identity, *seen);
+            let taken = Taken { identity, seen };
+            journal_facts.taken.insert(path.into(), taken);
         }
         Record::KeepsBoth => journal_facts.keeps_both = true,
         Record::Answered { path, keep_both } => {
@@ -787,6 +995,7 @@ fn fold_record(
         | Record::Plan { .. }
         | Record::Continues { .. }
         | Record::Undoes { .. }
+        | Record::Restored { .. }
         | Record::TakenOver { .. } => {}
     }
 }
@@ -823,10 +1032,12 @@ fn step_completed(step: &Step, fold: &StepFold) -> bool {
     match step {
         Step::CopyFile { verify, .. } => fold.copied && (!*verify || fold.verified),
         Step::Rename { .. } => fold.renamed,
+        Step::Replace { .. } => fold.swap.placed.is_some(),
         Step::CreateDir { .. } => fold.folder_created.is_some() || fold.folder_merged.is_some(),
         Step::DeleteSource { .. } => fold.source_deleted,
         Step::RemoveDirIfEmpty { .. } => fold.dir_removed,
         Step::ApplyDirTimes { .. } => fold.dir_times_applied,
+        Step::Recycle { .. } => fold.ticket.is_some(),
     }
 }
 
@@ -848,18 +1059,48 @@ fn rename_predecessor_done(steps: &[Step], folds: &[StepFold], index: usize) -> 
     None
 }
 
+/// Whether the disk still shows a rename that the journal calls done. It does not when the
+/// entry is back at its old name, and in doubt the journal is right.
+fn rename_stands(fs: &mut dyn Fs, steps: &[Step], folds: &[StepFold], index: usize) -> bool {
+    let Step::Rename {
+        from,
+        source_identity,
+        to,
+        ..
+    } = &steps[index]
+    else {
+        return true;
+    };
+    // The first half of a change of capitals is behind an entry that has the second.
+    let on_from_here = (index + 1..steps.len()).find(|later| {
+        folds[*later].renamed && matches!(&steps[*later], Step::Rename { from, .. } if from == to)
+    });
+    if on_from_here.is_some_and(|later| rename_stands(fs, steps, folds, later)) {
+        return true;
+    }
+    let is_it = |info: &FileInfo| source_identity.is_none() || info.identity == *source_identity;
+    if fs.stat(to).is_ok_and(|info| is_it(&info)) {
+        // Most volumes find it by its old capitals too.
+        let spelled = fs.final_path(to).ok();
+        let spelled = spelled.as_deref().and_then(Path::file_name);
+        let folded = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
+        return !spelled
+            .zip(to.file_name())
+            .is_some_and(|(spelled, wanted)| {
+                spelled != wanted && folded(spelled) == folded(wanted)
+            });
+    }
+    !fs.stat(from).is_ok_and(|info| is_it(&info))
+}
+
 /// Whether what has the name at `path` is what had it when the job was planned.
-fn stands_as_planned(
-    fs: &mut dyn Fs,
-    path: &Path,
-    taken: &BTreeMap<PathBuf, Option<FileIdentity>>,
-) -> bool {
-    let Some(planned) = taken.get(path) else {
+fn stands_as_planned(fs: &mut dyn Fs, path: &Path, taken: &BTreeMap<PathBuf, Taken>) -> bool {
+    let Some(planned) = taken.get(path).map(|taken| taken.identity) else {
         return false;
     };
     // Without identities the name has to do.
     fs.stat(path)
-        .is_ok_and(|info| planned.is_none() || info.identity.is_none() || info.identity == *planned)
+        .is_ok_and(|info| planned.is_none() || info.identity.is_none() || info.identity == planned)
 }
 
 /// The verdict on a step whose name another file had before it could begin: the owner's,
@@ -867,7 +1108,7 @@ fn stands_as_planned(
 fn before_its_turn(
     fs: &mut dyn Fs,
     step: &Step,
-    taken: &BTreeMap<PathBuf, Option<FileIdentity>>,
+    taken: &BTreeMap<PathBuf, Taken>,
     by_an_earlier_step: bool,
 ) -> Option<StepVerdict> {
     let path = step.primary_path();
@@ -922,6 +1163,22 @@ fn classify_step(
             source_identity,
         } => classify_delete_source(fs, source, *source_identity, fold, paired_copy_destination),
         Step::RemoveDirIfEmpty { path, .. } => classify_remove_dir(fs, path),
+        // Whatever it has not done yet, it looks at the disk before it does it.
+        Step::Replace { .. } => StepVerdict::NotStarted,
+        Step::Recycle {
+            source,
+            source_identity,
+            ..
+        } => {
+            super::recycle::classify(
+                fs,
+                source,
+                *source_identity,
+                fold.recycle_open.is_some(),
+                &fold.ticket,
+            )
+            .0
+        }
     }
 }
 

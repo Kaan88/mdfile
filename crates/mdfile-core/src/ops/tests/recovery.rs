@@ -1359,7 +1359,7 @@ fn resume_after_keep_both_retarget_uses_the_fresh_name() {
     let request = copy_req(&["C:/src/f1.txt"], "C:/dst");
     let keep_both = Decisions {
         default: Some(ConflictChoice::KeepBoth),
-        per_destination: Default::default(),
+        ..Decisions::default()
     };
     let clean = snapshot_clean(
         name,
