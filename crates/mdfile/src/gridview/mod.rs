@@ -14,20 +14,33 @@ use mdshared_ui::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod thumbnail;
 
 const GAP: f32 = 8.;
 const FONT: f32 = 12.5;
 const LINE: f32 = FONT * 1.25;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Size {
     Small,
+    #[default]
     Medium,
     Large,
     Huge,
 }
 
 impl Size {
+    pub fn step(self, larger: bool) -> Self {
+        use Size::*;
+        match (self, larger) {
+            (Small | Medium, false) => Small,
+            (Small, true) | (Large, false) => Medium,
+            (Medium, true) | (Huge, false) => Large,
+            (Large | Huge, true) => Huge,
+        }
+    }
+
     fn height(self) -> f32 {
         self.edge() + 54.
     }
@@ -42,6 +55,7 @@ impl Size {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Layout {
     pane: Rect,
     area: Rect,
@@ -52,13 +66,23 @@ pub struct Layout {
 }
 
 #[derive(Clone, Copy)]
-struct Anchor {
-    index: usize,
+pub struct Anchor {
+    pub index: usize,
     // Fraction of the cell above the viewport, or negative pixels in a gap.
-    offset: f64,
+    pub offset: f64,
 }
 
 impl Layout {
+    pub fn visible_item(&self, i: usize) -> bool {
+        i < self.grid.count
+            && self.cell(i).y < self.area.bottom()
+            && self.cell(i).bottom() > self.area.y
+    }
+
+    pub fn offset(&self) -> f64 {
+        self.scroll
+    }
+
     pub fn new(pane: Rect, size: Size, count: usize, scroll: f64) -> Self {
         let area = Rect::new(
             pane.x + 14.,
@@ -110,7 +134,19 @@ impl Layout {
         (first, local)
     }
 
-    fn cell(&self, i: usize) -> Rect {
+    #[cfg(feature = "a11y")]
+    pub fn visible_range(&self) -> std::ops::Range<usize> {
+        let (first, local) = self.viewport();
+        let range = local.visible();
+        first + range.start..first + range.end
+    }
+
+    #[cfg(feature = "a11y")]
+    pub fn area(&self) -> Rect {
+        self.area
+    }
+
+    pub fn cell(&self, i: usize) -> Rect {
         let mut pitch = self.grid.rect(self.area, self.grid.place(i).1);
         pitch.y += (self.row_top(i) - self.scroll) as f32;
         Rect::new(pitch.x, pitch.y, pitch.w - GAP, pitch.h - GAP)
@@ -154,18 +190,38 @@ impl Layout {
         }
     }
 
-    /// Keep the original item through successive reflows, even if a wider
-    /// row puts other items before it or the new viewport clamps to the end.
-    pub fn resize(&mut self, pane: Rect, size: Size) {
-        let anchor = self.anchor.unwrap_or_else(|| self.first_visible());
+    pub fn anchor(&self) -> Anchor {
+        self.anchor.unwrap_or_else(|| self.first_visible())
+    }
+
+    pub fn restore_anchor(&mut self, anchor: Anchor) {
+        if anchor.index >= self.grid.count {
+            return;
+        }
         let offset = if anchor.offset < 0. {
             anchor.offset
         } else {
-            anchor.offset * f64::from(size.height())
+            anchor.offset * f64::from(self.size.height())
         };
-        *self = Self::new(pane, size, self.grid.count, 0.);
         self.scroll_to(self.row_top(anchor.index) + offset);
         self.anchor = Some(anchor);
+    }
+
+    /// Keep the original item through successive reflows, even if a wider
+    /// row puts other items before it or the new viewport clamps to the end.
+    pub fn resize(&mut self, pane: Rect, size: Size) {
+        if pane != self.pane || size != self.size {
+            let anchor = self.anchor();
+            *self = Self::new(pane, size, self.grid.count, 0.);
+            self.restore_anchor(anchor);
+        }
+    }
+
+    pub fn set_count(&mut self, count: usize) {
+        if self.grid.count != count {
+            self.grid.count = count;
+            self.scroll_to(self.scroll);
+        }
     }
 
     pub fn draw<'a>(
@@ -177,16 +233,34 @@ impl Layout {
     ) {
         p.fill(self.pane, style.pal.page);
         if self.area.w == 0. || self.area.h == 0. {
+            thumbnails.finish_visibility();
             return;
         }
         let clip = p.clip(self.area);
         let (first, local) = self.viewport();
+        let edge = self.size.edge();
+        let pixels = (edge * p.scale).ceil() as u32;
+        // Protect the entire viewport before a leading miss can evict a later
+        // hit. Keep just the borrowed visible rows, reading each exactly once.
+        let mut visible = Vec::new();
         for i in local.visible().map(|i| first + i) {
             let cell = self.cell(i);
             if cell.bottom() <= self.area.y || cell.y >= self.area.bottom() {
                 continue;
             }
-            let Some(mut entry) = row(i) else { continue };
+            let Some(entry) = row(i) else { continue };
+            let attrs = entry.attributes;
+            let eligible = entry.kind == Kind::File
+                && !attrs.offline
+                && !attrs.placeholder
+                && attrs.reparse == ReparseKind::None;
+            if eligible {
+                thumbnails.mark_visible(&entry, pixels);
+            }
+            visible.push((i, cell, entry, eligible));
+        }
+        thumbnails.finish_visibility();
+        for (i, cell, mut entry, eligible) in visible {
             let pal = style.pal;
             let fill = if style.hover == Some(i) {
                 style.skin.row_hover[usize::from(pal.dark)]
@@ -198,15 +272,10 @@ impl Layout {
             if fill != pal.page {
                 p.rbox(cell, style.skin.radius, fill);
             }
-            let edge = self.size.edge();
             let slot = Rect::new(cell.x + 8., cell.y + 8., edge, edge);
             let attrs = entry.attributes;
-            let thumb = if entry.kind == Kind::File
-                && !attrs.offline
-                && !attrs.placeholder
-                && attrs.reparse == ReparseKind::None
-            {
-                thumbnails.request(i, &entry, (edge * p.scale).ceil() as u32)
+            let thumb = if eligible {
+                thumbnails.request(i, &entry, pixels)
             } else {
                 Thumbnail::Icon
             };
@@ -250,6 +319,7 @@ pub struct Style<'a> {
     pub hover: Option<usize>,
 }
 
+#[allow(dead_code)]
 pub enum Thumbnail<'a> {
     Ready(&'a mut Picture),
     Pending,
@@ -258,6 +328,11 @@ pub enum Thumbnail<'a> {
 }
 
 pub trait Thumbnails {
+    fn mark_visible(&mut self, _entry: &CompactEntry<'_>, _pixels: u32) {}
+
+    /// Once per draw, even for an empty viewport, before the first request.
+    fn finish_visibility(&mut self) {}
+
     fn request(&mut self, index: usize, entry: &CompactEntry<'_>, pixels: u32) -> Thumbnail<'_>;
 }
 

@@ -12,12 +12,21 @@ const PAGES: [(&str, &str, Action); 2] = [
     ("Details.NextPage", "Next page", Action::ScrollDown),
 ];
 
-fn paging(target: NodeId) -> Option<Action> {
-    PAGES
-        .iter()
-        .find(|(id, _, _)| a11y::id(id) == target)
-        .map(|item| item.2)
+/// Listing generations are pane-local. Namespace interactive nodes by the
+/// window's foreground epoch, even when returning to a parked listing.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PaneIds(u64);
+
+impl PaneIds {
+    pub(crate) fn scope(self, id: NodeId) -> NodeId {
+        if self.0 == 0 {
+            id
+        } else {
+            a11y::item_id(id, self.0 as usize)
+        }
+    }
 }
+
 const HEADERS: [&str; 4] = [
     "Details.Name",
     "Details.Modified",
@@ -25,7 +34,7 @@ const HEADERS: [&str; 4] = [
     "Details.Size",
 ];
 
-fn row_id(pane: Option<&RealPaneListing>, i: usize) -> NodeId {
+fn row_id(list: NodeId, pane: Option<&RealPaneListing>, i: usize) -> NodeId {
     let mut h = DefaultHasher::new();
     if let Some(pane) = pane
         && let Some(row) = pane.row(i)
@@ -35,15 +44,30 @@ fn row_id(pane: Option<&RealPaneListing>, i: usize) -> NodeId {
     } else {
         i.hash(&mut h)
     }
-    a11y::item_id(a11y::id(LIST), h.finish() as usize)
+    a11y::item_id(list, h.finish() as usize)
 }
 
 impl Details {
+    pub(crate) fn pane_ids(&self) -> PaneIds {
+        PaneIds(self.owner)
+    }
+
+    fn id(&self, author: &str) -> NodeId {
+        self.pane_ids().scope(a11y::id(author))
+    }
+
+    fn paging(&self, target: NodeId) -> Option<Action> {
+        PAGES
+            .iter()
+            .find(|(id, _, _)| self.id(id) == target)
+            .map(|item| item.2)
+    }
+
     /// During quiet Back travel the header can already own focus, but
     /// previous rows and sort actions are not available until commit.
     pub fn pending_header(&self, tree: &mut a11y::Tree) -> Option<(NodeId, NodeId)> {
         let k = self.header_focus?;
-        let id = a11y::id(HEADERS[k]);
+        let id = self.id(HEADERS[k]);
         let cell = a11y::clip(self.table.cell(self.grid(self.header), k), self.header)?;
         let mut node = Node::new(Role::ColumnHeader);
         node.set_label(self.table.columns()[k].title.clone());
@@ -53,7 +77,8 @@ impl Details {
     }
 
     pub fn action_takes_focus(&self, req: &a11y::accesskit::ActionRequest) -> bool {
-        matches!(req.action, Action::Focus | Action::Click) && paging(req.target_node).is_none()
+        matches!(req.action, Action::Focus | Action::Click)
+            && self.paging(req.target_node).is_none()
     }
 
     fn page_offset(&self, action: Action) -> f32 {
@@ -68,25 +93,38 @@ impl Details {
         )
     }
 
-    pub(super) fn is_header(target: NodeId) -> bool {
-        HEADERS.iter().any(|author| a11y::id(author) == target)
+    pub(super) fn is_header(&self, target: NodeId) -> bool {
+        HEADERS.iter().any(|author| self.id(author) == target)
     }
 
     fn accessible_rows(&self) -> impl Iterator<Item = usize> {
-        let visible = self.rows.visible();
+        // Both the served tree and action validation use this same prefix.
+        let count = if self.provisional {
+            self.painted_stream.map_or(0, |rows| rows.count)
+        } else {
+            self.rows.count
+        };
+        let mut visible = self
+            .grid
+            .shown
+            .as_ref()
+            .map_or_else(|| self.rows.visible(), |g| g.visible_range());
+        visible.end = visible.end.min(count);
         let extra = self
             .selection()
             .cursor()
-            .filter(|i| *i < self.rows.count && !visible.contains(i));
+            .filter(|i| *i < count && !visible.contains(i));
         visible.chain(extra)
     }
 
     pub fn nodes(&self, tree: &mut a11y::Tree, pane: Option<&RealPaneListing>) -> (NodeId, NodeId) {
-        let list = a11y::id(LIST);
+        let list = self.id(LIST);
         let mut focus = list;
         let mut children = vec![];
-        for (k, author) in HEADERS.iter().enumerate() {
-            let id = a11y::id(author);
+        let grid = self.grid.shown.as_ref();
+        let body = grid.map_or(self.body, |g| g.area());
+        for (k, author) in HEADERS.iter().enumerate().filter(|_| grid.is_none()) {
+            let id = self.id(author);
             let col = &self.table.columns()[k];
             let mut label = col.title.clone();
             if let Some(view) = pane.and_then(|p| p.displayed_view())
@@ -114,12 +152,13 @@ impl Details {
         }
         let mut ids = vec![];
         for i in self.accessible_rows() {
-            let id = row_id(pane, i);
+            let id = row_id(list, pane, i);
             let mut row = Node::new(Role::ListBoxOption);
             if let Some(entry) = pane.and_then(|p| p.row(i)) {
                 row.set_label(entry.name.to_string_lossy().as_ref());
             }
-            if let Some(r) = a11y::clip(self.rows.rect(self.body, i), self.body) {
+            let rect = grid.map_or_else(|| self.rows.rect(self.body, i), |g| g.cell(i));
+            if let Some(r) = a11y::clip(rect, body) {
                 row.set_bounds(a11y::bounds(r));
             }
             row.set_position_in_set(i);
@@ -136,7 +175,7 @@ impl Details {
         let mut node = Node::new(Role::ListBox);
         node.set_label(format!("{} items", self.rows.count));
         node.set_author_id(LIST);
-        node.set_bounds(a11y::bounds(self.body));
+        node.set_bounds(a11y::bounds(body));
         node.set_multiselectable();
         node.set_size_of_set(self.rows.count);
         if self.dimmed {
@@ -154,7 +193,7 @@ impl Details {
             && let Some((track, _)) = self.track()
         {
             for (i, (author, label, action)) in PAGES.into_iter().enumerate() {
-                let id = a11y::id(author);
+                let id = self.id(author);
                 let h = track.h / 2.;
                 let mut node = Node::new(Role::Button);
                 node.set_label(label);
@@ -178,22 +217,27 @@ impl Details {
             h: self.body.bottom() - self.header.y,
             ..self.header
         };
-        tree.add(container, a11y::group("Details", "Details", area, children));
+        let label = if grid.is_some() { "Grid" } else { "Details" };
+        tree.add(container, a11y::group(label, "Details", area, children));
         (container, focus)
     }
 
     pub(super) fn accepts(&self, pane: &RealPaneListing, target: NodeId, action: Action) -> bool {
-        if let Some(direction) = paging(target) {
+        if self.grid_transition(pane) || (self.grid.shown.is_some() && self.is_header(target)) {
+            return false;
+        }
+        if let Some(direction) = self.paging(target) {
             return self.dimmed
                 && action == Action::Click
                 && self.track().is_some()
                 && self.page_offset(direction) != self.rows.scroll;
         }
-        if target == a11y::id(LIST) {
+        let list = self.id(LIST);
+        if target == list {
             return action == Action::Focus
                 || (self.dimmed && matches!(action, Action::ScrollUp | Action::ScrollDown));
         }
-        if let Some(k) = HEADERS.iter().position(|s| a11y::id(s) == target) {
+        if let Some(k) = HEADERS.iter().position(|s| self.id(s) == target) {
             return !self.dimmed
                 && self.table.columns()[k].sortable
                 && matches!(action, Action::Click | Action::Focus);
@@ -203,7 +247,7 @@ impl Details {
             Action::Click | Action::Focus | Action::ScrollIntoView
         ) && self
             .accessible_rows()
-            .any(|i| row_id(Some(pane), i) == target)
+            .any(|i| row_id(list, Some(pane), i) == target)
     }
 
     pub(super) fn action(
@@ -216,15 +260,16 @@ impl Details {
         if !self.accepts(pane, target, action) {
             return false;
         }
-        if let Some(k) = HEADERS.iter().position(|s| a11y::id(s) == target) {
+        let list = self.id(LIST);
+        if let Some(k) = HEADERS.iter().position(|s| self.id(s) == target) {
             self.focus_column(k);
             if action == Action::Click {
                 pane.toggle_sort(SORT[k], now);
             }
-        } else if let Some(direction) = paging(target) {
+        } else if let Some(direction) = self.paging(target) {
             self.rows.scroll = self.page_offset(direction);
             return true;
-        } else if target == a11y::id(LIST) {
+        } else if target == list {
             if matches!(action, Action::ScrollUp | Action::ScrollDown) {
                 self.rows.scroll = self.page_offset(action);
                 return true;
@@ -233,12 +278,16 @@ impl Details {
         } else {
             let Some(i) = self
                 .accessible_rows()
-                .find(|&i| row_id(Some(pane), i) == target)
+                .find(|&i| row_id(list, Some(pane), i) == target)
             else {
                 return false;
             };
             self.rows.scroll = self.rows.reveal(i);
+            let moved = self.reveal_grid(i);
             if action == Action::ScrollIntoView {
+                if moved {
+                    self.grid_scrolled(pane);
+                }
                 return true;
             }
             self.focus_rows();
@@ -268,8 +317,8 @@ mod tests {
         let mut d = Details::new(Skin::look_a());
         finish(&mut d, &mut pane, &rx);
         let now = Instant::now();
-        let a = row_id(Some(&pane), 0);
-        let b = row_id(Some(&pane), 1);
+        let a = row_id(d.id(LIST), Some(&pane), 0);
+        let b = row_id(d.id(LIST), Some(&pane), 1);
         assert!(d.action(&mut pane, a, Action::Click, now));
         assert!(d.action(&mut pane, b, Action::Focus, now));
         assert_eq!(d.selection().single(), Some(0));
@@ -294,7 +343,7 @@ mod tests {
         tree.add(root, a11y::window("mdfile", 1., vec![group]));
         let update = tree.end(focus);
         assert_eq!(update.nodes.len(), d.rows.visible().len() + 8);
-        assert_eq!(focus, row_id(None, 99_999));
+        assert_eq!(focus, row_id(d.id(LIST), None, 99_999));
         let node = |id| &update.nodes.iter().find(|(k, _)| *k == id).unwrap().1;
         assert_eq!(node(focus).is_selected(), Some(true));
         assert_eq!(node(a11y::id(LIST)).size_of_set(), Some(100_000));

@@ -40,6 +40,10 @@ pub struct Skin {
     pub title_h: f32,
     pub bar_h: f32,
     pub status_h: f32,
+    pub status_view_width: f32,
+    pub status_view_height: f32,
+    pub status_view_gap: f32,
+    pub status_right: f32,
     pub sidebar_w: f32,
     pub win_btn_w: f32,
     pub title_end_gap: f32,
@@ -82,6 +86,10 @@ pub struct Skin {
     pub secondary_size: f32,
     pub sort_size: f32,
     pub row_hover: [Rgb; 2],
+    pub tree_indent: f32,
+    pub tree_chevron: f32,
+    pub tree_chevron_gap: f32,
+    pub tree_status_offset: f32,
     pub sidebar_row_h: f32,
     pub sidebar_drive_h: f32,
     pub sidebar_inset: f32,
@@ -128,6 +136,10 @@ impl Skin {
             title_h: chrome::TITLE_H,
             bar_h: chrome::BAR_H,
             status_h: 26.0,
+            status_view_width: 24.0,
+            status_view_height: 20.0,
+            status_view_gap: 10.0,
+            status_right: 8.0,
             sidebar_w: 240.0,
             win_btn_w: chrome::WIN_BTN_W,
             title_end_gap: 8.0,
@@ -168,6 +180,10 @@ impl Skin {
             secondary_size: 12.,
             sort_size: 10.,
             row_hover: [rgb(0xececec), rgb(0x2b2b2b)],
+            tree_indent: 16.0,
+            tree_chevron: 12.0,
+            tree_chevron_gap: 6.0,
+            tree_status_offset: 20.0,
             sidebar_row_h: 28.0,
             sidebar_drive_h: 42.0,
             sidebar_inset: 6.0,
@@ -233,6 +249,26 @@ impl Skin {
     /// Command bar rectangle directly under the title row.
     pub fn bar_rect(&self, w: f32) -> Rect {
         Rect::new(0.0, self.title_h, w, self.bar_h)
+    }
+
+    pub fn status_views(&self, (w, h): (f32, f32)) -> Rect {
+        let width = 2. * self.status_view_width + self.status_view_gap;
+        Rect::new(
+            w - self.status_right - width,
+            // Look A centers the controls below the status bar's top rule.
+            h - (self.status_h + self.status_view_height - 1.) / 2.,
+            width,
+            self.status_view_height,
+        )
+    }
+
+    pub fn status_view(&self, r: Rect, index: usize) -> Rect {
+        Rect::new(
+            r.x + index as f32 * (self.status_view_width + self.status_view_gap),
+            r.y,
+            self.status_view_width,
+            r.h,
+        )
     }
 
     pub fn nav_rect(&self, index: usize) -> Rect {
@@ -323,6 +359,10 @@ mod tests {
         assert_eq!(s.sidebar_w, 240.0);
         assert_eq!(s.header_h, 30.0);
         assert_eq!(s.row_h, 28.0);
+        assert_eq!(s.tree_indent, 16.0);
+        assert_eq!(s.tree_chevron, 12.0);
+        assert_eq!(s.tree_chevron_gap, 6.0);
+        assert_eq!(s.tree_status_offset, 20.0);
         assert_eq!(s.radius, 6.0);
         assert_eq!(s.tab_shape, TabShape::Curved);
         assert_eq!(s.selection_style, SelectionStyle::Fill);

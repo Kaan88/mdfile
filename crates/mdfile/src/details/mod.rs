@@ -1,17 +1,23 @@
 //! Window-local Details state. All row indices refer to the currently displayed order.
 #[cfg(feature = "a11y")]
 mod accessible;
+#[cfg(feature = "a11y")]
+pub(crate) use accessible::PaneIds;
 mod jump;
 #[cfg(feature = "measure-m1")]
 mod measurement;
 mod paint;
+mod preview;
 mod remap;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod tree_tests;
 mod widths;
 
 use crate::skin::Skin;
 use mdfile_core::listing::{Column, ListingUpdate, PanePhase, real::RealPaneListing};
+use mdfile_core::{session::View, state::ScrollState};
 use mdshared_ui::{
     cursor::{self, Cursor},
     gfx::Rect,
@@ -41,17 +47,36 @@ enum InputOutcome {
     QueueFull,
 }
 
+pub(crate) struct SavedScroll {
+    source: View,
+    position: ScrollState,
+}
+
+impl SavedScroll {
+    // Only the native name crosses views. Table pixels, Grid cell fractions
+    // and absolute fallback coordinates have different units.
+    fn into_view(self, view: View) -> ScrollState {
+        if (self.source == View::Grid) == (view == View::Grid) {
+            self.position
+        } else {
+            ScrollState {
+                top: self.position.top,
+                ..Default::default()
+            }
+        }
+    }
+}
+
 pub struct Bookmark {
-    top: Option<std::path::PathBuf>,
-    scroll: f32,
-    offset: f32,
-    across: f32,
+    pub show_hidden: bool,
+    scroll: SavedScroll,
     keyboard: bool,
     selected: remap::Saved,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Activation {
+    owner: u64,
     pointer_epoch: Option<u64>,
     generation: mdfile_core::listing::Generation,
     pub name: std::ffi::OsString,
@@ -69,6 +94,7 @@ impl Activation {
             return None;
         }
         Some(Self {
+            owner: 0,
             pointer_epoch: None,
             generation: pane.generation(),
             name: entry.name.into(),
@@ -100,6 +126,8 @@ struct DeferredInput {
 }
 
 pub struct Details {
+    owner: u64,
+    pub(super) stream_scroll: Option<SavedScroll>,
     reveal_pending: bool,
     input_revision: u64,
     replay_claimed_rows: bool,
@@ -118,10 +146,14 @@ pub struct Details {
     rows: Rows,
     selected: remap::Selected,
     provisional: bool,
+    // Streaming batches append without changing the existing row identities.
+    // Keep hit testing on the last covered viewport until its replacement draws.
+    painted_stream: Option<Rows>,
     typeahead: jump::Jump,
     replay: Vec<DeferredInput>,
     pointer_epoch: u64,
     focus_epoch: u64,
+    grid: preview::Preview,
     preview_count: Option<usize>,
     pointer: (f32, f32),
     keyboard: bool,
@@ -131,6 +163,9 @@ pub struct Details {
     across: f32,
     hthumb: Option<f32>,
     marquee: Marquee,
+    additive_preview: Option<Selection>,
+    // Hover can clear on pointer leave while a captured band keeps scrolling.
+    band_pointer: (f32, f32),
     deferred: Option<(Option<usize>, Mods)>,
     // Measured icon/name rectangles for just the last painted viewport.
     hits: Vec<(usize, Rect, Rect)>,
@@ -139,9 +174,176 @@ pub struct Details {
 }
 
 impl Details {
+    pub fn composing(&self) -> bool {
+        self.composing
+    }
+
+    pub fn background_folder(
+        &self,
+        pane: &RealPaneListing,
+    ) -> Option<mdfile_core::location::FolderPath> {
+        if self.captured()
+            || self.blocks_listing()
+            || self.grid_transition(pane)
+            || pane.view_pending()
+            || !matches!(pane.phase(), PanePhase::Ready { .. })
+        {
+            return None;
+        }
+        let item = Activation::at(pane, self.activation_row())?;
+        if item.kind != mdshared_app::dirlist::Kind::Folder {
+            return None;
+        }
+        Some(
+            pane.content_location()?
+                .as_folder()?
+                .join_segment(item.name.to_str()?),
+        )
+    }
+
+    // Column geometry and its single persistence worker belong to the window.
+    pub fn exchange_tab(&mut self, mut next: Self) -> Self {
+        next.owner = self.owner.checked_add(1).expect("tab epochs exhausted");
+        std::mem::swap(&mut self.widths, &mut next.widths);
+        std::mem::swap(&mut self.table, &mut next.table);
+        std::mem::replace(self, next)
+    }
+
+    pub fn suspend(&mut self) {
+        self.grid.valid = false;
+        self.blur();
+        self.clear_hover();
+        self.hits.clear();
+        self.header_focus = None;
+        self.replay_claimed_rows = false;
+    }
+
+    pub fn settle_hidden(&mut self, pane: &mut RealPaneListing, now: Instant) -> bool {
+        // blur removed Enter, double clicks and incomplete gestures. Finish
+        // completed edits in their old focus epoch on the original snapshot.
+        self.tick(pane, now);
+        self.open = None;
+        !self.defer_departure()
+    }
+
+    pub fn release_worker(&mut self) -> bool {
+        self.selected.release_worker()
+    }
+
+    #[cfg(test)]
+    pub fn has_worker(&self) -> bool {
+        self.selected.has_worker()
+    }
+
+    // Bound synchronous copies for duplicate/reopen. Live tabs use the full
+    // selection; eviction uses History's packed, worker-backed bookmark.
+    pub fn tab_state(
+        &self,
+        pane: &RealPaneListing,
+        tab: mdfile_core::session::Tab,
+    ) -> mdfile_core::state::PaneState {
+        use mdfile_core::state::{PaneState, SelectionState, TabDescriptor};
+        let name = |i| pane.row(i).map(|r| r.name.to_owned());
+        let selection = &self.selected.value;
+        let selected = if selection.iter().nth(256).is_none() {
+            selection.iter().filter_map(name).collect()
+        } else {
+            Default::default()
+        };
+        let scroll = self.save_scroll(pane).into_view(tab.view);
+        PaneState {
+            descriptor: TabDescriptor::Folder(tab),
+            activation_blocked: false,
+            requires_refresh: false,
+            selection: SelectionState {
+                selected,
+                cursor: selection.cursor().and_then(name),
+                anchor: selection.anchor().and_then(name),
+            },
+            scroll,
+        }
+    }
+
+    fn save_scroll(&self, pane: &RealPaneListing) -> SavedScroll {
+        if !self.provisional
+            && let Some(position) = self.grid_position(pane)
+        {
+            return SavedScroll {
+                source: View::Grid,
+                position,
+            };
+        }
+        self.table_scroll(pane.row(self.rows.visible().start).map(|row| row.name))
+    }
+
+    fn table_scroll(&self, name: Option<&std::ffi::OsStr>) -> SavedScroll {
+        let top = self.rows.visible().start;
+        SavedScroll {
+            // Provisional rows and Tree fallback both use table geometry.
+            source: View::Details,
+            position: ScrollState {
+                top: name.map(ToOwned::to_owned),
+                offset: self.rows.scroll - top as f32 * self.rows.row_h,
+                vertical: self.rows.scroll,
+                horizontal: self.across,
+            },
+        }
+    }
+
+    pub fn restore_scroll(&mut self, pane: &RealPaneListing, saved: SavedScroll) {
+        self.apply_scroll(pane, &saved.into_view(self.view()));
+    }
+
+    fn apply_scroll(&mut self, pane: &RealPaneListing, scroll: &ScrollState) {
+        let Some(rows) = pane.listing() else { return };
+        let Some(folder) = pane.content_location().and_then(|l| l.as_folder()) else {
+            return;
+        };
+        let path = folder.to_path_buf();
+        let row = |name: &std::ffi::OsString| rows.row_of(&path.join(name));
+        let top = scroll.top.as_ref().and_then(row);
+        if self.grid_view() {
+            self.restore_grid(scroll, top);
+        } else {
+            let y = top.map_or(scroll.vertical, |i| {
+                i as f32 * self.rows.row_h + scroll.offset
+            });
+            self.rows.scroll = self.rows.clamp_scroll(y);
+            self.scroll_x(scroll.horizontal);
+        }
+    }
+
+    pub fn restore_tab(&mut self, pane: &RealPaneListing, saved: &mdfile_core::state::PaneState) {
+        self.apply_scroll(pane, &saved.scroll);
+        let Some(rows) = pane.listing() else { return };
+        let Some(folder) = pane.content_location().and_then(|l| l.as_folder()) else {
+            return;
+        };
+        let path = folder.to_path_buf();
+        let row = |name: &std::ffi::OsString| rows.row_of(&path.join(name));
+        let s = &saved.selection;
+        let selection = self.selected.edit();
+        selection.reset();
+        if let Some(anchor) = s.anchor.as_ref().and_then(row) {
+            selection.select_only(anchor);
+            selection.clear();
+        }
+        for i in s.selected.iter().filter_map(row) {
+            selection.toggle(i);
+        }
+        // A deleted cursor must not authorize Enter on another selected row.
+        let cursor = s.cursor.as_ref().and_then(row);
+        selection.set_cursor(cursor.unwrap_or(rows.len()));
+        if cursor.is_none() {
+            selection.remap(|i| (i < rows.len()).then_some(i));
+        }
+    }
+
     pub fn new(skin: Skin) -> Self {
         let empty = Rect::new(0., 0., 0., 0.);
         let mut result = Self {
+            owner: 0,
+            stream_scroll: None,
             reveal_pending: false,
             input_revision: 0,
             replay_claimed_rows: false,
@@ -160,10 +362,12 @@ impl Details {
             rows: Rows::new(skin.row_h, 0., 0),
             selected: Default::default(),
             provisional: false,
+            painted_stream: None,
             typeahead: Default::default(),
             replay: vec![],
             pointer_epoch: 0,
             focus_epoch: 0,
+            grid: Default::default(),
             preview_count: None,
             pointer: (-1., -1.),
             keyboard: false,
@@ -173,6 +377,8 @@ impl Details {
             across: 0.,
             hthumb: None,
             marquee: Default::default(),
+            additive_preview: None,
+            band_pointer: (-1., -1.),
             deferred: None,
             hits: vec![],
             #[cfg(feature = "measure-m1")]
@@ -202,6 +408,7 @@ impl Details {
     // Reflow is not a focus change. Keep keyboard edits in order, including
     // the boundary between previously blurred input and newly queued keys.
     fn invalidate_coordinates(&mut self) {
+        self.grid.valid = false;
         self.pointer_epoch = self.pointer_epoch.wrapping_add(1);
         let mut discarded = false;
         self.replay.retain(|input| {
@@ -267,7 +474,7 @@ impl Details {
 
     pub fn focus(&mut self, header: bool) {
         self.keyboard = true;
-        if header {
+        if header && !self.grid_view() {
             self.focus_column(0)
         } else {
             self.focus_rows()
@@ -348,7 +555,7 @@ impl Details {
         });
     }
 
-    fn focus_rows(&mut self) {
+    pub(crate) fn focus_rows(&mut self) {
         self.header_focus = None;
         self.scroll_x(0.);
     }
@@ -403,15 +610,30 @@ impl Details {
 
     pub fn depart(&mut self, pane: &RealPaneListing) -> Option<Bookmark> {
         let rows = pane.listing()?;
-        let top = self.rows.visible().start;
         Some(Bookmark {
-            top: rows.path_at(top),
-            scroll: self.rows.scroll,
-            offset: self.rows.scroll - top as f32 * self.rows.row_h,
-            across: self.across,
+            show_hidden: pane.show_hidden(),
+            scroll: self.save_scroll(pane),
             keyboard: self.keyboard,
             selected: self.selected.save(rows),
         })
+    }
+
+    pub fn depart_stream(
+        &mut self,
+        rows: mdfile_core::listing::StreamRows,
+        show_hidden: bool,
+    ) -> Bookmark {
+        let top = self.rows.visible().start;
+        // Don't substitute a pre-remap cursor for an unresolved user edit.
+        if self.blocks_listing() {
+            self.selected.edit().reset();
+        }
+        Bookmark {
+            show_hidden,
+            scroll: self.table_scroll(rows.name(top)),
+            keyboard: self.keyboard,
+            selected: self.selected.save_rows(remap::SaveRows::Stream(rows)),
+        }
     }
 
     pub fn restore(&mut self, pane: &RealPaneListing, saved: Bookmark) {
@@ -420,14 +642,7 @@ impl Details {
         let Some(folder) = pane.content_location().and_then(|l| l.as_folder()) else {
             return;
         };
-        let scroll = saved
-            .top
-            .and_then(|p| rows.row_of(&p))
-            .map_or(saved.scroll, |top| {
-                top as f32 * self.rows.row_h + saved.offset
-            });
-        self.rows.scroll = self.rows.clamp_scroll(scroll);
-        self.scroll_x(saved.across);
+        self.restore_scroll(pane, saved.scroll);
         if let Some(column) = self.header_focus {
             self.focus_column(column);
         }
@@ -440,9 +655,10 @@ impl Details {
         self.open.take()
     }
     pub fn current_hit(&self, intent: &Activation) -> bool {
-        intent
-            .pointer_epoch
-            .is_none_or(|epoch| epoch == self.pointer_epoch)
+        intent.owner == self.owner
+            && intent
+                .pointer_epoch
+                .is_none_or(|epoch| epoch == self.pointer_epoch)
     }
 
     pub fn activation_row(&self) -> Option<usize> {
@@ -460,19 +676,26 @@ impl Details {
         // the next Enter even when the cursor has just been restored.
         let composing = self.composing;
         let header = self.header_focus;
+        let scroll = self.stream_scroll.take();
         self.navigation();
+        self.stream_scroll = scroll;
         self.composing = composing;
         self.header_focus = header;
         self.rows.count = count;
     }
 
     pub fn navigation(&mut self) {
+        self.grid.valid = false;
+        self.grid.shown = None;
+        self.stream_scroll = None;
+        self.grid.layout = None;
         self.previous_viewport = false;
         self.reveal_pending = false;
         self.blur();
         self.replay.clear();
         self.selected.edit().reset();
         self.provisional = false;
+        self.painted_stream = None;
         self.rows.scroll = 0.;
         self.across = 0.;
         self.header_focus = None;
@@ -498,6 +721,10 @@ impl Details {
     }
 
     pub fn update(&mut self, pane: &RealPaneListing, update: ListingUpdate) {
+        self.grid.valid = false;
+        if self.grid.shown.is_some() {
+            self.first = None;
+        }
         // A small folder can go straight from Quiet to Ready, with no
         // intermediate empty layout to clamp the previous scroll offsets.
         if self.previous_viewport && !pane.is_showing_previous() {
@@ -531,6 +758,9 @@ impl Details {
             if let Some(next) = maps.iter().try_fold(top, |row, map| map.get(row)) {
                 self.rows.scroll = next as f32 * self.rows.row_h + offset;
             }
+            self.remap_grid(pane.row_count(), |i| {
+                maps.iter().try_fold(i, |row, map| map.get(row))
+            });
             self.selected.remap(maps);
             self.hits.clear();
         } else if self.provisional != pane.is_provisional()
@@ -557,6 +787,7 @@ impl Details {
     }
 
     pub fn reveal_target(&mut self, row: usize) {
+        self.reveal_grid(row);
         self.reveal_pending = false;
         self.selected.edit().select_only(row);
         self.rows.scroll = self.rows.reveal(row);
@@ -590,7 +821,10 @@ impl Details {
     }
 
     pub fn selection(&self) -> &Selection {
-        self.marquee.preview().unwrap_or(&self.selected.value)
+        self.additive_preview
+            .as_ref()
+            .or_else(|| self.marquee.preview())
+            .unwrap_or(&self.selected.value)
     }
 
     pub fn pending(&self) -> bool {
@@ -666,6 +900,11 @@ impl Details {
                         self.header_focus = input.header;
                     }
                 }
+                // An earlier deferred key can scroll the stream before replay.
+                if self.unpainted_press(&input.event) {
+                    self.first = None;
+                    continue;
+                }
                 if !input.header_only || self.header_focus.is_some() {
                     let before = self.input_revision;
                     self.apply_input(pane, &input.event, input.mods, input.at, input.double);
@@ -717,7 +956,11 @@ impl Details {
         let area = self.band_area();
         let before = self.rows.scroll;
         let active = self.marquee.tick(&mut self.rows, area, now);
-        if before != self.rows.scroll {
+        if active && self.provisional {
+            // tick advances the live scroll *and* rebuilds the preview, even
+            // on its first (zero-delta) frame. Only the scroll is live.
+            self.preview_band();
+        } else if before != self.rows.scroll {
             self.preview_count = self.marquee.preview().map(Selection::len);
         }
         active || self.pending() || self.typeahead.pending() || !self.replay.is_empty()
@@ -762,11 +1005,51 @@ impl Details {
     }
 
     fn drag_band(&mut self) -> bool {
+        self.band_pointer = self.pointer;
+        self.preview_band()
+    }
+
+    fn band_rows(&self) -> Rows {
+        if self.provisional {
+            self.painted_stream.unwrap_or(Rows {
+                count: 0,
+                ..self.rows
+            })
+        } else {
+            self.rows
+        }
+    }
+
+    fn preview_band(&mut self) -> bool {
         let changed = self
             .marquee
-            .drag(&self.rows, self.band_area(), self.pointer);
+            .drag(&self.band_rows(), self.band_area(), self.band_pointer);
         if changed {
-            self.preview_count = self.marquee.preview().map(Selection::len);
+            if let Some(sum) = &mut self.additive_preview
+                && let Some(band) = self.marquee.preview()
+            {
+                // The non-additive preview is one clipped run. Union it with
+                // the untouched base as ranges, even for very large bands.
+                if let ([run], Some(anchor), Some(cursor)) =
+                    (band.ranges(), band.anchor(), band.cursor())
+                {
+                    // set_band with no additional rows copies the compact
+                    // base runs without moving the new anchor.
+                    sum.select_only(anchor);
+                    sum.set_band([], Some(&self.selected.value), true);
+                    let extend = Mods {
+                        ctrl: true,
+                        shift: true,
+                        ..Mods::default()
+                    };
+                    sum.click(run.start, extend);
+                    sum.click(run.end - 1, extend);
+                    sum.set_cursor(cursor);
+                } else {
+                    sum.clone_from(&self.selected.value);
+                }
+            }
+            self.preview_count = Some(self.selection().len());
         }
         changed
     }
@@ -798,6 +1081,7 @@ impl Details {
 
     fn cancel_gesture(&mut self) {
         self.marquee.cancel();
+        self.additive_preview = None;
         self.preview_count = None;
         self.deferred = None;
         self.thumb = None;
@@ -830,6 +1114,9 @@ impl Details {
     }
 
     pub fn cursor(&self) -> Option<Cursor> {
+        if self.grid.shown.is_some() {
+            return None;
+        }
         if matches!(self.hit(), Some(HeaderHit::Title(2))) {
             return None;
         }
@@ -904,16 +1191,29 @@ impl Details {
             .hits
             .iter()
             .any(|(i, icon, name)| Some(*i) == row && (icon.contains(x, y) || name.contains(x, y)));
+        // Marquee truncates even its Ctrl base to the supplied row count.
+        // When End has already selected beyond the paint, let the toolkit
+        // clip just the new band and keep the original selection separately.
+        let rows = self.band_rows();
+        let last = self.selected.value.ranges().last();
+        let preserve_tail =
+            mods.ctrl && self.provisional && last.is_some_and(|r| r.end > rows.count);
         if button == Button::Left
             && self.marquee.press(
-                &self.rows,
+                &rows,
                 self.band_area(),
                 self.pointer,
                 item,
-                mods,
+                Mods {
+                    ctrl: mods.ctrl && !preserve_tail,
+                    ..mods
+                },
                 &self.selected.value,
             )
         {
+            if preserve_tail {
+                self.additive_preview = Some(self.selected.value.clone());
+            }
             self.deferred = Some((row, mods));
         } else if let Some(i) = row {
             if button == Button::Right {
@@ -928,19 +1228,24 @@ impl Details {
     }
 
     fn release(&mut self, pane: &mut RealPaneListing, now: Instant) -> bool {
-        let (x, y) = self.pointer;
         if self.table.dragging().is_some() {
-            self.drag(x);
+            self.drag(self.pointer.0);
             self.cancel();
         } else if let Some(k) = self.title_down.take() {
             if self.hit() == Some(HeaderHit::Title(k)) {
                 pane.toggle_sort(SORT[k], now);
             }
         } else if let Some((row, mods)) = self.deferred.take() {
-            self.marquee.drag(&self.rows, self.band_area(), (x, y));
+            self.drag_band();
             self.preview_count = None;
+            let additive = self.additive_preview.take();
             if self.marquee.preview().is_some() {
-                self.marquee.release(self.selected.edit());
+                if let Some(sum) = additive {
+                    self.marquee.cancel();
+                    *self.selected.edit() = sum;
+                } else {
+                    self.marquee.release(self.selected.edit());
+                }
             } else {
                 self.marquee.cancel();
                 if let Some(i) = row {
@@ -974,8 +1279,17 @@ impl Details {
         self.input_revision
     }
 
+    fn claim_rows(&mut self) {
+        self.stream_scroll = None;
+        self.input_revision = self.input_revision.wrapping_add(1);
+    }
+
     pub fn replay_claimed_rows(&self) -> bool {
         self.replay_claimed_rows
+    }
+
+    pub fn row_key_intent(&self, event: &Event) -> bool {
+        !self.composing && matches!(event, Event::Key(_)) && self.row_intent(event)
     }
 
     fn row_intent(&self, event: &Event) -> bool {
@@ -992,6 +1306,7 @@ impl Details {
                             && !m.control
                             && match k.name {
                                 Some(Up | Down | Home | End | PageUp | PageDown) => true,
+                                Some(Left | Right) => self.grid_view(),
                                 Some(Char('a')) => m.ctrl && !m.shift,
                                 Some(Space) => m.ctrl,
                                 _ => false,
@@ -1011,7 +1326,7 @@ impl Details {
             } => self.deferred.is_some(),
             #[cfg(feature = "a11y")]
             // Neither header actions nor snapshot paging rearm row activation.
-            Event::Action(req) => !Self::is_header(req.target_node) && self.action_takes_focus(req),
+            Event::Action(req) => !self.is_header(req.target_node) && self.action_takes_focus(req),
             _ => false,
         }
     }
@@ -1080,6 +1395,13 @@ impl Details {
         }
         if pane.is_showing_previous() {
             return Ignored;
+        }
+        if self.unpainted_press(event) {
+            self.first = None;
+            return Ignored;
+        }
+        if self.grid_input(pane, event, mods, header_only) {
+            return Accepted;
         }
         if matches!(pane.phase(), PanePhase::Disconnected { .. }) {
             // Read-only snapshot: allow inspection, never header edits,
@@ -1192,6 +1514,23 @@ impl Details {
         }
     }
 
+    fn unpainted_press(&self, event: &Event) -> bool {
+        if !self.provisional {
+            return false;
+        }
+        let Event::Press {
+            button: Button::Left | Button::Right,
+            x,
+            y,
+            ..
+        } = *event
+        else {
+            return false;
+        };
+        let area = self.band_area();
+        self.rows.row_at(area, x, y) != self.painted_stream.and_then(|rows| rows.row_at(area, x, y))
+    }
+
     // Bind presses before coalescing motion or replaying a deferred gesture:
     // a scroll or type search may put a different entry under the pointer.
     fn track_click(
@@ -1236,6 +1575,7 @@ impl Details {
                     && let Some(mut item) = Activation::at(pane, Some(i))
                 {
                     item.pointer_epoch = Some(self.pointer_epoch);
+                    item.owner = self.owner;
                     if clicks == 2 && prior.is_some_and(|p| p.released && p.item == item) {
                         return Some(item);
                     }
@@ -1267,7 +1607,7 @@ impl Details {
         let intent = self.row_intent(event);
         let applied = self.execute_input(pane, event, mods, now, double);
         if applied && intent && self.deferred.is_none() {
-            self.input_revision = self.input_revision.wrapping_add(1);
+            self.claim_rows();
         }
         applied
     }
@@ -1342,8 +1682,16 @@ impl Details {
                     && self.pointer.1 >= self.header.y
                     && self.pointer.1 < self.status.y =>
             {
+                let before = (self.rows.scroll, self.across);
                 self.rows.scroll = self.rows.clamp_scroll(self.rows.scroll - dy);
                 self.scroll_x(self.across - dx);
+                // A hidden-child reveal can outlive the provisional rows.
+                if !pane.is_showing_previous()
+                    && (pane.is_provisional() || self.stream_scroll.is_some())
+                    && before != (self.rows.scroll, self.across)
+                {
+                    self.stream_scroll = Some(self.save_scroll(pane));
+                }
                 self.drag_band();
                 true
             }
@@ -1423,6 +1771,9 @@ impl Details {
         match name {
             Some(Enter) if m.none() && !key.repeat => {
                 self.open = Activation::at(pane, self.activation_row());
+                if let Some(item) = &mut self.open {
+                    item.owner = self.owner;
+                }
             }
             Some(Char('a')) if m.ctrl && !m.shift => {
                 self.selected.edit().select_all(self.rows.count)

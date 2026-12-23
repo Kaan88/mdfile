@@ -62,24 +62,23 @@ impl MdfileApp {
             }
             Some((pane.generation(), page))
         });
-        if !self
+        let same_page = self
             .pane
             .as_ref()
-            .is_some_and(|pane| self.pages.matches(pane))
-        {
+            .is_some_and(|pane| self.pages.matches(pane));
+        if !same_page {
             self.pages.blur();
             if page.is_some() && !quiet_header {
                 self.details.reset_page_input();
             }
         }
-        self.pages.barrier = false;
+        // A clipped draw still computes button bounds. Publish a new or
+        // invalidated page only when the damage covers the pane, banner included.
+        let pane_rect = self.details.pane_rect(size);
+        self.pages.barrier =
+            page.is_some() && (!same_page || self.pages.barrier) && !covers_pane(p, pane_rect);
         self.pages.painted = page;
         let count = self.pane.as_ref().map_or(0, RealPaneListing::row_count);
-        self.pages.rows_visible = self
-            .pane
-            .as_ref()
-            .filter(|_| count > 0)
-            .map(RealPaneListing::generation);
         let status = self
             .pages
             .painted
@@ -107,10 +106,30 @@ impl MdfileApp {
                     || (current == Some(Kind::Lost) && self.pages.focused.is_none())),
             self.toast.as_deref().or(status),
         );
-        self.pages
-            .paint(p, &self.pal, self.skin, self.details.pane_rect(size), focus);
+        self.pages.paint(p, &self.pal, self.skin, pane_rect, focus);
+        if self.pages.barrier {
+            self.pages.painted = None;
+        } else {
+            self.pages.rows_visible = self
+                .pane
+                .as_ref()
+                .filter(|_| count > 0)
+                .map(RealPaneListing::generation);
+        }
         expires
     }
+}
+
+fn covers_pane(p: &mut Painter, pane: Rect) -> bool {
+    let clip = p.clip(pane);
+    p.restore(clip);
+    let (left, top, right, bottom) = p.dev_rect(pane);
+    left < right
+        && top < bottom
+        && clip.0 <= left
+        && clip.1 <= top
+        && clip.2 >= right
+        && clip.3 >= bottom
 }
 
 #[cfg(windows)]

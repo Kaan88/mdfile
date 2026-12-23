@@ -1,0 +1,54 @@
+2026-12-14T19:44:34.1888187+03:00 flushed start
+FLUSHED FAILED: RAMMap needs an administrator PowerShell for -Mode Flushed
+2026-12-14T19:44:59.1582659+03:00 flushed start
+entries=1000  mode=flushed  series=20261214-164459-479-595b81ca
+  process start -> main         median     202.7  worst     266.0 ms  (n=5)
+  first frame presented         median   1,142.7  worst   1,753.6 ms  (n=5)
+  list shown                    median   1,263.0  worst   1,954.5 ms  (n=5)
+  list after first frame        median     120.3  worst     200.9 ms  (n=5)
+  list frames after first       median       2.0  worst       2.0 frames  (n=5)
+  list in first two frames      0 of 5 (PLAN frame requirement)
+  list within 16.7 ms           0 of 5 (60 Hz diagnostic)
+  read incl. worker launch      median      30.3  worst      47.6 ms  (n=5)
+  worker -> UI message          median       0.1  worst       0.3 ms  (n=5)
+  set_entries                   median       1.5  worst       1.6 ms  (n=5)
+  memory sample timestamp       median   3,000.3  worst   3,000.5 ms  (n=5)
+  memory samples accepted       5 of 5 within 100 ms of 3 s
+  private commit at 3 s         median       8.4  worst       8.4 MiB  (n=5)
+  working set at 3 s            median      23.0  worst      23.0 MiB  (n=5)
+  private commit after list     median       8.4  worst       8.4 MiB  (n=5)
+  scroll file-row share         median     100.0  worst     100.0 %  (n=5)
+  scroll cost p95               median       3.3  worst       3.9 ms  (n=5)
+  scroll cost p99               median       4.2  worst       5.0 ms  (n=5)
+  scroll cost max               median       9.3  worst      19.5 ms  (n=5)
+  failed presents               median       0.0  worst       0.0 presents  (n=5)
+  failed scroll presents        median       0.0  worst       0.0 presents  (n=5)
+  attempted frames <= 8 ms      lowest      99.9 %
+  exe size: 3.212 MB
+entries=100000  mode=flushed  series=20261214-164459-479-595b81ca
+  process start -> main         median     230.5  worst     330.9 ms  (n=5)
+  first frame presented         median     984.6  worst   1,303.6 ms  (n=5)
+  list shown                    median   3,554.3  worst   4,120.8 ms  (n=5)
+  list after first frame        median   2,598.1  worst   2,965.1 ms  (n=5)
+  list frames after first       median       2.0  worst       2.0 frames  (n=5)
+  list in first two frames      0 of 5 (PLAN frame requirement)
+  list within 16.7 ms           0 of 5 (60 Hz diagnostic)
+  read incl. worker launch      median   2,270.8  worst   2,685.6 ms  (n=5)
+  worker -> UI message          median       0.3  worst       0.3 ms  (n=5)
+  set_entries                   median     290.9  worst     376.3 ms  (n=5)
+  memory sample timestamp       median   3,000.4  worst   3,339.3 ms  (n=5)
+  memory samples accepted       4 of 5 within 100 ms of 3 s
+  private commit at 3 s         median      32.0  worst      34.6 MiB  (n=4)
+  working set at 3 s            median      40.5  worst      44.4 MiB  (n=4)
+  private commit after list     median      53.3  worst      53.4 MiB  (n=5)
+  scroll file-row share         median     100.0  worst     100.0 %  (n=5)
+  scroll cost p95               median       3.3  worst       4.2 ms  (n=5)
+  scroll cost p99               median       4.4  worst       5.7 ms  (n=5)
+  scroll cost max               median      35.6  worst      53.4 ms  (n=5)
+  failed presents               median       0.0  worst       0.0 presents  (n=5)
+  failed scroll presents        median       0.0  worst       0.0 presents  (n=5)
+  attempted frames <= 8 ms      lowest      99.5 %
+  exe size: 3.212 MB
+raw lines: C:\mdfile-s8\results\windows-flushed-20261214-164459-479-595b81ca.jsonl
+
+FLUSHED DONE

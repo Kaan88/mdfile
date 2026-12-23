@@ -1,0 +1,1121 @@
+//! The in-memory fake file system the operation engine runs on (PLAN §5.4: "every
+//! disk call behind a trait, the real disk as one implementation and a fake that
+//! can fail at any step as the other").
+//!
+//! [`FakeFs`] is exhaustive-failure-injectable: the invariant suite fails the
+//! n-th [`Fs`] call for every n ([`FakeFs::fail_at`]) and drops power at the n-th
+//! call ([`FakeFs::crash_at`]), then asserts the invariants against
+//! [`FakeFs::tree`]. Fixture builders ([`FakeFs::write_file`] and friends) build
+//! the starting tree directly and never advance the call counter; every fallible
+//! trait call counts and fires its fault before mutating anything. The one
+//! infallible trait call, [`Fs::release_hold`], neither counts nor fires.
+//! Volumes are keyed by root; a path belongs to the volume of its first
+//! component. Each volume assigns [`FileIdentity`]s from its own counter
+//! starting at 1, never reused. Entries live in one `BTreeMap` keyed by the
+//! normalized path (components joined with `/`, stored casing), so children
+//! enumerate sorted by name; on a volume with `case_sensitive_dirs == false`
+//! lookups match names ASCII-case-insensitively (the NTFS default) and the
+//! stored casing is preserved, on sensitive volumes only exact names match.
+//! Journal stores live outside the tree, keyed by path in their own map.
+//!
+//! # The crash model, and what it honestly does not model
+//!
+//! [`FakeFs::crash`] models power loss as data-content loss only: visible
+//! content collapses to its durable snapshot ([`Fs::flush`]), never flushed
+//! means empty; a named stream keeps its name but collapses to empty unless a
+//! flush happened after the stream was added (streams never change once created,
+//! so truncating to the flushed length is exact). Journal pending buffers are
+//! lost and durable lines survive; holds and journal locks die with the process,
+//! so a journal re-opens after a crash. Times, attributes, reparse tags and the
+//! tree survive as they were — the fake's mutation calls write metadata straight
+//! through, so it models lost cached data, not lost metadata; recorded as a
+//! simplification. Free space is derived (see [`FakeFs::mount`]), so its
+//! recomputation from the surviving durable content falls out by construction.
+//!
+//! Determinism: `BTreeMap` everywhere and never a `HashMap`, no threads, no
+//! clock; entries created without an explicit time get
+//! `Times { created: 1000, modified: 1000 }`. Names are UTF-8 text, with the
+//! same honest gap the journal module records.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Component, Path};
+
+use super::fs::{
+    Attrs, ContentFingerprint, CopyProgress, DirEntry, FileIdentity, FileInfo, Flow, Fs, Hold,
+    Reparse, Times, VolumeCaps, VolumeId, VolumeInfo,
+};
+
+/// The chunk size of one copy progress step, exactly as the spec fixes it.
+const CHUNK: usize = 65536;
+
+/// Times given to every entry the fake creates without an explicit time.
+const DEFAULT_TIMES: Times = Times {
+    created: 1000,
+    modified: 1000,
+};
+
+/// One entry in the fake's tree. A directory carries no content: its content
+/// fields stay empty and its `attrs` always carry [`Attrs::DIRECTORY`].
+#[derive(Clone, Debug)]
+struct Node {
+    is_dir: bool,
+    identity: FileIdentity,
+    times: Times,
+    attrs: Attrs,
+    reparse: Option<Reparse>,
+    content: Vec<u8>,
+    durable: Option<Vec<u8>>,
+    /// Named streams, sorted by name; visible-only like the primary stream.
+    streams: Vec<(String, Vec<u8>)>,
+    /// The flush snapshot of the streams.
+    durable_streams: Option<Vec<(String, Vec<u8>)>>,
+}
+
+impl Node {
+    /// A fresh directory: default times, the `DIRECTORY` bit, no reparse tag.
+    fn dir(identity: FileIdentity) -> Node {
+        Node {
+            is_dir: true,
+            identity,
+            times: DEFAULT_TIMES,
+            attrs: Attrs::DIRECTORY,
+            reparse: None,
+            content: Vec::new(),
+            durable: None,
+            streams: Vec::new(),
+            durable_streams: None,
+        }
+    }
+    /// A fresh file: no streams, no reparse tag, nothing durable beyond `durable`.
+    fn file(
+        identity: FileIdentity,
+        content: Vec<u8>,
+        durable: Option<Vec<u8>>,
+        times: Times,
+        attrs: Attrs,
+    ) -> Node {
+        Node {
+            is_dir: false,
+            identity,
+            times,
+            attrs,
+            reparse: None,
+            content,
+            durable,
+            streams: Vec::new(),
+            durable_streams: None,
+        }
+    }
+}
+
+/// One mounted volume; `base_free` is the free space of the empty volume.
+#[derive(Clone, Debug)]
+struct Volume {
+    id: VolumeId,
+    caps: VolumeCaps,
+    base_free: u64,
+    next_file: u128,
+}
+
+/// One journal store: the per-path state behind the journal trait calls.
+#[derive(Clone, Debug, Default)]
+struct JournalStore {
+    locked: bool,
+    pending: Vec<Vec<u8>>,
+    durable: Vec<Vec<u8>>,
+}
+
+/// The one-shot fault an arm holds; only one arm is active at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arm {
+    /// The counted call fails before mutating anything.
+    Fail(usize),
+    /// The counted call executes, then [`FakeFs::crash`] runs.
+    Crash(usize),
+}
+
+/// A one-shot mid-run mutation: at the counted call, after the call has
+/// completed (either result), the closure runs against the fake. This is how
+/// the acceptance scenarios that need the world to move mid-operation are
+/// driven — a source replaced while its move is in flight, a destination
+/// occupant appearing between the check and the write — without threads.
+struct Mutation {
+    at_call: usize,
+    apply: Box<dyn FnOnce(&mut FakeFs)>,
+}
+
+/// One entry of [`FakeFs::tree`], in path-sorted order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakePathInfo {
+    pub path: String,
+    pub is_dir: bool,
+    /// Primary stream bytes (0 for directories).
+    pub size: u64,
+    /// `None` on volumes whose identities cannot be compared.
+    pub identity: Option<FileIdentity>,
+    pub times: Times,
+    pub attrs: Attrs,
+    pub reparse: Option<Reparse>,
+    pub stream_count: usize,
+}
+
+/// The in-memory fake file system behind the engine's invariant suite.
+pub struct FakeFs {
+    journals: BTreeMap<String, JournalStore>,
+    /// Normalized path (components joined with `/`) to entry.
+    nodes: BTreeMap<String, Node>,
+    /// Volume root (first component) to volume state.
+    volumes: BTreeMap<String, Volume>,
+    /// Every active hold; duplicates are allowed (separate opens).
+    holds: Vec<FileIdentity>,
+    calls: usize,
+    /// The call numbers at which `remove_via` ran, so tests can locate the
+    /// destructive boundary of a run.
+    remove_via_calls: Vec<usize>,
+    /// The call numbers of fixture writes a HOLD blocked (the real
+    /// `FILE_SHARE_READ` handle would refuse them). Tests use this to tell a
+    /// blocked mutation from one the operation saw.
+    blocked_writes: Vec<usize>,
+    arm: Option<Arm>,
+    mutation: Option<Mutation>,
+    /// Armed by [`FakeFs::crash_torn_journal`]; see [`Fs::journal_read`].
+    torn_tail: bool,
+    next_volume_id: u64,
+}
+
+impl Default for FakeFs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeFs {
+    /// An empty fake: no volumes, no entries, no journals, no holds, no arms.
+    pub fn new() -> Self {
+        Self {
+            journals: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            volumes: BTreeMap::new(),
+            holds: Vec::new(),
+            calls: 0,
+            remove_via_calls: Vec::new(),
+            blocked_writes: Vec::new(),
+            arm: None,
+            mutation: None,
+            torn_tail: false,
+            next_volume_id: 1,
+        }
+    }
+    // ---- mounting and fixtures (bypass the trait and the call counter) ----
+    /// Mount a volume at `root` (for example `"C:"`); paths whose first component
+    /// is `root` belong to it. The [`VolumeId`] comes from a deterministic
+    /// per-mount counter (1, 2, ...); the root directory is created as a fixture
+    /// entry. `free_bytes` is the free space of the *empty* volume; current free
+    /// space is that base minus every content byte in the tree, so copies
+    /// decrement, deletes restore, crashes recompute. Panics on fixture misuse.
+    pub fn mount(&mut self, root: &str, caps: VolumeCaps, free_bytes: u64) {
+        let norm = normalize(Path::new(root))
+            .unwrap_or_else(|| panic!("fake fixture: unusable mount root {root:?}"));
+        if self.volumes.contains_key(&norm) {
+            panic!("fake fixture: volume {norm} is already mounted");
+        }
+        let id = VolumeId(self.next_volume_id);
+        self.next_volume_id += 1;
+        self.volumes.insert(
+            norm.clone(),
+            Volume {
+                id,
+                caps,
+                base_free: free_bytes,
+                next_file: 0,
+            },
+        );
+        let identity = self.alloc_identity(&norm);
+        self.nodes.insert(norm.clone(), Node::dir(identity));
+    }
+    /// Create one directory; the parent must exist (panics on fixture misuse).
+    pub fn create_dir(&mut self, path: &str) {
+        let norm = fixture_norm(path);
+        let (parent, name) = split_last(&norm)
+            .unwrap_or_else(|| panic!("fake fixture: cannot create the volume root {path:?}"));
+        let parent_key = self
+            .resolve_norm(parent)
+            .unwrap_or_else(|| panic!("fake fixture: parent of {path:?} is missing"));
+        if !self.nodes.get(&parent_key).is_some_and(|n| n.is_dir) {
+            panic!("fake fixture: parent of {path:?} is not a directory");
+        }
+        if let Some(existing) = self.child_key(&parent_key, name) {
+            panic!("fake fixture: {path:?} already exists as {existing}");
+        }
+        self.insert_dir(&parent_key, name);
+    }
+    /// Create `path` and every missing directory above it (panics on misuse).
+    pub fn create_dir_all(&mut self, path: &str) {
+        let norm = fixture_norm(path);
+        let (root, rest) = split_root(&norm);
+        if !self.volumes.contains_key(root) {
+            panic!("fake fixture: no volume is mounted at {root}");
+        }
+        let mut cur = root.to_string();
+        for name in rest.split('/').filter(|n| !n.is_empty()) {
+            match self.child_key(&cur, name) {
+                Some(existing) => {
+                    if !self.nodes.get(&existing).is_some_and(|n| n.is_dir) {
+                        panic!("fake fixture: {path:?} runs through the file {existing}");
+                    }
+                    cur = existing;
+                }
+                None => cur = self.insert_dir(&cur, name),
+            }
+        }
+    }
+    /// Create a file with `contents`, durably (the snapshot is taken at once);
+    /// parents are created as needed, times are [`DEFAULT_TIMES`]. Panics on an
+    /// occupied name.
+    pub fn write_file(&mut self, path: &str, contents: Vec<u8>) {
+        let norm = fixture_norm(path);
+        let (parent, name) = split_last(&norm)
+            .unwrap_or_else(|| panic!("fake fixture: cannot write the volume root {path:?}"));
+        self.create_dir_all(parent);
+        let parent_key = self
+            .resolve_norm(parent)
+            .expect("fake fixture: parent vanished");
+        if let Some(existing) = self.child_key(&parent_key, name) {
+            panic!("fake fixture: {path:?} already exists as {existing}");
+        }
+        let identity = self.alloc_identity(volume_of_key(&parent_key));
+        let node = Node::file(
+            identity,
+            contents.clone(),
+            Some(contents),
+            DEFAULT_TIMES,
+            Attrs::default(),
+        );
+        self.nodes.insert(format!("{parent_key}/{name}"), node);
+    }
+    /// Replace a file's content, keeping its identity; the new content is
+    /// durable. Panics when the path is absent or a directory (fixture misuse).
+    /// Replace a file's content, keeping its identity; the new content is
+    /// durable. A path that no longer exists (the operation already deleted
+    /// it) is left alone. Panics on a directory.
+    pub fn overwrite_file(&mut self, path: &str, contents: Vec<u8>) {
+        let Some(key) = self.resolve_norm(&fixture_norm(path)) else {
+            return;
+        };
+        let node = self.nodes.get_mut(&key).expect("fake fixture: vanished");
+        if node.is_dir {
+            panic!("fake fixture: {path:?} is a directory");
+        }
+        if self.holds.contains(&node.identity) {
+            // The hold shares read only: the real handle refuses the write
+            // (PLAN §5.4), so the fixture records the block and does nothing.
+            self.blocked_writes.push(self.calls);
+            return;
+        }
+        node.content = contents.clone();
+        node.durable = Some(contents);
+    }
+    /// Set an entry's times (file or directory); panics when unresolvable.
+    pub fn set_times(&mut self, path: &str, times: Times) {
+        let node = self
+            .nodes
+            .get_mut(&self.fixture_key(path))
+            .unwrap_or_else(|| panic!("fake fixture: {path:?} vanished"));
+        node.times = times;
+    }
+    /// Set attributes wholesale; directories keep the [`Attrs::DIRECTORY`] bit.
+    pub fn set_attrs(&mut self, path: &str, attrs: Attrs) {
+        let node = self
+            .nodes
+            .get_mut(&self.fixture_key(path))
+            .unwrap_or_else(|| panic!("fake fixture: {path:?} vanished"));
+        node.attrs = attrs.union(if node.is_dir {
+            Attrs::DIRECTORY
+        } else {
+            Attrs::default()
+        });
+    }
+    /// Mark an entry as a reparse point (replaces any prior tag).
+    pub fn set_reparse(&mut self, path: &str, reparse: Reparse) {
+        let node = self
+            .nodes
+            .get_mut(&self.fixture_key(path))
+            .unwrap_or_else(|| panic!("fake fixture: {path:?} vanished"));
+        node.reparse = Some(reparse);
+    }
+    /// Add one named stream to a file; panics when the path is not a file, the
+    /// volume cannot hold named streams, or the stream name already exists.
+    pub fn add_stream(&mut self, path: &str, name: &str, bytes: Vec<u8>) {
+        let key = self.fixture_key(path);
+        let named_streams_ok = self.caps_of_key(&key).named_streams;
+        let node = self
+            .nodes
+            .get_mut(&key)
+            .unwrap_or_else(|| panic!("fake fixture: {path:?} vanished"));
+        if node.is_dir {
+            panic!("fake fixture: {path:?} is not a file");
+        }
+        if !named_streams_ok {
+            panic!("fake fixture: the volume of {path:?} cannot hold named streams");
+        }
+        if node.streams.iter().any(|(n, _)| n == name) {
+            panic!("fake fixture: stream {name:?} already exists on {path:?}");
+        }
+        let pos = node.streams.partition_point(|(n, _)| n.as_str() < name);
+        node.streams.insert(pos, (name.to_string(), bytes));
+    }
+    // ---- fault injection ----
+    /// Arm a one-shot failure at trait call `call`: that call then fails with
+    /// `io::Error::other(...)` before mutating anything; arming replaces it.
+    pub fn fail_at(&mut self, call: usize) {
+        self.arm = Some(Arm::Fail(call));
+    }
+    /// Close a journal as a process exit does: the lock goes away and pending
+    /// lines are lost unless flushed. Panics when the store is absent.
+    pub fn close_journal(&mut self, path: &str) {
+        let key = fixture_norm(path);
+        match self.journals.get_mut(&key) {
+            Some(store) => {
+                store.pending.clear();
+                store.locked = false;
+            }
+            None => panic!("fake fixture: no journal at {path:?}"),
+        }
+    }
+    /// Arm a one-shot mid-run mutation: when trait call `at_call` completes
+    /// (either result), `apply` runs against the fake. This drives the
+    /// acceptance scenarios where the world moves while the operation is in
+    /// flight — a source swapped between its copy and its deletion, a parent
+    /// exchanged for a fresh directory — on one thread. Fixture helper; the
+    /// closure runs outside the fault and counter machinery.
+    pub fn mutate_at<F: FnOnce(&mut FakeFs) + 'static>(&mut self, at_call: usize, apply: F) {
+        self.mutation = Some(Mutation {
+            at_call,
+            apply: Box::new(apply),
+        });
+    }
+
+    /// Replace a path's file with a NEW inode carrying `contents` (a new
+    /// identity, durable): the model of a different file taking the name.
+    /// A path that no longer exists (the operation already deleted it) is
+    /// left alone: there is nothing to swap. Panics on a directory.
+    pub fn replace_file(&mut self, path: &str, contents: Vec<u8>) {
+        let Some(key) = self.resolve_norm(&fixture_norm(path)) else {
+            return;
+        };
+        if self.nodes.get(&key).is_some_and(|node| node.is_dir) {
+            panic!("fake fixture: {path:?} is a directory");
+        }
+        let held = self
+            .nodes
+            .get(&key)
+            .is_some_and(|node| self.holds.contains(&node.identity));
+        if held {
+            // The hold shares read only: the swap cannot get through.
+            self.blocked_writes.push(self.calls);
+            return;
+        }
+        let volume = volume_of_key(&key).to_string();
+        let identity = self.alloc_identity(&volume);
+        let node = self.nodes.get_mut(&key).expect("fake fixture: vanished");
+        node.identity = identity;
+        node.content = contents.clone();
+        node.durable = Some(contents);
+    }
+
+    /// Exchange a directory for a fresh one with a NEW identity (the model
+    /// of a destination parent swapped for another folder, review §6 gate
+    /// 16). Children do not survive the swap. Panics on fixture misuse.
+    pub fn reidentity_dir(&mut self, path: &str) {
+        let key = self.fixture_key(path);
+        let prefix = format!("{key}/");
+        let mut subtree = vec![key.clone()];
+        subtree.extend(
+            self.nodes
+                .range(prefix.clone()..)
+                .take_while(|(child, _)| child.starts_with(prefix.as_str()))
+                .map(|(child, _)| child.clone()),
+        );
+        for child in subtree {
+            self.nodes.remove(&child);
+        }
+        let volume = volume_of_key(&key).to_string();
+        let identity = self.alloc_identity(&volume);
+        self.nodes.insert(key, Node::dir(identity));
+    }
+
+    /// Take back an armed fault (crash or failure). Post-run helpers call this
+    /// so a fault the run never reached cannot fire inside a helper.
+    /// The call numbers at which [`Fs::remove_via`] ran: the destructive
+    /// boundaries of a run, for tests that must know where the world may
+    /// no longer move.
+    pub fn remove_via_calls(&self) -> &[usize] {
+        &self.remove_via_calls
+    }
+
+    /// The call numbers of fixture writes a hold blocked: the operation
+    /// never saw those contents, exactly as a real sharing handle would
+    /// refuse them.
+    pub fn blocked_writes(&self) -> &[usize] {
+        &self.blocked_writes
+    }
+
+    pub fn disarm(&mut self) {
+        self.arm = None;
+        self.mutation = None;
+    }
+    /// Arm a one-shot crash at trait call `call`: the counted call executes
+    /// normally, then [`FakeFs::crash`] runs immediately (own errors included).
+    pub fn crash_at(&mut self, call: usize) {
+        self.arm = Some(Arm::Crash(call));
+    }
+    /// Model power loss; see the module documentation for the full model. A
+    /// fresh crash starts with an intact journal tail; re-arm a torn tail with
+    /// [`FakeFs::crash_torn_journal`] afterwards.
+    pub fn crash(&mut self) {
+        for node in self.nodes.values_mut() {
+            if node.is_dir {
+                continue;
+            }
+            node.content = node.durable.take().unwrap_or_default();
+            let durable_streams = node.durable_streams.take();
+            for (name, content) in &mut node.streams {
+                let kept = durable_streams
+                    .as_ref()
+                    .and_then(|d| d.iter().find(|(n, _)| *n == *name))
+                    .map(|(_, c)| c.len())
+                    .unwrap_or(0);
+                content.truncate(kept);
+            }
+        }
+        for store in self.journals.values_mut() {
+            store.pending.clear();
+            store.locked = false;
+        }
+        self.holds.clear();
+        self.torn_tail = false;
+    }
+    /// Arm the torn-tail flag: [`Fs::journal_read`] then truncates the last
+    /// durable line to half its bytes in the returned data (the store keeps
+    /// the full line, so repeated reads stay stable). Call after a crash.
+    pub fn crash_torn_journal(&mut self) {
+        self.torn_tail = true;
+    }
+    // ---- introspection for the invariant suite ----
+    /// How many counted [`Fs`] trait calls have been made so far.
+    pub fn calls(&self) -> usize {
+        self.calls
+    }
+    /// How many durable lines the journal at `path` holds (0 when none exists).
+    pub fn journal_durable_line_count(&self, path: &Path) -> usize {
+        normalize(path)
+            .and_then(|key| self.journals.get(&key))
+            .map_or(0, |store| store.durable.len())
+    }
+    /// The whole tree as path-sorted entries; volume roots included.
+    pub fn tree(&self) -> Vec<FakePathInfo> {
+        self.nodes
+            .iter()
+            .map(|(key, node)| {
+                let info = self.info_of(key);
+                FakePathInfo {
+                    path: key.clone(),
+                    is_dir: info.is_dir(),
+                    size: info.size,
+                    identity: info.identity,
+                    times: info.times,
+                    attrs: info.attrs,
+                    reparse: info.reparse,
+                    stream_count: node.streams.len(),
+                }
+            })
+            .collect()
+    }
+    /// A file's visible content; `None` for directories and absent paths.
+    pub fn contents(&self, path: &Path) -> Option<Vec<u8>> {
+        let node = self.nodes.get(&self.resolve(path)?)?;
+        if node.is_dir {
+            return None;
+        }
+        Some(node.content.clone())
+    }
+    /// A file's durable snapshot; `None` if absent, a directory, or never flushed.
+    pub fn durable_contents(&self, path: &Path) -> Option<Vec<u8>> {
+        let node = self.nodes.get(&self.resolve(path)?)?;
+        if node.is_dir {
+            return None;
+        }
+        node.durable.clone()
+    }
+    /// How many holds are active right now; a crash clears them all.
+    pub fn holds_active(&self) -> usize {
+        self.holds.len()
+    }
+    /// The derived free space at `root` (`None` when unmounted).
+    pub fn volume_free(&self, root: &str) -> Option<u64> {
+        let norm = normalize(Path::new(root))?;
+        let (vol_root, _) = split_root(&norm);
+        let base = self.volumes.get(vol_root)?.base_free;
+        Some(base.saturating_sub(self.used_bytes(vol_root)))
+    }
+    // ---- internals ----
+    /// Advance the counter and apply the armed fault: a Fail returns before the
+    /// work, a Crash runs after it (even on the work's own error).
+    fn guarded<T>(&mut self, op: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
+        self.calls += 1;
+        let mutation = self
+            .mutation
+            .take_if(|m| m.at_call == self.calls)
+            .map(|m| m.apply);
+        if mutation.is_none()
+            && !matches!(&self.arm, Some(Arm::Fail(n)) if *n == self.calls)
+            && !matches!(&self.arm, Some(Arm::Crash(n)) if *n == self.calls)
+        {
+            return op(self);
+        }
+        if let Some(apply) = mutation {
+            // The call runs first (either result); the world then moves.
+            let out = op(self);
+            let apply = apply;
+            apply(self);
+            return out;
+        }
+        let arm = self.arm.take();
+        if matches!(arm, Some(Arm::Fail(_))) {
+            return Err(io::Error::other(format!(
+                "injected failure at call {}",
+                self.calls
+            )));
+        }
+        let out = op(self)?;
+        self.crash();
+        Ok(out)
+    }
+    /// Allocate the next identity on a volume; never reused, even after deletes.
+    fn alloc_identity(&mut self, root: &str) -> FileIdentity {
+        let vol = self
+            .volumes
+            .get_mut(root)
+            .expect("fake: entry outside the mounted volumes");
+        vol.next_file += 1;
+        FileIdentity {
+            volume: vol.id,
+            file: vol.next_file,
+        }
+    }
+    fn caps_of_key(&self, key: &str) -> &VolumeCaps {
+        &self.volumes[volume_of_key(key)].caps
+    }
+    /// Insert a directory under an existing directory key; returns its key.
+    fn insert_dir(&mut self, dir_key: &str, name: &str) -> String {
+        let identity = self.alloc_identity(volume_of_key(dir_key));
+        let key = format!("{dir_key}/{name}");
+        self.nodes.insert(key.clone(), Node::dir(identity));
+        key
+    }
+    /// The stored key of `dir`'s child `name`, honouring case rules; occupancy check.
+    fn child_key(&self, dir_key: &str, name: &str) -> Option<String> {
+        let prefix = format!("{dir_key}/");
+        let sensitive = self.caps_of_key(dir_key).case_sensitive_dirs;
+        for key in self.nodes.keys() {
+            let Some(rest) = key.strip_prefix(prefix.as_str()) else {
+                continue;
+            };
+            let hit = !sensitive && rest.eq_ignore_ascii_case(name) || sensitive && rest == name;
+            if hit {
+                return Some(key.clone());
+            }
+        }
+        None
+    }
+    /// Resolve a normalized path to its stored key; files hide what is below them.
+    fn resolve_norm(&self, norm: &str) -> Option<String> {
+        let (root, rest) = split_root(norm);
+        if !self.volumes.contains_key(root) {
+            return None;
+        }
+        let mut cur = root.to_string();
+        for name in rest.split('/').filter(|n| !n.is_empty()) {
+            cur = self.child_key(&cur, name)?;
+        }
+        Some(cur)
+    }
+    fn resolve(&self, path: &Path) -> Option<String> {
+        self.resolve_norm(&normalize(path)?)
+    }
+    /// Resolve `path`'s parent to its stored key plus the final component as
+    /// spelled. `None` for unusable paths or a missing parent.
+    fn resolve_parent(&self, path: &Path) -> Option<(String, String)> {
+        let norm = normalize(path)?;
+        let (parent, name) = split_last(&norm)?;
+        let parent_key = self.resolve_norm(parent)?;
+        Some((parent_key, name.to_string()))
+    }
+    /// The stored key a fixture path resolves to, panicking otherwise.
+    fn fixture_key(&self, path: &str) -> String {
+        let norm = fixture_norm(path);
+        self.resolve_norm(&norm)
+            .unwrap_or_else(|| panic!("fake fixture: {path:?} does not resolve"))
+    }
+    /// Every content byte held on a volume; directories hold nothing.
+    fn used_bytes(&self, root: &str) -> u64 {
+        let mut total = 0u64;
+        for (key, node) in &self.nodes {
+            if volume_of_key(key) == root && !node.is_dir {
+                let streams: u64 = node.streams.iter().map(|(_, c)| c.len() as u64).sum();
+                total += node.content.len() as u64 + streams;
+            }
+        }
+        total
+    }
+    /// The metadata one entry shows across the [`Fs`] boundary.
+    fn info_of(&self, key: &str) -> FileInfo {
+        let node = &self.nodes[key];
+        let caps = self.caps_of_key(key);
+        let mut size = node.content.len() as u64;
+        if node.is_dir {
+            size = 0;
+        }
+        FileInfo {
+            identity: visible_identity(node.identity, caps),
+            size,
+            alt_stream_bytes: node.streams.iter().map(|(_, c)| c.len() as u64).sum(),
+            has_alt_streams: !node.streams.is_empty(),
+            times: node.times,
+            attrs: node.attrs,
+            reparse: node.reparse,
+        }
+    }
+    /// Move an entry (and any subtree) to a new key; identities travel unchanged.
+    fn move_subtree(&mut self, from_key: &str, to_key: &str) {
+        let prefix = format!("{from_key}/");
+        let keys: Vec<String> = self
+            .nodes
+            .range(from_key.to_string()..)
+            .map(|(k, _)| k.clone())
+            .take_while(|k| k == from_key || k.starts_with(prefix.as_str()))
+            .collect();
+        for key in keys {
+            let node = self.nodes.remove(&key).expect("fake: key vanished");
+            let new_key = if key == from_key {
+                to_key.to_string()
+            } else {
+                format!("{to_key}/{}", &key[from_key.len() + 1..])
+            };
+            self.nodes.insert(new_key, node);
+        }
+    }
+    /// The open, locked journal store at `path`; `journal not open` otherwise.
+    fn journal_store_mut(&mut self, path: &Path) -> io::Result<&mut JournalStore> {
+        let key = normalize(path).ok_or_else(not_found)?;
+        match self.journals.get_mut(&key) {
+            Some(store) if store.locked => Ok(store),
+            _ => Err(io::Error::other("journal not open")),
+        }
+    }
+    // ---- trait work, one `*_impl` per counted call ----
+    fn stat_impl(&mut self, path: &Path) -> io::Result<FileInfo> {
+        let key = self.resolve(path).ok_or_else(not_found)?;
+        Ok(self.info_of(&key))
+    }
+    fn read_dir_impl(&mut self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        let key = self.resolve(path).ok_or_else(not_found)?;
+        if !self.nodes.get(&key).is_some_and(|n| n.is_dir) {
+            return Err(not_found());
+        }
+        let prefix = format!("{key}/");
+        let entries = self
+            .nodes
+            .range(prefix.clone()..)
+            .take_while(|(child, _)| child.starts_with(&prefix))
+            // Direct children only: a descendant's remainder carries a
+            // separator and belongs to a deeper directory.
+            .filter(|(child, _)| !child[prefix.len()..].contains('/'))
+            .map(|(child, _)| DirEntry {
+                name: child[prefix.len()..].to_string(),
+                info: self.info_of(child),
+            })
+            .collect();
+        Ok(entries)
+    }
+    fn volume_impl(&mut self, path: &Path) -> io::Result<VolumeInfo> {
+        let norm = normalize(path).ok_or_else(not_found)?;
+        let (root, _) = split_root(&norm);
+        let vol = self.volumes.get(root).ok_or_else(not_found)?;
+        let free = vol.base_free.saturating_sub(self.used_bytes(root));
+        Ok(VolumeInfo {
+            id: vol.id,
+            free_bytes: free,
+            caps: vol.caps,
+        })
+    }
+    fn fingerprint_impl(&mut self, path: &Path) -> io::Result<ContentFingerprint> {
+        let key = self.resolve(path).ok_or_else(not_found)?;
+        let node = self.nodes.get(&key).expect("fake: resolved key vanished");
+        if node.is_dir {
+            return Err(io::Error::other("is a directory"));
+        }
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv_bytes(&mut hash, b"F");
+        fnv_bytes(&mut hash, &node.content.len().to_le_bytes());
+        fnv_bytes(&mut hash, &node.content);
+        for (name, bytes) in &node.streams {
+            fnv_bytes(&mut hash, name.as_bytes());
+            fnv_bytes(&mut hash, &[0xFF]);
+            fnv_bytes(&mut hash, &bytes.len().to_le_bytes());
+            fnv_bytes(&mut hash, bytes);
+        }
+        Ok(ContentFingerprint(hash.to_be_bytes().to_vec()))
+    }
+    fn create_dir_impl(&mut self, path: &Path) -> io::Result<FileIdentity> {
+        let norm = normalize(path).ok_or_else(not_found)?;
+        if self.volumes.contains_key(&norm) {
+            return Err(already_exists("name is taken"));
+        }
+        let (parent_key, name) = self.resolve_parent(path).ok_or_else(not_found)?;
+        if !self.nodes.get(&parent_key).is_some_and(|n| n.is_dir) {
+            return Err(not_found());
+        }
+        if self.child_key(&parent_key, &name).is_some() {
+            return Err(already_exists("name is taken"));
+        }
+        let identity = self.alloc_identity(volume_of_key(&parent_key));
+        self.nodes
+            .insert(format!("{parent_key}/{name}"), Node::dir(identity));
+        Ok(identity)
+    }
+    fn copy_file_impl(
+        &mut self,
+        source: &Path,
+        destination: &Path,
+        progress: &mut dyn CopyProgress,
+    ) -> io::Result<()> {
+        let src_key = self.resolve(source).ok_or_else(not_found)?;
+        let src = self.nodes.get(&src_key).ok_or_else(not_found)?;
+        if src.reparse.is_some() {
+            return Err(io::Error::other("fake cannot copy reparse points"));
+        }
+        if src.is_dir {
+            return Err(io::Error::other("is a directory"));
+        }
+        let content = src.content.clone();
+        let streams = src.streams.clone();
+        let (times, attrs) = (src.times, src.attrs);
+        let (parent_key, name) = self.resolve_parent(destination).ok_or_else(not_found)?;
+        if !self.nodes.get(&parent_key).is_some_and(|n| n.is_dir) {
+            return Err(not_found());
+        }
+        if self.child_key(&parent_key, &name).is_some() {
+            return Err(already_exists("destination exists"));
+        }
+        let dest_root = volume_of_key(&parent_key).to_string();
+        let identity = self.alloc_identity(&dest_root);
+        let dest_key = format!("{parent_key}/{name}");
+        self.nodes.insert(
+            dest_key.clone(),
+            Node::file(identity, Vec::new(), None, times, attrs),
+        );
+        // The destination identity comes from the destination handle when the
+        // first stream starts (PLAN §5.4): report it before any progress step.
+        progress.destination_identity(identity);
+        let total = content.len() as u64;
+        let mut cancelled = false;
+        let mut copied = 0u64;
+        if total == 0 {
+            progress.progress(0, 0);
+            cancelled = progress.flow() == Flow::Cancel;
+        }
+        for chunk in content.chunks(CHUNK) {
+            if let Some(node) = self.nodes.get_mut(&dest_key) {
+                node.content.extend_from_slice(chunk);
+            }
+            copied += chunk.len() as u64;
+            progress.progress(copied, total);
+            if progress.flow() == Flow::Cancel {
+                cancelled = true;
+                break;
+            }
+        }
+        if cancelled {
+            // `COPYFILE2_PROGRESS_CANCEL` deletes the partial destination.
+            self.nodes.remove(&dest_key);
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "copy cancelled"));
+        }
+        if self.volumes[&dest_root].caps.named_streams
+            && !streams.is_empty()
+            && let Some(node) = self.nodes.get_mut(&dest_key)
+        {
+            node.streams = streams;
+        }
+        Ok(())
+    }
+    fn rename_noreplace_impl(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        let from_key = self.resolve(from).ok_or_else(not_found)?;
+        let to_norm = normalize(to).ok_or_else(not_found)?;
+        if volume_of_key(&from_key) != volume_of_key(&to_norm) {
+            return Err(io::Error::other("cannot rename across volumes"));
+        }
+        let (to_parent, to_name) = split_last(&to_norm).ok_or_else(not_found)?;
+        let to_parent_key = self.resolve_norm(to_parent).ok_or_else(not_found)?;
+        if !self.nodes.get(&to_parent_key).is_some_and(|n| n.is_dir) {
+            return Err(not_found());
+        }
+        let conflict = self
+            .child_key(&to_parent_key, to_name)
+            .is_some_and(|existing| existing != from_key);
+        if conflict {
+            return Err(already_exists("destination exists"));
+        }
+        // The target is the entry itself: allowed, so a case-only rename can
+        // re-store the name with new casing.
+        let held = self.nodes[&from_key].identity;
+        if self.holds.contains(&held) {
+            return Err(io::Error::other("file is held"));
+        }
+        let to_key = format!("{to_parent_key}/{to_name}");
+        if to_key == from_key {
+            return Ok(());
+        }
+        if to_key.starts_with(&format!("{from_key}/")) {
+            return Err(io::Error::other("cannot rename a directory into itself"));
+        }
+        self.move_subtree(&from_key, &to_key);
+        Ok(())
+    }
+    fn flush_impl(&mut self, path: &Path) -> io::Result<()> {
+        let key = self.resolve(path).ok_or_else(not_found)?;
+        let node = self.nodes.get_mut(&key).ok_or_else(not_found)?;
+        // A flush on a directory is a harmless no-op: nothing dirty to push.
+        if node.is_dir {
+            return Ok(());
+        }
+        if self.holds.contains(&node.identity) {
+            return Err(io::Error::other("file is held"));
+        }
+        node.durable = Some(node.content.clone());
+        node.durable_streams = Some(node.streams.clone());
+        Ok(())
+    }
+    fn hold_impl(&mut self, path: &Path) -> io::Result<Hold> {
+        let key = self.resolve(path).ok_or_else(not_found)?;
+        let identity = self.nodes[&key].identity;
+        self.holds.push(identity);
+        Ok(Hold { identity })
+    }
+    fn remove_via_impl(&mut self, hold: &Hold) -> io::Result<()> {
+        self.remove_via_calls.push(self.calls);
+        // Find the inode by identity: an entry retargeted to another inode stays
+        // untouched; the hold, and any other hold on the inode, is released.
+        let key = self
+            .nodes
+            .iter()
+            .find(|(_, node)| node.identity == hold.identity)
+            .map(|(k, _)| (*k).clone());
+        self.holds.retain(|h| *h != hold.identity);
+        let Some(key) = key else {
+            return Err(not_found());
+        };
+        let prefix = format!("{key}/");
+        self.nodes.remove(&key);
+        let subtree: Vec<String> = self
+            .nodes
+            .range(key.clone()..)
+            .map(|(k, _)| k.clone())
+            .take_while(|k| k.starts_with(prefix.as_str()))
+            .collect();
+        for k in subtree {
+            self.nodes.remove(&k);
+        }
+        Ok(())
+    }
+    fn remove_dir_if_empty_impl(&mut self, path: &Path) -> io::Result<()> {
+        let key = self.resolve(path).ok_or_else(not_found)?;
+        let node = self.nodes.get(&key).ok_or_else(not_found)?;
+        if !node.is_dir {
+            return Err(not_found());
+        }
+        if self.holds.contains(&node.identity) {
+            return Err(io::Error::other("file is held"));
+        }
+        let prefix = format!("{key}/");
+        if self.nodes.keys().any(|k| k.starts_with(&prefix)) {
+            return Err(io::Error::new(
+                io::ErrorKind::DirectoryNotEmpty,
+                "directory not empty",
+            ));
+        }
+        self.nodes.remove(&key);
+        Ok(())
+    }
+    fn set_dir_times_impl(&mut self, path: &Path, times: Times) -> io::Result<()> {
+        let key = self.resolve(path).ok_or_else(not_found)?;
+        let node = self.nodes.get_mut(&key).ok_or_else(not_found)?;
+        if !node.is_dir {
+            return Err(io::Error::other("not a directory"));
+        }
+        node.times = times;
+        Ok(())
+    }
+    fn journal_open_impl(&mut self, path: &Path) -> io::Result<()> {
+        let key = normalize(path).ok_or_else(not_found)?;
+        if self.journals.get(&key).is_some_and(|store| store.locked) {
+            return Err(already_exists("journal already open"));
+        }
+        // A store whose lock died with a process re-opens; appends continue.
+        self.journals.entry(key).or_default().locked = true;
+        Ok(())
+    }
+    fn journal_append_impl(&mut self, path: &Path, line: &[u8]) -> io::Result<()> {
+        self.journal_store_mut(path)?.pending.push(line.to_vec());
+        Ok(())
+    }
+    fn journal_flush_impl(&mut self, path: &Path) -> io::Result<()> {
+        let store = self.journal_store_mut(path)?;
+        store.durable.append(&mut store.pending);
+        Ok(())
+    }
+    fn journal_read_impl(&mut self, path: &Path) -> io::Result<Vec<Vec<u8>>> {
+        let key = normalize(path).ok_or_else(not_found)?;
+        let Some(store) = self.journals.get(&key) else {
+            return Err(not_found());
+        };
+        let mut lines = store.durable.clone();
+        if self.torn_tail
+            && let Some(last) = lines.last_mut()
+        {
+            let half = last.len() / 2;
+            last.truncate(half);
+        }
+        // A same-process read sees the unflushed pending lines too.
+        lines.extend(store.pending.iter().cloned());
+        Ok(lines)
+    }
+}
+/// Every disk call, counted and guarded: faults fire before any mutation.
+impl Fs for FakeFs {
+    fn stat(&mut self, path: &Path) -> io::Result<FileInfo> {
+        self.guarded(|fs| fs.stat_impl(path))
+    }
+    fn read_dir(&mut self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        self.guarded(|fs| fs.read_dir_impl(path))
+    }
+    fn volume(&mut self, path: &Path) -> io::Result<VolumeInfo> {
+        self.guarded(|fs| fs.volume_impl(path))
+    }
+    fn fingerprint(&mut self, path: &Path) -> io::Result<ContentFingerprint> {
+        self.guarded(|fs| fs.fingerprint_impl(path))
+    }
+    fn create_dir(&mut self, path: &Path) -> io::Result<FileIdentity> {
+        self.guarded(|fs| fs.create_dir_impl(path))
+    }
+    fn copy_file(
+        &mut self,
+        source: &Path,
+        destination: &Path,
+        progress: &mut dyn CopyProgress,
+    ) -> io::Result<()> {
+        self.guarded(|fs| fs.copy_file_impl(source, destination, progress))
+    }
+    fn rename_noreplace(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.guarded(|fs| fs.rename_noreplace_impl(from, to))
+    }
+    fn flush(&mut self, path: &Path) -> io::Result<()> {
+        self.guarded(|fs| fs.flush_impl(path))
+    }
+    fn hold(&mut self, path: &Path) -> io::Result<Hold> {
+        self.guarded(|fs| fs.hold_impl(path))
+    }
+    fn remove_via(&mut self, hold: &Hold) -> io::Result<()> {
+        self.guarded(|fs| fs.remove_via_impl(hold))
+    }
+    /// Not counted (releasing cannot fail); releasing an already-consumed hold —
+    /// via [`Fs::remove_via`] or a crash — or releasing twice is a no-op.
+    fn release_hold(&mut self, hold: Hold) {
+        self.holds.retain(|h| *h != hold.identity);
+    }
+    fn remove_dir_if_empty(&mut self, path: &Path) -> io::Result<()> {
+        self.guarded(|fs| fs.remove_dir_if_empty_impl(path))
+    }
+    fn set_dir_times(&mut self, path: &Path, times: Times) -> io::Result<()> {
+        self.guarded(|fs| fs.set_dir_times_impl(path, times))
+    }
+    fn journal_open(&mut self, path: &Path) -> io::Result<()> {
+        self.guarded(|fs| fs.journal_open_impl(path))
+    }
+    fn journal_append(&mut self, path: &Path, line: &[u8]) -> io::Result<()> {
+        self.guarded(|fs| fs.journal_append_impl(path, line))
+    }
+    fn journal_flush(&mut self, path: &Path) -> io::Result<()> {
+        self.guarded(|fs| fs.journal_flush_impl(path))
+    }
+    fn journal_read(&mut self, path: &Path) -> io::Result<Vec<Vec<u8>>> {
+        self.guarded(|fs| fs.journal_read_impl(path))
+    }
+}
+
+/// Normalize a path into the fake's canonical form: components joined with `/`;
+/// prefixes stay their own first component, `.` and the root drop, `..` refuses.
+fn normalize(path: &Path) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => return None,
+            Component::RootDir | Component::CurDir => {}
+            component => parts.push(component.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// Split a normalized path into its volume root and the rest of the path.
+fn split_root(norm: &str) -> (&str, &str) {
+    match norm.split_once('/') {
+        Some((root, rest)) => (root, rest),
+        None => (norm, ""),
+    }
+}
+
+/// Split a normalized path into parent path and final component.
+fn split_last(norm: &str) -> Option<(&str, &str)> {
+    let idx = norm.rfind('/')?;
+    Some((&norm[..idx], &norm[idx + 1..]))
+}
+
+/// The volume root a stored key or normalized path belongs to.
+fn volume_of_key(key: &str) -> &str {
+    match key.split_once('/') {
+        Some((root, _)) => root,
+        None => key,
+    }
+}
+
+/// `None` exactly where the volume's identities cannot be compared.
+fn visible_identity(identity: FileIdentity, caps: &VolumeCaps) -> Option<FileIdentity> {
+    caps.identity_comparable.then_some(identity)
+}
+
+/// Absorb bytes into an FNV-1a 64-bit hash.
+fn fnv_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+}
+
+/// The error every absent path produces.
+fn not_found() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "no such entry")
+}
+
+fn already_exists(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, message)
+}
+
+/// The normalized form a fixture path must have, panicking otherwise.
+fn fixture_norm(path: &str) -> String {
+    normalize(Path::new(path)).unwrap_or_else(|| panic!("fake fixture: unusable path {path:?}"))
+}

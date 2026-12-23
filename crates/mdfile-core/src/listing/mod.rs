@@ -43,6 +43,7 @@ pub use mdshared_app::dirlist::{Column, CompactEntry, CompactView, Sort};
 mod rows;
 use rows::StreamBuffer;
 pub use rows::{Remap, Snapshot};
+
 mod views;
 use mdshared_app::dirwatch::Signal;
 use std::io;
@@ -887,6 +888,19 @@ where
     dropped_stale_events: usize,
 }
 
+/// Read-only source for a suspended selection, never a committed listing.
+pub struct StreamRows(StreamBuffer);
+
+impl StreamRows {
+    pub fn name(&self, index: usize) -> Option<&std::ffi::OsStr> {
+        self.0.entry(index).map(|entry| entry.name)
+    }
+
+    pub fn path_at(&self, index: usize) -> Option<std::path::PathBuf> {
+        self.0.path_at(index)
+    }
+}
+
 impl<R, W> PaneListing<R, W, AlwaysReachable>
 where
     R: FolderReader,
@@ -1248,23 +1262,30 @@ where
         } else {
             // Removal or ambiguous topology is not permission to open a new
             // mapping. Retire every source of results before returning to input.
-            self.bump_generation();
-            self.cancel_active_read();
-            self.clear_watch();
-            self.cancel_view();
-            self.previous = None;
-            self.listing = None;
-            self.phase = PanePhase::Failed(ListingError {
-                location: target,
-                kind: ListingErrorKind::DriveChanged,
-                summary: "Drive changed or disconnected. Press F5 to reopen.".into(),
-                system_message: None,
-                cached_failure: false,
-                offer_network_settings: false,
-                offer_open_in_explorer: false,
-            });
+            self.show_retired(target);
         }
         true
+    }
+
+    /// Also used when rebuilding an evicted tab. Present the same failed
+    /// generation without admitting a read against the replacement volume.
+    pub fn show_retired(&mut self, target: Location) {
+        self.bump_generation();
+        self.cancel_active_read();
+        self.clear_watch();
+        self.cancel_view();
+        self.target_view.show_hidden = false;
+        self.previous = None;
+        self.listing = None;
+        self.phase = PanePhase::Failed(ListingError {
+            location: target,
+            kind: ListingErrorKind::DriveChanged,
+            summary: "Drive changed or disconnected. Press F5 to reopen.".into(),
+            system_message: None,
+            cached_failure: false,
+            offer_network_settings: false,
+            offer_open_in_explorer: false,
+        });
     }
 
     /// Apply a visibility choice to the incoming generation only. During the quiet interval
@@ -1305,6 +1326,48 @@ where
     /// Retry never implicitly opens a replacement. F5 uses `refresh_visible`.
     pub fn retry(&mut self, now: Instant) -> ListingUpdate {
         self.refresh(now)
+    }
+
+    /// Suspend a hidden tab without running Escape's rollback I/O. A foreground
+    /// scan returns to Idle: the host owns its destination and must restart it
+    /// when shown. Refreshes keep committed rows and resume on the next poll.
+    pub fn suspend_reads(&mut self, now: Instant) -> bool {
+        self.suspend_with_rows(now).is_some()
+    }
+
+    /// Move arrival-order rows out before cancellation so a caller can
+    /// pack native names off-thread. The buffer has no reader or permit.
+    pub fn suspend_with_rows(&mut self, now: Instant) -> Option<StreamRows> {
+        if self.phase.is_loading() {
+            let rows = self
+                .active_read
+                .as_mut()
+                .map(|read| std::mem::take(&mut read.stream))
+                .unwrap_or_default();
+            self.cancel_active_read();
+            self.clear_watch();
+            self.cancel_view();
+            self.bump_generation();
+            self.phase = PanePhase::Idle;
+            self.previous = None;
+            self.listing = None;
+            return Some(StreamRows(rows));
+        }
+        if self.active_read.is_some() {
+            self.cancel_active_read();
+            self.dirty = false;
+            self.refresh_retry = Some(now);
+        }
+        // Hidden time must not be charged to a pending watch registration.
+        if let Some(pending) = self.pending_watch.take() {
+            let attempt = pending.attempt;
+            self.abandon_pending_watch(pending);
+            self.watch_status = WatchStatus::WaitingForSlot {
+                next_attempt: attempt,
+                next_check_at: now,
+            };
+        }
+        None
     }
 
     /// Cancels an in-flight load ([`PanePhase::Loading`] or [`PanePhase::Streaming`]).

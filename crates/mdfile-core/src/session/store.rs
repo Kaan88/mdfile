@@ -1,4 +1,5 @@
-use super::{Preferences, Snapshot, Tab, codec};
+use super::{Preferences, Snapshot, Tab, TabSession, codec};
+use crate::state::TabDescriptor;
 use mdshared_app::settings;
 use std::{
     fs::{self, File},
@@ -6,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread,
@@ -65,19 +67,75 @@ fn lock_writer(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn wait<T>(rx: &Receiver<io::Result<T>>, budget: Duration) -> io::Result<T> {
+// A breadcrumb only: no other worker data is published through this byte.
+#[derive(Clone, Default)]
+struct OpenTrace(Option<Arc<AtomicU8>>);
+
+impl OpenTrace {
+    const READING: u8 = 1;
+    const DECODING: u8 = 2;
+    const SENDING: u8 = 3;
+
+    fn new(enabled: bool) -> Self {
+        Self(enabled.then(|| Arc::new(AtomicU8::new(0))))
+    }
+
+    fn mark(&self, phase: u8) {
+        if let Some(last) = &self.0 {
+            last.store(phase, Ordering::Relaxed);
+        }
+    }
+
+    fn load(
+        &self,
+        load: impl FnOnce() -> io::Result<Option<String>>,
+        validate: fn(&str) -> bool,
+    ) -> io::Result<(Option<String>, TabSession)> {
+        self.mark(Self::READING);
+        let initial = load().and_then(|raw| {
+            let snapshot = match &raw {
+                None => TabSession::default(),
+                Some(text) => {
+                    self.mark(Self::DECODING);
+                    codec::decode(text, validate).ok_or(ErrorKind::InvalidData)?
+                }
+            };
+            Ok((raw, snapshot))
+        });
+        self.mark(Self::SENDING);
+        initial
+    }
+
+    fn timeout(&self) -> io::Error {
+        let Some(last) = &self.0 else {
+            return ErrorKind::TimedOut.into();
+        };
+        let phase = match last.load(Ordering::Relaxed) {
+            Self::READING => "reading",
+            Self::DECODING => "decoding",
+            Self::SENDING => "sending",
+            _ => "not started",
+        };
+        io::Error::new(
+            ErrorKind::TimedOut,
+            format!("timed out; last observed phase: {phase}"),
+        )
+    }
+}
+
+fn wait<T>(rx: &Receiver<io::Result<T>>, budget: Duration, trace: &OpenTrace) -> io::Result<T> {
     rx.recv_timeout(budget).map_err(|error| match error {
-        mpsc::RecvTimeoutError::Timeout => ErrorKind::TimedOut,
-        mpsc::RecvTimeoutError::Disconnected => ErrorKind::BrokenPipe,
+        mpsc::RecvTimeoutError::Timeout => trace.timeout(),
+        mpsc::RecvTimeoutError::Disconnected => ErrorKind::BrokenPipe.into(),
     })?
 }
 
-/// One process-owned writer for the M1 window. The worker holds the
+/// One process-owned writer for the window. The worker holds the
 /// mailbox lock only to take a snapshot, never during file operations.
 pub struct Store {
-    current: Snapshot,
+    current: TabSession,
     validate: fn(&str) -> bool,
-    pending: Arc<Mutex<Option<Snapshot>>>,
+    pending: Arc<Mutex<Option<TabSession>>>,
     wake: SyncSender<()>,
     done: Receiver<io::Result<()>>,
 }
@@ -99,6 +157,10 @@ impl Store {
         load: impl Fn(&Path) -> io::Result<Option<String>> + Send + 'static,
         save: impl Fn(&Path, &str) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
+        let trace = OpenTrace::new(
+            std::env::var_os("MDFILE_SESSION_TRACE").as_deref() == Some("1".as_ref()),
+        );
+        let worker = trace.clone();
         let (loaded, start) = mpsc::channel();
         let (wake, work) = mpsc::sync_channel(1);
         let (finish, done) = mpsc::channel();
@@ -107,15 +169,7 @@ impl Store {
         thread::Builder::new()
             .name("mdfile-settings".into())
             .spawn(move || {
-                let initial = load(&path).and_then(|raw| {
-                    let snapshot = match &raw {
-                        None => Snapshot::default(),
-                        Some(text) => {
-                            codec::decode(text, validate).ok_or(ErrorKind::InvalidData)?
-                        }
-                    };
-                    Ok((raw, snapshot))
-                });
+                let initial = worker.load(|| load(&path), validate);
                 let mut previous = match initial {
                     Ok((raw, snapshot)) => {
                         if loaded.send(Ok(snapshot)).is_err() {
@@ -150,7 +204,7 @@ impl Store {
                 let _ = finish.send(result);
             })?;
         Ok(Self {
-            current: wait(&start, budget)?,
+            current: wait(&start, budget, &trace)?,
             validate,
             pending,
             wake,
@@ -159,46 +213,64 @@ impl Store {
     }
 
     pub fn snapshot(&self) -> &Snapshot {
+        self.current.snapshot()
+    }
+
+    pub fn session(&self) -> &TabSession {
         &self.current
     }
 
-    pub fn set_preferences(&mut self, preferences: Preferences) -> io::Result<()> {
-        if self.current.preferences == preferences {
+    pub fn set_tabs(&mut self, tabs: &[TabDescriptor], active_index: usize) -> io::Result<()> {
+        if !tabs.is_empty()
+            && active_index == self.current.active_index
+            && tabs == self.current.tabs
+        {
             return Ok(());
         }
-        self.current.preferences = preferences;
-        self.queue()
+        let mut candidate = self.current.clone();
+        candidate.set_tabs(tabs, active_index)?;
+        self.queue(candidate)
+    }
+
+    pub fn set_preferences(&mut self, preferences: Preferences) -> io::Result<()> {
+        if self.snapshot().preferences == preferences {
+            return Ok(());
+        }
+        let mut candidate = self.current.clone();
+        candidate.snapshot.preferences = preferences;
+        self.queue(candidate)
     }
 
     pub fn set_placement(&mut self, placement: String) -> io::Result<()> {
         if !codec::valid_placement(&placement, self.validate) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        if self.current.window.placement.as_ref() == Some(&placement) {
+        if self.snapshot().window.placement.as_ref() == Some(&placement) {
             return Ok(());
         }
-        self.current.window.placement = Some(placement);
-        self.queue()
+        let mut candidate = self.current.clone();
+        candidate.snapshot.window.placement = Some(placement);
+        self.queue(candidate)
     }
 
-    /// `None` (no Ready listing) preserves the last good visit.
+    /// `None` (no Ready listing) preserves the last good strip. A legacy
+    /// commit replaces the full strip even if the active folder is equal.
     pub fn set_committed(&mut self, tab: Option<Tab>) -> io::Result<()> {
         let Some(tab) = tab else { return Ok(()) };
-        if self.current.window.tab.as_ref() == Some(&tab) {
-            return Ok(());
-        }
-        if !codec::valid_tab(&tab) {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        self.current.window.tab = Some(tab);
-        self.queue()
+        self.set_tabs(&[TabDescriptor::Folder(tab)], 0)
     }
 
-    fn queue(&self) -> io::Result<()> {
-        let snapshot = self.current.clone();
-        *self.pending.lock().unwrap() = Some(snapshot);
+    fn queue(&mut self, candidate: TabSession) -> io::Result<()> {
+        let snapshot = candidate.clone();
+        // Wake under the mailbox lock: the worker can't take the snapshot
+        // before installation, and a disconnect leaves both values intact.
+        let mut pending = self.pending.lock().unwrap();
         match self.wake.try_send(()) {
-            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+            Ok(()) | Err(TrySendError::Full(())) => {
+                *pending = Some(snapshot);
+                self.current = candidate;
+                Ok(())
+            }
             Err(TrySendError::Disconnected(())) => Err(ErrorKind::BrokenPipe.into()),
         }
     }
@@ -206,6 +278,105 @@ impl Store {
     /// Drain the latest snapshot. Timeout detaches; an OS write may still finish.
     pub fn shutdown(self, budget: Duration) -> io::Result<()> {
         drop(self.wake);
-        wait(&self.done, budget)
+        wait(&self.done, budget, &OpenTrace::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        location::{FolderPath, PathRoot},
+        session::OpenIn,
+    };
+
+    #[test]
+    fn blocked_loader_reports_only_the_observed_phase_when_enabled() {
+        let guard = Duration::from_secs(5);
+        for enabled in [false, true] {
+            let trace = OpenTrace::new(enabled);
+            let worker = trace.clone();
+            let (entered, ready) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            let (loaded, start) = mpsc::channel();
+            thread::spawn(move || {
+                let result = worker.load(
+                    || {
+                        entered.send(()).unwrap();
+                        gate.recv_timeout(guard).unwrap();
+                        Ok(None)
+                    },
+                    |_| true,
+                );
+                loaded.send(result).unwrap();
+            });
+            ready.recv_timeout(guard).unwrap();
+            let error = wait(&start, Duration::ZERO, &trace).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::TimedOut);
+            let message = if enabled {
+                "timed out; last observed phase: reading"
+            } else {
+                "timed out"
+            };
+            assert_eq!(error.to_string(), message);
+            release.send(()).unwrap();
+            start.recv_timeout(guard).unwrap().unwrap();
+            if enabled {
+                assert_eq!(
+                    trace.timeout().to_string(),
+                    "timed out; last observed phase: sending"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trace_distinguishes_unscheduled_worker_from_loader_timeout() {
+        let trace = OpenTrace::new(true);
+        let (tx, rx) = mpsc::channel::<io::Result<()>>();
+        let error = wait(&rx, Duration::ZERO, &trace).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(
+            error.to_string(),
+            "timed out; last observed phase: not started"
+        );
+        tx.send(Err(io::Error::new(ErrorKind::TimedOut, "loader timeout")))
+            .unwrap();
+        let error = wait(&rx, Duration::ZERO, &trace).unwrap_err();
+        assert_eq!(error.to_string(), "loader timeout");
+    }
+
+    #[test]
+    fn disconnected_writer_rejects_retries_without_replacing_the_mailbox() {
+        let (wake, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        let mut original = TabSession::default();
+        original.set_tabs(&[TabDescriptor::Home], 0).unwrap();
+        let mut store = Store {
+            current: original.clone(),
+            validate: |_| true,
+            pending: Arc::new(Mutex::new(Some(original.clone()))),
+            wake,
+            done: mpsc::channel().1,
+        };
+        let folder = TabDescriptor::folder(FolderPath::new(PathRoot::Drive('C'), vec![]));
+        let TabDescriptor::Folder(tab) = &folder else {
+            unreachable!()
+        };
+        let mut check = |set: &dyn Fn(&mut Store) -> io::Result<()>| {
+            for _ in 0..2 {
+                assert_eq!(set(&mut store).unwrap_err().kind(), ErrorKind::BrokenPipe);
+            }
+            assert_eq!(store.session(), &original);
+            assert_eq!(store.pending.lock().unwrap().as_ref(), Some(&original));
+        };
+        check(&|s| s.set_tabs(&[TabDescriptor::Home, folder.clone()], 1));
+        check(&|s| {
+            s.set_preferences(Preferences {
+                open_in: OpenIn::NewWindow,
+            })
+        });
+        check(&|s| s.set_placement("normal".into()));
+        check(&|s| s.set_committed(Some(tab.clone())));
     }
 }

@@ -25,7 +25,10 @@ const LIMIT: usize = 64;
 pub fn start_folder(path: &Path) -> Option<FolderPath> {
     // Lexical only. In particular never canonicalize a network argument.
     let absolute = std::path::absolute(path).ok()?;
-    parse_address(&absolute.to_str()?.replace('%', "%%"), None, &NoEnv)
+    // An OS argument is already delimited. Protect literal '%' and trailing
+    // whitespace from the address parser, just like the session codec.
+    let quoted = format!("\"{}\"", absolute.to_str()?.replace('%', "%%"));
+    parse_address(&quoted, None, &NoEnv)
         .ok()?
         .as_folder()
         .cloned()
@@ -86,12 +89,13 @@ pub fn shortcut(event: &Event) -> Option<Control> {
 
 struct Visit {
     retired: bool,
-    id: Generation,
+    id: u64,
     folder: FolderPath,
     bookmark: Option<Bookmark>,
     hidden: bool,
 }
 struct Pending {
+    streamed: Option<Bookmark>,
     failed: bool,
     retrying: bool,
     generation: Generation,
@@ -101,19 +105,23 @@ struct Pending {
 }
 #[derive(Default)]
 pub struct History {
+    // Set only for the synchronous restart of a suspended scan. Its visibility
+    // must be known before begin_navigation requests the incoming view.
+    resuming: Option<Bookmark>,
+    last_id: u64,
     visits: Vec<Visit>,
     current: Option<usize>,
     pending: Option<Pending>,
 }
 
 impl History {
-    // A visit keeps its original generation as identity across revisits.
+    // Reader generations restart after tab eviction. Visit IDs survive it.
     // Another scan can commit, truncate forward history or evict the front
     // between a shortcut arriving and the previous bookmark finishing.
-    pub fn visit_id(&self, index: usize) -> Generation {
+    pub fn visit_id(&self, index: usize) -> u64 {
         self.visits[index].id
     }
-    pub fn index_of(&self, id: Generation) -> Option<usize> {
+    pub fn index_of(&self, id: u64) -> Option<usize> {
         self.visits.iter().position(|visit| visit.id == id)
     }
     pub fn origin(&self) -> Option<usize> {
@@ -123,6 +131,11 @@ impl History {
     // Keep paths for explicit travel, never their old view state or rollback rights.
     pub fn retire(&mut self, changed: &impl Fn(&FolderPath) -> bool) -> bool {
         let mut affected = false;
+        if let Some(request) = &mut self.pending
+            && changed(&request.folder)
+        {
+            request.streamed = None;
+        }
         for visit in &mut self.visits {
             if changed(&visit.folder) {
                 affected = true;
@@ -139,12 +152,17 @@ impl History {
         let Some(folder) = pane.target_location().and_then(|l| l.as_folder()) else {
             return;
         };
-        let index = self
-            .pending
-            .as_ref()
-            .map(|p| p.index)
-            .unwrap_or_else(|| self.current.filter(|&i| self.visits[i].folder == *folder));
+        let index = self.target_index(folder);
         self.request(pane, index, folder.clone(), input_revision);
+    }
+
+    // A pending new visit has no slot, even when it failed. Its origin
+    // remains a separate Back destination after retirement and F5.
+    pub fn target_index(&self, folder: &FolderPath) -> Option<usize> {
+        if let Some(pending) = &self.pending {
+            return pending.index.filter(|&i| self.visits[i].folder == *folder);
+        }
+        self.current.filter(|&i| self.visits[i].folder == *folder)
     }
 
     fn adjacent(&self, forward: bool) -> Option<usize> {
@@ -182,7 +200,7 @@ impl History {
             Control::Refresh => true,
         }
     }
-    pub fn menu(&self, skin: Skin) -> Option<Menu<Generation>> {
+    pub fn menu(&self, skin: Skin) -> Option<Menu<u64>> {
         let last = self.adjacent(false)?;
         let items = (0..=last)
             .rev()
@@ -241,7 +259,10 @@ impl History {
         }
     }
     pub fn hidden(&self, index: Option<usize>) -> bool {
-        index.is_some_and(|i| self.visits[i].hidden)
+        self.resuming.as_ref().map_or_else(
+            || index.is_some_and(|i| self.visits[i].hidden),
+            |saved| saved.show_hidden,
+        )
     }
     pub fn request(
         &mut self,
@@ -251,6 +272,7 @@ impl History {
         input_revision: u64,
     ) {
         self.pending = Some(Pending {
+            streamed: self.resuming.take(),
             retrying: false,
             generation: pane.generation(),
             input_revision,
@@ -266,7 +288,12 @@ impl History {
             && pane.target_location().and_then(|l| l.as_folder()) == Some(&pending.folder)
         {
             pending.generation = pane.generation();
-            pending.input_revision = input_revision;
+            // Retry belongs to the original intent. A newer row choice may
+            // have been lost with the failed scan; it still vetoes the older
+            // explicit target, history entry and tab bookmark at commit.
+            if pending.input_revision != input_revision {
+                pending.streamed = None;
+            }
             pending.failed = false;
             pending.retrying = true;
         }
@@ -283,6 +310,18 @@ impl History {
     }
     pub fn clear_request(&mut self) {
         self.pending = None;
+    }
+    pub fn pending_index(&self) -> Option<usize> {
+        self.pending.as_ref()?.index
+    }
+    pub fn take_streamed(&mut self) -> Option<Bookmark> {
+        self.pending.as_mut()?.streamed.take()
+    }
+    pub fn has_streamed(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.streamed.is_some())
+    }
+    pub fn resume_streamed(&mut self, saved: Bookmark) {
+        self.resuming = Some(saved);
     }
     pub fn selection_superseded(&self, revision: u64) -> bool {
         self.pending
@@ -310,9 +349,10 @@ impl History {
             if self.visits.len() == LIMIT {
                 self.visits.remove(0);
             }
+            self.last_id = self.last_id.checked_add(1).expect("visit IDs exhausted");
             self.visits.push(Visit {
                 retired: false,
-                id: pane.generation(),
+                id: self.last_id,
                 folder: request.folder,
                 bookmark: None,
                 hidden: pane.show_hidden(),
@@ -321,7 +361,8 @@ impl History {
         };
         self.current = Some(index);
         self.visits[index].retired = false;
-        self.visits[index].bookmark.take()
+        // Even an empty selection on a suspended stream has priority.
+        request.streamed.or(self.visits[index].bookmark.take())
     }
 }
 

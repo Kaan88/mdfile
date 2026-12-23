@@ -74,7 +74,7 @@ if ($Mode -eq 'Flushed') {
         throw '-Mode Flushed needs -RamMap <path to RAMMap64.exe>'
     }
     $RamMap = (Get-Item -LiteralPath $RamMap).FullName
-    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')
+    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if (-not $admin) { throw 'RAMMap needs an administrator PowerShell for -Mode Flushed' }
 }
 $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime

@@ -1,0 +1,63 @@
+Sun Dec 20 22:45:05 TST 2026
+shell script interface: 27,602 ms, 10000 files
+
+small: 10000 files, 41 MB -> C:\Users\kaank\AppData\Local\Temp\claude\s\211236002378\scratchpad\run\out  (5 rounds)
+  explorer       median    26875 ms   min    19414   max    39260   peak mem   7.1 MB
+  rustyfiles     median     1751 ms   min     1112   max     4296   peak mem  13.8 MB
+  one-at-a-time  median     2756 ms   min     1962   max     3224   peak mem   7.2 MB
+  parallel8      median     1264 ms   min     1056   max     1577   peak mem   8.2 MB
+  parallel16     median     1014 ms   min      929   max     1281   peak mem   8.7 MB
+  ours-safe16    median     2170 ms   min     1669   max     4014   peak mem   8.8 MB
+  robocopy       median     1424 ms   min     1357   max     3208   peak mem   0.0 MB
+  fastcopy       median     1629 ms   min     1576   max     3761   peak mem   0.0 MB
+
+mixed: 2000 files, 1011 MB -> C:\Users\kaank\AppData\Local\Temp\claude\s\211236002378\scratchpad\run\out  (5 rounds)
+  explorer       median     5690 ms   min     5359   max    11241   peak mem   5.6 MB
+  rustyfiles     median      468 ms   min      284   max      487   peak mem   4.8 MB
+  one-at-a-time  median     1053 ms   min      851   max     1859   peak mem   2.4 MB
+  parallel8      median      311 ms   min      260   max      353   peak mem   3.3 MB
+  parallel16     median      307 ms   min      293   max      378   peak mem   4.3 MB
+  ours-safe16    median      558 ms   min      479   max     1234   peak mem   4.5 MB
+  robocopy       median      456 ms   min      400   max      479   peak mem   0.0 MB
+  fastcopy       median     1190 ms   min      991   max     4754   peak mem   0.0 MB
+
+onefolder: 10000 files, 41 MB -> C:\Users\kaank\AppData\Local\Temp\claude\s\211236002378\scratchpad\run\out  (3 rounds)
+  explorer       median    21949 ms   min    18878   max    22237   peak mem   7.2 MB
+  rustyfiles     median     1254 ms   min     1167   max     3224   peak mem  13.2 MB
+  one-at-a-time  median     2382 ms   min     2051   max     2968   peak mem   7.2 MB
+  parallel8      median     1987 ms   min     1104   max     2544   peak mem   8.1 MB
+  parallel16     median     1106 ms   min     1050   max     1220   peak mem   8.6 MB
+  ours-safe16    median     3973 ms   min     3817   max     4527   peak mem   8.7 MB
+  robocopy       median     1538 ms   min     1286   max     1695   peak mem   0.0 MB
+  fastcopy       median     1619 ms   min     1472   max     1766   peak mem   0.0 MB
+
+small: 10000 files, 41 MB -> D:\mdfile-copybench-tmp  (3 rounds)
+  explorer       median    20679 ms   min    19749   max    31053   peak mem   6.8 MB
+  rustyfiles     median      834 ms   min      777   max      869   peak mem  12.3 MB
+  one-at-a-time  median     2246 ms   min     2038   max     2286   peak mem   6.1 MB
+  parallel8      median      843 ms   min      761   max      899   peak mem   7.0 MB
+  parallel16     median      811 ms   min      774   max     1155   peak mem   7.5 MB
+  ours-safe16    median     1384 ms   min     1310   max     1389   peak mem   7.6 MB
+  robocopy       median     1817 ms   min     1751   max     2472   peak mem   0.0 MB
+  fastcopy       median     1613 ms   min     1435   max     1728   peak mem   0.0 MB
+
+mixed: 2000 files, 1011 MB -> D:\mdfile-copybench-tmp  (3 rounds)
+  explorer       median     5683 ms   min     5576   max     6407   peak mem   5.2 MB
+  rustyfiles     median      365 ms   min      315   max      435   peak mem   4.6 MB
+  one-at-a-time  median      832 ms   min      764   max     1149   peak mem   2.2 MB
+  parallel8      median      789 ms   min      263   max      804   peak mem   3.2 MB
+  parallel16     median      291 ms   min      281   max      374   peak mem   4.2 MB
+  ours-safe16    median      823 ms   min      310   max      887   peak mem   4.1 MB
+  robocopy       median      543 ms   min      446   max     1036   peak mem   0.0 MB
+  fastcopy       median     1524 ms   min     1234   max     1742   peak mem   0.0 MB
+
+big: 2 files, 2147 MB -> D:\mdfile-copybench-tmp  (3 rounds)
+  explorer       median      832 ms   min      815   max     1905   peak mem   3.9 MB
+  rustyfiles     median     1084 ms   min      628   max     1747   peak mem   1.5 MB
+  one-at-a-time  median     1349 ms   min      682   max     2532   peak mem   1.4 MB
+  parallel8      median     1024 ms   min      583   max     1537   peak mem   1.6 MB
+  parallel16     median      578 ms   min      532   max      612   peak mem   1.9 MB
+  ours-safe16    median      582 ms   min      569   max     1468   peak mem   2.0 MB
+  robocopy       median     1079 ms   min      605   max     1402   peak mem   0.0 MB
+  fastcopy       median     1540 ms   min     1115   max     1878   peak mem   0.0 MB
+Sun Dec 20 23:01:57 TST 2026

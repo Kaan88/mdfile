@@ -1064,10 +1064,25 @@ fn review_hover_keeps_consumed_listing_wake_until_sort_is_polled() {
             now
         ));
         assert_eq!(gate.deadline(pane, d.pending(), now), Some(now));
-        let update = gate.poll(pane, d.pending(), now).unwrap();
-        assert!(update.changed);
+        // The watcher and sort worker share a one-slot wake channel. The
+        // consumed edge can be watch registration, not the completed sort.
+        let until = now + Duration::from_secs(5);
+        let mut at = now;
+        loop {
+            let update = gate.poll(pane, d.pending(), at).unwrap();
+            assert_eq!(gate.deadline(pane, false, at), pane.next_deadline());
+            assert!(pane.view_error().is_none());
+            if !pane.view_pending() {
+                assert!(update.changed);
+                break;
+            }
+            // Only another real worker wake can authorize a further poll.
+            rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+                .expect("no wake for the pending Size sort");
+            at = Instant::now();
+            assert!(at < until, "Size sort stalled");
+        }
         assert_eq!(pane.displayed_view().unwrap().sort.column, Column::Size);
-        assert_eq!(gate.deadline(pane, false, now), pane.next_deadline());
     })
 }
 

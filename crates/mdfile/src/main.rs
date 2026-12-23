@@ -7,7 +7,6 @@
 
 mod app;
 mod details;
-#[cfg(test)]
 mod gridview;
 mod icons;
 #[cfg(feature = "measure-m1")]
@@ -17,6 +16,7 @@ mod pathbar;
 mod session;
 mod sidebar;
 mod skin;
+mod tabstrip;
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -4,10 +4,13 @@
 //! separate from per-window state (tabs, panes, selection, focus, popups, placement) keyed by
 //! [`WindowKey`] prepares mdfile for multi-window W1b without rework across M1–M5.
 //!
-//! Types and ownership only for M1 task 1; most fields stay empty until their tasks arrive.
+//! Tab transitions are pure. The host owns listings and supplies monotonic time.
 
 use crate::net::NetServices;
 use std::collections::BTreeMap;
+
+mod tabs;
+pub use tabs::*;
 
 /// Stable key identifying a top-level window inside the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,13 +40,17 @@ impl AppState {
 
     /// Registers a new window with its initial default state and returns its key.
     pub fn open_window(&mut self) -> WindowKey {
-        self.next_window_id += 1;
+        self.next_window_id = self
+            .next_window_id
+            .checked_add(1)
+            .expect("window IDs exhausted");
         let key = WindowKey(self.next_window_id);
-        self.windows.insert(key, WindowState::new());
+        self.windows.insert(key, WindowState::new(key));
         key
     }
 
     /// Removes a window's state when that window closes. Process-owned state is unaffected.
+    /// The host drops all runtimes keyed by this window, including pending releases.
     pub fn close_window(&mut self, key: WindowKey) -> Option<WindowState> {
         self.windows.remove(&key)
     }
@@ -111,73 +118,6 @@ impl SharedCaches {
     }
 }
 
-/// State owned by a single top-level window, keyed by [`WindowKey`].
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct WindowState {
-    pub tabs: Vec<TabState>,
-    pub active_tab: usize,
-    pub closed_tabs: Vec<TabState>,
-    pub focus: FocusState,
-    pub popups: PopupState,
-    pub placement: WindowPlacement,
-}
-
-impl WindowState {
-    /// Creates a window with one initial tab containing one pane.
-    pub fn new() -> Self {
-        Self {
-            tabs: vec![TabState::new()],
-            active_tab: 0,
-            closed_tabs: Vec::new(),
-            focus: FocusState::default(),
-            popups: PopupState::default(),
-            placement: WindowPlacement::default(),
-        }
-    }
-
-    pub fn active_tab(&self) -> Option<&TabState> {
-        self.tabs.get(self.active_tab)
-    }
-
-    pub fn active_tab_mut(&mut self) -> Option<&mut TabState> {
-        self.tabs.get_mut(self.active_tab)
-    }
-}
-
-/// One tab inside a window; owns one pane normally, or two when split.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct TabState {
-    pub panes: Vec<PaneState>,
-    pub active_pane: usize,
-}
-
-impl TabState {
-    pub fn new() -> Self {
-        Self {
-            panes: vec![PaneState::default()],
-            active_pane: 0,
-        }
-    }
-
-    pub fn active_pane(&self) -> Option<&PaneState> {
-        self.panes.get(self.active_pane)
-    }
-
-    pub fn active_pane_mut(&mut self) -> Option<&mut PaneState> {
-        self.panes.get_mut(self.active_pane)
-    }
-}
-
-/// One pane inside a tab; owns its selection, listing, and navigation history.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct PaneState {
-    pub selection: SelectionState,
-}
-
-/// Selection state of a pane (M1 task 6).
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct SelectionState {}
-
 /// Keyboard focus state of a window.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FocusState {}
@@ -203,12 +143,13 @@ mod tests {
         assert_eq!(app.window_count(), 2);
 
         // Mutating w1's tabs does not affect w2.
-        app.window_mut(w1)
-            .expect("w1 exists")
-            .tabs
-            .push(TabState::new());
-        assert_eq!(app.window(w1).expect("w1 exists").tabs.len(), 2);
-        assert_eq!(app.window(w2).expect("w2 exists").tabs.len(), 1);
+        app.window_mut(w1).expect("w1 exists").open_tab(
+            TabDescriptor::Home,
+            OpenMode::Background,
+            std::time::Instant::now(),
+        );
+        assert_eq!(app.window(w1).expect("w1 exists").tabs().len(), 2);
+        assert_eq!(app.window(w2).expect("w2 exists").tabs().len(), 1);
     }
 
     #[test]
@@ -251,9 +192,9 @@ mod tests {
 
     #[test]
     fn new_window_starts_with_one_tab_and_one_pane() {
-        let win = WindowState::new();
-        assert_eq!(win.tabs.len(), 1);
-        let tab = win.active_tab().expect("active tab");
+        let win = WindowState::new(WindowKey(1));
+        assert_eq!(win.tabs().len(), 1);
+        let tab = win.active_tab();
         assert_eq!(tab.panes.len(), 1);
         assert!(tab.active_pane().is_some());
     }

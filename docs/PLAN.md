@@ -28,7 +28,9 @@ toolkit commit `745a073`. Roadmap rows (F1–F7, L4–L9, W1b, CS…) are those 
   per-file icons, Properties and Quick access run in a helper process
   (`mdfile.exe --shell-host`), so third-party extensions cannot crash, hang or bloat the window.
 - **File operations:** the toolkit's F3 engine with a write-ahead journal; every operation is
-  undoable from a toast and from a history that survives restarts.
+  undoable from a toast and from a history that survives restarts. Windows' `CopyFile2` copies
+  the bytes, several files at once; Windows' own engine (`IFileOperation`) does the Recycle Bin.
+  [Copy speed results](spikes/copy-speed.md)
 - **Never hangs:** the UI thread never calls the file system or the shell.
 - **Order:** eight spikes (M0), a browsing window (M1), a pleasant browser with tabs and views
   (M2), file operations and split (M3), search (M4), the shell (M5), Explorer replacement (M6 =
@@ -79,9 +81,10 @@ creation and draws file rows.
 | Memory at rest, one tab, small folder | ≤ 30 MB private | Read at 3 s after start, as mdview's file does |
 | Memory, 100,000-entry folder with thumbnails | ≤ 50 MB private | Generated folder; grid view; 24 MB thumbnail cap |
 | Scrolling a 100,000-entry details list | 95% of frames ≤ 8 ms | Frame timer in the host, wheel script |
-| Exe size | ≤ 6 MB, one file, no runtime | Release build; reported with each milestone |
+| Exe size | ≤ 8 MB, one file, no runtime (raised from 6 MB by the owner on 2026-12-21; the M2 preview was 5.68 MB) | Release build; reported with each milestone, with the largest contributors listed |
 | Search, warm index | First rows ≤ 50 ms after a keystroke for name, `ext:`, `size:` and `dm:` queries on the owner's drives | Time from keystroke to first displayed rows, record pipe time separately and run the same queries in Everything. [S5 search measurements](spikes/s5-index.md#windows-and-linux-at-3504228-entries) |
 | Index service | In default mode, SCM reports PID 0 after idle exit. Report active memory separately from mdfile. First reply ≤ 2 s with a saved index | Time raw MFT startup, saved-index restart and recovery separately through first reply. Record private commit and peak pagefile usage, and check SCM after idle exit. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14) |
+| Copying files | No slower than `robocopy /MT:16` on the owner's NVMe drives, for 10,000 small files and for files of 1 GB | The production engine (§5.4 "Measuring"), with completion, flush and confirmation times recorded separately. Wall time from start to the last file, five quiet warm rounds, same and other drive, every copy compared with its source. In the first comparison Explorer's engine took 20–27 s for 10,000 files of 4 KB where `CopyFile2` with 16 copies at once took 0.8–1.0 s. [Copy speed results](spikes/copy-speed.md) |
 | Helper process | Starts on first need (first right-click for menu work). Idle exit after 5 minutes, once helper-owned command windows have closed | Process and command-window lifetime in the test script. [S4 command windows](spikes/s4-menu.md#open-questions-and-plan-proposals) |
 
 S8 Windows baseline, quiet and warm, five starts per size. Times are median / worst of five
@@ -103,9 +106,10 @@ unless stated. The fixture used plain Details rows with no icons or thumbnails.
 S8 displayed the entire list at once. With 100,000 entries, the read finished at 127.5 ms median
 from process creation. F1b must measure its streamed first rows separately. Plain Details
 already used 57.6 MB median private commit. Keep the 50 MB grid budget and 24 MB thumbnail cap
-and measure both views after F1b. The five 1,000-entry after-reboot starts and the separate
-five-boot 100,000-entry series are unmeasured. Flushed mode (requires RAMMap), hand-over and
-the clean-machine runtime check are also unmeasured.
+and measure both views after F1b. The laptop completed five measured starts per size in
+Warm, AfterReboot (ten distinct boots) and Flushed. A valid desktop cold series, an external
+first-frame timestamp, the thumbnail grid, hand-over and the clean-machine runtime check
+remain unmeasured.
 [S8 target checks and follow-ups](spikes/s8-lean.md#plan-1-measurements)
 
 S5's installed C: service returned all ten warm name replies within 50 ms, with medians of
@@ -549,7 +553,7 @@ XDG crate; nothing in `mdfile-core` knows Windows types.
 | Watchers (`dirwatch`) | one per shown folder and per expanded branch, not per restored tab | with a listing |
 | Icon thread | decoding and the icon cache only; every shell icon call is made in the helper | after the first frame |
 | Thumbnail workers, 2, low priority | `thumbs` | first grid view |
-| Operation coordinator + one worker per busy device | the F3 engine | first operation |
+| Operation coordinator; per physical device, a bounded set of copy workers (§5.4) | the F3 engine | first operation |
 | Index client | pipe I/O | first search |
 | Volumes | a hidden window for shell change notifications | after the first frame |
 | **Helper process** (`mdfile.exe --shell-host`) | shell menu, per-file icons, shell thumbnails, Quick access, Properties, Open with | first need. Exits after 5 idle minutes once its command windows have closed. [S4 lifetime check](spikes/s4-menu.md#open-questions-and-plan-proposals) |
@@ -600,43 +604,158 @@ rows plus the full count, not 100,000 nodes.
 ### 5.4 The operation engine (F3, in the toolkit)
 
 Built the way the toolkit's `moves` and `runs` are: every disk call behind a trait, the real disk
-as one implementation and a fake that can fail at any step as the other.
+as one implementation and a fake that can fail at any step as the other. **The rule behind every
+step: when mdfile is not sure which version holds the owner's work, it keeps every version and
+says what happened.** Revised on 2026-12-20 after an independent review
+([Astra's file operations review](research/astra-fileops-review-20261220.md)); the owner accepted
+its four trade-offs (BRIEF, "Follow-up: file operation safety").
 
-- **Plan** on a worker: walk the sources, build the steps, find conflicts, check free space,
-  names and path lengths. Nothing is written.
-- **Ask** once (conflicts; "no Recycle Bin on this volume"; "not enough space").
-- **Journal:** write the plan to `%LOCALAPPDATA%\mdfile\ops\<id>.journal` and flush before the
-  first change; append a checksummed line as each step completes.
-- **Run:** same-volume move = a rename that never replaces. Copy = `CopyFile2` (keeps alternate
-  streams, attributes, times, sparse state; pause and cancel through its callback) to
-  `name.~mdfile-part`, then rename. Replace = the existing file goes to the bin (ticket in the
-  journal), then the new one is renamed in. Cross-volume move = copy, verify if asked, delete the
-  source last. Reparse points are acted on as themselves, never followed.
-- **Finish:** the completed journal is the undo record. Undo runs it backwards through the same
-  engine as a job in the same queue. Before undoing, each item is checked for change since we
-  wrote it (size, time, and file ID where available); weak evidence asks.
-- **The bin.** Keep the Sprawl-style `$Recycle.Bin` writer as the candidate for recycling without
-  silently deleting permanently. Journal the original volume, exact `$I` and `$R` names, original
-  UTF-16 path and source identity. Restore by that ticket and resolve destination conflicts through
-  the engine. Reconcile the exact owned orphan `$I` only after verifying its payload was restored.
-  Preserve creation and last-write times and report observed directory access-time drift. Check
-  each `IFileOperation` result when using the shell path. S7's locked fixture returned a
-  per-item failure even though the top-level call returned success. Both writers recycled every
-  eligible fixture. The shell's undelete verb restored each exact ticket, including the
-  same-basename pairs in reverse order.
-  [S7 deletion and restore](spikes/s7-bin-pins.md#deletion-and-restore)
-- **Bin policy and recovery.** On a worker, resolve policy and estimate occupancy per volume.
-  Budget the batch, refresh the quota check before committing changes and use the explicit
-  permanent-delete confirmation in §3.8 when there is no bin. Test disabled or missing settings,
-  full bins, concurrent changes, interruption between the `$I` flush and `$R` rename, and restore
-  collisions on disposable volumes. Recover from the durable journal in a fresh process and
-  test writes through a surviving hard-link name while the deleted name is in the bin.
+- **Plan** on a worker: walk the sources once, reusing what the enumeration already returned
+  (size, attributes, times, reparse tag) instead of asking again per file. Build the steps, find
+  conflicts, check free space, names and path lengths, including a suffix that would push a name
+  past 255 characters. Resolve identities, not path strings: volume and 128-bit file ID of each
+  source, each destination and the nearest existing destination parent, so a copy onto itself or
+  into its own subfolder is refused even through a mapped drive, `subst`, a junction, a hard link
+  or a UNC path. Drop a child already covered by a selected parent. Where identities cannot be
+  compared (some network paths), refuse destructive steps. Check each source's features against
+  the destination's file system (below). Nothing is written.
+- **Ask** once (conflicts; "no Recycle Bin on this volume"; "not enough space"; "this destination
+  cannot keep some of these files' data").
+- **Journal:** `%LOCALAPPDATA%\mdfile\ops\<id>.journal`, append-only, versioned, checksummed lines
+  with sequence numbers, lossless UTF-16 names, opened exclusively by one process. It records
+  transitions, not just completions: the plan; each destination's identity, taken from the
+  destination handle `CopyFile2` passes to its callback when the first stream starts; completed
+  copies; verification; backup names; the intent to delete a source; the deletion itself. Batch
+  ordinary completion lines (start from 64–256 lines or 100–250 ms and measure). Flush the journal
+  before every irreversible step. If a journal write or flush fails, stop destructive work.
+  Unfinished journals are kept regardless of the 30-day history limit. Recovery runs after the
+  first frame, on a worker, and running it twice changes nothing more.
+- **Copy:** `CopyFile2` with `COPY_FILE_FAIL_IF_EXISTS` (keeps alternate streams, extended
+  attributes, file attributes and times, not security descriptors; pause and cancel through its
+  callback), straight to the real name for new files (owner, 2026-12-20; Yazi's code and
+  rustyfiles' do the same). Leave Windows' own optimisations on (ReFS and Dev Drive block cloning,
+  ODX and SMB server-side copy); turn on special flags such as `COPY_FILE_NO_BUFFERING` only after
+  measuring them. Do not use restartable copies on SMB; restart an interrupted file instead.
+  Several files at once, chosen from both ends and the workload, with one budget per physical
+  device shared by all jobs:
+
+  | Storage | Many small files | Large files |
+  |---|---:|---:|
+  | NVMe | 8–16 | 2–4 |
+  | SATA SSD | 4–8 | 2 |
+  | Known external SSD | 2–4 | 1–2 |
+  | Network share | 2, test 4–8 | 1–2 |
+  | Spinning disk, USB stick, unknown | 1 | 1 |
+
+  On SSDs, big files start first, then small ones taken from each folder in turn; spinning disks
+  keep folder order. Parent folders are created before their children; folder attributes and
+  times are applied after their contents. Progress is counted per worker and published 10–20 times
+  a second; the chunk callback does no allocation, formatting, journal write or UI message.
+- **What a copy must keep.** Ordinary files: data, supported times and attributes. Alternate data
+  streams: kept and verified; a move stops if the destination cannot hold them (FAT32, exFAT).
+  EFS-encrypted files: never silently become plain text; the source stays if encryption cannot be
+  kept. Sparse files: `COPY_FILE_ENABLE_SPARSE_COPY` where supported (Windows 11 22H2+), with the
+  expanded size checked otherwise. Hard links: copies are separate files and are never described
+  as keeping the link. Symbolic links: copied as links where supported, otherwise reported.
+  Junctions and unknown reparse points: never traversed automatically; unsupported kinds are
+  skipped and listed. Cloud placeholders (OneDrive): never downloaded by planning, checking or
+  recovery; only an intentional copy of their contents does that. Nothing is discarded silently
+  during a move: say what would be lost and keep the original.
+- **Same-volume move:** a rename that never replaces. A case-only rename is a rename, through a
+  unique intermediate name only where needed, with both steps journalled.
+- **Cross-volume move:** the source is held against changes and deletion while it is copied (an
+  open handle that shares read only), whatever its size. Then the destination is flushed
+  (`FlushFileBuffers`, result checked) and confirmed against a source that did not change; a full
+  content comparison, including streams, is on by default when either end is a network share or
+  removable drive and optional between local drives. The permission to delete is journalled and
+  flushed; the source is checked again and removed through a verified handle, so a different file
+  that took its name cannot be deleted; the removal is journalled. Many verified files can share
+  one flush. Any failed check, lost connection, write error or uncertain device identity keeps
+  the source and reports the move as incomplete. Source folders are removed only when every
+  planned item left them and they are empty; a child that appeared during the move survives.
+- **Replace:** copy the new version to a unique, short, exclusively created temporary name on
+  the destination volume, flush it and verify it. Rename the old file to a private backup name on
+  the same volume (instant, no second copy), rename the new one in without replacing, and only
+  then send the backup to the Recycle Bin. Every transition is journalled first. If another file
+  took the name meanwhile, keep all versions and ask. Never force a replace through a sharing
+  violation. `ReplaceFileW` with a backup is worth testing for ordinary local files, but it can
+  carry over the old file's streams, encryption and security, so it needs its own tests first.
+- **Cancel, pause, crash.** `COPYFILE2_PROGRESS_CANCEL` deletes the partial file;
+  `COPYFILE2_PROGRESS_STOP` and `PAUSE` leave it, and `PAUSE` cannot be combined with
+  `COPY_FILE_RESTARTABLE`. Each in-flight file ends in one recorded state: cancelled, completed,
+  paused or interrupted, including a cancel that arrives on the last callback. After a crash or
+  power loss, each unfinished copy is reconciled with the journal:
+
+  | Recovery finds | Action |
+  |---|---|
+  | Destination absent | Offer to restart |
+  | Destination identity matches the recorded one | Copy again over it (mdfile's own file), then continue |
+  | Destination matches the complete source content | Offer to accept it as done |
+  | A real-name file whose ownership or contents cannot be established | Keep it and report it |
+  | A different file identity | Leave it untouched |
+  | Source missing or changed | Keep the destination; ask |
+
+  A file is never deleted only because its completion line is missing, and its full size never
+  counts as proof that it is complete.
+- **Finish and undo.** The completed journal is the undo record. Undo runs it backwards through
+  the same engine as a job in the same queue. It never removes a file whose current contents
+  cannot be matched to what mdfile wrote (size and time are not enough: use a content
+  fingerprint where one was recorded, else compare with an unchanged source, else ask), and it
+  prefers recoverable removal when unsure. It restores backups and bin tickets without
+  overwriting a file that appeared since.
+- **The bin: Windows' engine, not our own writer** (2026-12-20). Recycle with `IFileOperation` in
+  the helper process (`FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NO_UI | FOFX_EARLYFAILURE`, as
+  Yazi does), in small batches until the callbacks are proven at scale. Its progress sink rejects
+  an item in `PreDeleteItem` when `TSF_DELETE_RECYCLE_IF_POSSIBLE` is not set (Microsoft documents
+  that flag only as "recycle if possible", so this is a guard, not a guarantee), and the item
+  counts as recycled only when `PostDeleteItem` reports success and returns the new bin item. Also
+  check `GetAnyOperationsAborted`, even when `PerformOperations` fails: S7's locked fixture
+  returned a per-item failure although the top-level call succeeded. Uncertain, oversized or
+  unsupported items are refused before submission and offered the separately confirmed permanent
+  delete of §3.8; a failed recycle is never retried as a permanent delete. A helper timeout means
+  "outcome unknown": reconcile before any retry. If a test ever shows a silent permanent delete
+  despite these checks, that configuration is blocked. Yazi's MIT-licensed Windows bin code
+  (`yazi-fs/src/trash/windows`, read at `cc02615`) is the starting point, with its licence notice;
+  it also lists, restores and empties the bin through the shell. Journal the original volume,
+  UTF-16 path, source identity and the bin item's `$R` name as the ticket. Restore by that ticket
+  and resolve destination conflicts through the engine; reconcile an orphan `$I` only after
+  verifying its payload was restored. Preserve creation and last-write times and report observed
+  directory access-time drift. In S7 the shell path recycled every eligible fixture and its
+  undelete verb restored each exact ticket, including the same-basename pairs in reverse order.
+  The toolkit's `recycle` feature uses the `trash` crate, archived on 2026-12-13; F3 replaces it
+  on Windows. [S7 deletion and restore](spikes/s7-bin-pins.md#deletion-and-restore)
+- **Bin policy and recovery.** On a worker, resolve policy and estimate occupancy once per
+  volume; treat both as estimates. Budget the batch, refresh the quota check before committing
+  changes and use the explicit permanent-delete confirmation in §3.8 when there is no bin. Test
+  disabled or missing settings, full bins, items too large for the bin, occupancy changing between
+  planning and running, concurrent changes, a helper killed before and after `PostDeleteItem`,
+  and restore collisions on disposable volumes. Recover from the durable journal in a fresh
+  process and test writes through a surviving hard-link name while the deleted name is in the bin.
   [S7 volume policy and follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes)
-- **Tests on the fake file system:** for every operation kind, fail the n-th call for every n and
-  assert: no source is gone unless its copy is whole; no partial file under a real name; the
-  journal describes exactly what was done; undo after any prefix restores the starting tree or
-  says precisely what it could not; a resumed job ends where an uninterrupted one would. Then the
-  same on real NTFS and a real SMB share with process kills.
+- **Delete speed.** Measure permanent delete and recycling separately, at 10,000 files, not from
+  S7's single items. Reuse the helper and batch shell calls while keeping per-item results and
+  tickets. Compare recycling a folder as one item with recycling its children. Permanent delete:
+  bounded parallel file deletion, then folders deepest first. Never delete a child that was not in
+  the approved plan.
+- **Invariants, tested first on the fake file system:** for every operation kind, fail the n-th
+  call for every n and assert: no source is gone unless its copy was flushed and confirmed; no
+  uncertain file is silently destroyed, and no incomplete copy is reported as complete; no file is
+  ever lost in place of one that was there; the journal describes exactly what was done; undo
+  after any prefix restores the starting tree or says precisely what it could not; a resumed job
+  ends where an uninterrupted one would. Then on real NTFS, SMB, a USB stick and FAT32/exFAT, with
+  process kills and, separately, power loss in a disposable VM (killing mdfile leaves Windows'
+  cache alive). Each run compares the surviving tree with a saved manifest: names, contents,
+  streams, identities where meaningful, and untouched sentinel files. The 34 release gates are in
+  [the review's acceptance tests](research/astra-fileops-review-20261220.md#4-concrete-m3-acceptance-tests).
+- **Measuring.** The `robocopy /MT:16` target in §1 applies to the production path: planning,
+  conflicts, identity recording, journal writes and progress included. Record three times: when
+  the copy reports success, when the needed file and journal flushes finished, and when content
+  and metadata were confirmed; compare like with like. Cover NVMe, SATA SSD, HDD, USB stick,
+  external SSD and SMB; warm, after reboot and larger than RAM; Defender on (with the off
+  baseline); 1 to 16 copies at once; empty to 32 GB files; one folder, 100 folders, deep trees and
+  100,000 files; empty, partly and fully conflicting and nearly full destinations. Check every
+  file of every timed round outside the timed interval. A faster unsafe copy never makes up for a
+  failed safety test. [Copy speed results](spikes/copy-speed.md)
 
 ### 5.5 Search: the walk by default, an optional on-demand index service
 
@@ -785,6 +904,46 @@ operators that need the whole scan (`dupe:`, folder totals). It does not go into
 
 ---
 
+### 5.6 Outside code (2026-12-21)
+
+From an independent whole-app survey ([Astra's reuse review](research/astra-reuse-20261220.md)) and
+the owner's answers. Rule: proven code with years of real use, several contributors and no sign of
+being AI-written; the toolkit stays ours. Licences allowed in the exe: MIT, Apache-2.0, BSD, Zlib,
+CC0, BSL-1.0 and Unicode-3.0; MPL-2.0 only for a separate file; no GPL or LGPL. Build tools whose
+code does not end up in the exe (Inno Setup) are fine.
+
+**Use what we already have first.** The toolkit already has the palette and its fuzzy matcher
+(`mdshared-ui/src/palette.rs`, `mdshared-app/src/fuzzy.rs`), commands and key overrides, the
+outline tree, volumes (F4), window placement (W12), settings with atomic save, single instance and
+hand-over, the updater, crash reports and AccessKit. mdfile already has much of the Tree projection
+(`mdfile-core/src/treelist.rs`) and the bounded thumbnail workers. Sprawl has the query language,
+wildcards, date and size parsing and the MFT reader.
+
+| Need | Use | Where it loads |
+|---|---|---|
+| Shell context menu, icon cache, Quick access pins | Ideas and translated code from Files (MIT, `df29d75`): `ClassicContextMenuBackend.cs`, `ContextMenuSession.cs`, `IconCache.cs`, `InitializationCache.cs` and `WindowsQuickAccessService.cs`, with its licence notice. Its menu backend is a month old, so take techniques, not its architecture | Helper |
+| Quick access pins without English verb text | The shell property `System.Home.IsPinned` on Home items, as Files reads it; a missing property means "unknown", never an automatic unpin | Helper |
+| Clipboard files and drag and drop | Microsoft's DragDropVisuals sample (MIT, Windows-classic-samples `434f600`) with `SHCreateDataObject`, plus S3's code; report a move as done only after it is, by the optimised-move protocol | After the first frame |
+| WebP, HEIC, AVIF, RAW and video thumbnails | Windows' thumbnail providers (`IShellItemImageFactory`) and installed codecs; a plain note when a codec is missing (owner, 2026-12-21). JPEG and PNG stay on the toolkit's decoders | Helper, visible rows only |
+| Copy verification | Windows' SHA-256 (BCrypt) | Operation workers |
+| Search index file | `memmap2` | Service only |
+| Service bookkeeping | `windows-service` (Mullvad); S5's own code keeps the access rights and install policy | Service only |
+| Regular expressions | `regex` through Sprawl's query engine; measure it against `regex-lite` (same authors, built to be small, less Unicode) in a real build before choosing | Search workers |
+| Folder walking without the service | The toolkit's `dirlist` worker reader first; `walkdir` (already in the lock file) only if it measures better | Search workers |
+| Explorer-compatible sorting | The toolkit's comparison, checked against `StrCmpLogicalW` in fixtures | Listing workers |
+| Installer | Inno Setup (owner's choice) as an external build tool | Not in the exe |
+
+**Not used:** `nucleo-matcher` (the toolkit has a matcher), `ignore` (built for source trees),
+`clipboard-win` (does not solve the OLE completion work), `blake3` (the plan uses SHA-256),
+`image` with default features, `icu_*`, `toml`, `lnk`, `interprocess`, `known-folders`, `dirs`,
+`self_update`, Velopack, `crash-handler`, `minidumper` and `fluent-bundle` (size or overlap);
+`mft` and `usn-journal-rs` (many recent AI-made commits); `trash` (archived). Explorer++ and
+Double Commander are GPL: behaviour reference only.
+
+**Watch:** `png` 0.18.1 still panics on malformed palettes (image-png #721; fix #682 merged, not
+released). The grid workers catch decoder panics; move to a fixed release when it ships.
+`notify` 9.0.0 stays pinned; 9.0.1 is no reason to move.
+
 ## 6. Toolkit work, in the order mdfile needs it
 
 "T" = goes into `markdown-shared-rs` (another application will want it); "A" = stays in mdfile.
@@ -795,15 +954,15 @@ roadmap's rule asks.
 |---|---|---|---|---|
 | 1 | Breadcrumb bar with path completion | L6 (#395 merged; completion in mdfile) | T | M1 |
 | 2 | Listing with streamed rows, compact entries and indexes, attribute bits and off-thread preparation. [S8 F1b follow-ups](spikes/s8-lean.md#proposed-plan-follow-ups) | F1b (new) | T | M1 |
-| 3 | Volumes: drives, labels, free space, arrival/removal, never blocking; identified by volume GUID | F4 (open) | T | M1 |
+| 3 | Volumes: drives, labels, free space, arrival/removal, never blocking; identified by volume GUID | F4 (done in the toolkit, `mdshared_app::volumes`) | T | M1 |
 | 4 | Remote folders: watcher re-read off or slowed | F2 addition (new) | T | M1 |
 | 5 | Glyphs: up-arrow, home, new folder, USB drive, grid, terminal | new | T | M1 |
 | 6 | Chrome and pane drawing that take their metrics and radius from the caller (today `pub const` in `chrome.rs` and `pane.rs`), so a skin struct can drive them | CS5 (open) widened | T | M1 (design-in for 4a) |
 | 7 | Tab with a chosen icon; tab overflow menu | CS5 (open) + new | T | M2 |
 | 8 | Tree view | new | A first, T when stable | M2 |
 | 9 | Shell icons as pixels: per-file (exe, lnk, ico) and, for the option, by extension with an atlas; shell thumbnails. Called in the helper process | F5 (open) | T | M5 |
-| 10 | Window place and moves from the host | W12 (open) | T | M2 |
-| 11 | File operations with undo, including the Sprawl-style bin writer, exact durable tickets, per-volume policy and recovery. [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | F3 (open, XL) | T | M3 |
+| 10 | Window place and moves from the host | W12 (done in the toolkit, `window_state`) | T | M2 |
+| 11 | File operations with undo: parallel `CopyFile2`, the Recycle Bin through `IFileOperation` (replacing `trash` on Windows), exact durable tickets, per-volume policy and recovery. [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | F3 (open, XL) | T | M3 |
 | 12 | Files on the clipboard (`CF_HDROP`, preferred drop effect) | L9 (open) | T | M3 |
 | 13 | Confirm dialog and text prompt models; relative time; Insert key | CS11, CS10, CS3 (open) | T | M3 |
 | 14 | Shell context menu core for several items. Bind and query, read the menu as a tree with icons and lazy submenus, invoke by command ID scoped to the menu session, and forward messages for the native fallback. [S4 F7 follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) | F7 (deferred → wanted) | T. Helper supervision, pipe and merged presentation are A | M5 |
@@ -962,7 +1121,7 @@ open. [S3 modal redraw and live retest](spikes/s3-ole.md#modal-redraw-refinement
 
 **Clipboard (L9).** `CF_HDROP` plus the preferred drop effect, both directions. Cut rows are
 dimmed until pasted or the clipboard changes. When mdfile pastes something Explorer cut, mdfile
-moves it and reports the performed effect so Explorer does not also delete the source.
+moves it and reports the performed effect so Explorer does not also delete the source. mdfile reports completion only after the move really finished, and never tells Explorer to delete a whole selection when it moved only part of it.
 
 **Quick access sync.** Enumerate folder rows in Quick access or Home in the shell helper and
 distinguish pins from frequent folders. Bind shell items and invoke the canonical
@@ -989,7 +1148,7 @@ tabs; credentials prompts are Windows' own.
 | # | Risk | Mitigation | Retired by |
 |---|---|---|---|
 | 1 | **The default-handler role is unsupported.** The keys are convention; "show in folder" needs a registered shell window; a Windows update can change either. Failure looks like "Windows is broken" | Test before building on it; verify-and-revert at the moment of switching; make mdfile good as a non-default first, so the role is the last milestone, not the foundation; publish the route-by-route result | M6 acceptance informed by [S1](spikes/s1-handler-keys.md) and [S2](spikes/s2-show-in-folder.md) |
-| 2 | **The operation engine can destroy data,** above all in replace, cancel and cross-volume move | Fake-file-system tests with a failure at every step before any UI; `CopyFile2` for the bytes; temporary names; replaced files to the bin; the owner uses it on real data only after the invariants pass | M3's test suite; S7 for the bin |
+| 2 | **The operation engine can destroy data,** above all in replace, cancel and cross-volume move | Fake-file-system tests with a failure at every step before any UI; `CopyFile2` for the bytes; flushed and confirmed copies before a move deletes its source; a private backup when replacing; crash recovery that keeps any file it cannot prove is its own; the Recycle Bin through Windows' engine with every uncertain item refused; the owner uses it on real data only after the invariants pass | M3's test suite; S7 for the bin |
 | 3 | **OLE drag and drop inside the toolkit's loop.** A nested system loop can lose a pending paint | Build the tested deferred modal path and cover failed repost after completion, including a full Win32 queue. [S3 recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) | M5 toolkit regression and drag checks |
 | 4 | **The merged context menu.** Lazy and owner-drawn items are harder to read. Shell extensions can stall builds and raise helper memory | Keep built-ins usable, supervise builds and submenus, verify attribution before showing an owner name, and keep the native popup as fallback. Measure successful latency, failures and memory through reuse. [S4 follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) | S4 and M5 F7 checks |
 | 5 | **The service:** a SYSTEM process parsing disk structures; a second binary; file names visible to enrolled users | Opt-in; read-only; restricted token; fuzzing; fixed drives only by default; local pipe with a DACL; plain consent text | S5 |
@@ -1017,7 +1176,7 @@ Sizes: S about a week of focused agent work with review, M two to three, L more.
 | **M5** | **The shell** (L) | The helper; the merged context menu with the native popup as fallback; Properties and Open with; embedded icons for programs, shortcuts and .ico files; the "System icons" option; shell thumbnails; OLE drag and drop both ways; Quick access sync; `shell:` paths | mdfile works with other programs as Explorer does and stays lean doing it | Drag matrix (Explorer, desktop, a browser, an editor, a mail client), modal repaint regression, 7-Zip submenu, merge and popup checks, stalled and killed helper, command-window lifetime, helper memory through reuse and pin classification and reread. Repeat builds and submenu fills with real installed extensions. With Properties open, force a build or submenu timeout in the helper that owns the window. Verify that Properties stays open, the old menu commands are disabled, and Retry uses a fresh helper. [S3 modal recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) · [S4 menu follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) · [S7 pin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) |
 | **M6** | **Explorer replacement = 1.0** (M→L overall, including M or about 3 weeks for mdfile's window integration) | Integrate W1b after the L (4–5 weeks) toolkit branch and its Windows checks, started alongside M4 or M5. One shared queue and history, the shared Win+E and pinned taskbar Explorer button setting (new tab / new window), default-handler switch with test and restore, shell-window registration, installer and updater, accessibility pass and two weeks as the owner's default with a log of misrouted opens | The role in the brief | Cross-window queue and undo, handover after closing the receiving window, and later-open failure and recovery. With mdfile open, exercise Win+E and the pinned taskbar Explorer button separately under both choices of their shared setting. Their matching launch fields were observed only on build 26100.1742 under worker-reported input attribution. Keep explicit New window, `--open` and `--select` as separate cases. The M6 acceptance rows below cover the other Windows builds, automatic handoff with zero native Explorer windows, cold selection, revocation, uninstall and moved-exe recovery. [S1 results](spikes/s1-handler-keys.md) · [S2 results](spikes/s2-show-in-folder.md) · [S6 sizing and acceptance](spikes/s6-windows.md#size-and-implementation-order) |
 
-**Where to cut if it runs long:** verify-by-hash and the per-file conflict table can follow M3;
+**Where to cut if it runs long:** optional verify-by-hash for ordinary copies (never the checks before a move deletes its source) and the per-file conflict table can follow M3;
 indexed network shares can follow M4; Quick access sync can fall back to imported pins;
 "show in folder" selection can ship after 1.0 with the folder merely opening. Keep the merged
 menu for 1.0, with mdfile's commands available through shell timeouts and the native popup as
@@ -1041,7 +1200,7 @@ checks. [Spike status](spikes/README.md) ·
 | S5 index | A throwaway demand-start service whose DACL lets an interactive user start it: start it unelevated, MFT read with all names, save index + USN cursor, exit when idle, start again and replay; try `FSCTL_ENUM_USN_DATA` as the bootstrap and the unprivileged journal read; a pipe with a DACL | No UAC after install; time from StartService to first answer with and without a saved index; bytes per name on disk; replay after a day matches a fresh walk; hard links present; behaviour when the journal wrapped | Done on Windows. Run 3 passed the short installed scenario, offline and live replay, synthetic expired-cursor recovery and removal. Carry the 24-hour replay, genuine journal reset or wrap and deliberate memory-ceiling refusal into M4. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14) |
 | S6 windows | A second `host` window in one process, or the precise blockers | A sized task list for W1b, which 1.0 needs | Done on Windows. A second `host::run` returned `RecreationAttempt`. One winit loop painted, resized and closed three HWNDs with verified pixels. Toolkit W1b is L (4–5 weeks), followed by mdfile integration M (about 3 weeks) with the M1 state split. [S6 results](spikes/s6-windows.md) |
 | S7 bin and pins | Sprawl's bin writer on a folder; restore two same-named items after a restart; Explorer shows them. Enumerate Quick access; pin and unpin by verb; re-read | Restore is exact; the verbs exist or the fallback is chosen | Windows fixture run complete. Pin and unpin were independently confirmed. The inventory compared bin name sets and observed pin paths and counts. Restore after restart and a live end-to-end run of the hardened harness remain open. M3 carries the policy, quota, interruption, restore-collision and hard-link alias tests. M5 carries locale-independent pin classification and reread. [S7 results](spikes/s7-bin-pins.md) |
-| S8 lean baseline | `app_skeleton` + `dirlist` on generated folders of 1,000 and 100,000 entries: trace to first frame, memory at 3 s, scroll frame times; five after-reboot starts at 1,000 entries and a separate five at 100,000 entries | The table of section 1 filled with measured numbers, and the targets restated if needed | Quiet warm Windows runs and mdview comparison done. The five 1,000-entry after-reboot starts and the separate five-boot 100,000-entry series are open. Flushed mode (needs RAMMap) and the thumbnail grid are also open. [S8 results](spikes/s8-lean.md#phase-2-on-windows) |
+| S8 lean baseline | `app_skeleton` + `dirlist` on generated folders of 1,000 and 100,000 entries: trace to first frame, memory at 3 s, scroll frame times; five after-reboot starts at 1,000 entries and a separate five at 100,000 entries | The table of section 1 filled with measured numbers, and the targets restated if needed | Quiet desktop Warm and mdview comparison done. The laptop completed five measured starts per size in Warm, AfterReboot (ten distinct boots) and Flushed. A valid desktop cold series, an external first-frame timestamp and the thumbnail grid remain unmeasured. [S8 laptop results](spikes/s8-lean.md#laptop-follow-up) |
 
 ### M1 broken into tasks
 
@@ -1067,6 +1226,25 @@ work that mdfile pins.
 | 13 | Session and settings files: one tab's path, view, sort, window place; atomic save and restore. Keep placement and tabs window-local and settings process-wide. [S6 state split](spikes/s6-windows.md#size-and-implementation-order) | 7 |
 | 14 | Measure browsing startup, first streamed rows, complete listing, Details memory, scroll and exe size. Run 30 quiet warm starts and track the five 1,000-entry after-reboot starts separately. Measure 100,000 entries after reboot in a separate five-boot series. Measure the thumbnail grid in M2, the index in M4, and the helper in M5. Check offline, access denied and empty-folder pages. Write `docs/measurements/m1.md`. [S8 baseline and targets](spikes/s8-lean.md#plan-1-measurements) | all |
 
+### M3 broken into tasks
+
+Each is one pull request. The engine starts in `mdfile-core` (like the Tree
+projection, §6 item 8) and moves to the toolkit when stable (§6 item 11).
+Gate 1 of [the review's acceptance tests](research/astra-fileops-review-20261220.md#4-concrete-m3-acceptance-tests)
+— fail every filesystem call in sequence — is task 1's centre.
+
+| # | Task | Depends on |
+|---|---|---|
+| 1 | F3 core on the fake file system (branch `m3/01-ops-fake-core`, merged through #35-style review): the `Fs` trait (every disk call behind a trait), `FakeFs` with exhaustive fault injection (`fail_at`/`crash_at`/`crash`), the journalled executor (transitions, batching, flush-before-destructive, cancel, execution-time revalidation), the planner (identities, ancestry, conflicts, refusals, copy losses reported), undo running the journal backwards, and the invariant suite: fail the n-th call for every n per operation kind, undo after any prefix, crash durability, torn journals, refusals and decisions. Covers copy, move (same-volume rename and the verified cross-volume flow), rename (case-only through an intermediate) and new folder. | — |
+| 2 | Crash recovery: the reconciliation table of §5.4 run against the fake (destination identity matches, complete-content survivors, uncertain real-name files), idempotent recovery, the resume invariant ("a resumed job ends where an uninterrupted one would"), unfinished-journal retention. | 1 |
+| 3 | T: the real Windows adapter over `Fs`: `CopyFile2` with its callback, holds via `CreateFileW` sharing, checked `FlushFileBuffers`, identity by volume + file id, fingerprints by BCrypt SHA-256 (§5.6); the fake and the real adapter proven equivalent against the same suite. | 1 |
+| 4 | The replace flow (unique short temporary name, private same-volume backup, rename in, bin afterwards, every transition journalled first) and the conflict sheet's Replace decision. | 3 |
+| 5 | T: the Recycle Bin through `IFileOperation` in the helper process (replacing `trash` on Windows), durable tickets, per-volume policy and quota checks. [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | 3 |
+| 6 | The queue: job scheduling, per-device budgets, pause and resume, the status-bar pill, the Operations panel, toasts, and the conflict sheet wired to the planner's conflicts. | 2–5 |
+| 7 | Permanent delete (bounded parallel, folders deepest first, never a child outside the approved plan) and the no-bin warning path of §3.8. | 5 |
+| 8 | Clipboard files (`CF_HDROP`, preferred drop effect) and split with "to other pane". | 3 |
+| 9 | Real-filesystem acceptance: the failure-at-every-step suite, process kills and bin-ticket recovery on NTFS, SMB, a USB stick and FAT32/exFAT, plus the §5.4 measurements. | 2–8 |
+
 ### Follow-up tasks from M0
 
 | When | Task | Tested by |
@@ -1078,7 +1256,7 @@ work that mdfile pins.
 | M5 | T: F7 tree, lazy submenu and native popup primitives, with command IDs scoped to their helper and menu session. Integrate the supervised helper and merged menu as in §7. [S4 F7 follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) | Immediate built-ins, stable active item when Windows entries arrive, closed-menu replies, 2 s build and submenu recovery, invalidated IDs, native popup keyboard, focus and dismissal, and classic-menu comparison for stalled selections. Repeat builds and submenu fills with real installed extensions. With Properties open, force a build or submenu timeout in the helper that owns the window. Verify that Properties stays open, the old menu commands are disabled, and Retry uses a fresh helper. |
 | M5 | T: Add the Windows host switch for winit's drop target and `Cx::run_modal` outside the app callback. [S3 host additions](spikes/s3-ole.md#3-proposed-host-additions-a-short-list-for-a-toolkit-branch) | Default host drop behavior, mdfile's replacement target, live outbound repaint with and without worker ticks, and a logged four-second hold over a lit row for Risk 3 acceptance |
 | M5 | T: Add modal-scoped invalidation. Start repaint recovery on modal exit, `ModalDropped` and failed repost after completion, and keep it pending until a visible redraw. [S3 modal recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) | Native-pump regression with no app redraw, including a full Win32 queue when the closure returns without pumping |
-| M5 | Bind Quick access shell items, use canonical pin and unpin verbs under a timeout, and reread before updating the cache. [S7 pin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | Locale-independent classification, observed shell state after both verbs and labelled local pins when sync is unavailable |
+| M5 | Read `System.Home.IsPinned` as Files does (§5.6) and test it on English and Turkish Windows before relying on verb text. Bind Quick access shell items, use canonical pin and unpin verbs under a timeout, and reread before updating the cache. [S7 pin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | Locale-independent classification, observed shell state after both verbs and labelled local pins when sync is unavailable |
 | Alongside M4 or M5 | T: W1b host refactor (L, 4–5 weeks). Use one loop with window keys, event and accessibility routing, timers and targeted messages. Preserve the existing single-window API. [S6 sizing](spikes/s6-windows.md#size-and-implementation-order) | Windows host checks and a plain Linux winit smoke test. Inject failures in window, background and surface creation. Confirm partial state is released, existing windows keep painting and the next open succeeds |
 | M6 | Integrate W1b (M, about 3 weeks). Implement New window, Move tab to new window, close-window versus quit-app behavior, and per-window session and placement restore. Preserve handover across window closure, route launch intent, and integrate per-window OLE and shell registration under one taskbar identity. [S6 sizing](spikes/s6-windows.md#size-and-implementation-order) | Check the shared queue and undo after the initiating window closes, the active-job prompt on last-window close or quit for that process, handover after close, foreground grants and the launch-route matrix below. |
 | M6 | Verify the shared Win+E and pinned taskbar Explorer button route from §3.11. [S1 launch evidence](spikes/s1-handler-keys.md) | On clean VMs, exercise each input independently and record launch fields and the actual result. With mdfile open, check New tab as default and New window as the alternative for each input. Keep explicit New window, `--open` and `--select` separate, along with the Run box, browser downloads, VS Code, shortcuts and the separate `explore` verb. Repeat on other supported Windows builds. |

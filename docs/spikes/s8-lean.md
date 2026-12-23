@@ -1,9 +1,10 @@
 # S8 lean baseline
 
 Plan: `docs/PLAN.md` section 9, row S8. Code and steps: `spikes/s8-lean/` (`README.md`).
-**Open under PLAN §9 (2026-12-14)** — Windows Phase 2 warm runs and the mdview comparison
-completed. The five after-reboot cold starts remain unrun, Flushed requires RAMMap, and
-the thumbnail grid is unmeasured. [Former headless page](s8-lean-baseline.md)
+**Status (2026-12-14)** — Desktop warm runs and the mdview comparison are complete.
+The laptop completed Warm, AfterReboot and Flushed at both folder sizes. This supplies
+the ten cold starts called for by PLAN §9. The thumbnail grid remains unmeasured.
+[Former headless page](s8-lean-baseline.md)
 
 Owner's PC with Windows 11 Pro 26H2, 100% system display scale (96 DPI), Intel Core
 i7-14700KF and local NTFS. The build read back immediately after Phase 2 was **26300.10251**.
@@ -27,7 +28,7 @@ Phase 1 recorded **26300.10248** and ran while other spikes were compiling.
 | Review checks without a window | Both persistent fixtures counted. Protected `-Data` paths refused, unmarked partial preserved, marked partial recovered after interrupt. Even and odd medians checked. Stand-in processes verified timeout, missing or malformed JSON, missing measurement, series shortfall and a nonzero flush exit | Windows |
 | mdview comparison script preflight | Resolved mdview 1.3.0, its sibling engine, and the showcase fixture. Preflight records the child `MDV_ENGINE` policy | Windows PowerShell 5.1 |
 | Phase 2 Windows Warm and installed mdview comparison | Five accepted starts per size, five mdview starts and five separate mdview scroll runs. Both commands exited 0 | Quiet owner PC, 2026-12-14 |
-| AfterReboot and Flushed | Unrun. Five cold starts require owner-coordinated reboots. RAMMap is not installed | Windows |
+| Laptop Warm, AfterReboot and Flushed | Five starts per size in each mode. AfterReboot used ten separate boots | Windows 11 laptop, 2026-12-14 |
 | Grid view with thumbnails, 24 MB thumbnail cap, and launcher hand-over | Outside this harness | — |
 
 The app shows its first frame, then lists the folder with `FolderRead` (worker thread) and
@@ -103,7 +104,7 @@ measurements are rejected in BOM-free JSONL. The runner records termination erro
 aborts if the child remains live or exit cannot be confirmed by the deadline. Flushed
 mode checks each RAMMap exit before starting the harness. The mdview launcher starts its
 viewer inside a private Windows job and verifies the entire job is empty before continuing.
-Flushed and AfterReboot remain pending. The generator resumes a marked
+The generator resumes a marked
 partial after checking the exact deterministic names, entry types and empty contents.
 It adopts a complete markerless partial left before the final rename. Unexpected entries
 cause refusal without changing fixture contents. The runner refuses drive roots, the user
@@ -196,8 +197,8 @@ off the PC. Both commands exited 0.
 S8 recorded five measured starts per size after one discarded warm-up per size. Each run
 listed the expected entry count and then scrolled file rows for three seconds in a 900 × 600
 text-only window. mdview recorded five startup/memory runs and five separate 300-frame
-scroll runs, with a warm-up for each. Five after-reboot starts were deferred. Flushed mode
-was skipped because RAMMap is not installed. The grid, hand-over, search and service/helper
+scroll runs, with a warm-up for each. The desktop series measured warm starts. RAMMap was
+unavailable on the desktop. The grid, hand-over, search and service/helper
 targets were outside the measured workload.
 
 | S8 metric (median / worst of five, unless noted) | 1,000 entries | 100,000 entries |
@@ -272,19 +273,89 @@ two starts crossed the 16.7 ms diagnostic while still showing the list in frame 
 [mdview startup JSONL](../../spikes/s8-lean/results/mdview-20261214-085352-108/start.jsonl) ·
 [mdview scroll JSONL](../../spikes/s8-lean/results/mdview-20261214-085352-108/scroll.jsonl)
 
+## Laptop follow-up
+
+On 2026-12-14 the owner ran S8 from `C:\mdfile-s8` on a Windows 11 laptop identified by
+the owner as an Intel Core i7-6700HQ. The artifacts establish the 3,211,776-byte executable
+size but do not verify the CPU model or binary identity beyond that size. AC power is
+logged for all ten AfterReboot starts. The Warm and Flushed logs do not record AC
+status. Exact Windows version/build and display scale were not recorded. Each mode
+had five measured starts per size. Warm also ran one discarded warm-up per size.
+AfterReboot alternated sizes with one start per boot. Boots 1–6 ran at 13:02–13:18 UTC.
+After one bootloader hang and an owner restart, boots 7–10
+ran at 16:33–16:43 UTC using automatic logon and a two-minute logon-task delay.
+
+Flushed ran in an elevated scheduled task and ran RAMMap64 with `-Ew -Es -Em -Et -E0`
+before each start. The first attempt stopped before launching a benchmark because the
+runner's `IsInRole('Administrator')` check rejected the elevated task. The coordinating
+session (Claude) changed it to
+`IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)` in the laptop kit
+and repository runner, then completed the series.
+
+Each pair is **median / worst of five**, except where marked. Timings are in milliseconds.
+
+| Mode | Entries | First frame | List shown | List after first frame | Read incl. worker launch | `set_entries` | Private commit at 3 s (MiB) | Rows in first two frames |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Warm | 1,000 | 99.8 / 101.5 | 123.4 / 125.9 | 22.1 / 26.0 | 3.5 / 4.3 | 1.7 / 2.0 | 8.36 / 8.40 | 1/5 |
+| Warm | 100,000 | 98.5 / 104.5 | 649.7 / 674.4 | 545.2 / 579.3 | 190.2 / 217.8 | 331.5 / 353.0 | 53.34 / 53.37 | 0/5 |
+| AfterReboot | 1,000 | 122.3 / 169.7 | 228.3 / 248.1 | 82.1 / 118.2 | 39.0 / 61.5 | 1.9 / 2.6 | 8.36 / 8.37 | 0/5 |
+| AfterReboot | 100,000 | 119.5 / 123.5 | 2,222.2 / 2,534.4 | 2,121.8 / 2,411.3 | 1,701.6 / 1,944.5 | 403.6 / 457.7 | 53.34 / 53.45 | 0/5 |
+| Flushed | 1,000 | 1,142.7 / 1,753.6 | 1,263.0 / 1,954.5 | 120.3 / 200.9 | 30.3 / 47.6 | 1.5 / 1.6 | 8.35 / 8.37 | 0/5 |
+| Flushed | 100,000 | 984.6 / 1,303.6 | 3,554.3 / 4,120.8 | 2,598.1 / 2,965.1 | 2,270.8 / 2,685.6 | 290.9 / 376.3 | 32.04 / 34.56 (n=4, before rows) | 0/5 |
+
+- **1,000 entries.** The laptop met both warm startup conditions in 1/5 starts versus
+  5/5 on the desktop. After reboot every list appeared in frame 3. All ten laptop
+  after-reboot first frames met the ≤ 300 ms aim. Nine were under 150 ms. The first
+  1,000-entry start took 169.7 ms.
+- **100,000 entries.** Warm complete-list worst was 674.4 ms on the laptop versus
+  289.0 ms on the desktop, missing the current 300 ms warm target on every laptop
+  run. S8 displays the first usable rows when the complete sorted list is ready,
+  so the 150 ms streamed-row target needs an M1 measurement. After reboot the
+  median read rose from 190.2 ms warm to 1,701.6 ms, about 80% of the post-first-frame
+  gap. Flushed raised the median read further to 2,270.8 ms. The cache-sensitive
+  read stage dominated the cold wait. The trace has no disk counters to partition
+  enumeration time further. Flushed median first frame was 1,142.7 ms at 1,000 entries
+  and 984.6 ms at 100,000, versus 122.3 ms and 119.5 ms after reboot. The series did
+  not isolate RAMMap's own effect.
+- **Memory and scroll.** Warm and after-reboot small-folder private commit stayed under
+  30 MB. The large plain list used about 53.3 MiB (55.9 MB) once loaded, versus
+  54.9 MiB on the desktop. After-reboot working set at 3 s was 25.08 / 25.08 MiB
+  at 1,000 entries and 64.48 / 64.53 MiB at 100,000 (median / worst).
+  For large Flushed runs, one 3 s memory sample was late
+  (3,339.3 ms) and was excluded from the 3 s column. The other four were taken
+  before the list appeared. One second after the list appeared, large Flushed
+  private commit was 53.34 / 53.36 MiB median / worst (n=5). In all three modes
+  at least 99.5% of attempts in every 100,000-entry run took ≤ 8 ms, despite a
+  slowest after-reboot frame of 86.3 ms.
+
+All 30 measured laptop starts reported `ok`, the expected entry count and zero present
+failures. The ten laptop boot keys match `afterreboot-boots.txt` in order. The
+`afterboot-state.txt` sizes and statuses also match. Cold starts were recorded
+at 2.3–2.5 minutes of uptime. The separate desktop JSONL at the results root
+was labelled `cold=reboot` and reported `ok` at 908.6 minutes of uptime, so it
+was excluded. Laptop mdview, thumbnail-grid memory and an independent external
+first-frame timestamp were not measured.
+
+[Warm JSONL](../../spikes/s8-lean/results/laptop/windows-warm-20261214-125811-914-9c914989.jsonl) ·
+[AfterReboot log](../../spikes/s8-lean/results/laptop/afterboot.log) ·
+[Laptop boot ledger](../../spikes/s8-lean/results/laptop/afterreboot-boots.txt) ·
+[Flushed JSONL](../../spikes/s8-lean/results/laptop/windows-flushed-20261214-164459-479-595b81ca.jsonl) ·
+[Flushed log](../../spikes/s8-lean/results/laptop/flushed.log)
+
 ## PLAN §1 measurements
 
-Windows results are from the quiet warm series. The size and memory budget use decimal MB.
+Windows results cover the desktop warm series and laptop runs above. The size and
+memory budgets use decimal MB.
 
 | PLAN §1 target | Measured Windows result | Verdict |
 |---|---|---|
-| Warm first frame ≤ 100 ms, with 1,000 entries in that frame or the next | 55.7 ms median, 66.2 ms worst. Rows in frame 2 in all five. List visible 70.9 ms median, 75.4 ms worst | Met in 5/5 spike starts. PLAN calls for 30 from M1 |
+| Warm first frame ≤ 100 ms, with 1,000 entries in that frame or the next | Desktop 55.7 / 66.2 ms median / worst, rows in frame 2 in all five. Laptop 99.8 / 101.5 ms, rows in frame 2 once | Desktop 5/5, laptop 1/5. PLAN calls for 30 from M1 |
 | Hand-over ≤ 30 ms | No running-instance hand-over in the harness | Unmeasured |
-| Cold first frame, initial aim ≤ 300 ms | AfterReboot and Flushed unrun | Unmeasured |
-| 100,000 entries, time to first usable rows and complete sorted listing | Both 247.3 ms median, 289.0 ms worst on warm starts. Rows in frame 3 in all five. Cold unmeasured | Warm baseline recorded. PLAN sets no numeric limit or frame requirement at this size |
-| Small-folder memory at 3 s ≤ 30 MB private commit | 10.0 MiB median (10.52 MB), 10.1 MiB worst (10.57 MB) | Met in 5/5 |
-| 100,000-entry grid with thumbnails ≤ 50 MB private commit | Plain details list alone used 54.9 MiB median (57.56 MB), 55.0 MiB worst (57.71 MB) | Plain list exceeded 50 MB in 5/5. Grid with thumbnails unmeasured |
-| 100,000-entry details scroll, at least 95% of attempts ≤ 8 ms | Lowest run 99.802%. 14,934/14,952 attempts across five runs, p99 at most 4.8 ms and max 13.6 ms | Met in 5/5 |
+| Cold first frame, initial aim ≤ 300 ms, owner goal ~150 ms | Laptop AfterReboot first frame 122.3 / 169.7 ms at 1,000, 119.5 / 123.5 ms at 100,000 (median / worst) | 10/10 within 300 ms, 9/10 under 150 ms. Desktop cold and independent external timestamp unmeasured |
+| 100,000 entries, quiet warm ≤ 150 ms median to first streamed rows and ≤ 300 ms worst to complete list | Warm list shown 247.3 / 289.0 ms desktop, 649.7 / 674.4 ms laptop (median / worst). Laptop AfterReboot 2,222.2 / 2,534.4 ms | Warm complete-list target met on desktop, missed on laptop. Streaming unmeasured |
+| Small-folder memory at 3 s ≤ 30 MB private commit | Desktop warm 10.0 MiB median (10.52 MB). Laptop 8.36 MiB warm and after-reboot | Met in all measured starts |
+| 100,000-entry grid with thumbnails ≤ 50 MB private commit | Plain details list used 54.9 MiB median (57.56 MB) desktop warm and 53.34 MiB (55.9 MB) laptop warm and after reboot | Plain details exceeded 50 MB once loaded. Thumbnail grid unmeasured |
+| 100,000-entry details scroll, at least 95% of attempts ≤ 8 ms | Lowest desktop warm 99.802%. Lowest laptop warm 99.907%, after reboot 99.794%, Flushed 99.526% | Met in all measured runs |
 | Single release exe ≤ 6 MB, no runtime | One 3.212 MB release exe ran on the owner's PC | Size met. Clean-machine runtime check unrun |
 | Warm search first rows ≤ 50 ms | No index queries in S8 | Unmeasured |
 | Index service idle exit, separate active memory, first saved-index query ≤ 2 s | No index service in S8 | Unmeasured |
@@ -294,14 +365,17 @@ Windows results are from the quiet warm series. The size and memory budget use d
 
 - Keep the 1,000-entry warm rule, the 95% scroll rule and the 6 MB exe cap. Retain the
   300 ms cold aim for the five after-reboot measurements.
-- For 100,000 local entries on a quiet, warm machine, propose an M1 median of **≤ 150 ms
-  to first usable streamed rows** and **≤ 300 ms worst to the complete sorted listing**.
-  Reading finished at 127.5 ms median from process creation, and UI-thread
-  `Listing::set_entries` took 115.8 ms median. That makes 150 ms a plausible engineering
-  objective if usable rows can be shown before full listing preparation finishes.
-  The harness measured both row milestones together at 247.3 ms median, so streaming
-  needs its own measurement. The 300 ms proposal rounds up the observed 289.0 ms worst
-  of five. Track both milestones separately from the 1,000-entry two-frame rule.
+- For 100,000 local entries on a quiet warm machine, PLAN now specifies **≤ 150 ms
+  median to first usable streamed rows** and **≤ 300 ms worst to the complete sorted listing**.
+  Desktop Warm medians were 127.5 ms to read completion from process creation,
+  115.8 ms in UI-thread `Listing::set_entries` and 247.3 ms to the list shown. Laptop
+  Warm medians were 291.5 ms, 331.5 ms and 649.7 ms, respectively. The desktop read
+  timing supports 150 ms as an engineering objective if usable rows can be shown
+  before full listing preparation finishes. The harness measured both row milestones
+  together, so streaming needs its own measurement. The 300 ms limit rounds up the
+  desktop's 289.0 ms worst of five. The laptop's 674.4 ms warm worst shows how much
+  this baseline depends on the machine. Track both milestones separately from the
+  1,000-entry two-frame rule.
 - Keep the 50 MB grid budget pending a grid measurement. Move listing preparation off the
   UI thread in F1b, compact entries along with normalized-name keys and the path index,
   then remeasure plain details and the grid with its 24 MB thumbnail cap. The 100,000-entry
@@ -309,9 +383,9 @@ Windows results are from the quiet warm series. The size and memory budget use d
 
 ## Remaining cold runs
 
-The existing fixtures persist in `%LOCALAPPDATA%\mdfile-spikes\s8-data`. Five cold starts
-require five owner-coordinated reboots. After each reboot, log in, wait two minutes and
-run this once from `spikes\s8-lean`:
+The laptop supplied five cold starts per size. A desktop cold series remains unmeasured.
+To repeat on a machine with prepared fixtures, log in after each reboot, wait two minutes
+and run this once from `spikes\s8-lean`:
 
 ```powershell
 $data = Join-Path $env:LOCALAPPDATA 'mdfile-spikes\s8-data'

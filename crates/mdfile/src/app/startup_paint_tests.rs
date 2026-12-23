@@ -119,7 +119,8 @@ fn start_with_delay(
     // Session initialization and navigation sample the same instant; only
     // the check after preparing the visit observes the simulated delay.
     let samples = std::cell::Cell::new(0);
-    app.start_visit_with_clock(&mut host, pane, || {
+    app.pane = Some(pane);
+    app.start_visit_with_clock(&mut host, || {
         samples.set(samples.get() + 1);
         if samples.get() <= 2 {
             started
@@ -135,7 +136,7 @@ fn start_with_delay(
     if !preparation.is_zero() {
         return (host, app);
     }
-    assert_eq!(host.timer, Some(started + Duration::from_millis(6)));
+    assert_eq!(host.timer, Some(started + Duration::from_millis(16)));
     app.route_message(&mut host, Msg::Widths);
     assert_eq!(host.redraws, 0);
     (host, app)
@@ -169,7 +170,7 @@ fn drains_without_postponing_and_paints_ready_or_failed_immediately() {
 
 #[test]
 fn slow_visit_preparation_redraws_without_arming_an_expired_timer() {
-    let (host, app) = start_with_delay("overdue", false, "", Duration::from_millis(9));
+    let (host, app) = start_with_delay("overdue", false, "", Duration::from_millis(16));
     assert_eq!(host.redraws, 1);
     assert!(host.timer.is_none());
     assert!(app.initial_paint.is_none());
