@@ -3,14 +3,19 @@
 mod accessible;
 #[cfg(feature = "a11y")]
 pub(crate) use accessible::PaneIds;
+mod commands;
 mod jump;
 #[cfg(feature = "measure-m1")]
 mod measurement;
 mod paint;
 mod preview;
 mod remap;
+mod tree;
+pub(crate) use tree::{Content, Installed, OpenBranch, Toggle};
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod tree_live_tests;
 #[cfg(test)]
 mod tree_tests;
 mod widths;
@@ -72,6 +77,7 @@ pub struct Bookmark {
     scroll: SavedScroll,
     keyboard: bool,
     selected: remap::Saved,
+    tree: Option<tree::Mark>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -79,6 +85,8 @@ pub struct Activation {
     owner: u64,
     pointer_epoch: Option<u64>,
     generation: mdfile_core::listing::Generation,
+    /// Set for a row inside an open Tree folder.
+    pub directory: Option<std::path::PathBuf>,
     pub name: std::ffi::OsString,
     pub kind: mdshared_app::dirlist::Kind,
 }
@@ -97,6 +105,7 @@ impl Activation {
             owner: 0,
             pointer_epoch: None,
             generation: pane.generation(),
+            directory: None,
             name: entry.name.into(),
             kind: entry.kind,
         })
@@ -104,6 +113,7 @@ impl Activation {
     pub fn matches(&self, pane: &RealPaneListing, row: Option<usize>) -> bool {
         Self::at(pane, row).is_some_and(|entry| {
             self.generation == entry.generation
+                && self.directory.is_none()
                 && self.kind == entry.kind
                 && self.name == entry.name
         })
@@ -154,6 +164,7 @@ pub struct Details {
     pointer_epoch: u64,
     focus_epoch: u64,
     grid: preview::Preview,
+    tree: tree::Tree,
     preview_count: Option<usize>,
     pointer: (f32, f32),
     keyboard: bool,
@@ -190,15 +201,11 @@ impl Details {
         {
             return None;
         }
-        let item = Activation::at(pane, self.activation_row())?;
+        let item = self.item(pane, self.activation_row())?;
         if item.kind != mdshared_app::dirlist::Kind::Folder {
             return None;
         }
-        Some(
-            pane.content_location()?
-                .as_folder()?
-                .join_segment(item.name.to_str()?),
-        )
+        item.folder(pane.content_location()?.as_folder()?)
     }
 
     // Column geometry and its single persistence worker belong to the window.
@@ -223,7 +230,12 @@ impl Details {
         // completed edits in their old focus epoch on the original snapshot.
         self.tick(pane, now);
         self.open = None;
-        !self.defer_departure()
+        self.tree.toggle = None;
+        if self.defer_departure() {
+            return false;
+        }
+        self.park_tree();
+        !self.pending()
     }
 
     pub fn release_worker(&mut self) -> bool {
@@ -243,7 +255,7 @@ impl Details {
         tab: mdfile_core::session::Tab,
     ) -> mdfile_core::state::PaneState {
         use mdfile_core::state::{PaneState, SelectionState, TabDescriptor};
-        let name = |i| pane.row(i).map(|r| r.name.to_owned());
+        let name = |i| self.row_name(pane, i);
         let selection = &self.selected.value;
         let selected = if selection.iter().nth(256).is_none() {
             selection.iter().filter_map(name).collect()
@@ -251,7 +263,7 @@ impl Details {
             Default::default()
         };
         let scroll = self.save_scroll(pane).into_view(tab.view);
-        PaneState {
+        let mut state = PaneState {
             descriptor: TabDescriptor::Folder(tab),
             activation_blocked: false,
             requires_refresh: false,
@@ -261,7 +273,9 @@ impl Details {
                 anchor: selection.anchor().and_then(name),
             },
             scroll,
-        }
+        };
+        self.merge_mark(&mut state);
+        state
     }
 
     fn save_scroll(&self, pane: &RealPaneListing) -> SavedScroll {
@@ -273,7 +287,8 @@ impl Details {
                 position,
             };
         }
-        self.table_scroll(pane.row(self.rows.visible().start).map(|row| row.name))
+        let top = self.row_name(pane, self.rows.visible().start);
+        self.table_scroll(top.as_deref())
     }
 
     fn table_scroll(&self, name: Option<&std::ffi::OsStr>) -> SavedScroll {
@@ -301,7 +316,13 @@ impl Details {
         };
         let path = folder.to_path_buf();
         let row = |name: &std::ffi::OsString| rows.row_of(&path.join(name));
-        let top = scroll.top.as_ref().and_then(row);
+        // A row inside an open folder comes back later. Start at its folder.
+        let top = scroll.top.as_ref().and_then(|name| {
+            row(name).or_else(|| {
+                let folder = std::path::Path::new(name).components().next()?;
+                row(&folder.as_os_str().to_owned())
+            })
+        });
         if self.grid_view() {
             self.restore_grid(scroll, top);
         } else {
@@ -337,6 +358,7 @@ impl Details {
         if cursor.is_none() {
             selection.remap(|i| (i < rows.len()).then_some(i));
         }
+        self.keep_tab_mark(saved);
     }
 
     pub fn new(skin: Skin) -> Self {
@@ -356,7 +378,7 @@ impl Details {
             dimmed: false,
             previous_viewport: false,
             status: empty,
-            table: Table::new(widths::columns(skin)).with_deferred_resize(false),
+            table: widths::table(skin),
             widths: Default::default(),
             moved_edge: None,
             rows: Rows::new(skin.row_h, 0., 0),
@@ -368,6 +390,7 @@ impl Details {
             pointer_epoch: 0,
             focus_epoch: 0,
             grid: Default::default(),
+            tree: Default::default(),
             preview_count: None,
             pointer: (-1., -1.),
             keyboard: false,
@@ -446,6 +469,7 @@ impl Details {
     }
 
     pub fn reserve_below(&mut self, size: (f32, f32), sidebar: f32, count: usize, lost: bool) {
+        let count = self.tree_len().unwrap_or(count);
         let resized = self.dimmed != lost
             || self.skin.sidebar_w != sidebar
             || (self.status.w, self.status.bottom()) != size;
@@ -515,7 +539,7 @@ impl Details {
             self.header.w,
             (self.status.y - y - s.rows_pad).max(0.),
         );
-        self.rows.count = count;
+        self.rows.count = self.tree_len().unwrap_or(count);
         self.table.layout(self.body.w);
         self.scroll_x(self.across);
         if let Some((track, _)) = self.horizontal() {
@@ -610,11 +634,20 @@ impl Details {
 
     pub fn depart(&mut self, pane: &RealPaneListing) -> Option<Bookmark> {
         let rows = pane.listing()?;
+        let scroll = self.save_scroll(pane);
+        let tree = self.mark();
+        let selected = match &self.tree.frame {
+            Some(frame) => self
+                .selected
+                .save_rows(remap::SaveRows::Tree(frame.clone())),
+            None => self.selected.save(rows),
+        };
         Some(Bookmark {
             show_hidden: pane.show_hidden(),
-            scroll: self.save_scroll(pane),
+            scroll,
             keyboard: self.keyboard,
-            selected: self.selected.save(rows),
+            selected,
+            tree,
         })
     }
 
@@ -633,6 +666,7 @@ impl Details {
             scroll: self.table_scroll(rows.name(top)),
             keyboard: self.keyboard,
             selected: self.selected.save_rows(remap::SaveRows::Stream(rows)),
+            tree: None,
         }
     }
 
@@ -649,6 +683,7 @@ impl Details {
         self.keyboard |= saved.keyboard;
         self.selected
             .restore(saved.selected, rows, folder.to_path_buf());
+        self.keep_mark(saved.tree);
     }
 
     pub fn take_open(&mut self) -> Option<Activation> {
@@ -688,6 +723,7 @@ impl Details {
         self.grid.valid = false;
         self.grid.shown = None;
         self.stream_scroll = None;
+        self.tree = Default::default();
         self.grid.layout = None;
         self.previous_viewport = false;
         self.reveal_pending = false;
@@ -706,11 +742,14 @@ impl Details {
 
     pub fn begin_visit(&mut self, pane: &RealPaneListing) {
         let previous = (self.rows.scroll, self.across);
+        let frame = self.tree.frame.take();
         self.navigation();
         if pane.is_showing_previous() {
             self.previous_viewport = true;
+            // Open folders stay up with the rows they belong to.
+            self.tree.frame = frame;
             (self.rows.scroll, self.across) = previous;
-            self.rows.count = pane.row_count();
+            self.rows.count = self.tree_len().unwrap_or(pane.row_count());
         }
     }
 
@@ -729,6 +768,7 @@ impl Details {
         // intermediate empty layout to clamp the previous scroll offsets.
         if self.previous_viewport && !pane.is_showing_previous() {
             self.previous_viewport = false;
+            self.tree.frame = None;
             self.rows.scroll = 0.;
             self.across = 0.;
         }
@@ -746,7 +786,12 @@ impl Details {
         } else {
             update.remaps
         };
-        if !maps.is_empty() {
+        if !maps.is_empty()
+            && let Some(frame) = self.tree.frame.clone()
+            && let Some(rows) = pane.listing()
+        {
+            self.replace_root_rows(&frame, rows);
+        } else if !maps.is_empty() {
             let cursor = self
                 .selected
                 .value
@@ -769,10 +814,11 @@ impl Details {
             self.reset_for_target(pane.row_count());
         }
         self.provisional = pane.is_provisional();
-        self.rows.count = pane.row_count();
+        self.rows.count = self.tree_len().unwrap_or(pane.row_count());
         self.rows.scroll = self.rows.clamp_scroll(self.rows.scroll);
         if let Some(first) = &self.first
-            && !first.item.matches(
+            && !self.holds(
+                &first.item,
                 pane,
                 self.rows.row_at(self.body, first.point.0, first.point.1),
             )
@@ -932,7 +978,8 @@ impl Details {
                 }
                 // Navigation must see the search result, even when finding
                 // it takes multiple frames. Leave the tail in arrival order.
-                if self.open.is_some() || self.typeahead.pending() {
+                // A folder opened or closed in place moves the rows below it.
+                if self.open.is_some() || self.tree.toggle.is_some() || self.typeahead.pending() {
                     self.replay.extend(events);
                     break;
                 }
@@ -941,17 +988,28 @@ impl Details {
                 (self.header_focus, self.keyboard, self.pointer) = focus;
             }
         }
-        if !self.pending()
-            && self.typeahead.pending()
-            && let Some(row) =
+        if !self.pending() && self.typeahead.pending() {
+            let cursor = self.selected.value.cursor();
+            let frame = self.tree.frame.clone();
+            let found = if let Some(frame) = &frame {
+                let projection = frame.projection();
                 self.typeahead
-                    .step(self.rows.count, self.selected.value.cursor(), |i| {
-                        pane.row(i)
-                            .map(|e| e.name.to_string_lossy())
-                            .unwrap_or_default()
+                    .step(self.rows.count, cursor, |i| match projection.row(i) {
+                        Some(mdfile_core::treelist::Row::Entry { entry, .. }) => {
+                            entry.name.to_string_lossy()
+                        }
+                        _ => Default::default(),
                     })
-        {
-            self.reveal(row);
+            } else {
+                self.typeahead.step(self.rows.count, cursor, |i| {
+                    pane.row(i)
+                        .map(|e| e.name.to_string_lossy())
+                        .unwrap_or_default()
+                })
+            };
+            if let Some(row) = found {
+                self.reveal(row);
+            }
         }
         let area = self.band_area();
         let before = self.rows.scroll;
@@ -1066,7 +1124,7 @@ impl Details {
             .unwrap_or(self.rows.visible().start);
         let row = self.rows.rect(self.body, i);
         Some(Rect::new(
-            row.x + self.skin.name_pad,
+            self.tree_name_x(i).unwrap_or(row.x + self.skin.name_pad),
             (row.y).max(self.body.y),
             1.,
             row.h,
@@ -1186,7 +1244,16 @@ impl Details {
             return false;
         }
         self.header_focus = None;
-        let row = self.rows.row_at(self.body, x, y);
+        if button == Button::Left
+            && let Some(toggle) = self.chevron_at(x, y)
+        {
+            self.tree.toggle = Some(toggle);
+            return true;
+        }
+        let row = self
+            .rows
+            .row_at(self.body, x, y)
+            .filter(|&i| !self.is_status_row(i));
         let item = self
             .hits
             .iter()
@@ -1306,7 +1373,9 @@ impl Details {
                             && !m.control
                             && match k.name {
                                 Some(Up | Down | Home | End | PageUp | PageDown) => true,
-                                Some(Left | Right) => self.grid_view(),
+                                Some(Left | Right) => {
+                                    self.grid_view() || (self.tree_view() && m.none())
+                                }
                                 Some(Char('a')) => m.ctrl && !m.shift,
                                 Some(Space) => m.ctrl,
                                 _ => false,
@@ -1317,9 +1386,13 @@ impl Details {
             Event::Press {
                 x,
                 y,
-                button: Button::Left | Button::Right,
+                button: button @ (Button::Left | Button::Right),
                 ..
-            } => self.band_area().contains(*x, *y),
+            } => {
+                // Opening a folder in place chooses no row.
+                self.band_area().contains(*x, *y)
+                    && (*button == Button::Right || self.chevron_at(*x, *y).is_none())
+            }
             Event::Release {
                 button: Button::Left,
                 ..
@@ -1515,6 +1588,9 @@ impl Details {
     }
 
     fn unpainted_press(&self, event: &Event) -> bool {
+        if self.unpainted_tree_press(event) {
+            return true;
+        }
         if !self.provisional {
             return false;
         }
@@ -1546,10 +1622,11 @@ impl Details {
                 y,
                 button: Button::Left,
             } => {
+                let holds = self.first.as_ref().is_some_and(|first| {
+                    self.holds(&first.item, pane, self.rows.row_at(self.body, x, y))
+                });
                 if let Some(first) = &mut self.first {
-                    if (x - first.point.0).abs() >= 4.
-                        || (y - first.point.1).abs() >= 4.
-                        || !first.item.matches(pane, self.rows.row_at(self.body, x, y))
+                    if (x - first.point.0).abs() >= 4. || (y - first.point.1).abs() >= 4. || !holds
                     {
                         self.first = None;
                     } else if matches!(event, Event::Release { .. }) {
@@ -1571,8 +1648,9 @@ impl Details {
                         .horizontal()
                         .is_some_and(|(track, _)| track.contains(x, y))
                     && !self.track().is_some_and(|(track, _)| track.contains(x, y))
+                    && self.chevron_at(x, y).is_none()
                     && let Some(i) = self.rows.row_at(self.body, x, y)
-                    && let Some(mut item) = Activation::at(pane, Some(i))
+                    && let Some(mut item) = self.item(pane, Some(i))
                 {
                     item.pointer_epoch = Some(self.pointer_epoch);
                     item.owner = self.owner;
@@ -1606,6 +1684,9 @@ impl Details {
         // a bookmark. A pending marquee commits its selection on release.
         let intent = self.row_intent(event);
         let applied = self.execute_input(pane, event, mods, now, double);
+        if applied && self.deferred.is_none() {
+            self.drop_status_rows();
+        }
         if applied && intent && self.deferred.is_none() {
             self.claim_rows();
         }
@@ -1657,7 +1738,7 @@ impl Details {
                 if let Some(item) = double
                     && self.current_hit(&item)
                     && let Some(i) = self.rows.row_at(self.body, x, y)
-                    && item.matches(pane, Some(i))
+                    && self.holds(&item, pane, Some(i))
                 {
                     self.cancel();
                     self.typeahead.reset();
@@ -1770,7 +1851,7 @@ impl Details {
         }
         match name {
             Some(Enter) if m.none() && !key.repeat => {
-                self.open = Activation::at(pane, self.activation_row());
+                self.open = self.item(pane, self.activation_row());
                 if let Some(item) = &mut self.open {
                     item.owner = self.owner;
                 }
@@ -1783,6 +1864,9 @@ impl Details {
                 self.selected.edit().toggle(i);
                 self.rows.scroll = self.rows.reveal(i);
             }
+            Some(Left | Right) if self.tree_view() && m.none() => {
+                self.tree_key(name == Some(&Right));
+            }
             _ => {
                 let nav = match name {
                     Some(Up) => Nav::Up,
@@ -1794,6 +1878,8 @@ impl Details {
                     _ => return false,
                 };
                 if let Some(i) = self.rows.nav(self.selected.value.cursor(), nav) {
+                    let i = self
+                        .skip_status_row(i, matches!(nav, Nav::Down | Nav::PageDown | Nav::End));
                     if m.ctrl && !m.shift {
                         self.selected.edit().set_cursor(i);
                     } else {

@@ -524,14 +524,19 @@ fn retired_back_slot_cannot_restore_selection_scroll_or_hidden_view() {
     for n in 0..60 {
         fs::write(fixture.0.join(format!("item{n}")), []).unwrap();
     }
-    app.begin_navigation(folder(base.clone()), None, Instant::now());
+    // A visit that shows hidden items, to reach one of them.
+    let dest = Destination {
+        folder: base.clone(),
+        select: Some(FileTarget {
+            name: "item0".into(),
+            hidden: true,
+        }),
+    };
+    app.begin_navigation(dest, None, Instant::now());
     finish(&mut app, &rx);
     app.details.reveal(55);
-    app.pane
-        .as_mut()
-        .unwrap()
-        .set_show_hidden(true, Instant::now());
-    finish(&mut app, &rx);
+    assert!(app.details.scroll_offset() > 0. && !app.details.selection().is_empty());
+    assert!(app.pane.as_ref().unwrap().show_hidden());
     app.begin_navigation(folder(base.join_segment("child")), None, Instant::now());
     finish(&mut app, &rx);
     assert!(app.history.hidden(Some(0)));
@@ -802,6 +807,19 @@ fn recheck_queued_back_survives_rollover_and_rejects_evicted_visit() {
     finish(&mut app, &rx);
     assert_eq!(generation, app.pane.as_ref().unwrap().generation());
     assert_eq!(app.history.origin(), Some(62));
+}
+
+/// A leading dot hides a file only on Unix.
+fn hide(path: &std::path::Path) {
+    if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot").unwrap();
+        let attrib = PathBuf::from(root).join("System32/attrib.exe");
+        let status = std::process::Command::new(attrib)
+            .arg("+H")
+            .arg(path)
+            .status();
+        assert!(status.unwrap().success());
+    }
 }
 
 #[cfg(windows)]

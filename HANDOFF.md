@@ -108,9 +108,10 @@ PLAN §10 pulled forward.
 **Update (2026-12-20):** the main Claude Code session has the project back and the outside agents
 have stopped. The owner approved merging M0, M1 and the finished M2 work; all of it goes into `main`
 through #35. `d32b55e` passed the full serial Windows gate through `windows-ci` (mdfile is now
-registered there). Branch new work from `main`. `m2-command-palette`, `m2-tree-runtime`,
-`m2/tree-snapshot` and `m2-tree-projection` hold uncommitted work from 2026-12-18: the owner asked
-to wait before anyone continues it. The stack and worktree tables below are history.
+registered there). Branch new work from `main`. **2026-12-23:** the note that stood here about
+uncommitted work in the `m2-*` worktrees is outdated (the owner's word). The palette, the live Tree
+and Grid thumbnails were finished from the pushed branches and are in `main` through #43, #44 and
+#45. The stack and worktree tables below are history.
 
 ## 2. Workflow the owner expects
 

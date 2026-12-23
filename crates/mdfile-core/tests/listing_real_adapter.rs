@@ -4,9 +4,11 @@
 //! completely disk-free and wall-clock-free.
 
 use mdfile_core::address::{NoEnv, parse_address};
-use mdfile_core::listing::real::{RealFolderReader, real_pane_listing};
+use mdfile_core::listing::real::{
+    HeldReads, RealFolderReader, real_pane_listing, real_pane_listing_held,
+};
 use mdfile_core::listing::{FolderReader, PanePhase, ReadHandle, ReaderEvent, WatchStatus};
-use mdfile_core::location::PathRoot;
+use mdfile_core::location::{FolderPath, Location, PathRoot};
 use mdfile_core::net::{
     CancelIoOutcome, MappedDriveTable, NetConfig, NetServices, OpKind, ServerKey, SyncIoCanceller,
     ThreadIoCancel,
@@ -225,6 +227,42 @@ fn remote_classified_drive_streams_via_net_worker_and_releases_permits() {
         assert_eq!(net.limiter().in_flight_ops(&server), 0);
         assert_eq!(net.limiter().in_flight_watches(&server), 0);
     }
+}
+
+/// Stops the worker before its first file access.
+struct Gate(Mutex<std::sync::mpsc::Receiver<()>>);
+
+impl SyncIoCanceller for Gate {
+    fn capture_current_thread(&self) -> Option<Box<dyn ThreadIoCancel>> {
+        let _ = self.0.lock().unwrap().recv();
+        None
+    }
+}
+
+#[test]
+fn a_cancelled_share_read_counts_for_its_owner_until_the_worker_ends() {
+    let (open, gate) = std::sync::mpsc::channel();
+    let (woken, wakes) = std::sync::mpsc::channel();
+    let net = NetServices::with_canceller(Arc::new(Gate(Mutex::new(gate))));
+    let server = ServerKey::unc("test-nas");
+    let share = Location::folder(FolderPath::new(PathRoot::unc("Test-NAS", "share"), vec![]));
+    let (tree, other) = (HeldReads::default(), HeldReads::default());
+    let mut pane = real_pane_listing_held(&net, tree.clone(), move || {
+        let _ = woken.send(());
+    });
+    pane.navigate(share, Instant::now());
+    let read = pane.active_read_id().unwrap();
+    assert_eq!(tree.reads(&server), [read]);
+    drop(pane);
+    // Cancelled, so it reads nothing, but the worker is still there.
+    assert_eq!(tree.reads(&server), [read]);
+    assert_eq!(net.limiter().abandoned_ops(&server), 1);
+    assert_eq!(tree.reads(&ServerKey::unc("else")), []);
+    assert_eq!(other.reads(&server), []);
+    open.send(()).unwrap();
+    wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(tree.reads(&server), []);
+    assert_eq!(net.limiter().in_flight_ops(&server), 0);
 }
 
 #[derive(Clone, Default)]

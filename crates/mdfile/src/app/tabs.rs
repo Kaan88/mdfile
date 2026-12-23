@@ -36,6 +36,8 @@ struct Resident {
     parent: bool,
     restore: Option<Generation>,
     restart: Option<Travel>,
+    /// The window turned hidden items on or off while this tab was away.
+    hidden_changed: bool,
 }
 
 // There is no history commit while parked, so the index remains stable.
@@ -50,6 +52,15 @@ struct Travel {
 }
 
 impl Travel {
+    fn hidden_changed(&mut self, show: bool) {
+        if let Some(target) = &mut self.dest.select {
+            target.hidden = show;
+        }
+        if let Some(saved) = &mut self.streamed {
+            saved.show_hidden = show;
+        }
+    }
+
     fn retired(folder: FolderPath, index: Option<usize>) -> Self {
         Self {
             dest: Destination {
@@ -93,6 +104,13 @@ impl Runtime {
         self.parked
             .values()
             .any(|r| r.pane.active_read_id().is_some())
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_hidden_tree(&self) -> bool {
+        self.parked
+            .values()
+            .any(|r| r.details.holds_tree_rows_for_test())
     }
 
     #[cfg(test)]
@@ -458,6 +476,7 @@ impl MdfileApp {
             self.tabs.file_cancelled = true;
         }
         self.pages.switch_tab();
+        self.stop_tree(cx);
         self.thumbs.retire();
         self.details.suspend();
         if let (Some(id), Some(mut pane)) = (self.tabs.active.take(), self.pane.take()) {
@@ -536,10 +555,32 @@ impl MdfileApp {
                     select: self.select_name.take(),
                     parent: std::mem::take(&mut self.select_parent_entry),
                     restore: self.tabs.restore.take(),
+                    hidden_changed: false,
                 },
             );
         }
         self.listing_wake = Default::default();
+    }
+
+    /// Tabs in the background take the new setting when they come back.
+    pub(super) fn hidden_changed_in_other_tabs(&mut self, show: bool) {
+        for r in self.tabs.parked.values_mut() {
+            r.hidden_changed = true;
+            r.history.forget_hidden(show);
+            if r.reveal.take().is_some() {
+                r.select = None;
+            }
+            r.parent &= show;
+            if let Some(travel) = &mut r.restart {
+                travel.hidden_changed(show);
+            }
+        }
+        for cold in self.tabs.cold.values_mut() {
+            cold.history.forget_hidden(show);
+            if let Some(travel) = &mut cold.restart {
+                travel.hidden_changed(show);
+            }
+        }
     }
 
     fn settle_hidden(&mut self, now: Instant) -> bool {
@@ -677,6 +718,11 @@ impl MdfileApp {
                 self.select_name = r.select;
                 self.select_parent_entry = r.parent;
                 self.pane = Some(r.pane);
+                if (r.hidden_changed || self.show_hidden)
+                    && let Some(pane) = &mut self.pane
+                {
+                    pane.set_show_hidden(self.show_hidden, now);
+                }
                 if let Some(travel) = r.restart {
                     self.resume_travel(cx, travel, now);
                 } else {
@@ -707,6 +753,7 @@ impl MdfileApp {
             self.address.show(travel.dest.folder.clone());
             let pane = self.pane.as_mut().unwrap();
             pane.show_retired(travel.dest.folder.clone().into());
+            pane.set_show_hidden(self.show_hidden, now);
             self.details.navigation();
             self.pages.observe_transition(pane, &mut self.details);
             self.history.request(

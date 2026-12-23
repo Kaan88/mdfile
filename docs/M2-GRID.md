@@ -99,21 +99,20 @@ Omit `--chrome` to reuse the reference PNGs. Ten tests passed and Clippy
 passed with warnings denied.
 ## Status-bar view buttons
 
-The two available views use the 24 × 20 logical px buttons, 10 px gap and
-8 px right inset from Look A. Tree will occupy the third slot when it is
-available. The routed tests exercise a normal click, enter during a held
-press, resizing before release, title-only redraws, modal accessibility and
+Details, Grid and Tree use the 24 × 20 logical px buttons, 10 px gap and
+8 px right inset from Look A. The routed tests exercise a normal click, enter
+during a held press, resizing before release, title-only redraws, modal accessibility and
 requests left over from a previous view.
 
-The production Painter rendered both view states in light and dark at 100%,
-125% and 150%. The 12 button-strip comparisons to mockups 03 and 04 (Tree
-slot hidden, Grid popup closed) gave 82.020–90.323% exact pixels and mean
+The production Painter rendered the Details and Grid states in light and dark at 100%,
+125% and 150%. Before Tree took the third slot, the 12 button-strip comparisons
+to mockups 03 and 04 (Tree slot hidden, Grid popup closed) gave 82.020–90.323% exact pixels and mean
 absolute RGB error of 0.678–1.624 per channel on a 0–255 scale. The sample
-covers the two buttons and their gap, excluding the status label and free
+covers those two buttons and their gap, excluding the status label and free
 space. Remaining differences are concentrated in glyph antialiasing and
 rounded edges. This comparison does not exercise physical UIA or pointer
 input.
 
 Set `MDFILE_STATUS_RENDERS` to an existing scratch directory and run
 `cargo test --locked -p mdfile status_view_buttons_use_look_a_geometry_at_supported_scales`
-to export the 12 production strips as full-window PNGs.
+to export the 18 production strips as full-window PNGs.

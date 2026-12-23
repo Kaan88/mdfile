@@ -300,6 +300,23 @@ impl AddressBar {
         self.cancel_work();
     }
 
+    /// The command card temporarily holds focus. Retain the draft and breadcrumb focus,
+    /// but retire address work so a reply cannot navigate behind the card.
+    pub(crate) fn suspend_for_palette(&mut self) {
+        self.ime_enabled = false;
+        self.bar.preedit(None);
+        self.bar.cancel();
+        self.bar.close_popup();
+        self.bar.set_extra_row(None);
+        self.bar.clear_message();
+        self.cancel_work();
+    }
+
+    pub(crate) fn begin_edit(&mut self, now: Instant) -> (bool, Option<Action>) {
+        let response = self.bar.begin_edit();
+        (response.redraw(), self.handle(response, now))
+    }
+
     fn cancel_work(&mut self) {
         self.origin = Origin::None;
         self.pending = None;
@@ -839,6 +856,10 @@ impl AddressBar {
             self.bar.set_error("Address too long");
             return (true, true, None);
         }
+        if matches!(event, E::Key(k) if k.name.clone().is_some_and(|name| shortcut(name, k.mods))) {
+            let (redraw, action) = self.begin_edit(now);
+            return (true, redraw, action);
+        }
         let bar = &mut self.bar;
         let layout = &self.layout;
         let point = match event {
@@ -859,9 +880,6 @@ impl AddressBar {
         }
         let active = bar.is_editing() || bar.is_popup_open() || bar.focused_item().is_some();
         let response = match event {
-            E::Key(k) if k.name.clone().is_some_and(|name| shortcut(name, k.mods)) => {
-                bar.begin_edit()
-            }
             E::Key(k) if active => match &k.name {
                 Some(name) => {
                     bar.edit_key(layout, gfx, scale, name, k.mods, k.text.as_deref(), true)
