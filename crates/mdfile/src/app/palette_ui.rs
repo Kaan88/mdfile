@@ -68,6 +68,11 @@ pub(super) struct CommandPalette {
     /// The row the user asked for that cannot run now: the best match of what they typed, or
     /// the row the highlight had. Enter must not run the row the highlight landed on instead.
     displaced: Option<u32>,
+    /// The words the rows are ranked by.
+    searched: String,
+    /// `displaced` and the highlight before the input being handled. The toolkit moves the
+    /// highlight on every edit, also one that searches for the same words.
+    before: (Option<u32>, Option<u32>),
     /// The key that closed the card or ended a press on its button. It does nothing more until
     /// it is pressed again.
     spent_key: Option<KeyName>,
@@ -110,6 +115,8 @@ impl Default for CommandPalette {
             retired_while_open: Vec::new(),
             rows: Vec::new(),
             displaced: None,
+            searched: String::new(),
+            before: (None, None),
             spent_key: None,
             resume: None,
             no_file: None,
@@ -158,12 +165,18 @@ impl CommandPalette {
         self.ime_enabled || self.preedit
     }
 
+    /// The words typed. The space around and between them does not count.
+    fn words(&self) -> String {
+        let needle = self.palette.needle();
+        needle.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     /// Lists `rows` against the query. A changed query starts at its best match; otherwise the
     /// selection stays on its row.
     fn list(&mut self, rows: Vec<Row>, restart: bool) {
         let mut kept = self.displaced.or(self.palette.selected_id());
-        let needle = self.palette.needle();
-        let needle = needle.trim_end();
+        self.searched = self.words();
+        let needle = self.searched.as_str();
         let entries = if needle.is_empty() {
             browse(&rows, &self.recent)
         } else {
@@ -184,15 +197,31 @@ impl CommandPalette {
             .set_message(entries.is_empty().then(|| "No matches".into()));
         self.palette.set_entries(entries);
         self.rows = rows;
-        self.displaced = kept.filter(|&id| {
-            let index = self.palette.listed_ids().iter().position(|&i| i == id);
-            !index.is_some_and(|i| self.palette.select(i))
-        });
+        self.displaced = kept.filter(|&id| !self.select_id(id));
     }
 
+    fn select_id(&mut self, id: u32) -> bool {
+        let index = self.palette.listed_ids().iter().position(|&i| i == id);
+        index.is_some_and(|i| self.palette.select(i))
+    }
+
+    fn note_highlight(&mut self) {
+        self.before = (self.displaced, self.palette.selected_id());
+    }
+
+    /// After an edit of the query.
     fn relist(&mut self) {
         let rows = std::mem::take(&mut self.rows);
-        self.list(rows, true);
+        let same = self.words() == self.searched;
+        self.list(rows, !same);
+        if same {
+            // The same rows: the highlight, and what it stands for, stay as they were.
+            let (displaced, selected) = self.before;
+            self.displaced = displaced;
+            if let Some(id) = selected {
+                self.select_id(id);
+            }
+        }
     }
 
     fn record_held(&mut self, button: Button) {
@@ -1263,6 +1292,7 @@ impl MdfileApp {
     }
 
     fn open_palette_input(&mut self, cx: &mut impl InputHost, event: &Event) -> bool {
+        self.commands.note_highlight();
         match event {
             Event::Focus(false) | Event::CloseRequested => {
                 self.close_command_palette(cx);
@@ -1361,6 +1391,7 @@ impl MdfileApp {
         if self.post_first_frame_started {
             self.drain_drives(cx);
         }
+        self.commands.note_highlight();
         let selected_before = self.commands.palette.selected_id();
         let moved = selected_before != seen;
 
@@ -1738,11 +1769,6 @@ impl MdfileApp {
                 if *button == Button::Left && self.commands.button_painted == Some((w, r)) {
                     self.commands.button_pressed = true;
                     self.commands.button_hover = true;
-                } else if *button != Button::Left {
-                    self.address.blur();
-                    self.sidebar.blur();
-                    self.pages.blur();
-                    cx.schedule_address(&self.address);
                 }
                 cx.request_redraw(r);
                 true
