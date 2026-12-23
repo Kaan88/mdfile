@@ -40,8 +40,8 @@ use super::plan::{
 };
 use super::recover::{Reconciliation, StepVerdict};
 use super::run::{
-    JobControl, Outcome, RunAll, RunError, Skipped, fail_item, fail_journal, finish_run, journal_error,
-    left_out_records,
+    JobControl, Outcome, RunAll, RunError, Skipped, fail_item, fail_journal, finish_run,
+    journal_error, left_out_records,
 };
 use super::undo::{ItemOutcome, UndoError, UndoOutcome, format_io};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

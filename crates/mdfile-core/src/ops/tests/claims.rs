@@ -880,3 +880,104 @@ fn a_free_name_is_not_one_that_a_later_file_is_to_have() {
         }
     }
 }
+
+/// Both files were to stay, and the free name was in the journal when the run was cut. The
+/// owner says skip now: what is not finished is left out, and nothing of it stays.
+#[test]
+fn a_skip_after_a_cut_counts_for_a_name_that_was_settled() {
+    fn fixture() -> FakeFs {
+        let mut fake = fixture_move_cross();
+        fake.write_file("D:/dst/f1.txt", b"the owner's own".to_vec());
+        fake.write_file("C:/dst/f1.txt", b"the owner's own here".to_vec());
+        fake
+    }
+    for (request, target) in [
+        (
+            copy_req(&["C:/src/f1.txt", "C:/src/f2.txt"], "D:/dst"),
+            "D:/dst",
+        ),
+        (
+            move_req(&["C:/src/f1.txt", "C:/src/f2.txt"], "D:/dst"),
+            "D:/dst",
+        ),
+        (
+            move_req(&["C:/src/f1.txt", "C:/src/f2.txt"], "C:/dst"),
+            "C:/dst",
+        ),
+    ] {
+        let mut settled = 0;
+        for cut in [FakeFs::kill_at, FakeFs::kill_mid_copy_at] {
+            for (k, mut fake) in cut_worlds(fixture, &request, &keep_both(), cut) {
+                let context = format!("k={k}: {request:?}");
+                let Ok(found) = reconcile(&mut fake, &journal(1)) else {
+                    continue;
+                };
+                let taken = format!("{target}/f1.txt");
+                let free = format!("{target}/f1 (2).txt");
+                let finished = matches!(
+                    found.steps[0].verdict,
+                    recover::StepVerdict::Completed | recover::StepVerdict::CompleteSurvivor
+                );
+                settled += usize::from(!found.retargets.is_empty() && !finished);
+                let skip = per_destination(&[(&taken, ConflictChoice::Skip)]);
+                let outcome = go_on(&mut fake, 1, 2, &skip);
+                assert!(outcome.failed.is_empty(), "{context}: {outcome:?}");
+                assert_eq!(present(&fake, &free), finished, "{context}: {outcome:?}");
+                assert_eq!(outcome.skipped.len(), usize::from(!finished), "{context}");
+                assert!(present(&fake, &format!("{target}/f2.txt")), "{context}");
+                if !finished {
+                    assert_eq!(contents_at(&fake, "C:/src/f1.txt"), b"alpha", "{context}");
+                }
+                // The next journal has the answer.
+                let again = reconcile(&mut fake, &journal(2)).expect("it reads");
+                assert_eq!(
+                    matches!(again.steps[0].verdict, recover::StepVerdict::LeftOut { .. }),
+                    !finished,
+                    "{context}"
+                );
+                let undone = undo_to(&mut fake, 2, 3);
+                assert!(undone.completed, "{context}: {undone:?}");
+                for root in ["C:", "D:"] {
+                    assert_eq!(
+                        contents_under(&fake, root),
+                        contents_under(&fixture(), root),
+                        "{context}"
+                    );
+                }
+            }
+        }
+        assert!(settled > 0, "{request:?}");
+    }
+}
+
+/// Where files have no identity, a copy goes by its original's content. One that cannot be
+/// read has not been replaced for all anyone knows.
+#[test]
+fn an_original_that_cannot_be_read_is_not_called_replaced() {
+    let fixture = || {
+        let mut fake = fixture_opaque();
+        let request = copy_req(&["N:/remote.txt"], "N:/dst");
+        let outcome = do_run(&mut fake, &request, &skip_decisions(), &journal(1));
+        assert!(outcome.expect("it runs").completed);
+        fake
+    };
+    let mut probe = fixture();
+    let begin = probe.calls();
+    assert!(undo_to(&mut probe, 1, 2).completed);
+    let mut unread = 0;
+    for n in begin + 1..=probe.calls() {
+        let mut fake = fixture();
+        fake.fail_at(n);
+        let Ok(undone) = undo::undo(&mut fake, &journal(1), &journal(2), t0()) else {
+            continue;
+        };
+        for (_, reason) in undone.kept_reasons() {
+            assert!(
+                !reason.contains("replaced") && !reason.contains("is gone"),
+                "n={n}: {reason}"
+            );
+            unread += usize::from(reason.contains("it was copied from could not be read"));
+        }
+    }
+    assert!(unread > 0, "the original was read at no call");
+}

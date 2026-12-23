@@ -426,7 +426,10 @@ pub fn undo(
             {
                 let done = matches!(entry.record, Record::Renamed { .. });
                 if let Some(planned) = working.get(*step) {
-                    swaps.entry(*step).or_default().note(planned, from, to, done);
+                    swaps
+                        .entry(*step)
+                        .or_default()
+                        .note(planned, from, to, done);
                 }
             }
             Record::Recycled { step, ticket } => {
@@ -1075,6 +1078,15 @@ fn keep(reason: &str) -> Undone {
     Ok(Some(reason.to_string()))
 }
 
+/// What to say of something an undo does not see. Only what is not found is gone.
+fn why_missing(error: &io::Error, what: &str) -> String {
+    if error.kind() == io::ErrorKind::NotFound {
+        format!("{what} is gone")
+    } else {
+        format!("{what} could not be looked at: {error}")
+    }
+}
+
 /// What reversing one item works with.
 struct Undoing<'a> {
     fs: &'a mut dyn Fs,
@@ -1138,8 +1150,7 @@ impl Undoing<'_> {
     /// Note that something is back in the folder of `path`, if it is.
     fn refill(&mut self, path: &Path, undone: Undone) -> Undone {
         if let Ok(None) = undone {
-            self.refilled
-                .extend(path.parent().map(Path::to_path_buf));
+            self.refilled.extend(path.parent().map(Path::to_path_buf));
         }
         undone
     }
@@ -1321,14 +1332,15 @@ impl Undoing<'_> {
     }
 
     fn rename_back(&mut self, from: &Path, to: &Path, identity: Option<FileIdentity>) -> Undone {
-        let Ok(info) = self.fs.stat(from) else {
+        let looked = self.fs.stat(from);
+        let Ok(info) = looked else {
             let back = self.earlier.cut
                 && identity.is_some()
                 && self.fs.stat(to).is_ok_and(|info| info.identity == identity);
             return if back {
                 Ok(None)
             } else {
-                keep("the entry is gone")
+                Ok(looked.err().map(|error| why_missing(&error, "the entry")))
             };
         };
         if let (Some(renamed), Some(actual)) = (identity, info.identity)
@@ -1357,7 +1369,7 @@ impl Undoing<'_> {
         let info = match self.fs.stat(path) {
             Ok(info) => info,
             Err(_) if self.earlier.cut => return Ok(None),
-            Err(_) => return keep("the folder is gone"),
+            Err(error) => return Ok(Some(why_missing(&error, "the folder"))),
         };
         if !info.is_dir() {
             return keep("a file took the folder's name");
@@ -1414,7 +1426,7 @@ impl Undoing<'_> {
         let info = match self.fs.stat(path) {
             Ok(info) => info,
             Err(_) if self.earlier.cut => return Ok(None),
-            Err(_) => return keep("the copy is gone"),
+            Err(error) => return Ok(Some(why_missing(&error, "the copy"))),
         };
         if let Some(reason) = self.changed_since(path, info.identity, identity, fingerprint) {
             return keep(reason);
@@ -1444,7 +1456,7 @@ impl Undoing<'_> {
                 return keep(if moved {
                     "its source is gone or has changed, so this copy stays"
                 } else {
-                    self.why_no_original(source, path, info.identity)
+                    self.why_no_original(source, path, info.identity, holds_it)
                 });
             }
             Some(original.map_err(DeleteSourceError::Failed)?)
@@ -1475,21 +1487,24 @@ impl Undoing<'_> {
         source: &Path,
         path: &Path,
         copy: Option<FileIdentity>,
+        holds_it: bool,
     ) -> &'static str {
-        match self.fs.stat(source) {
+        const UNSEEN: &str = "the file it was copied from cannot be looked at, so this copy stays";
+        let info = match self.fs.stat(source) {
+            Ok(info) => info,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                "the file it was copied from is gone, so this copy stays"
+                return "the file it was copied from is gone, so this copy stays";
             }
-            Err(_) => "the file it was copied from cannot be looked at, so this copy stays",
-            Ok(info)
-                if matches!(
-                    same_file(self.fs, (source, info.identity), (path, copy)),
-                    Ok(true)
-                ) =>
-            {
-                "the place it was copied from leads back to this copy, so it stays"
+            Err(_) => return UNSEEN,
+        };
+        match same_file(self.fs, (source, info.identity), (path, copy)) {
+            Ok(true) => "the place it was copied from leads back to this copy, so it stays",
+            // With the copy's content it is none of these. The look before this one failed.
+            Ok(false) if holds_it => UNSEEN,
+            Ok(false) => {
+                "the file it was copied from was replaced or saved anew, so this copy stays"
             }
-            Ok(_) => "the file it was copied from was replaced or saved anew, so this copy stays",
+            Err(_) => UNSEEN,
         }
     }
 
@@ -1533,7 +1548,7 @@ impl Undoing<'_> {
         // The copy must still be ours before anything is written back.
         let copy_info = match self.fs.stat(copy) {
             Ok(info) => info,
-            Err(_) => {
+            Err(error) => {
                 let back = self.earlier.cut
                     && self
                         .fs
@@ -1542,7 +1557,7 @@ impl Undoing<'_> {
                 return if back {
                     Ok(None)
                 } else {
-                    keep("the copy is gone")
+                    Ok(Some(why_missing(&error, "the copy")))
                 };
             }
         };

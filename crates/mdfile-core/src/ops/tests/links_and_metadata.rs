@@ -596,3 +596,56 @@ fn a_resumed_journal_keeps_each_copys_identity() {
     }
     assert!(proven > 3, "recorded copies were swept: {proven}");
 }
+
+/// On one volume, too, a folder merges into one of its name (PLAN §3.8). What is left of the
+/// source is gone, and undo makes it again as it was.
+#[test]
+fn a_folder_moved_onto_its_namesake_merges_on_one_volume() {
+    let fixture = || {
+        let mut fake = fixture_move_same();
+        fake.write_file("C:/dst/sub/deep/d2.txt", b"was there".to_vec());
+        fake.write_file("C:/dst/sub/s1.txt", b"the owner's s1".to_vec());
+        fake
+    };
+    let request = move_req(&["C:/src/sub"], "C:/dst");
+    let start = tree_without_journal(&fixture().tree());
+    for (choice, skipped) in [(ConflictChoice::Skip, 1), (ConflictChoice::KeepBoth, 0)] {
+        let mut fake = fixture();
+        let plan = Engine::new(&mut fake).plan(&request).expect("it plans");
+        assert_eq!(plan.conflicts.len(), 1, "only the files: {plan:?}");
+        assert!(!plan.conflicts[0].existing_is_dir);
+        let outcome =
+            do_run(&mut fake, &request, &choice_decisions(choice), &journal(1)).expect("it runs");
+        assert_eq!(outcome.skipped.len(), skipped, "{outcome:?}");
+        assert_eq!(outcome.completed, skipped == 0, "{outcome:?}");
+        assert_eq!(contents_at(&fake, "C:/dst/sub/s1.txt"), b"the owner's s1");
+        assert_eq!(contents_at(&fake, "C:/dst/sub/deep/d1.txt"), b"delta");
+        assert_eq!(contents_at(&fake, "C:/dst/sub/deep/d2.txt"), b"was there");
+        let left = tree_under(&fake.tree(), "C:/src/sub").len();
+        assert_eq!(
+            left,
+            2 * skipped,
+            "the folder stays while something is in it"
+        );
+        let undone = undo::undo(&mut fake, &journal(1), &journal(2), t0()).expect("it undoes");
+        assert!(undone.completed, "{undone:?}");
+        let restored = ["C:/src/sub".to_string(), "C:/src/sub/deep".to_string()];
+        let quiet =
+            |tree: &[fake::FakePathInfo]| without_identity(&without_working_dates(tree, &restored));
+        assert_eq!(
+            quiet(&tree_without_journal(&fake.tree())),
+            quiet(&start),
+            "{choice:?}"
+        );
+    }
+
+    // A folder that is a link is neither filled nor emptied.
+    let mut fake = fixture_move_same();
+    fake.create_dir("C:/elsewhere");
+    fake.set_link("C:/dst/sub", fs::Reparse::Junction, "C:/elsewhere");
+    let plan = Engine::new(&mut fake).plan(&request).expect("it plans");
+    assert!(
+        matches!(&plan.steps[..], [Step::Rename { .. }]) && plan.conflicts.len() == 1,
+        "{plan:?}"
+    );
+}

@@ -635,7 +635,14 @@ impl<'a> Engine<'a> {
         }
 
         failures.record(self.fs, &mut journal, &outcome, now);
-        self.wind_down(&steps, steps.len(), decisions, &mut journal, &mut outcome, now);
+        self.wind_down(
+            &steps,
+            steps.len(),
+            decisions,
+            &mut journal,
+            &mut outcome,
+            now,
+        );
         finish_run(self.fs, &mut journal, outcome, &mut unflushed_copies)
     }
 
@@ -1774,7 +1781,14 @@ impl<'a> Engine<'a> {
             }
         }
         failures.record(self.fs, &mut journal, &outcome, now);
-        self.wind_down(&steps, steps.len(), decisions, &mut journal, &mut outcome, now);
+        self.wind_down(
+            &steps,
+            steps.len(),
+            decisions,
+            &mut journal,
+            &mut outcome,
+            now,
+        );
         finish_run(self.fs, &mut journal, outcome, &mut unflushed_copies)
     }
 
@@ -1923,7 +1937,16 @@ impl<'a> Engine<'a> {
                         to: text(to),
                     });
                 }
-                (ResumeAction::Recorded, Step::Replace { source, temporary, destination, backup, .. }) => {
+                (
+                    ResumeAction::Recorded,
+                    Step::Replace {
+                        source,
+                        temporary,
+                        destination,
+                        backup,
+                        ..
+                    },
+                ) => {
                     let mut renamed = |from: &Path, to: &Path| {
                         records.push(Record::Renamed {
                             step: step_index,
@@ -1938,7 +1961,14 @@ impl<'a> Engine<'a> {
                     renamed(temporary.as_ref().unwrap_or(source), name);
                 }
                 // Undo has to look for the old file, wherever this run ends.
-                (action, Step::Replace { destination, backup, .. }) if found.swap.aside => {
+                (
+                    action,
+                    Step::Replace {
+                        destination,
+                        backup,
+                        ..
+                    },
+                ) if found.swap.aside => {
                     records.push(Record::Renamed {
                         step: step_index,
                         from: text(destination),
@@ -2589,43 +2619,43 @@ impl<'a> Engine<'a> {
                 });
                 Err(())
             }
-            ConflictChoice::KeepBoth => match keep_both_destination(
-                self.fs,
-                destination,
-                &mut |path| is_spoken_for(&mut self.spoken_for, steps, position, path),
-            ) {
-                Some(new_destination) => {
-                    // Journal the retarget under the documented convention
-                    // before anything is written at the new name.
-                    if let Err(error) = journal.write_now(
-                        self.fs,
-                        &Record::Retargeted {
-                            step: step_index,
-                            from: destination.to_string_lossy().to_string(),
-                            to: new_destination.to_string_lossy().to_string(),
-                        },
-                    ) {
-                        fail_journal(outcome, destination, error);
-                        return Err(());
+            ConflictChoice::KeepBoth => {
+                match keep_both_destination(self.fs, destination, &mut |path| {
+                    is_spoken_for(&mut self.spoken_for, steps, position, path)
+                }) {
+                    Some(new_destination) => {
+                        // Journal the retarget under the documented convention
+                        // before anything is written at the new name.
+                        if let Err(error) = journal.write_now(
+                            self.fs,
+                            &Record::Retargeted {
+                                step: step_index,
+                                from: destination.to_string_lossy().to_string(),
+                                to: new_destination.to_string_lossy().to_string(),
+                            },
+                        ) {
+                            fail_journal(outcome, destination, error);
+                            return Err(());
+                        }
+                        if matches!(steps[position].1, Step::CreateDir { .. }) {
+                            // What goes into the folder has other names now.
+                            self.spoken_for = None;
+                        }
+                        let from_here = steps.iter_mut().skip(position).map(|(_, step)| step);
+                        retarget_from(from_here, destination, &new_destination);
+                        // Keep-both is a satisfied decision, not a skip: the item
+                        // ran, at the fresh name the caller asked for.
+                        Ok(Some(new_destination))
                     }
-                    if matches!(steps[position].1, Step::CreateDir { .. }) {
-                        // What goes into the folder has other names now.
-                        self.spoken_for = None;
+                    None => {
+                        outcome.failed.push(Failed {
+                            path: destination.to_path_buf(),
+                            reason: "no free name for keep-both".to_string(),
+                        });
+                        Err(())
                     }
-                    let from_here = steps.iter_mut().skip(position).map(|(_, step)| step);
-                    retarget_from(from_here, destination, &new_destination);
-                    // Keep-both is a satisfied decision, not a skip: the item
-                    // ran, at the fresh name the caller asked for.
-                    Ok(Some(new_destination))
                 }
-                None => {
-                    outcome.failed.push(Failed {
-                        path: destination.to_path_buf(),
-                        reason: "no free name for keep-both".to_string(),
-                    });
-                    Err(())
-                }
-            },
+            }
         }
     }
 
@@ -2845,8 +2875,16 @@ impl<'a> Engine<'a> {
         control: &mut dyn JobControl,
     ) {
         // A copy that is to replace a file is not begun when that cannot be.
-        let swap = steps.get(position + 1).filter(|_| self.swaps.is_temporary(destination));
-        if let Some((index, step @ Step::Replace { destination: name, .. })) = swap {
+        let swap = steps
+            .get(position + 1)
+            .filter(|_| self.swaps.is_temporary(destination));
+        if let Some((
+            index,
+            step @ Step::Replace {
+                destination: name, ..
+            },
+        )) = swap
+        {
             let keep_both = decisions.per_destination.get(name) == Some(&ConflictChoice::KeepBoth);
             let possible = keep_both
                 || Swap {

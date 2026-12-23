@@ -584,7 +584,9 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
         if fs.stat(temporary).is_ok() {
             temporaries.push(temporary.clone());
         } else {
-            journal_facts.uncertain.retain(|(path, _)| path != temporary);
+            journal_facts
+                .uncertain
+                .retain(|(path, _)| path != temporary);
         }
         // From here on the copy is known by the name it has now.
         if let (Some(name), Step::CopyFile { destination, .. }) = (placed, &mut working[index - 1])
@@ -718,10 +720,9 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
             step,
             Step::CopyFile { .. } | Step::Rename { .. } | Step::Replace { .. }
         ) && !matches!(
-                verdict,
-                StepVerdict::NotStarted | StepVerdict::LeftOut { .. }
-            )
-        {
+            verdict,
+            StepVerdict::NotStarted | StepVerdict::LeftOut { .. }
+        ) {
             used.insert(name_of(step.primary_path()));
         }
         steps.push(StepReconciliation {

@@ -461,17 +461,15 @@ impl Swaps {
     /// The end of a run: list the backups that are still there, and speak of the files that
     /// were to replace something by the names the owner knows.
     pub(super) fn report(&mut self, outcome: &mut Outcome) {
-        outcome
-            .backups
-            .extend(
-                std::mem::take(&mut self.aside)
-                    .into_values()
-                    .map(|aside| Backup {
-                        path: aside.backup,
-                        replaced: aside.replaced,
-                        reason: aside.reason,
-                    }),
-            );
+        outcome.backups.extend(
+            std::mem::take(&mut self.aside)
+                .into_values()
+                .map(|aside| Backup {
+                    path: aside.backup,
+                    replaced: aside.replaced,
+                    reason: aside.reason,
+                }),
+        );
         for item in outcome.failed.iter_mut() {
             item.path = self.named(&item.path).to_path_buf();
         }
@@ -921,18 +919,21 @@ impl SwapFacts {
             return;
         };
         let incoming = temporary.as_deref().unwrap_or(source);
-        let left = matches!(fs.stat(incoming), Err(error) if error.kind() == io::ErrorKind::NotFound);
+        let left =
+            matches!(fs.stat(incoming), Err(error) if error.kind() == io::ErrorKind::NotFound);
         let Ok(there) = fs.stat(name) else {
             return;
         };
-        let moved = if temporary.is_some() { copy.0 } else { *source_identity };
+        let moved = if temporary.is_some() {
+            copy.0
+        } else {
+            *source_identity
+        };
         let arrived = match (moved, there.identity) {
             (Some(moved), Some(there)) => moved == there,
-            (None, None) => {
-                copy.1.is_some_and(|content| {
-                    fs.fingerprint(name).is_ok_and(|found| found.0 == content)
-                })
-            }
+            (None, None) => copy
+                .1
+                .is_some_and(|content| fs.fingerprint(name).is_ok_and(|found| found.0 == content)),
             _ => false,
         };
         if left && arrived {
@@ -944,9 +945,7 @@ impl SwapFacts {
 /// Whether the old file is at its backup name now.
 pub(super) fn in_backup(fs: &mut dyn Fs, step: &Step) -> bool {
     match step {
-        Step::Replace { old, backup, .. } => {
-            fs.stat(backup).is_ok_and(|info| is_it(&info, old))
-        }
+        Step::Replace { old, backup, .. } => fs.stat(backup).is_ok_and(|info| is_it(&info, old)),
         _ => false,
     }
 }
@@ -998,9 +997,10 @@ pub(super) fn reopen(
     for (index, from, to) in found.retargets.clone() {
         settled.insert(index);
         let verdict = &found.steps[index].verdict;
-        if matches!(
+        // What is done stays, and what is in doubt is reported as that.
+        if !matches!(
             verdict,
-            StepVerdict::Completed | StepVerdict::LeftOut { .. }
+            StepVerdict::NotStarted | StepVerdict::OursIncomplete
         ) {
             continue;
         }
@@ -1084,7 +1084,8 @@ fn leave_out(found: &mut Reconciliation, index: usize, reason: &str) {
     let Step::CopyFile { source, .. } = &found.working[index] else {
         return;
     };
-    let deletes = |step: &Step| matches!(step, Step::DeleteSource { source: gone, .. } if gone == source);
+    let deletes =
+        |step: &Step| matches!(step, Step::DeleteSource { source: gone, .. } if gone == source);
     if let Some(after) = found.working[index..].iter().position(deletes) {
         found.steps[index + after].verdict = out;
     }

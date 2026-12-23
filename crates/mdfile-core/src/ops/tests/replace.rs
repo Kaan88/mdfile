@@ -154,8 +154,14 @@ fn a_new_file_takes_the_old_ones_place_and_undo_gives_it_back() {
         let context = scenario.name;
         let mut fake = fixture();
         let outcome = run(&mut fake, &scenario.request, 1);
-        assert_eq!(outcome.replaced, scenario.replaced, "{context}: {outcome:?}");
-        assert_eq!(outcome.recycled, scenario.recycled, "{context}: {outcome:?}");
+        assert_eq!(
+            outcome.replaced, scenario.replaced,
+            "{context}: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.recycled, scenario.recycled,
+            "{context}: {outcome:?}"
+        );
         assert_eq!(
             outcome.backups.len(),
             scenario.replaced - scenario.recycled,
@@ -170,8 +176,12 @@ fn a_new_file_takes_the_old_ones_place_and_undo_gives_it_back() {
             outcome.backups.is_empty() && outcome.losses.is_empty(),
             "{context}: {outcome:?}"
         );
-        let (Request::Copy { destination_dir, .. } | Request::Move { destination_dir, .. }) =
-            &scenario.request
+        let (Request::Copy {
+            destination_dir, ..
+        }
+        | Request::Move {
+            destination_dir, ..
+        }) = &scenario.request
         else {
             unreachable!()
         };
@@ -179,14 +189,20 @@ fn a_new_file_takes_the_old_ones_place_and_undo_gives_it_back() {
         assert_eq!(contents_at(&fake, &format!("{dst}/f1.txt")), b"alpha");
         assert_eq!(contents_at(&fake, &format!("{dst}/f2.txt")), b"beta");
         assert_eq!(contents_at(&fake, &format!("{dst}/sub/s1.txt")), b"gamma");
-        assert_eq!(contents_at(&fake, &format!("{dst}/sub/deep/d1.txt")), b"delta");
+        assert_eq!(
+            contents_at(&fake, &format!("{dst}/sub/deep/d1.txt")),
+            b"delta"
+        );
         assert!(exists(&fake, &format!("{dst}/sub/other.txt")), "{context}");
         // The new file is itself, not the old one's attributes.
         let new = info_of(&fake.tree(), &format!("{dst}/f1.txt"));
         assert!(!new.attrs.contains(Attrs::READONLY), "{context}");
         // Nothing of the way there is left.
         assert!(
-            !fake.tree().iter().any(|info| info.path.contains("~mdfile-")),
+            !fake
+                .tree()
+                .iter()
+                .any(|info| info.path.contains("~mdfile-")),
             "{context}"
         );
         for backup in &outcome.backups {
@@ -313,7 +329,14 @@ fn resumed(fake: &mut FakeFs, from: usize, to: usize, decisions: &Decisions) -> 
     let mut engine = Engine::new(fake);
     Some(
         engine
-            .resume(&found, &journal(to), decisions, true, t0(), &mut run::RunAll)
+            .resume(
+                &found,
+                &journal(to),
+                decisions,
+                true,
+                t0(),
+                &mut run::RunAll,
+            )
             .expect("the resume ends by itself"),
     )
 }
@@ -358,8 +381,7 @@ fn a_cut_run_resumes_to_what_the_whole_run_makes() {
         let mut whole = fixture();
         run(&mut whole, &scenario.request, 1);
         // Without its stream a copy on the stick is never seen to be whole.
-        let in_doubt =
-            left_unproven(&mut fake, &journal(1)) || scenario.name == "copy to FAT";
+        let in_doubt = left_unproven(&mut fake, &journal(1)) || scenario.name == "copy to FAT";
         // The answers are in the journal: none is needed again.
         let Some(outcome) = resumed(&mut fake, 1, 2, &Decisions::default()) else {
             assert_same(&fake, &fixture(), context);
@@ -379,7 +401,10 @@ fn a_cut_run_resumes_to_what_the_whole_run_makes() {
             "{context}: there is no doubt here"
         );
         assert!(
-            !fake.tree().iter().any(|info| info.path.contains("~mdfile-")),
+            !fake
+                .tree()
+                .iter()
+                .any(|info| info.path.contains("~mdfile-")),
             "{context}"
         );
         assert!(
@@ -394,7 +419,9 @@ fn a_cut_run_resumes_to_what_the_whole_run_makes() {
         if !in_doubt {
             assert_eq!(placed(&fake), placed(&whole), "{context}");
             assert_eq!(
-                files(&fake).values().collect::<std::collections::BTreeSet<_>>(),
+                files(&fake)
+                    .values()
+                    .collect::<std::collections::BTreeSet<_>>(),
                 files(&whole).values().collect(),
                 "{context}"
             );
@@ -414,17 +441,16 @@ fn cut_in_a_deletion(fake: &mut FakeFs, journal_path: &Path) -> bool {
             .iter()
             .any(|entry| matches!(entry.record, Record::SourceDeleted { step } if step == wanted))
     };
-    records.iter().any(
-        |entry| matches!(&entry.record, Record::DeleteIntent { step, .. } if !gone(*step)),
-    )
+    records
+        .iter()
+        .any(|entry| matches!(&entry.record, Record::DeleteIntent { step, .. } if !gone(*step)))
 }
 
 #[test]
 fn a_broken_run_undoes_to_the_start() {
     for_every_break(|_, mut fake, ended, context| {
         // The journal died, or the line that says a source is gone did.
-        let in_doubt =
-            matches!(ended, Some(Err(_))) || cut_in_a_deletion(&mut fake, &journal(1));
+        let in_doubt = matches!(ended, Some(Err(_))) || cut_in_a_deletion(&mut fake, &journal(1));
         match undo::undo(&mut fake, &journal(1), &journal(2), t0()) {
             Ok(undone) if !in_doubt || undone.completed => assert_undone(&fake, &undone, context),
             Ok(undone) => {
@@ -560,7 +586,12 @@ fn single_requests() -> Vec<Request> {
 }
 
 fn target_of(request: &Request) -> String {
-    let (Request::Copy { destination_dir, .. } | Request::Move { destination_dir, .. }) = request
+    let (Request::Copy {
+        destination_dir, ..
+    }
+    | Request::Move {
+        destination_dir, ..
+    }) = request
     else {
         unreachable!()
     };
@@ -615,7 +646,10 @@ fn a_target_that_changes_during_the_run_survives() {
     type Change = fn(&mut FakeFs, &str);
     let changes: [(&str, &[u8], Change); 2] = [
         ("edited", b"worked on", |fake, path| {
-            if fake.contents(Path::new(path)).is_some_and(|c| c.starts_with(OLD_1)) {
+            if fake
+                .contents(Path::new(path))
+                .is_some_and(|c| c.starts_with(OLD_1))
+            {
                 fake.set_attrs(path, Attrs::default());
                 fake.overwrite_file(path, b"worked on".to_vec());
             }
@@ -656,7 +690,10 @@ fn a_target_that_changes_during_the_run_survives() {
                     assert_eq!(contents_at(&fake, "C:/src/f1.txt"), b"alpha", "{context}");
                 }
                 assert!(
-                    !fake.tree().iter().any(|info| info.path.contains("~mdfile-")),
+                    !fake
+                        .tree()
+                        .iter()
+                        .any(|info| info.path.contains("~mdfile-")),
                     "{context}"
                 );
                 // The one that was put there while the name was free has it now, so the old
@@ -689,10 +726,16 @@ fn only_a_file_replaces_a_file() {
         let before = snapshot(&fake);
         let outcome = run(&mut fake, &request, 1);
         assert_eq!(outcome.replaced, 0, "{outcome:?}");
-        assert!(!outcome.completed && !outcome.refused.is_empty(), "{outcome:?}");
         assert!(
-            outcome.refused.iter().all(|item| under(item.path.to_str().unwrap(), wanted)
-                && item.reason.starts_with("not replaced: ")),
+            !outcome.completed && !outcome.refused.is_empty(),
+            "{outcome:?}"
+        );
+        assert!(
+            outcome
+                .refused
+                .iter()
+                .all(|item| under(item.path.to_str().unwrap(), wanted)
+                    && item.reason.starts_with("not replaced: ")),
             "{outcome:?}"
         );
         assert_as_before(&fake, &before, wanted);
@@ -779,9 +822,18 @@ fn a_name_that_differs_in_its_capitals_comes_back_as_it_was() {
 #[test]
 fn two_files_do_not_take_one_files_place() {
     for (request, target) in [
-        (copy_req(&["C:/src/f1.txt", "C:/src2/f1.txt"], "D:/dst"), "D:/dst"),
-        (move_req(&["C:/src/f1.txt", "C:/src2/f1.txt"], "D:/dst"), "D:/dst"),
-        (move_req(&["C:/src/f1.txt", "C:/src2/f1.txt"], "C:/dst"), "C:/dst"),
+        (
+            copy_req(&["C:/src/f1.txt", "C:/src2/f1.txt"], "D:/dst"),
+            "D:/dst",
+        ),
+        (
+            move_req(&["C:/src/f1.txt", "C:/src2/f1.txt"], "D:/dst"),
+            "D:/dst",
+        ),
+        (
+            move_req(&["C:/src/f1.txt", "C:/src2/f1.txt"], "C:/dst"),
+            "C:/dst",
+        ),
     ] {
         let mut fake = fixture();
         let outcome = run(&mut fake, &request, 1);
@@ -911,8 +963,15 @@ fn a_backup_the_bin_does_not_take_stays() {
         setup(&mut fake);
         let start = snapshot(&fake);
         let outcome = run(&mut fake, &copy_req(&["C:/src/f1.txt"], folder), 1);
-        assert_eq!((outcome.replaced, outcome.recycled), (1, 0), "{name}: {outcome:?}");
-        assert!(!outcome.completed && outcome.failed.is_empty(), "{name}: {outcome:?}");
+        assert_eq!(
+            (outcome.replaced, outcome.recycled),
+            (1, 0),
+            "{name}: {outcome:?}"
+        );
+        assert!(
+            !outcome.completed && outcome.failed.is_empty(),
+            "{name}: {outcome:?}"
+        );
         let [backup] = &outcome.backups[..] else {
             panic!("{name}: {outcome:?}");
         };
@@ -935,7 +994,10 @@ fn a_bin_that_loses_a_backup_gets_no_more() {
     assert_eq!(outcome.replaced, 2, "{outcome:?}");
     assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
     assert_eq!(outcome.backups.len(), 1, "{outcome:?}");
-    assert!(outcome.backups[0].reason.contains("went missing"), "{outcome:?}");
+    assert!(
+        outcome.backups[0].reason.contains("went missing"),
+        "{outcome:?}"
+    );
 
     // The next job knows, if it is told.
     let decisions = Decisions {
@@ -1010,7 +1072,11 @@ fn a_long_name_still_gets_a_backup() {
     let mut fake = fixture();
     fake.write_file(&format!("C:/src/{name}"), b"new".to_vec());
     fake.write_file(&format!("E:/dst/{name}"), b"old".to_vec());
-    let outcome = run(&mut fake, &copy_req(&[&format!("C:/src/{name}")], "E:/dst"), 1);
+    let outcome = run(
+        &mut fake,
+        &copy_req(&[&format!("C:/src/{name}")], "E:/dst"),
+        1,
+    );
     let [backup] = &outcome.backups[..] else {
         panic!("{outcome:?}");
     };
@@ -1129,7 +1195,10 @@ fn an_old_file_whose_name_is_taken_again_stays_where_it_is() {
                 });
                 let undone = undo::undo(&mut fake, &journal(1), &journal(2), t0());
                 fake.disarm();
-                if files(&fake).get(&target).is_some_and(|c| c == b"a stranger") {
+                if files(&fake)
+                    .get(&target)
+                    .is_some_and(|c| c == b"a stranger")
+                {
                     came_between += 1;
                     let undone = undone.unwrap();
                     assert!(!undone.completed, "{context}: {undone:?}");
@@ -1164,7 +1233,10 @@ fn an_old_file_that_is_gone_is_said_to_be() {
     assert!(!undone.completed, "{undone:?}");
     let reasons = undone.kept_reasons();
     assert_eq!(reasons[0].0, PathBuf::from("D:/dst/f1.txt"));
-    assert!(reasons[0].1.contains("no longer in the Recycle Bin"), "{undone:?}");
+    assert!(
+        reasons[0].1.contains("no longer in the Recycle Bin"),
+        "{undone:?}"
+    );
 
     let request = copy_req(&["C:/src/f1.txt"], "E:/dst");
     let mut fake = fixture();
@@ -1286,7 +1358,10 @@ fn keep_both_can_become_replace_after_a_cut() {
                 }
             }
         }
-        assert!(replaced[0] > 0 && replaced[1] > 0 && replaced[2] > 0, "{replaced:?}");
+        assert!(
+            replaced[0] > 0 && replaced[1] > 0 && replaced[2] > 0,
+            "{replaced:?}"
+        );
     }
 }
 
@@ -1329,7 +1404,10 @@ fn a_replacement_can_be_called_off_after_a_cut() {
                     assert!(outcome.backups.is_empty(), "{context}: {outcome:?}");
                 }
                 assert!(
-                    !fake.tree().iter().any(|info| info.path.contains("~mdfile-")),
+                    !fake
+                        .tree()
+                        .iter()
+                        .any(|info| info.path.contains("~mdfile-")),
                     "{context}"
                 );
                 let undone = undo::undo(&mut fake, &journal(2), &journal(3), t0()).unwrap();

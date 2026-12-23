@@ -1352,7 +1352,12 @@ impl<'a> Planner<'a> {
         if let Some(existing) = &existing_target
             && !existing.is_dir()
         {
-            conflicts.push(Conflict::new(target_dir, existing, source_dir, &source_info));
+            conflicts.push(Conflict::new(
+                target_dir,
+                existing,
+                source_dir,
+                &source_info,
+            ));
         }
         // The parent's planned identity: known when it already exists (a
         // merged destination folder), unknown when this plan creates it.
