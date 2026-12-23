@@ -1,16 +1,72 @@
 # M2 Grid: Windows thumbnail reader
 
-**Worker API only; not enabled in production.** `mdfile_win::thumbnail`
-exports two functions:
+Used by the live Grid through [the controller](M2-THUMB-CACHE.md).
+`mdfile_win::thumbnail` exports, for a dedicated worker thread only:
 
 - `background(job)` enters Windows thread background mode before invoking
   the job, restores priority on return or unwind, and reports priority
-  failures. Wrap the entire read/decode/resize job on a dedicated worker.
-- `read_local(path, size, modified, created, max_bytes, cancelled)` returns
-  the encoded bytes or an I/O error. Supply the native path and both original
-  scan timestamps. Check the pool token and drive retirement in `cancelled`.
-  Cancellation is cooperative; a synchronous OS call can still stall.
-  Never wait for this work on the GUI thread. Both APIs reject non-Windows.
+  failures. Wrap the entire read/decode/resize job.
+- `read_listed(file, max_bytes, cancelled)` returns the encoded bytes and the
+  `FileIdentity` they came from: volume, 128-bit file ID and change time.
+  `Listed` carries the native path, size and both dates of the row, and
+  `scanned`, a time no later than the start of the scan that listed it.
+- `recheck(file, was, cancelled)` succeeds if the name still leads to that
+  exact, unchanged file. It asks the parent folder and never opens the file.
+
+Check the pool token and drive retirement in `cancelled`. Cancellation is
+cooperative; a synchronous OS call can still stall. Never wait for this work
+on the GUI thread. Non-Windows builds refuse all three.
+
+## Is it the listed file?
+
+`CompactEntry` has no file ID or change time, and the toolkit is not changed
+for this. Size and two dates can be copied onto another file. The reader
+therefore uses the **change time**, which NTFS moves on every write, rename,
+attribute change and date change, also when a program puts the old dates back.
+A file whose change time is not at least 32 ms (two clock ticks) before
+`scanned` is refused. So a file swapped in by a rename after the listing, or
+rewritten with its old dates, fails even though the row still matches.
+
+This was chosen over looking up the file ID when a row first becomes visible.
+That lookup would come after the scan too, so it could adopt a swapped file as
+the listed one. It also needs no handle kept on the folder, which would stop
+the user from renaming or deleting it.
+
+A refused file shows its icon until the next scan. The watch starts one about
+100 ms after a change it sees, and local panes rescan every 30 s regardless.
+
+**Guaranteed** when `read_listed` returns bytes, on a volume that maintains
+change times (NTFS): the file had the listed name, size and dates, had not
+been changed or renamed since before the scan, and kept its ID, attributes,
+size and times through the read. `recheck` proves the same file is still there
+with the same change time.
+
+**Not guaranteed:**
+
+- Renaming a *parent folder* does not touch the change time of the files in
+  it. A whole folder swapped for another after the scan, holding an older file
+  with the same name, size and dates, is read as the listed file.
+- A program can set the change time itself. Setting the system clock back
+  between the scan and the swap has the same effect.
+- A write through a mapped view or a handle that stays open can reach the
+  folder record late. Reads compare the handle as well; `recheck` cannot.
+- The bytes say nothing about later changes. The caller must recheck on each
+  scan and drop pictures on watch reports.
+
+## Cloud files
+
+Windows can present a OneDrive placeholder to a program as an ordinary local
+file. For each call the reader sets this thread to `PHCM_EXPOSE_PLACEHOLDERS`
+with `RtlSetThreadPlaceholderCompatibilityMode`, reads the mode back before
+anything is opened, reads it back again before returning a result, and
+restores the previous mode. If setting or either check fails, the call fails
+and the icon stays. The listing itself is not exposed, so a masked file can
+look eligible in the Grid and is then refused here.
+
+Exposed, everything OneDrive manages carries a reparse tag, **downloaded files
+and the folders themselves included**, and every reparse point is refused. So
+a OneDrive folder, including a Pictures folder that OneDrive backs up, shows
+icons only. Allowing downloaded files would need its own decision.
 
 ## What the reader verifies
 
@@ -36,7 +92,8 @@ Reject reparse, offline, recall, pinned/unpinned, virtual and device
 attributes. Keep all ancestors open without delete sharing; allow directory
 writes so ordinary child renames can proceed. The leaf shares only reads.
 Check the scan size, creation and last-write times against both the entry
-and opened file, and compare the entry change time. Reserve the exact
+and opened file, compare the entry change time, and require that it predates
+the scan. Reserve the exact
 nonzero length within the caller's bound. Before each 64 KiB chunk and
 after the final read, compare volume, 128-bit ID, flags, size, creation,
 write and change times on that same handle. Recheck ancestors before and
@@ -44,34 +101,41 @@ after reading. No decoding, cache, shell dispatch or persistent state.
 
 ## Remaining limits
 
-**Production stays blocked on both scan identity and placeholder safety.**
-
-- A matching size and two timestamps do not prove the scanned object was
-  the object found at the **first** lookup. `CompactEntry` lacks the scan
-  volume/file ID and change time. The ID comparison covers the interval
-  from directory lookup to handle open only. A same-stamp swap before lookup or a
-  change after return requires stronger scan identity and caller-side
-  invalidation. A returned byte vector is not a perpetual identity token.
-- `FILE_ATTRIBUTE_RECALL_ON_OPEN` is an enumeration-only indication. A
-  later `FileBasicInfo` query cannot be relied on to repeat it. Reject both
-  that bit and `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` wherever reported.
-  Windows placeholder compatibility mode can mask placeholder attributes
-  and reparse information from an application. The reader neither changes
-  nor verifies process/thread compatibility mode. A clean directory record
-  and clean handle metadata therefore do not prove local residency.
+- Only local drive letters on filesystems with extended directory
+  information. FAT and exFAT cards and sticks are expected to show icons.
+- The folder must be spelled as it is on disk. `c:\users\…` or a short name
+  such as `RUNNER~1`, typed into the address bar, opens the folder but leaves
+  icons.
+- While a read runs, its ancestors cannot be renamed or deleted and the file
+  cannot be written. Reads are at most 4 MB in the Grid.
 - Name lookup and opening are distinct operations. A replacement can reach
   a no-recall, no-follow open before its ID/attributes are rejected. No user
   mode check atomically binds attribute validation to each read. Sharing
   restrictions do not freeze metadata or all mapped writes. The reader
   cannot prove that arbitrary filesystem filters honor no-recall, or that a
-  provider never hydrates on open. The absolute no-placeholder-open and
-  no-recall guarantees remain unverified. Keep the production gate closed.
+  provider never hydrates on open. It relies on the exposed attributes of the
+  directory record, checked before any open of that name.
 - `max_bytes` bounds encoded payload only. The caller owns decoder limits,
   concurrent memory reservations, stale-result handling and the Grid cap.
 
-## Verification (Windows, 2026-12-15)
+## Verification
 
-Nine targeted tests passed: literal path policy, simulated unsafe attributes
+**Portable (run on Linux):** the placeholder mode with a simulated thread that
+masks a dehydrated file, a mode that is rejected, not in effect or lost during
+the read, restoration after unwind, and the change-time bound.
+
+**Windows tests added 2026-12-23, compiled and linted but not yet run when
+this was written:** a same-size, same-date swap refused by read and recheck and
+accepted only after a later scan; a rewrite with restored dates; a file changed
+as the scan starts; and the real thread mode, starting from
+`PHCM_DISGUISE_PLACEHOLDER`, at every cancellation check.
+
+**Only a PC with OneDrive can check** that an online-only file and an
+online-only folder stay online-only after scrolling a Grid over them, with
+Files On-Demand on, and what Windows reports for downloaded files.
+
+**Windows, 2026-12-15.** Nine targeted tests of the earlier reader passed:
+literal path policy, simulated unsafe attributes
 and drive redirections, a multi-chunk file with cancellation at every check,
 stamp/size and writer denial, replacement between lookup and open, simulated
 mid-read and post-read identity changes, and background restoration after
@@ -79,7 +143,7 @@ unwind. A separate control holds all stamps and the volume equal and changes
 only the opened file ID. Both real reparse tests ran without skips: one file
 symlink and one directory symlink, each pointing inside its own disposable
 fixture. On hosts lacking symlink privilege or support, check `--show-output`
-for `SKIP` (Windows errors 1314 or 50); the harness counts early returns as passes.
+for `skipping` (Windows errors 1314 or 50); the harness counts early returns as passes.
 No live providers, network mappings, registry changes or shell launches.
 
 With fresh temporary `LOCALAPPDATA` and `APPDATA`, disposable test `TEMP`

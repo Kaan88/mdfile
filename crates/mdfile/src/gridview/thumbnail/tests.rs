@@ -959,3 +959,64 @@ fn the_production_source_refuses_other_systems() {
     idle(&c);
     assert_eq!(show(&mut c, &["a.png"]), "-");
 }
+
+#[test]
+fn overlapping_comparisons_of_one_file_stay_separately_cancellable() {
+    struct Slow {
+        started: mpsc::Sender<mpsc::Sender<()>>,
+        stopped: mpsc::Sender<bool>,
+    }
+    impl Source for Slow {
+        fn run(&self, job: &mut dyn FnMut()) -> io::Result<()> {
+            job();
+            Ok(())
+        }
+        fn read(
+            &self,
+            _: &Listed<'_>,
+            _: usize,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<(Vec<u8>, FileIdentity)> {
+            Ok((PNG.to_vec(), FILE))
+        }
+        fn recheck(
+            &self,
+            _: &Listed<'_>,
+            _: &FileIdentity,
+            stop: &dyn Fn() -> bool,
+        ) -> io::Result<()> {
+            let (release, wait) = mpsc::channel();
+            self.started.send(release).unwrap();
+            wait.recv_timeout(WAIT).unwrap();
+            self.stopped.send(stop()).unwrap();
+            Ok(())
+        }
+    }
+    let (started, rx) = mpsc::channel();
+    let (stopped, cancelled) = mpsc::channel();
+    let mut c = Controller::with_source(Arc::new(Slow { started, stopped }), || {});
+    c.activate(Path::new("photos"));
+    show(&mut c, &["a.png"]);
+    idle(&c);
+    assert!(c.poll());
+    let compare = |c: &mut Controller| {
+        c.refresh(SystemTime::now());
+        assert_eq!(show(c, &["a.png"]), "#");
+    };
+    compare(&mut c);
+    let first = rx.recv_timeout(WAIT).unwrap();
+    compare(&mut c);
+    let second = rx.recv_timeout(WAIT).unwrap();
+    first.send(()).unwrap();
+    assert!(cancelled.recv_timeout(WAIT).unwrap());
+    // The third takes the first one's thread. Only then is the second void.
+    compare(&mut c);
+    let third = rx.recv_timeout(WAIT).unwrap();
+    second.send(()).unwrap();
+    assert!(cancelled.recv_timeout(WAIT).unwrap());
+    third.send(()).unwrap();
+    assert!(!cancelled.recv_timeout(WAIT).unwrap());
+    idle(&c);
+    assert!(c.poll());
+    assert_eq!((c.pending, c.slots[0].proved), (0, c.epoch));
+}

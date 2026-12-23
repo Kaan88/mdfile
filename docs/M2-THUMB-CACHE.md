@@ -1,42 +1,57 @@
-# Grid thumbnail controller (test-only)
+# Grid thumbnail controller
 
-`crates/mdfile/src/gridview/thumbnail.rs` is behind `cfg(test)`. The thirteen
-Windows tests use synthetic bytes and an injected reader. There is no app
-route, live file reader, shell fallback, disk cache or worker priority change
-in this slice.
+`crates/mdfile/src/gridview/thumbnail.rs` holds the controller and
+`crates/mdfile/src/app/thumbs.rs` connects it to the live pane. Pictures come
+from [the Windows reader](M2-THUMB-READER.md) only. No shell fallback and no
+disk cache. Other systems, and app tests that install no source, draw icons.
 
-## Integration contract
+## How it stays in step with the pane
 
-- Keep **one** `Controller` for the active grid; the limits are per instance.
-  Reuse it across visits so retiring a blocked read never creates replacement
-  workers. `thumbnail/workers.rs` starts at most two threads on demand and
-  drops without joining. Unlike the pinned pool's idle check, submission
-  counts running **and queued** reads, so a second worker starts even when
-  an idle first worker has yet to claim a burst. Both take from one FIFO;
-  either can drain it if the other blocks. If starting the second thread
-  fails, the existing worker keeps the job. Cancellation signals the reader; it cannot interrupt
-  a blocked OS operation or a decoder already inside a call.
-- `Controller::new` takes an `Arc` reader and a cheap nonblocking wake. The
-  reader adapter should forward `(path, size, modified, created, max_bytes,
-  cancelled)` to `mdfile_win::thumbnail::read_local` (the last argument is a
-  borrowed `Fn() -> bool`). Arrange low priority for the whole worker job,
-  including decode, at integration. Do not use F6's path loader.
-- Call `activate(folder)` only for a confirmed local listing, with its exact
-  native parent, on **every snapshot replacement**, even a same-generation
-  refresh with identical metadata. This advances the controller epoch and
-  discards cached positives, failures, queued and undrained work. `retire()`
-  disables requests and does the same on departure, drive retirement or
-  lost eligibility. On individual changes call `invalidate(path)` for every
-  affected spelling (both sides of a rename); if uncertain, reset the epoch.
-  Process these events before draining or painting. The controller cannot
-  discover replacement or locality from rows alone.
-- On wake, `poll()` and redraw on change. Use `&mut controller.frame(p.scale)`
-  once per `Layout::draw` with the same painter scale. A frame drains too.
-  Requests use exact `OsString` paths, both optional times, file size, device
-  edge, scale bits and epoch. The row index is ignored. A result must match
-  the original admission by `Arc` identity. Grid eligibility and extension
-  checks are only filters; the reader must enforce local-only, safe opens,
-  metadata validation, cancellation and bounded allocation itself.
+- There is **one** `Controller`, created after the first frame. It starts no
+  thread until a Grid asks for a picture. `thumbnail/workers.rs` starts at
+  most two threads on demand and drops without joining; they are reused across
+  visits, so retiring a blocked read never creates a replacement worker.
+  Submission counts running **and queued** reads, so a second worker starts
+  even when an idle first worker has yet to claim a burst. Both take from one
+  FIFO. If starting the second thread fails, the existing worker keeps the
+  job. Cancellation signals the reader; it cannot interrupt a blocked OS
+  operation or a decoder already inside a call. Each whole job, decoding
+  included, runs in Windows background mode or its result is discarded.
+- `sync_thumbnails` compares the controller with the pane before every paint
+  and right after every listing poll that changed something. The pane is the
+  authority, so there is no event to miss. The controller serves only a Grid
+  whose pane is `Ready` on a folder that is not classified as remote.
+- **Another tab, folder or generation:** `open`. Everything is dropped.
+- **Another scan of the same folder** (`PaneListing::scan`, which sorting and
+  filtering do not change): `refresh`. This is a new epoch. Queued, running
+  and undrained work is void. A finished picture stays, but its file must
+  prove itself again with `recheck` when its cell is next drawn, once per
+  scan. A failed proof drops the picture and reads the file afresh. Files that
+  were read but did not decode keep their icon the same way.
+- **A watch report** (`PaneListing::take_touched`): the files it names lose
+  their pictures at once, before the rescan it starts. A rescan request, a
+  short name or more than 64 names drops everything.
+- **Leaving:** another view, a page, navigation, a tab switch and closing all
+  `retire`. A drive change sets the shared retirement flag, which stops reads
+  and hides pictures even before the window is told.
+- On wake (`Msg::Thumbnails`), `poll` drains and the pane is redrawn. Requests
+  use exact `OsString` paths, both optional times, file size, device edge and
+  scale bits. The row index is ignored. A result must match its admission by
+  `Arc` identity.
+
+Until 2026-12-23 the contract was to discard every picture on each snapshot.
+Local panes rescan every 30 s and after every change, so that would have made
+the whole Grid blink and reread every visible file each time. Rechecking costs
+one folder query per visible file and does not open it.
+
+**What this promises.** A picture is shown only for a file whose row still has
+the size and dates it was read with. Once the watch names the file, once a scan
+lists other details, or once a recheck fails, the old picture is not painted
+again. **What it does not:** if a file is swapped and the watch misses it, the
+old picture can stay until the next scan (at most 30 s while the pane is live)
+plus the recheck that follows, usually a few frames. Without a working watch
+that means until a manual refresh; the rows are then equally old. The reader's
+own limits, such as a swapped parent folder, apply as well.
 
 ## Bounds at toolkit pin `cd17c64e`
 
@@ -59,18 +74,20 @@ pixel bytes; long paths can reduce that count.
 
 | State | Charge in addition to native path capacity |
 | --- | --- |
-| Queued, running or undrained | Two `4 × edge²` RGBA buffers, reserved before submission |
+| Queued, running or undrained read | Two `4 × edge²` RGBA buffers, reserved before submission |
 | Ready | Actual scaled `Image.rgba.capacity()` plus `4 × edge²` for preparation, even before first draw |
 | Failed | Zero; shares the 256-slot cap with pending and ready entries |
+| Being rechecked | Zero extra; the picture keeps its charge |
 
-At most 16 admissions await drain, including completed results. Grid reads
+At most 16 reads and rechecks together await drain, including completed results. Grid reads
 intersecting rows once and marks every matching key before any admission.
 `finish_visibility` cancels all unmarked pending work in one queue lock,
 even for an empty or zero-area viewport. Off-screen ready images stay cached
 until eviction. Only off-screen entries can be evicted, including when the oldest key is
 still visible. When full of visible entries, additional cells wait for completions
 or show the type icon if nothing is pending. Failed reads and decodes stay
-negative until eviction, invalidation or epoch change.
+negative until eviction or invalidation. A new scan retries a refused file, and
+rechecks one that did not decode.
 
 `Picture` exposes no prepared-capacity getter. This bound relies on Grid's
 aspect fit within the requested device square and the pinned `Picture::draw`
@@ -92,7 +109,7 @@ before scaling, copies even a tiny first frame to avoid retaining a larger
 canvas, and checks output capacity against its square (edge ≤ 768). A
 cancelled worker can still hold scratch until it returns. Codec internals,
 filter tables and painter scratch are not metered by this API. These bounds
-exclude many full-size photos and do not establish the PLAN 50 MB private
+exclude most full-size phone and camera photos and do not establish the PLAN 50 MB private
 commit target; the 100k live grid measurement is outstanding.
 
 ## Verification
@@ -115,3 +132,13 @@ cancelled key capacities. Controlled-worker tests also cover scrolling from
 16 requests to one unrelated image, clearing the viewport, and injecting
 first- and second-worker spawn failures. The Grid suite checks one row read per
 intersecting cell on a 100k listing.
+
+Added 2026-12-23, run on Linux with a fake disk: a rescan that keeps an
+unchanged picture without rereading, drops a swapped file and one rewritten in
+place, and leaves an undecodable one alone; watch reports by name and in full;
+refused files; scrolling away from a recheck; drive retirement before the host
+wake; and a job that fails to get low priority. `app/navigation_tests/…/thumbs.rs`
+runs the same through the real pane, router and painter, checking pixels.
+Windows-only tests, not yet run when this was written: network and retired
+drives, and the production reader from a real file to the Grid and through a
+same-stamp swap.

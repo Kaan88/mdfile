@@ -140,7 +140,8 @@ impl Shared {
             }
             let key = job.key;
             let mut state = self.state.lock().unwrap();
-            state.active.retain(|(k, _)| !Arc::ptr_eq(k, &key));
+            // By flag, not key: a cancelled recheck shares its key with the next.
+            state.active.retain(|(_, s)| !Arc::ptr_eq(s, &stop));
             if stop.load(Ordering::Relaxed) {
                 continue;
             }

@@ -32,7 +32,9 @@ list focused, Ctrl+Shift+1 selects Details and
 Ctrl+Shift+2 selects Grid. In Grid, Ctrl+wheel over the pane cycles through four
 icon sizes, remembered separately for each live tab. F1 and F2 are preview-only
 aliases for Details and Grid; they are reserved for the command palette and
-Rename respectively. Grid uses drawn icons while thumbnail loading is disabled.
+Rename respectively. Grid shows thumbnails for PNG and JPEG files of up to 4 MB and
+4 megapixels in local folders, and drawn icons for everything else, including every file in
+a OneDrive folder.
 
 - [CLAUDE.md](CLAUDE.md): status, next step and working rules for agents
 - [docs/BRIEF.md](docs/BRIEF.md): the owner's decisions
