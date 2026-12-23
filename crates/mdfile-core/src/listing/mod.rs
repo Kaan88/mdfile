@@ -44,6 +44,8 @@ mod rows;
 use rows::StreamBuffer;
 pub use rows::{Remap, Snapshot};
 
+mod touched;
+pub use touched::Touched;
 mod views;
 use mdshared_app::dirwatch::Signal;
 use std::io;
@@ -105,6 +107,15 @@ impl ReaderId {
     pub const fn get(self) -> u64 {
         self.0
     }
+}
+
+/// One completed folder read. Views of the same read keep its `serial`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scan {
+    /// Increases with every read this pane installs, within and across generations.
+    pub serial: u64,
+    /// When the read was admitted, never later than its first directory query.
+    pub started: Instant,
 }
 
 impl From<ReadId> for ReaderId {
@@ -862,6 +873,8 @@ where
     target_view: CompactView,
     committed_view: CompactView,
     scanned_at: Option<Instant>,
+    scan: Option<Scan>,
+    touched: Touched,
     listing: Option<Snapshot>,
     view_job: Option<ViewJob>,
     view_retry: Option<Instant>,
@@ -930,6 +943,8 @@ where
             target_view: CompactView::default(),
             committed_view: CompactView::default(),
             scanned_at: None,
+            scan: None,
+            touched: Touched::default(),
             listing: None,
             view_job: None,
             view_retry: None,
@@ -1548,6 +1563,7 @@ where
             }
         };
 
+        self.touched.note(&signals);
         let changed = !signals.is_empty();
         if signals.contains(&Signal::Lost) {
             self.cancel_active_read();
@@ -1600,6 +1616,7 @@ where
     fn bump_generation(&mut self) -> Generation {
         self.had_item_error = false;
         self.invalidated_or_replaced = false;
+        self.touched = Touched::default();
         self.generation = Generation(self.generation.0 + 1);
         self.generation
     }
