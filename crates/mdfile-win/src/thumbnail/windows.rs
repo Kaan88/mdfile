@@ -1,3 +1,4 @@
+use super::{FileIdentity, Listed, guard};
 use std::{
     fs::File,
     io::{self, Read},
@@ -6,7 +7,6 @@ use std::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle},
     },
-    path::Path,
     ptr::{null, null_mut},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -17,7 +17,8 @@ use windows_sys::{
             FILE_ID_EXTD_DIR_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_NO_RECALL,
             FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileFsDeviceInformation,
             FileIdExtdDirectoryInformation, NtCreateFile, NtQueryDirectoryFile,
-            NtQueryVolumeInformationFile,
+            NtQueryVolumeInformationFile, RtlQueryThreadPlaceholderCompatibilityMode,
+            RtlSetThreadPlaceholderCompatibilityMode,
         },
         System::SystemServices::{
             FILE_FS_DEVICE_INFORMATION, FILE_REMOTE_DEVICE, FILE_REMOTE_DEVICE_VSMB,
@@ -58,6 +59,15 @@ pub(super) fn background<R>(job: impl FnOnce() -> R) -> io::Result<R> {
     priority(THREAD_MODE_BACKGROUND_END)?;
     std::mem::forget(restore);
     Ok(result)
+}
+
+pub(super) fn exposed<R>(job: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+    // SAFETY: both act on the calling thread's own mode and take no pointers.
+    guard::exposed(
+        |mode| unsafe { RtlSetThreadPlaceholderCompatibilityMode(mode) },
+        || unsafe { RtlQueryThreadPlaceholderCompatibilityMode() },
+        job,
+    )
 }
 
 fn denied() -> io::Error {
@@ -335,6 +345,12 @@ fn ticks(time: Option<SystemTime>) -> io::Result<i64> {
     i64::try_from(ns / 100).map_err(|_| denied())
 }
 
+fn scan_ticks(time: SystemTime) -> io::Result<i64> {
+    let epoch = UNIX_EPOCH - Duration::from_secs(11_644_473_600);
+    let ns = time.duration_since(epoch).map_err(|_| denied())?.as_nanos();
+    i64::try_from(ns / 100).map_err(|_| denied())
+}
+
 fn verify_opened(
     opened: Identity,
     volume: u64,
@@ -348,23 +364,43 @@ fn verify_opened(
     Ok(())
 }
 
-pub(super) fn read(
-    path: &Path,
-    size: u64,
-    modified: Option<SystemTime>,
-    created: Option<SystemTime>,
-    max_bytes: usize,
-    cancelled: impl Fn() -> bool,
-) -> io::Result<Vec<u8>> {
-    check(&cancelled)?;
-    let len = usize::try_from(size).map_err(|_| denied())?;
-    require(len > 0 && len <= max_bytes)?;
-    let expected = Stamp {
-        size: i64::try_from(size).map_err(|_| denied())?,
-        modified: ticks(modified)?,
-        created: ticks(created)?,
+/// The listed file's own directory record, with every ancestor held open.
+struct Found {
+    drive: u16,
+    root: Vec<u16>,
+    volume: u64,
+    parents: Vec<File>,
+    name: Vec<u16>,
+    stamp: Stamp,
+    entry: FILE_ID_EXTD_DIR_INFORMATION,
+}
+
+impl Found {
+    fn check_parents(&self, cancelled: &impl Fn() -> bool) -> io::Result<()> {
+        for parent in &self.parents {
+            check(cancelled)?;
+            require(inspect(parent, true)?.volume == self.volume)?;
+        }
+        require(root_name(self.drive)? == self.root)
+    }
+
+    fn identity(&self) -> FileIdentity {
+        FileIdentity {
+            volume: self.volume,
+            id: self.entry.FileId.Identifier,
+            change: self.entry.ChangeTime,
+        }
+    }
+}
+
+fn find(file: &Listed<'_>, cancelled: &impl Fn() -> bool) -> io::Result<Found> {
+    check(cancelled)?;
+    let stamp = Stamp {
+        size: i64::try_from(file.size).map_err(|_| denied())?,
+        modified: ticks(file.modified)?,
+        created: ticks(file.created)?,
     };
-    let wide: Vec<_> = path.as_os_str().encode_wide().take(32768).collect();
+    let wide: Vec<_> = file.path.as_os_str().encode_wide().take(32768).collect();
     require(wide.len() < 32768)?;
     let (drive, rest) = split(&wide)?;
     let root = root_name(drive)?;
@@ -373,7 +409,7 @@ pub(super) fn read(
     let mut parents = vec![root_file];
     let mut parts = rest.split(|&c| c == 92).peekable();
     while let Some(name) = parts.next() {
-        check(&cancelled)?;
+        check(cancelled)?;
         let directory = parts.peek().is_some();
         require(!directory || parents.len() < 256)?;
         let parent = parents.last().ok_or_else(denied)?;
@@ -381,7 +417,7 @@ pub(super) fn read(
         let entry = lookup(parent, name, directory)?;
         if !directory {
             require(
-                expected
+                stamp
                     == Stamp {
                         size: entry.EndOfFile,
                         modified: entry.LastWriteTime,
@@ -389,34 +425,61 @@ pub(super) fn read(
                     },
             )?;
         }
-        check(&cancelled)?;
+        check(cancelled)?;
         require(inspect(parent, true)?.volume == volume)?;
-        let mut file = open(Some(parent), name, directory)?;
-        let before = inspect(&file, directory)?;
-        verify_opened(
-            before,
-            volume,
-            entry.FileId.Identifier,
-            (!directory).then_some((expected, entry.ChangeTime)),
-        )?;
-        if directory {
-            parents.push(file);
-            continue;
+        if !directory {
+            return Ok(Found {
+                drive,
+                root,
+                volume,
+                parents,
+                name: name.to_vec(),
+                stamp,
+                entry,
+            });
         }
-        let validate_parents = || -> io::Result<()> {
-            for parent in &parents {
-                check(&cancelled)?;
-                require(inspect(parent, true)?.volume == volume)?;
-            }
-            require(root_name(drive)? == root)
-        };
-        validate_parents()?;
-        let bytes = read_checked(&mut file, len, before, &cancelled, |f| inspect(f, false))?;
-        validate_parents()?;
-        check(&cancelled)?;
-        return Ok(bytes);
+        let child = open(Some(parent), name, true)?;
+        let opened = inspect(&child, true)?;
+        verify_opened(opened, volume, entry.FileId.Identifier, None)?;
+        parents.push(child);
     }
     Err(denied())
+}
+
+pub(super) fn read(
+    file: &Listed<'_>,
+    max_bytes: usize,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<(Vec<u8>, FileIdentity)> {
+    let len = usize::try_from(file.size).map_err(|_| denied())?;
+    require(len > 0 && len <= max_bytes)?;
+    let found = find(file, &cancelled)?;
+    // Equal size and dates do not prove that this is the listed file. Its
+    // last change predating the scan does, short of a swapped parent folder.
+    require(guard::settled(
+        found.entry.ChangeTime,
+        scan_ticks(file.scanned)?,
+    ))?;
+    let mut leaf = open(found.parents.last(), &found.name, false)?;
+    let before = inspect(&leaf, false)?;
+    let id = found.identity();
+    verify_opened(before, id.volume, id.id, Some((found.stamp, id.change)))?;
+    found.check_parents(&cancelled)?;
+    let bytes = read_checked(&mut leaf, len, before, &cancelled, |f| inspect(f, false))?;
+    found.check_parents(&cancelled)?;
+    check(&cancelled)?;
+    Ok((bytes, id))
+}
+
+pub(super) fn recheck(
+    file: &Listed<'_>,
+    was: &FileIdentity,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<()> {
+    let found = find(file, &cancelled)?;
+    require(was.change > 0 && found.identity() == *was)?;
+    found.check_parents(&cancelled)?;
+    check(&cancelled)
 }
 
 const CHUNK: usize = 64 * 1024;

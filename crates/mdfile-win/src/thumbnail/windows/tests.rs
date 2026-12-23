@@ -1,12 +1,38 @@
 use super::*;
-use crate::thumbnail::read_local;
-use std::{cell::Cell, fs, path::PathBuf};
+use crate::thumbnail::{read_listed, recheck};
+use std::{
+    cell::Cell,
+    fs,
+    path::{Path, PathBuf},
+    thread::sleep,
+};
+
+/// The scan bound has its own tests. Here every fixture predates the scan.
+fn read_local(
+    path: &Path,
+    size: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    max_bytes: usize,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Vec<u8>> {
+    let file = Listed {
+        path,
+        size,
+        modified,
+        created,
+        scanned: SystemTime::now() + Duration::from_secs(60),
+    };
+    read_listed(&file, max_bytes, cancelled).map(|(bytes, _)| bytes)
+}
 
 struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
+        // TEMP can hold a short name (RUNNER~1), which the reader refuses.
+        let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = temp.join(format!(
             "thumbnail-{}-{}",
             std::process::id(),
             SystemTime::now()
@@ -179,7 +205,7 @@ fn reject_link(directory: bool) {
     };
     if let Err(err) = created {
         if matches!(err.raw_os_error(), Some(1314 | 50)) {
-            eprintln!("SKIP symlink directory={directory}: {err}");
+            eprintln!("skipping symlink directory={directory}: {err}");
             return;
         }
         panic!("creating local fixture link: {err}");
@@ -304,4 +330,136 @@ fn background_restores_even_on_unwind() {
     })
     .join()
     .unwrap();
+}
+
+/// Past the reader's allowance for the granularity of file times.
+fn settle() -> SystemTime {
+    sleep(Duration::from_millis(100));
+    let now = SystemTime::now();
+    sleep(Duration::from_millis(100));
+    now
+}
+
+fn write_dated(path: &Path, data: &[u8], date: SystemTime) {
+    use std::os::windows::fs::FileTimesExt;
+    fs::write(path, data).unwrap();
+    let times = fs::FileTimes::new().set_modified(date).set_created(date);
+    let file = File::options().write(true).open(path).unwrap();
+    file.set_times(times).unwrap();
+}
+
+#[test]
+fn a_same_stamp_swap_after_the_scan_is_refused_until_the_next_scan() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("photo.png");
+    let other = fixture.0.join("other.png");
+    let date = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    write_dated(&path, b"listed", date);
+    write_dated(&other, b"second", date);
+    let listed = |scanned| Listed {
+        path: &path,
+        size: 6,
+        modified: Some(date),
+        created: Some(date),
+        scanned,
+    };
+    let go = || false;
+    let first = listed(settle());
+    let (bytes, id) = read_listed(&first, 6, go).unwrap();
+    assert_eq!(bytes, b"listed");
+    recheck(&first, &id, go).unwrap();
+
+    fs::rename(&path, fixture.0.join("old.png")).unwrap();
+    fs::rename(&other, &path).unwrap();
+    // A rescan could not tell the two apart.
+    let meta = fs::metadata(&path).unwrap();
+    assert_eq!(meta.len(), 6);
+    assert_eq!(meta.modified().unwrap(), date);
+    assert_eq!(meta.created().unwrap(), date);
+    assert!(read_listed(&first, 6, go).is_err());
+    assert!(recheck(&first, &id, go).is_err());
+
+    // The next scan lists the new file, so it is read as itself.
+    let second = listed(settle());
+    assert!(recheck(&second, &id, go).is_err());
+    let (bytes, new) = read_listed(&second, 6, go).unwrap();
+    assert_eq!(bytes, b"second");
+    assert_ne!(new.id, id.id);
+    recheck(&second, &new, go).unwrap();
+}
+
+#[test]
+fn a_rewrite_with_restored_dates_is_refused_and_fails_the_recheck() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("photo.png");
+    let date = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    write_dated(&path, b"before", date);
+    let file = Listed {
+        path: &path,
+        size: 6,
+        modified: Some(date),
+        created: Some(date),
+        scanned: settle(),
+    };
+    let (_, id) = read_listed(&file, 6, || false).unwrap();
+    write_dated(&path, b"after!", date);
+    assert!(recheck(&file, &id, || false).is_err());
+    assert!(read_listed(&file, 6, || false).is_err());
+}
+
+#[test]
+fn a_file_changed_while_the_scan_started_waits_for_the_next_one() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("new.png");
+    fs::write(&path, b"abc").unwrap();
+    let meta = fs::metadata(&path).unwrap();
+    let mut file = Listed {
+        path: &path,
+        size: 3,
+        modified: meta.modified().ok(),
+        created: meta.created().ok(),
+        scanned: meta.modified().unwrap(),
+    };
+    assert!(read_listed(&file, 3, || false).is_err());
+    file.scanned = settle();
+    assert_eq!(read_listed(&file, 3, || false).unwrap().0, b"abc");
+}
+
+#[test]
+fn placeholders_are_exposed_at_every_step_and_the_old_mode_returns() {
+    // SAFETY: both act on this test's own thread.
+    let mode = || unsafe { RtlQueryThreadPlaceholderCompatibilityMode() };
+    let fixture = Fixture::new();
+    let path = fixture.0.join("a.png");
+    fs::write(&path, b"abc").unwrap();
+    let meta = fs::metadata(&path).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // PHCM_DISGUISE_PLACEHOLDER, as Windows applies to some programs.
+            assert!(unsafe { RtlSetThreadPlaceholderCompatibilityMode(1) } >= 0);
+            assert_eq!(mode(), 1);
+            let seen = Cell::new(0);
+            let file = Listed {
+                path: &path,
+                size: 3,
+                modified: meta.modified().ok(),
+                created: meta.created().ok(),
+                scanned: SystemTime::now() + Duration::from_secs(60),
+            };
+            let look = || {
+                assert_eq!(mode(), guard::EXPOSE);
+                seen.set(seen.get() + 1);
+                false
+            };
+            let (_, id) = read_listed(&file, 3, look).unwrap();
+            assert_eq!(mode(), 1);
+            let reads = seen.get();
+            assert!(reads > 0);
+            recheck(&file, &id, look).unwrap();
+            assert_eq!(mode(), 1);
+            assert!(seen.get() > reads);
+            assert!(read_listed(&file, 2, look).is_err());
+            assert_eq!(mode(), 1);
+        });
+    });
 }
