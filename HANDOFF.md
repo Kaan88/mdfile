@@ -17,30 +17,21 @@ checkpoint" block is M0-M2 history, kept for context.
 |---|---|---|
 | `C:\Users\kaank\Desktop\mdfile-z` (main checkout) | `m3/02-crash-recovery`, tip `af3fce9`, **pushed** | M3 task 2, crash recovery (`ops/recover.rs` + `Engine::resume` + sweeps). GLM-5.4 (low) review round 2: **READY**, residual MEDIUMs recorded as follow-ups in the branch's CLAUDE.md. Gate: fmt, clippy `-D warnings`, 593 tests, 0 failed. No PR yet. |
 | same tree | `m3/01-ops-fake-core` | M3 task 1, the F3 engine core on the fake. **PR #39 open**, owner not yet merged. Tasks 2 and 3 stack on it (`2e86a03`). |
-| `C:\Users\kaank\Desktop\mdfile-z-t3` (git worktree; recreate with `git worktree add ../mdfile-z-t3 m3/03-win-fs-adapter` if missing) | `m3/03-win-fs-adapter`, **pushed** | M3 task 3, the real Windows adapter over `Fs` (`crates/mdfile-win/src/ops/`). Review round 1: **NOT READY**. Findings + next steps in the worktree's CLAUDE.md. Gate was green at commit (592 tests) but the branch must not merge before its fixes + re-review. |
+| none | `claude/m3-file-operations-tlzx1e` | M3 task 3, the real Windows adapter over `Fs` (`crates/mdfile-win/src/ops/`), merged from `m3/03-win-fs-adapter` with its review findings fixed. Windows tests run in CI (`.github/workflows/ci.yml`). Needs a new review. |
 
 The owner approved pushing exactly these two branches on 2026-12-21. Opening PRs
 beyond #39, pushing anything else, and every merge still need the owner's word.
 
 **Next work, in order:**
 
-1. Fix task 3's findings (details in the worktree CLAUDE.md). Two HIGHs: (1)
-   `flush` opens GENERIC_WRITE — a read-only copy cannot be flushed, so a
-   cross-volume move of a read-only file dies at the verified-copy boundary
-   (clear READONLY -> FlushFileBuffers -> restore, or refuse at planning; add a
-   read-only fixture); (2) `read_dir` reports `has_alt_streams=false`, and the
-   planner never re-stats children, so folder plans to FAT32/exFAT silently drop
-   named streams (fill stream facts per child without hydrating, or stat in the
-   planner; add a streamed real fixture). Then the MEDIUMs listed there: reparse
-   guards on rename/set_dir_times/hold/copy_file/fingerprint opens; DRIVE_FIXED +
-   volume-id checks for the cross-volume leg; port the mutation scenarios, the
-   rename sweep, the undo assertions and a streamed fixture into the equivalence
-   suite; extend FaultFs's ordinal proof to the move scenario; volume()
-   free-space/type from the final path. Then the LOWs. Re-review with GLM-5.4
-   (low) until READY.
-2. Task 2's two accepted MEDIUM follow-ups (branch CLAUDE.md): `DestIdentity`
-   for re-recorded/accepted copies in resume's fresh journal; sweep completion
-   floors and Foreign/SourceChanged path snapshots.
+1. Review task 3 again. Its round 1 findings and task 2's two follow-ups are
+   fixed on `claude/m3-file-operations-tlzx1e`. The moves between two real volumes
+   and the FAT checks need a second volume: `MDFILE_TEST_SECOND_VOLUME` and
+   `MDFILE_TEST_FAT_VOLUME` each name a folder on one. Without them those tests
+   print a line that starts with "skipping".
+2. Before the engine is wired to the window, call
+   `RtlSetProcessPlaceholderCompatibilityMode` or its thread form with
+   `PHCM_EXPOSE_PLACEHOLDERS`, or Windows may hide that a file is a placeholder.
 3. PRs: #39 awaits the owner's merge; task-2/task-3 PRs await the owner's word.
 4. Then PLAN §9 M3 tasks 4-9: replace flow, Recycle Bin, the queue, permanent
    delete, clipboard, real-filesystem acceptance. One branch + review each.

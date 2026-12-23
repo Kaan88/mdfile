@@ -5,8 +5,8 @@
 //! types, no system clock — every run is driven by explicit `Instant` arguments.
 //! Every disk call sits behind [`fs::Fs`]; [`fake::FakeFs`] is the implementation
 //! that can fail at any step, and the invariant suite in `tests.rs` fails the
-//! n-th call for every n and asserts PLAN §5.4's invariants. The production
-//! adapter (`CopyFile2`, holds, `FlushFileBuffers`) is later M3 work; PLAN §6
+//! n-th call for every n and asserts PLAN §5.4's invariants. The Windows
+//! adapter (`CopyFile2`, holds, `FlushFileBuffers`) is `mdfile_win::ops`; PLAN §6
 //! item 11 places the finished engine in the toolkit, the way `treelist` moved
 //! once stable.
 //!
@@ -23,8 +23,7 @@
 //! its durable tickets (Windows' engine through the helper, PLAN §5.4), permanent
 //! delete, pause and resume, the parallel device budgets and the queue. Crash
 //! recovery (the §5.4 reconciliation table, `Engine::resume`) is covered by
-//! [`recover`] on the fake; the real adapter, the real-filesystem acceptance
-//! and gates 18 (unusual UTF-16 names) and 26–29 (bin) are later slices.
+//! [`recover`] on the fake; the real-filesystem acceptance and gates 18 (unusual UTF-16 names) and 26–29 (bin) are later slices.
 
 pub mod fake;
 pub mod fs;

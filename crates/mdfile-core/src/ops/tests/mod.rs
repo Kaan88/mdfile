@@ -27,10 +27,9 @@
 //! ---- honest gaps (assertions deliberately weakened or absent) ----
 //!
 //! 1. Acceptance 16 (a destination parent exchanged for a junction while a
-//!    conflict dialog is open) cannot be simulated on this fake: nothing can
-//!    mutate the tree between the planner's questions and the runner's steps.
-//!    What is pinned here is the identity-based refusal and the recorded
-//!    parent identities; the exchange itself needs the real adapter.
+//!    conflict dialog is open) is pinned here with a fresh folder in its place
+//!    (`mutations.rs`); the exchange for a real junction is tested in
+//!    `mdfile_win::ops::fault`.
 //! 2. Acceptance 25 (a child added to the source folder during a move) needs
 //!    concurrent mutation; the fake is single-threaded. The engine's
 //!    `remove_dir_if_empty` refusal models the outcome; the race is not
