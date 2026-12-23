@@ -1331,6 +1331,22 @@ impl<'a> Planner<'a> {
     }
 }
 
+/// Give the first of `steps` the destination `new` instead of `old`: both files are kept,
+/// and this one gets a free name. A folder takes along what goes into it. A file goes alone:
+/// another one that is to have the same name gets a free name of its own when its turn comes.
+pub fn retarget_from<'s>(steps: impl IntoIterator<Item = &'s mut Step>, old: &Path, new: &Path) {
+    let mut steps = steps.into_iter();
+    let Some(first) = steps.next() else {
+        return;
+    };
+    first.retarget(old, new);
+    if matches!(first, Step::CreateDir { .. }) {
+        for step in steps {
+            step.retarget(old, new);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Move,

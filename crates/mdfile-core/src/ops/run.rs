@@ -79,11 +79,13 @@
 
 use super::fs::{
     Attrs, CREATION_DATE_LOST, ContentFingerprint, CopyProgress, FileIdentity, FileInfo, Flow, Fs,
-    Hold, JournalLine, Times, creation_date_lost, metadata_kept, same_time,
+    Hold, JournalLine, Times, creation_date_lost, folder_info_lost, metadata_kept, metadata_lost,
+    same_file, same_time,
 };
 use super::journal::{JournalWriter, Record, hand_over};
 use super::plan::{
     Conflict, ConflictChoice, Decisions, Loss, Plan, PlanError, Planner, Refusal, Request, Step,
+    retarget_from,
 };
 use super::recover::{Reconciliation, StepState, StepVerdict};
 use std::collections::{BTreeMap, BTreeSet};
@@ -194,7 +196,7 @@ pub struct VerifiedSource {
     pub identity: Option<FileIdentity>,
     pub fingerprint: Vec<u8>,
     /// The file that keeps the content once this one is gone. `None` only for an undo
-    /// that takes back a plain copy.
+    /// that takes back a plain copy whose original the owner may have worked in.
     pub kept_in: Option<VerifiedCopy>,
 }
 
@@ -224,10 +226,11 @@ impl VerifiedCopy {
         }
     }
 
-    /// Hold the copy, proven to be the one that was verified.
+    /// Hold the copy, proven to be the one that was verified. Nothing is deleted through
+    /// this hold, so a program that has the copy open to read it is no obstacle.
     fn hold(&self, fs: &mut dyn Fs) -> Result<Hold, String> {
         let hold = fs
-            .hold(&self.path)
+            .hold_to_read(&self.path)
             .map_err(|error| format!("its copy could not be held: {error}"))?;
         match VerifiedCopy::read(fs, &self.path) {
             Ok(now) if now == *self && hold.identity == self.identity => Ok(hold),
@@ -251,6 +254,9 @@ pub struct Engine<'a> {
     /// Folders this job made, or most likely did. Only those take planned dates: those of
     /// the last folder that went into it, after everything that did.
     made: BTreeSet<PathBuf>,
+    /// The taken names whose files both stay, as the journal being resumed has it: the
+    /// answer died with the process that was given it.
+    kept_both: BTreeSet<PathBuf>,
 }
 
 impl<'a> Engine<'a> {
@@ -260,6 +266,7 @@ impl<'a> Engine<'a> {
             resuming: false,
             not_ours: BTreeSet::new(),
             made: BTreeSet::new(),
+            kept_both: BTreeSet::new(),
         }
     }
 
@@ -282,6 +289,7 @@ impl<'a> Engine<'a> {
         let mut outcome = Outcome::default();
         self.resuming = false;
         self.made.clear();
+        self.kept_both.clear();
         // Step positions that must never run: a `DeleteSource` whose paired copy failed
         // or was skipped, and the dates of a folder this run did not make after all.
         let mut dropped_deletions = BTreeSet::new();
@@ -299,6 +307,9 @@ impl<'a> Engine<'a> {
         // The names that are taken and both files kept: recovery must not mistake the
         // owner's file for this job's work.
         let mut taken: Vec<Record> = Vec::new();
+        if decisions.default == Some(ConflictChoice::KeepBoth) {
+            taken.push(Record::KeepsBoth);
+        }
 
         // The ask is answered before anything runs (PLAN §3.8); conflicts
         // without a decision skip, the safe default.
@@ -676,6 +687,14 @@ impl<'a> Engine<'a> {
         self.resuming = true;
         self.not_ours.clear();
         self.made.clear();
+        self.kept_both = reconciliation.taken.keys().cloned().collect();
+        // What the caller leaves open stays as it was answered.
+        let decisions = &Decisions {
+            default: decisions.default.or(reconciliation
+                .keeps_both
+                .then_some(ConflictChoice::KeepBoth)),
+            per_destination: decisions.per_destination.clone(),
+        };
         let kind = reconciliation.kind;
         let mut outcome = Outcome {
             refused: reconciliation.refused.clone(),
@@ -957,6 +976,9 @@ impl<'a> Engine<'a> {
             journal: reconciliation.journal_path.to_string_lossy().to_string(),
         }];
         preface.append(&mut left_out_records(&outcome));
+        if decisions.default == Some(ConflictChoice::KeepBoth) {
+            preface.push(Record::KeepsBoth);
+        }
         preface.extend(
             reconciliation
                 .taken
@@ -1572,8 +1594,11 @@ impl<'a> Engine<'a> {
             return Err(());
         }
         // Looked at again under the hold, where nobody can write to it: someone may
-        // have worked in the file since reconciliation.
-        if !matches!(self.fs.adds_nothing(destination, source), Ok(true)) {
+        // have worked in the file since reconciliation. The source has to be a file of its
+        // own to stand in for it.
+        if !stands_apart(self.fs, source, destination, hold.identity)
+            || !matches!(self.fs.adds_nothing(destination, source), Ok(true))
+        {
             self.fs.release_hold(hold);
             self.journal_uncertain(step, destination, journal, outcome);
             outcome.skipped.push(Skipped {
@@ -1692,7 +1717,16 @@ impl<'a> Engine<'a> {
         }
         // The run may have been cut before it dated the copy.
         let lost = match self.fs.stat(source) {
-            Ok(source) => creation_date_lost(&source, &info).into_iter().collect(),
+            Ok(source) => {
+                // A move compares the rest before the source may go.
+                let mut lost = if verify {
+                    Vec::new()
+                } else {
+                    metadata_lost(&source, &info)
+                };
+                lost.extend(creation_date_lost(&source, &info));
+                lost
+            }
             Err(_) => Vec::new(),
         };
         // A survivor whose source can still answer must still match it:
@@ -2018,10 +2052,12 @@ impl<'a> Engine<'a> {
         step_index: usize,
         outcome: &mut Outcome,
     ) -> Result<Option<PathBuf>, ()> {
-        match decisions
-            .for_destination(destination)
-            .unwrap_or(ConflictChoice::Skip)
-        {
+        // An answer about this very name comes before one about all of them.
+        let answer = match decisions.per_destination.get(destination) {
+            None if self.kept_both.contains(destination) => Some(ConflictChoice::KeepBoth),
+            _ => decisions.for_destination(destination),
+        };
+        match answer.unwrap_or(ConflictChoice::Skip) {
             ConflictChoice::Replace => {
                 // The plan pre-pass already refuses Replace; reaching this
                 // point means the destination appeared mid-run.
@@ -2067,7 +2103,8 @@ impl<'a> Engine<'a> {
                         fail_journal(outcome, destination, error);
                         return Err(());
                     }
-                    retarget_remaining(steps, position, destination, &new_destination);
+                    let from_here = steps.iter_mut().skip(position).map(|(_, step)| step);
+                    retarget_from(from_here, destination, &new_destination);
                     // Keep-both is a satisfied decision, not a skip: the item
                     // ran, at the fresh name the caller asked for.
                     Ok(Some(new_destination))
@@ -2603,9 +2640,10 @@ impl<'a> Engine<'a> {
             if original != fingerprint {
                 return Err("the copy does not match its source".to_string());
             }
-            if !verify && !same_time(info.times.modified, source_info.times.modified) {
-                lost.push("the copy did not keep the modified date".to_string());
-            }
+        }
+        // A move does not finish without these; see `metadata_landed`.
+        if !verify {
+            lost.append(&mut metadata_lost(source_info, &info));
         }
         note_creation_date(&mut lost, source_info, &info);
         Ok(ProvenCopy {
@@ -2754,11 +2792,20 @@ impl<'a> Engine<'a> {
         outcome: &mut Outcome,
         now: Instant,
     ) {
-        match self.fs.set_dir_info(path, times, attrs) {
-            Ok(()) => {
-                if let Err(error) =
-                    journal.append(self.fs, Record::DirTimesApplied { step: index }, now)
-                {
+        // Some shares take everything and keep only part of it.
+        let applied = self
+            .fs
+            .set_dir_info(path, times, attrs)
+            .and_then(|()| self.fs.stat(path));
+        match applied {
+            Ok(folder) => {
+                let lost = folder_info_lost(times, attrs, &folder);
+                let recorded = self
+                    .record_losses(path, lost, journal, outcome, now)
+                    .and_then(|()| {
+                        journal.append(self.fs, Record::DirTimesApplied { step: index }, now)
+                    });
+                if let Err(error) = recorded {
                     outcome.failed.push(Failed {
                         path: path.to_path_buf(),
                         reason: format!("journal: {error}"),
@@ -2803,12 +2850,30 @@ pub(super) fn read_copy(fs: &mut dyn Fs, path: &Path) -> Result<VerifiedCopy, St
         .map_err(|error| format!("the copy could not be inspected: {error}"))
 }
 
+/// Whether `source` is there and is another file than the one at `copy`, whose identity is
+/// `identity`. In doubt it is not.
+pub(super) fn stands_apart(
+    fs: &mut dyn Fs,
+    source: &Path,
+    copy: &Path,
+    identity: Option<FileIdentity>,
+) -> bool {
+    let Ok(info) = fs.stat(source) else {
+        return false;
+    };
+    matches!(
+        same_file(fs, (source, info.identity), (copy, identity)),
+        Ok(false)
+    )
+}
+
 /// The destructive primitive, shared with undo: hold the source, prove it is
 /// still the file that was planned and verified (identity, then content),
 /// journal `DeleteIntent` carrying the verified fingerprint (written and
 /// flushed), re-fingerprint to prove the held file did not change, delete
 /// through the verified hold, and journal `SourceDeleted`. The copy that keeps the
-/// content is held through the deletion too, unchanged since it was verified. Every
+/// content is held through the deletion too, unchanged since it was verified, and it must be
+/// another file: with a link in the way, a file can look like its own copy. Every
 /// failure keeps the source and releases the holds.
 ///
 /// `expected` is what the copy was verified against; the runner supplies it
@@ -2828,6 +2893,19 @@ pub(super) fn delete_source_verified(
         Some(copy) => Some(copy.hold(fs).map_err(DeleteSourceError::Failed)?),
         None => None,
     };
+    if let Some(kept) = &expected.kept_in
+        && !matches!(
+            same_file(fs, (source, expected.identity), (&kept.path, kept.identity)),
+            Ok(false)
+        )
+    {
+        if let Some(copy) = copy {
+            fs.release_hold(copy);
+        }
+        return Err(DeleteSourceError::Failed(
+            "its copy is the same file, seen through a link, so it stays".to_string(),
+        ));
+    }
     let deleted = delete_held_source(fs, source, step, expected, planned_identity, journal, now);
     if let Some(copy) = copy {
         fs.release_hold(copy);
@@ -3244,14 +3322,6 @@ fn run_remove_dir_if_empty(
             outcome.sources_left.push(path.to_path_buf());
             Ok(())
         }
-    }
-}
-
-/// Rename a subtree's remaining destination-side paths after a keep-both
-/// retarget.
-fn retarget_remaining(steps: &mut [(usize, Step)], position: usize, old: &Path, new: &Path) {
-    for (_, step) in steps.iter_mut().skip(position) {
-        step.retarget(old, new);
     }
 }
 

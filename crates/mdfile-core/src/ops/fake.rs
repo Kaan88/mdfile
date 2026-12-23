@@ -222,6 +222,8 @@ pub struct FakeFs {
     copies_unnamed: bool,
     /// See [`FakeFs::open_elsewhere`].
     open_elsewhere: BTreeSet<String>,
+    /// See [`FakeFs::read_elsewhere`].
+    read_elsewhere: BTreeSet<String>,
     /// The call numbers at which `remove_via` ran, so tests can locate the
     /// destructive boundary of a run.
     remove_via_calls: Vec<usize>,
@@ -276,6 +278,7 @@ impl FakeFs {
             fail_copy_line: false,
             copies_unnamed: false,
             open_elsewhere: BTreeSet::new(),
+            read_elsewhere: BTreeSet::new(),
             approximate: BTreeSet::new(),
             cut_copy: false,
             crashed: false,
@@ -447,8 +450,9 @@ impl FakeFs {
         let parent_key = self.fixture_key(parent);
         self.nodes.insert(format!("{parent_key}/{name}"), node);
     }
-    /// Make copies onto the volume at `root` arrive without `attrs`, as a share does
-    /// that has nowhere to keep them.
+    /// Make copies onto the volume at `root` arrive without `attrs`, and folders there
+    /// take on their dates and attributes without them, as a share does that has nowhere
+    /// to keep them. Nobody says so.
     pub fn lose_attrs_on_copy(&mut self, root: &str, attrs: Attrs) {
         self.lost_on_copy.insert(fixture_norm(root), attrs);
     }
@@ -458,7 +462,8 @@ impl FakeFs {
             .insert(fixture_norm(root), what.to_string());
     }
     /// Make copies onto the volume at `root` arrive with a creation date of their own
-    /// and nobody saying so, as a share does that ignores the date it is given.
+    /// and nobody saying so, as a share does that ignores the date it is given. Its
+    /// folders keep theirs too.
     pub fn lose_creation_on_copy(&mut self, root: &str) {
         self.created_anew.insert(fixture_norm(root));
     }
@@ -511,6 +516,12 @@ impl FakeFs {
         } else {
             self.open_elsewhere.remove(&key);
         }
+    }
+    /// Let another program read the file at `path` without letting it be deleted, as a
+    /// media player does.
+    pub fn read_elsewhere(&mut self, path: &str) {
+        let key = self.fixture_key(path);
+        self.read_elsewhere.insert(key);
     }
     // ---- fault injection ----
     /// Make the next copy fail to write its journal line.
@@ -686,6 +697,16 @@ impl FakeFs {
                 last.truncate(last.len() / 2);
             }
         }
+    }
+    /// Take the line end off the last line of the journal at `path`: a crash cut the append
+    /// exactly there.
+    pub fn cut_line_end(&mut self, path: &str) {
+        let store = self
+            .journals
+            .get_mut(&fixture_norm(path))
+            .unwrap_or_else(|| panic!("fake fixture: no journal at {path:?}"));
+        let last = store.pending.last_mut().or(store.durable.last_mut());
+        assert_eq!(last.and_then(Vec::pop), Some(b'\n'), "no whole last line");
     }
     // ---- introspection for the invariant suite ----
     /// How many counted [`Fs`] trait calls have been made so far.
@@ -1209,7 +1230,10 @@ impl FakeFs {
         let identity = node.identity;
         // Neither kind lets the other in: one may delete, and one forbids that.
         let in_the_way = |held: &Held| held.identity == identity && held.to_read != to_read;
-        if self.open_elsewhere.contains(&key) || self.holds.iter().any(in_the_way) {
+        if self.open_elsewhere.contains(&key)
+            || !to_read && self.read_elsewhere.contains(&key)
+            || self.holds.iter().any(in_the_way)
+        {
             return Err(io::Error::other("the file is in use"));
         }
         let shown = visible_identity(identity, self.caps_of_key(&key));
@@ -1331,6 +1355,9 @@ impl FakeFs {
     }
     fn set_dir_info_impl(&mut self, path: &Path, times: Times, attrs: Attrs) -> io::Result<()> {
         let key = self.resolve(path).ok_or_else(not_found)?;
+        let root = volume_of_key(&key);
+        let attrs = attrs.without(self.lost_on_copy.get(root).copied().unwrap_or_default());
+        let keeps_creation = !self.created_anew.contains(root);
         let node = self.nodes.get_mut(&key).ok_or_else(not_found)?;
         if !node.is_dir {
             return Err(io::Error::other("not a directory"));
@@ -1338,7 +1365,10 @@ impl FakeFs {
         if node.reparse.is_some() {
             return Err(io::Error::other("a link, not a directory"));
         }
-        node.times = times;
+        node.times.modified = times.modified;
+        if keeps_creation {
+            node.times.created = times.created;
+        }
         node.attrs = node
             .attrs
             .without(Attrs::KEPT_BY_FOLDERS)
@@ -1372,10 +1402,19 @@ impl FakeFs {
         let Some(store) = self.journals.get(&key) else {
             return Err(not_found());
         };
-        let mut lines = store.durable.clone();
-        // A same-process read sees the unflushed pending lines too.
-        lines.extend(store.pending.iter().cloned());
-        Ok(lines)
+        // A same-process read sees the unflushed pending lines too. What was appended to a
+        // line without its end is part of that line, as in a file.
+        let bytes: Vec<u8> = store
+            .durable
+            .iter()
+            .chain(&store.pending)
+            .flatten()
+            .copied()
+            .collect();
+        Ok(bytes
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(<[u8]>::to_vec)
+            .collect())
     }
 }
 /// Every disk call, counted and guarded: faults fire before any mutation.

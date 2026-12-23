@@ -318,7 +318,8 @@ mod tests {
     use mdfile_core::ops::journal::JournalEntry;
     use mdfile_core::ops::{
         ConflictChoice, Decisions, Engine, FakeFs, ItemOutcome, JournalLine, NTFS, OpKind, Outcome,
-        Record, Request, RunError, Step, UndoError, VolumeId, read_journal, run::RunAll, undo,
+        Record, Request, RunError, Step, UndoError, VolumeId, read_journal, retarget_from,
+        run::RunAll, undo,
     };
     use std::collections::BTreeMap;
     use std::time::Instant;
@@ -926,9 +927,7 @@ mod tests {
     fn with_actual_names(mut steps: Vec<Step>, records: &[JournalEntry]) -> Vec<Step> {
         for entry in records {
             if let Record::Retargeted { step, from, to } = &entry.record {
-                for planned in steps.iter_mut().skip(*step) {
-                    planned.retarget(Path::new(from), Path::new(to));
-                }
+                retarget_from(steps.iter_mut().skip(*step), Path::new(from), Path::new(to));
             }
         }
         steps
@@ -2325,6 +2324,66 @@ mod tests {
             assert!(!outcome.completed);
             assert_eq!(outcome.copied + outcome.created_dirs, 0, "{outcome:?}");
             assert_untouched(&outside);
+        }
+
+        /// The originals went, and their folder is a junction to the copies now. What undo
+        /// finds at their paths is the copies themselves.
+        #[test]
+        fn undoing_a_copy_does_not_take_the_copy_for_its_original() {
+            let root = Root::temp("junction_undo");
+            let disk = one_volume(&root);
+            let roots = disk.roots();
+            let mut fs = disk.build();
+            let outcome = run_on(&mut fs, &copy_folder(&roots)).expect("the copy runs");
+            assert!(outcome.completed, "{outcome:?}");
+            let source = disk.source.join("src").join("sub");
+            let copies = PathBuf::from(&roots.dst).join("sub");
+            std::fs::rename(&source, root.path.join("elsewhere")).expect("the originals go");
+            junction(&source, &copies);
+            let undone = undo(
+                &mut fs,
+                Path::new(&roots.journal),
+                Path::new(&roots.undo_journal),
+                Instant::now(),
+            )
+            .expect("the undo reports");
+            assert!(!undone.completed, "{undone:?}");
+            for (file, bytes) in [("s1.txt", b"gamma"), ("deep/d1.txt", b"delta")] {
+                assert_eq!(std::fs::read(copies.join(file)).expect("the copy"), bytes);
+            }
+        }
+
+        /// An empty file has no content to begin with, so everything that is known of its
+        /// copy comes from somewhere else.
+        #[test]
+        fn an_empty_file_is_copied_moved_and_brought_back() {
+            let root = Root::temp("empty_file");
+            let disk = one_volume(&root);
+            let roots = disk.roots();
+            let source = disk.source.join("src").join("nothing.txt");
+            let target = PathBuf::from(&roots.dst).join("nothing.txt");
+            for kind in [OpKind::Copy, OpKind::Move] {
+                let mut fs = SplitVolume::new(disk.build(), &roots.dst);
+                std::fs::write(&source, b"").expect("the empty file");
+                settle(&source, 1_600_000_000, FILE_ATTRIBUTE_HIDDEN);
+                let before = tree_of(&mut fs, &roots.src);
+                let scenario =
+                    scenario(&roots, "empty_file", kind, "nothing.txt", &["nothing.txt"]);
+                let outcome = run_on(&mut fs, &scenario).expect("it runs");
+                assert!(outcome.completed, "{kind:?}: {outcome:?}");
+                assert_eq!(std::fs::read(&target).expect("the copy"), b"");
+                assert_eq!(source.exists(), kind == OpKind::Copy);
+                let undone = undo(
+                    &mut fs,
+                    Path::new(&roots.journal),
+                    Path::new(&roots.undo_journal),
+                    Instant::now(),
+                )
+                .expect("the undo runs");
+                assert!(undone.completed, "{kind:?}: {undone:?}");
+                assert!(!target.exists());
+                assert_eq!(tree_of(&mut fs, &roots.src), before);
+            }
         }
 
         /// A junction can lead back into the folder being moved.

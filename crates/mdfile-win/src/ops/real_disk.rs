@@ -13,11 +13,15 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIB
 #[derive(Default)]
 struct Quiet {
     reported: Vec<(u64, u64)>,
+    lost: Vec<String>,
 }
 
 impl CopyProgress for Quiet {
     fn progress(&mut self, copied: u64, total: u64) {
         self.reported.push((copied, total));
+    }
+    fn lost(&mut self, what: &str) {
+        self.lost.push(what.to_string());
     }
     fn flow(&mut self) -> Flow {
         Flow::Continue
@@ -288,6 +292,48 @@ fn a_copy_keeps_dates_attributes_and_streams_and_counts_every_byte() {
         "the count never starts over: {:?}",
         progress.reported
     );
+}
+
+/// There is no content to report progress about, and the dates arrive all the same.
+#[test]
+fn an_empty_file_keeps_its_dates_and_attributes() {
+    let root = Root::temp("copy_empty");
+    let source = root.path.join("empty.txt");
+    let copy = root.path.join("copy.txt");
+    std::fs::write(&source, b"").expect("the file");
+    settle(&source, 1_500_000_000, FILE_ATTRIBUTE_HIDDEN);
+    let mut fs = WinFs::new();
+    let mut progress = Quiet::default();
+    fs.copy_file(&source, &copy, &mut progress)
+        .expect("the copy");
+    assert!(progress.lost.is_empty(), "{:?}", progress.lost);
+    let was = fs.stat(&source).expect("the source");
+    let is = fs.stat(&copy).expect("the copy");
+    assert_eq!((is.size, is.times, is.attrs), (0, was.times, was.attrs));
+    assert_ne!(is.identity, was.identity);
+}
+
+/// A player or an old program reads the file and does not let it be deleted. It can still
+/// be held against changes, which is all a copy needs while its source goes.
+#[test]
+fn a_reader_that_forbids_deletion_does_not_stop_a_hold_to_read() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = Root::temp("reader");
+    let file = root.path.join("song.txt");
+    std::fs::write(&file, b"content").expect("the file");
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE
+        .open(&file)
+        .expect("a reader");
+    let mut fs = WinFs::new();
+    fs.hold(&file).expect_err("it could not be deleted");
+    let hold = fs.hold_to_read(&file).expect("it can be held");
+    std::fs::write(&file, b"other").expect_err("held");
+    fs.release_hold(hold);
+    drop(reader);
+    let hold = fs.hold(&file).expect("the reader is gone");
+    fs.release_hold(hold);
 }
 
 /// Streams are hashed whatever they are called, in an order of their own.

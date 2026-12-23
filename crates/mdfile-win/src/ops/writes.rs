@@ -481,8 +481,9 @@ fn dispatch_copy2_message(
 }
 
 /// Give the copy at `destination` the creation time of the open `source`, as long as
-/// the name still holds the file that was just written. Where files have no identity
-/// the name has to do, but never through a link.
+/// the name still holds the file that was just written. Where the copy did not say which
+/// file that is (no identities, or no stream was announced) the name has to do, but never
+/// through a link.
 fn keep_creation_time(
     source: HANDLE,
     destination: &Path,
@@ -495,7 +496,7 @@ fn keep_creation_time(
         FILE_FLAG_OPEN_REPARSE_POINT,
     )?;
     refuse_link(copy.0)?;
-    if identity_of_handle(copy.0) != written {
+    if written.is_some() && identity_of_handle(copy.0) != written {
         return Err(io::Error::other("another file took the copy's name"));
     }
     let created = FILETIME {

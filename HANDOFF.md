@@ -26,7 +26,8 @@ beyond #39, pushing anything else, and every merge still need the owner's word.
 
 1. Review task 3 again. Its round 1 findings and task 2's two follow-ups are
    fixed on `claude/m3-file-operations-tlzx1e`, and so are the findings of a review
-   of the engine and the adapter together and of a second one (2026-12-23). The moves between two real
+   of the engine and the adapter together, of a second and of a third one (2026-12-23;
+   its tests are `tests/claims.rs`). The moves between two real
    volumes and the FAT checks need volumes of their own. CI attaches them; elsewhere
    `MDFILE_TEST_SECOND_VOLUME` and `MDFILE_TEST_FAT_VOLUME` each name a folder on
    one. Without them those tests print a line that starts with "skipping".
@@ -72,9 +73,15 @@ ones become recorded follow-ups.
   `*_impl` methods + a delegating impl (WinFs's lives in `ops/mod.rs`).
 - Journal/undo alignment: record step indices index the Plan record's step list;
   resume writes PLANNED names into its fresh Plan record, re-journals
-  `Retargeted` lines first, executes the retargeted `working` steps. Keep-both
+  `Retargeted` lines first, executes the retargeted `working` steps. A retarget is
+  one file's, or a folder's with everything in it (`plan::retarget_from`; the runner,
+  recovery, undo and the tests all use it). Keep-both
   rewrites keep a step's parent identity when only its own name moved, and never
   join an empty tail (trailing-separator bug — keep the guard).
+- Something answering at a path is not proof of a second copy: a junction can lead
+  back to the same file. `fs::same_file` decides, and in doubt nothing is deleted.
+- A resume's own journal counts only once the old one names it in `TakenOver`
+  (`journal::standing`). Recovery and undo both ask.
 - The fake's name lookup is ASCII-case-insensitive: a case-variant path
   answering with the source's identity does NOT mean a case-only rename executed.
 - Engine ordering: flush before every destructive step; a dead journal stops

@@ -50,9 +50,9 @@
 //! what keep a reused identity from being mistaken for the same file.
 
 use super::OpKind;
-use super::fs::{Attrs, FileIdentity, Fs, TIME_TOLERANCE_SECS, Times};
-use super::journal::{JournalEnd, Record, read_journal_checked, takeovers};
-use super::plan::{Loss, Step};
+use super::fs::{Attrs, FileIdentity, Fs, TIME_TOLERANCE_SECS, Times, same_file};
+use super::journal::{JournalEnd, Record, Standing, read_journal_checked, standing, takeovers};
+use super::plan::{Loss, Step, retarget_from};
 use super::run::Skipped;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -174,6 +174,9 @@ pub struct Reconciliation {
     /// The names that were taken at planning time and both files were to be kept, with
     /// what had them.
     pub taken: BTreeMap<PathBuf, Option<FileIdentity>>,
+    /// Every other name that turns out to be taken was to be answered the same way
+    /// ([`Record::KeepsBoth`]).
+    pub keeps_both: bool,
     /// The steps exactly as the `Plan` record carries them, in order. The
     /// planned destinations here are NOT rewritten by `Retargeted` records —
     /// the classification (and `steps`) works on the retargeted names, this
@@ -334,6 +337,7 @@ struct JournalFacts {
     skipped: Vec<Skipped>,
     losses: Vec<Loss>,
     taken: BTreeMap<PathBuf, Option<FileIdentity>>,
+    keeps_both: bool,
 }
 
 /// One step's journalled facts, folded from the valid prefix in order.
@@ -404,12 +408,19 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
         skipped: Vec::new(),
         losses: Vec::new(),
         taken: BTreeMap::new(),
+        keeps_both: false,
     };
     if let Some((by, undo)) = takeovers(fs, journal_path)
         .map_err(RecoverError::Journal)?
         .pop()
     {
         return Err(RecoverError::TakenOver { by, undo });
+    }
+    match standing(fs, journal_path, &entries).map_err(RecoverError::Journal)? {
+        Standing::Counts => {}
+        // Nothing runs before the older journal hands over, so this one has nothing to say.
+        Standing::NeverTookOver(_) => return Err(RecoverError::NoJournal),
+        Standing::PassedOver { by, undo } => return Err(RecoverError::TakenOver { by, undo }),
     }
 
     for entry in &entries {
@@ -422,14 +433,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
                         .any(|entry| matches!(entry.record, Record::Done { .. })),
                 });
             }
-            // Nothing runs before the older journal hands over, so one that still counts
-            // is all there is. One that is gone has nothing to say any more.
-            Record::Continues { journal } => match takeovers(fs, Path::new(journal)) {
-                Ok(handed_over) if handed_over.is_empty() => return Err(RecoverError::NoJournal),
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(RecoverError::Journal(error)),
-            },
+            Record::Continues { .. } => {}
             Record::Header { kind: header } => {
                 if kind.is_none() {
                     kind = Some(*header);
@@ -453,6 +457,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
                     Record::LeftOut { step: None, .. }
                         | Record::Lost { .. }
                         | Record::NameTaken { .. }
+                        | Record::KeepsBoth
                 );
                 if !plan_seen && !known_ahead {
                     run_records_before_plan += 1;
@@ -604,6 +609,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
         skipped: journal_facts.skipped,
         losses: journal_facts.losses,
         taken: journal_facts.taken,
+        keeps_both: journal_facts.keeps_both,
         plan,
         working,
         retargets,
@@ -741,18 +747,18 @@ fn fold_record(
             );
         }
         Record::Retargeted { step, from, to } => {
-            // The runner rewrote this step's and every later step's
-            // destination-side paths in memory (`retarget_remaining`); the
+            // The runner rewrote this step's destination in memory, and a folder's
+            // with everything in it (`retarget_from`); the
             // Plan record keeps the planned names. Apply the same rewrite so
             // classification sees the names the run actually wrote to, and
             // carry the record so a resume can re-journal the rewrite before
             // anything lands at the fresh name.
             retargets.push((*step, from.clone(), to.clone()));
-            let from_path = PathBuf::from(from);
-            let to_path = PathBuf::from(to);
-            for slot in working.iter_mut().skip(*step) {
-                slot.retarget(&from_path, &to_path);
-            }
+            retarget_from(
+                working.iter_mut().skip(*step),
+                Path::new(from),
+                Path::new(to),
+            );
         }
         Record::Done { completed } => {
             journal_facts.done_recorded = true;
@@ -761,6 +767,7 @@ fn fold_record(
         Record::NameTaken { path, identity } => {
             journal_facts.taken.insert(path.into(), *identity);
         }
+        Record::KeepsBoth => journal_facts.keeps_both = true,
         // The caller handles the header, the plan and the other journals.
         Record::Header { .. }
         | Record::Plan { .. }
@@ -1146,6 +1153,9 @@ fn classify_copy(
             reason: "a folder took the destination name".to_string(),
         };
     }
+    if leads_to_source(fs, destination, info.identity, source, planned_source) {
+        return the_source_itself();
+    }
     match fold.dest_identity {
         Some(recorded) => match info.identity {
             Some(actual) if actual == recorded => {
@@ -1269,6 +1279,9 @@ fn classify_completed_copy(fs: &mut dyn Fs, step: &Step, fold: &StepFold) -> Ste
             };
         }
     };
+    if leads_to_source(fs, destination, info.identity, source, *source_identity) {
+        return the_source_itself();
+    }
     if live.0 == *recorded {
         // The content the line recorded is still there: the step is done.
         return StepVerdict::Completed;
@@ -1297,6 +1310,24 @@ fn classify_completed_copy(fs: &mut dyn Fs, step: &Step, fold: &StepFold) -> Ste
                      ownership cannot be re-established"
                 .to_string(),
         },
+    }
+}
+
+/// Whether the destination is the source seen through a link that took the place of one of
+/// their folders. It has the content of a finished copy and is none.
+fn leads_to_source(
+    fs: &mut dyn Fs,
+    destination: &Path,
+    identity: Option<FileIdentity>,
+    source: &Path,
+    planned_source: Option<FileIdentity>,
+) -> bool {
+    same_file(fs, (destination, identity), (source, planned_source)).unwrap_or(false)
+}
+
+fn the_source_itself() -> StepVerdict {
+    StepVerdict::Uncertain {
+        reason: "the destination leads to the source itself now, so there is no copy".to_string(),
     }
 }
 

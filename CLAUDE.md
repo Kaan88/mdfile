@@ -21,7 +21,7 @@ destination that cannot hold them; a verified move also compares attributes and 
 its source may go; a source goes only while its flushed copy is held and still the verified one,
 whatever an old journal permits; a recorded identity says who began a file, not who worked in it
 since; identical content does not make a file ours; describe a copy (`stat`) before hashing it, never
-after; a journal that was resumed or undone is marked and never offered again; journal records number the steps that run, after skipped ones are taken out; removing
+after; a journal that was resumed or undone is marked and never offered again, and one that never took over from the older journal it continues stays dead; a file that answers at the original's path may be the copy itself behind a junction (`same_file`); a plain copy reports every attribute or date it lost; journal records number the steps that run, after skipped ones are taken out; removing
 something from a folder moves the folder's date; when unsure who owns a file, keep it and report
 it. FAT rejects `FileAttributeTagInfo`, so read attributes from
 `FileBasicInfo`. FAT32 and exFAT give files no identity: copies work there, moves away from them are refused.

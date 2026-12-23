@@ -543,7 +543,9 @@ fn a_resumed_journal_keeps_each_copys_identity() {
         // As if the buffers had reached the disk: the copies stand whole.
         for (path, content) in [("C:/dst/f1.txt", "alpha"), ("C:/dst/s1.txt", "gamma")] {
             if fake.contents(Path::new(path)).is_some() {
+                let times = info_of(&fake.tree(), path).times;
                 fake.overwrite_file(path, content.as_bytes().to_vec());
+                fake.set_times(path, times);
             }
         }
         let Ok(reconciliation) = reconcile(&mut fake, &journal(1)) else {

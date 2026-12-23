@@ -7,7 +7,10 @@
 //!   them. Ownership is proven the way the review demands (§4): the recorded
 //!   destination identity and the recorded content fingerprint must both
 //!   match; changed or replaced copies are kept and listed. So is a copy whose
-//!   original is gone, since it may be the last one.
+//!   original is gone, since it may be the last one. An original counts as there only
+//!   when it is a file of its own and either the one that was copied, edited or not, or
+//!   one that holds what the copy holds. A link back to the copy, or another file under
+//!   the old name, does not.
 //! - **Move** — move back. A source the operation did not delete keeps its place, and
 //!   its copy goes only while that source is there with the copy's content; sources it
 //!   did delete are recreated, including folders that must be rebuilt ("a source
@@ -37,11 +40,15 @@
 //! carry its own plan record first. A rename on a volume without file identities is
 //! renamed back unchecked.
 
-use super::fs::{ContentFingerprint, FileIdentity, Fs};
-use super::journal::{
-    JournalWriter, Record, hand_over, read_journal, read_journal_checked, takeovers,
+use super::fs::{
+    Attrs, ContentFingerprint, FileIdentity, FileInfo, Fs, Reparse, Times, folder_info_lost,
+    same_file, same_time,
 };
-use super::plan::{Loss, Step};
+use super::journal::{
+    JournalWriter, Record, Standing, hand_over, read_journal, read_journal_checked, standing,
+    takeovers,
+};
+use super::plan::{Loss, Step, retarget_from};
 use super::run::{DeleteSourceError, RunAll, RunProgress};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -56,6 +63,9 @@ pub enum UndoError {
     /// The job was gone on with after a crash, and this journal of it, the newer one, says
     /// all that was done.
     ContinuedIn(PathBuf),
+    /// This journal was begun to go on with a job and never took over. The one named here
+    /// says what was done.
+    NeverTookOver(PathBuf),
     /// Nothing to undo: the journal is missing, empty, or has no valid header.
     NothingToUndo(PathBuf),
     /// The undo journal failed mid-way. The undo journal records what was
@@ -74,6 +84,13 @@ impl core::fmt::Display for UndoError {
             }
             UndoError::ContinuedIn(path) => {
                 write!(f, "the operation was continued in {}", path.display())
+            }
+            UndoError::NeverTookOver(path) => {
+                write!(
+                    f,
+                    "what the operation did is recorded in {}",
+                    path.display()
+                )
             }
             UndoError::NothingToUndo(path) => {
                 write!(f, "nothing to undo at {}", path.display())
@@ -128,6 +145,8 @@ enum UndoAction {
         fingerprint: Option<Vec<u8>>,
         /// The file the copy was made from. Once that is gone, the copy is what is left.
         source: PathBuf,
+        /// Which file that was, where the plan could say.
+        source_identity: Option<FileIdentity>,
         /// The source was to go. It must be there with the copy's content.
         moved: bool,
     },
@@ -163,6 +182,8 @@ struct EarlierUndo {
     folders: BTreeSet<PathBuf>,
     /// The files it had begun to bring back.
     files: BTreeSet<FileIdentity>,
+    /// What the files it brought back could not keep.
+    losses: Vec<Loss>,
 }
 
 impl EarlierUndo {
@@ -184,6 +205,15 @@ impl EarlierUndo {
                     Record::DestIdentity { identity, .. } => {
                         earlier.files.insert(identity);
                     }
+                    Record::Lost { path, reason } => {
+                        let loss = Loss {
+                            path: path.into(),
+                            reason,
+                        };
+                        if !earlier.losses.contains(&loss) {
+                            earlier.losses.push(loss);
+                        }
+                    }
                     Record::Done { .. } => earlier.cut = false,
                     _ => {}
                 }
@@ -197,6 +227,7 @@ impl EarlierUndo {
 #[derive(Clone, Default)]
 struct ForwardStep {
     planned_source: Option<PathBuf>,
+    planned_source_identity: Option<FileIdentity>,
     planned_destination: Option<PathBuf>,
     actual_destination: Option<PathBuf>,
     destination_identity: Option<FileIdentity>,
@@ -240,6 +271,13 @@ pub fn undo(
             kind
         )));
     }
+    match standing(fs, original_journal, &entries)
+        .map_err(|error| UndoError::Journal(format_io(original_journal, &error)))?
+    {
+        Standing::Counts => {}
+        Standing::NeverTookOver(older) => return Err(UndoError::NeverTookOver(older)),
+        Standing::PassedOver { by, .. } => return Err(UndoError::NeverTookOver(by)),
+    }
     let earlier = EarlierUndo::read(fs, original_journal)?;
     let mut header_kind = None;
     let mut plan_steps: Vec<Step> = Vec::new();
@@ -247,7 +285,7 @@ pub fn undo(
     let mut actions: Vec<UndoAction> = Vec::new();
     // Source folders the forward move removed, with the times that rode on
     // their DirRemoved records: move-back recreates them as they were.
-    let mut dir_info: BTreeMap<PathBuf, (super::fs::Times, super::fs::Attrs)> = Default::default();
+    let mut dir_info: BTreeMap<PathBuf, (Times, Attrs)> = Default::default();
     // Items decided against at build time (an uncertain-fate move copy that
     // must stay), reported before any action runs.
     let mut pre_kept: Vec<ItemOutcome> = Vec::new();
@@ -267,11 +305,13 @@ pub fn undo(
                 for (index, step) in planned.iter().enumerate() {
                     if let Step::CopyFile {
                         source,
+                        source_identity,
                         destination,
                         verify,
                         ..
                     } = step
                     {
+                        steps[index].planned_source_identity = *source_identity;
                         steps[index].planned_source = Some(source.clone());
                         steps[index].planned_destination = Some(destination.clone());
                         steps[index].actual_destination = Some(destination.clone());
@@ -326,34 +366,19 @@ pub fn undo(
             Record::Retargeted { step, from, to } => {
                 // A keep-both decision moved a step's planned destination to
                 // a fresh name before anything was written there. The
-                // runner rewrote every later step's destination in memory,
-                // but the journal's Plan record keeps the planned paths —
-                // so here the same rewrite is applied to every slot whose
-                // destination lives under the old root, the step's own
-                // destination included. For a folder root this moves all
-                // the children; for a single file, just that file. Steps before
+                // runner rewrote it in memory, a folder's with everything
+                // in it, but the journal's Plan record keeps the planned
+                // paths, so the same rewrite is applied here. Steps before
                 // this one had already run, at the old name.
-                let from_path = PathBuf::from(from);
-                let to_path = PathBuf::from(to);
-                let rewrite = |dest: &mut Option<PathBuf>| {
-                    if let Some(path) = dest
-                        && let Ok(tail) = path.strip_prefix(&from_path)
-                    {
-                        // An empty tail means the path IS the prefix;
-                        // joining it would leave a trailing separator.
-                        *path = if tail.as_os_str().is_empty() {
-                            to_path.clone()
-                        } else {
-                            to_path.join(tail)
-                        };
+                retarget_from(
+                    working.iter_mut().skip(*step),
+                    Path::new(from),
+                    Path::new(to),
+                );
+                for (slot, step) in steps.iter_mut().zip(&working).skip(*step) {
+                    if let Step::CopyFile { destination, .. } = step {
+                        slot.actual_destination = Some(destination.clone());
                     }
-                };
-                for slot in steps.iter_mut().skip(*step) {
-                    rewrite(&mut slot.planned_destination);
-                    rewrite(&mut slot.actual_destination);
-                }
-                for planned in working.iter_mut().skip(*step) {
-                    planned.retarget(&from_path, &to_path);
                 }
             }
             Record::Renamed { step, from, to } => {
@@ -491,6 +516,7 @@ pub fn undo(
                 identity: slot.destination_identity,
                 fingerprint: slot.fingerprint.clone(),
                 source,
+                source_identity: slot.planned_source_identity,
                 moved: slot.is_move,
             });
         }
@@ -502,14 +528,20 @@ pub fn undo(
     let undoes = Record::Undoes {
         journal: original_journal.to_string_lossy().to_string(),
     };
-    let mut writer = JournalWriter::create(fs, undo_journal, kind, &[undoes], &[])
+    // What an undo that was cut has lost already goes along, or finishing it would hide it.
+    let mut preface = vec![undoes];
+    preface.extend(earlier.losses.iter().map(|loss| Record::Lost {
+        path: loss.path.to_string_lossy().to_string(),
+        reason: loss.reason.clone(),
+    }));
+    let mut writer = JournalWriter::create(fs, undo_journal, kind, &preface, &[])
         .map_err(|error| UndoError::Journal(format_io(undo_journal, &error)))?;
     // From here on nobody goes on with the job.
     hand_over(fs, original_journal, undo_journal, true)
         .map_err(|error| UndoError::Journal(format_io(original_journal, &error)))?;
     let mut outcome = UndoOutcome {
         restored: 0,
-        losses: Vec::new(),
+        losses: earlier.losses.clone(),
         completed: false,
         kept: pre_kept,
     };
@@ -594,7 +626,7 @@ struct Unrecorded {
     /// Entries at names the run was to use, whose origin nothing proves.
     kept: Vec<ItemOutcome>,
     /// Source folders that are gone, with the dates and attributes planning read.
-    removed_dirs: Vec<(PathBuf, (super::fs::Times, super::fs::Attrs))>,
+    removed_dirs: Vec<(PathBuf, (Times, Attrs))>,
 }
 
 /// Look at the disk for every step the journal does not account for. After a `Done`
@@ -628,6 +660,7 @@ fn find_unrecorded(
         match step {
             Step::CopyFile {
                 source,
+                source_identity,
                 destination,
                 ..
             } => {
@@ -672,6 +705,7 @@ fn find_unrecorded(
                             identity: recorded_identity,
                             fingerprint: Some(copy.0),
                             source: source.clone(),
+                            source_identity: *source_identity,
                             moved: true,
                         });
                     }
@@ -745,8 +779,8 @@ fn find_unrecorded(
 /// the move was planned, if something was moved back into it.
 fn restore_source_folders(
     fs: &mut dyn Fs,
-    dir_info: &BTreeMap<PathBuf, (super::fs::Times, super::fs::Attrs)>,
-    planned_dates: &BTreeMap<PathBuf, super::fs::Times>,
+    dir_info: &BTreeMap<PathBuf, (Times, Attrs)>,
+    planned_dates: &BTreeMap<PathBuf, Times>,
     mut recreated: BTreeSet<PathBuf>,
     mut refilled: BTreeSet<PathBuf>,
     writer: &mut JournalWriter,
@@ -791,18 +825,53 @@ fn restore_source_folders(
             // Its attributes are as they are now.
             planned_dates.get(*dir).copied().and_then(|times| {
                 let now = fs.stat(dir).ok()?;
-                Some((times, now.attrs.only(super::fs::Attrs::KEPT_BY_FOLDERS)))
+                Some((times, now.attrs.only(Attrs::KEPT_BY_FOLDERS)))
             })
         };
-        if let Some((times, attrs)) = info
-            && let Err(error) = fs.set_dir_info(dir, times, attrs)
-        {
-            keep(
-                dir,
-                format!("the folder could not take its dates and attributes back: {error}"),
-            );
+        if let Some((times, attrs)) = info {
+            let now = fs
+                .set_dir_info(dir, times, attrs)
+                .and_then(|()| fs.stat(dir));
+            match now {
+                Ok(now) => {
+                    for reason in folder_info_lost(times, attrs, &now) {
+                        note_loss(fs, writer, &mut outcome.losses, dir, reason)
+                            .map_err(|error| UndoError::Journal(error.to_string()))?;
+                    }
+                }
+                Err(error) => keep(
+                    dir,
+                    format!("the folder could not take its dates and attributes back: {error}"),
+                ),
+            }
         }
     }
+    Ok(())
+}
+
+/// Report something that did not come back whole, and journal it first.
+fn note_loss(
+    fs: &mut dyn Fs,
+    writer: &mut JournalWriter,
+    losses: &mut Vec<Loss>,
+    path: &Path,
+    reason: String,
+) -> io::Result<()> {
+    let loss = Loss {
+        path: path.to_path_buf(),
+        reason,
+    };
+    if losses.contains(&loss) {
+        return Ok(());
+    }
+    writer.write_now(
+        fs,
+        &Record::Lost {
+            path: path.to_string_lossy().to_string(),
+            reason: loss.reason.clone(),
+        },
+    )?;
+    losses.push(loss);
     Ok(())
 }
 
@@ -869,8 +938,15 @@ impl Undoing<'_> {
                 identity,
                 fingerprint,
                 source,
+                source_identity,
                 moved,
-            } => self.delete_unchanged_copy(path, *identity, fingerprint, source, *moved),
+            } => self.delete_unchanged_copy(
+                path,
+                *identity,
+                fingerprint,
+                (source, *source_identity),
+                *moved,
+            ),
             UndoAction::MoveBack {
                 copy,
                 source,
@@ -996,7 +1072,7 @@ impl Undoing<'_> {
         path: &Path,
         identity: Option<FileIdentity>,
         fingerprint: &Option<Vec<u8>>,
-        source: &Path,
+        (source, source_identity): (&Path, Option<FileIdentity>),
         moved: bool,
     ) -> Undone {
         let info = match self.fs.stat(path) {
@@ -1007,23 +1083,26 @@ impl Undoing<'_> {
         if let Some(reason) = self.changed_since(path, info.identity, identity, fingerprint) {
             return keep(reason);
         }
-        let kept_in = if moved {
+        let kept_in = if !moved && self.is_the_original(source, source_identity, path, &info) {
+            // The owner may have worked in the original since; that is what undoing a copy
+            // leaves behind.
+            None
+        } else {
+            // Any other file will do only while it holds the same, held through the deletion.
             let original = super::run::read_copy(self.fs, source);
             let holds_it = self
                 .fs
                 .fingerprint(source)
                 .is_ok_and(|actual| fingerprint.as_ref() == Some(&actual.0));
-            if !holds_it {
-                return keep("its source is gone or has changed, so this copy stays");
+            let apart = super::run::stands_apart(self.fs, source, path, info.identity);
+            if !holds_it || !apart {
+                return keep(if moved {
+                    "its source is gone or has changed, so this copy stays"
+                } else {
+                    "the file it was copied from is gone, so this copy stays"
+                });
             }
             Some(original.map_err(DeleteSourceError::Failed)?)
-        } else {
-            // The owner may have worked in the original since; that is what undoing a copy
-            // leaves behind. Without an original this is the last copy there is.
-            if !self.fs.stat(source).is_ok_and(|info| !info.is_dir()) {
-                return keep("the file it was copied from is gone, so this copy stays");
-            }
-            None
         };
         let expected = super::run::VerifiedSource {
             identity,
@@ -1040,6 +1119,31 @@ impl Undoing<'_> {
             self.now,
         )?;
         Ok(None)
+    }
+
+    /// Whether the file at `source` is still the one the copy at `path` was made from,
+    /// whatever has become of its content. Nothing is, when it is a link or the copy itself
+    /// seen through one. Some file systems give the identity of a deleted file to a new
+    /// one, so the creation date, which the copy took along, has to agree.
+    fn is_the_original(
+        &mut self,
+        source: &Path,
+        planned: Option<FileIdentity>,
+        path: &Path,
+        copy: &FileInfo,
+    ) -> bool {
+        let Ok(info) = self.fs.stat(source) else {
+            return false;
+        };
+        !info.is_dir()
+            && matches!(info.reparse, None | Some(Reparse::Placeholder))
+            && planned.is_some()
+            && info.identity == planned
+            && same_time(info.times.created, copy.times.created)
+            && matches!(
+                same_file(self.fs, (source, info.identity), (path, copy.identity)),
+                Ok(false)
+            )
     }
 
     /// Move one verified copy back to its source: copy it there, flush, confirm
@@ -1114,14 +1218,8 @@ impl Undoing<'_> {
             super::run::note_creation_date(&mut lost, &copy_info, &back);
         }
         for reason in lost {
-            self.write(&Record::Lost {
-                path: source.to_string_lossy().to_string(),
-                reason: reason.clone(),
-            })?;
-            self.losses.push(Loss {
-                path: source.to_path_buf(),
-                reason,
-            });
+            note_loss(self.fs, self.writer, self.losses, source, reason)
+                .map_err(|error| DeleteSourceError::Journal(error.to_string()))?;
         }
         if !ours {
             return keep(
@@ -1162,8 +1260,9 @@ impl Undoing<'_> {
         let Ok(hold) = self.fs.hold(source) else {
             return false;
         };
-        let ours =
-            hold.identity == identity && matches!(self.fs.adds_nothing(source, copy), Ok(true));
+        let ours = hold.identity == identity
+            && super::run::stands_apart(self.fs, copy, source, identity)
+            && matches!(self.fs.adds_nothing(source, copy), Ok(true));
         if ours && self.fs.remove_via(&hold).is_ok() {
             return true;
         }

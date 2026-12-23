@@ -240,22 +240,64 @@ pub const CREATION_DATE_LOST: &str = "the copy did not keep its creation date";
 /// move" (PLAN §5.4). The creation date is not among it; see
 /// [`creation_date_lost`].
 pub fn metadata_kept(source: &FileInfo, copy: &FileInfo) -> Result<(), String> {
-    for (attr, name) in [
+    metadata_lost(source, copy)
+        .into_iter()
+        .next()
+        .map_or(Ok(()), Err)
+}
+
+/// Everything [`metadata_kept`] looks at that the copy did not keep. A plain copy leaves its
+/// source in place, so it finishes and its report names each of these.
+pub fn metadata_lost(source: &FileInfo, copy: &FileInfo) -> Vec<String> {
+    let mut lost = attributes_changed("copy", source.attrs, copy.attrs);
+    if source.attrs.contains(Attrs::ENCRYPTED) && !copy.attrs.contains(Attrs::ENCRYPTED) {
+        lost.push("the copy is not encrypted and its source is".to_string());
+    }
+    if !same_time(source.times.modified, copy.times.modified) {
+        lost.push("the copy did not keep the modified date".to_string());
+    }
+    lost
+}
+
+/// What a folder does not show after it was given `times` and `attrs`.
+pub fn folder_info_lost(times: Times, attrs: Attrs, now: &FileInfo) -> Vec<String> {
+    let mut lost = attributes_changed("folder", attrs, now.attrs);
+    for (wanted, actual, name) in [
+        (times.created, now.times.created, "creation"),
+        (times.modified, now.times.modified, "modified"),
+    ] {
+        if !same_time(wanted, actual) {
+            lost.push(format!("the folder did not keep its {name} date"));
+        }
+    }
+    lost
+}
+
+fn attributes_changed(what: &str, wanted: Attrs, actual: Attrs) -> Vec<String> {
+    [
         (Attrs::READONLY, "read-only"),
         (Attrs::HIDDEN, "hidden"),
         (Attrs::SYSTEM, "system"),
-    ] {
-        if source.attrs.contains(attr) != copy.attrs.contains(attr) {
-            return Err(format!("the copy did not keep the {name} attribute"));
-        }
+    ]
+    .into_iter()
+    .filter(|(attr, _)| wanted.contains(*attr) != actual.contains(*attr))
+    .map(|(_, name)| format!("the {what} did not keep the {name} attribute"))
+    .collect()
+}
+
+/// Whether two paths reach one file: a link or a second name for a drive makes a file look
+/// like a copy of itself. By identity, or by where the paths really lead when neither
+/// volume has any. A file with an identity is never one without.
+pub fn same_file(
+    fs: &mut dyn Fs,
+    one: (&Path, Option<FileIdentity>),
+    other: (&Path, Option<FileIdentity>),
+) -> io::Result<bool> {
+    match (one.1, other.1) {
+        (Some(one), Some(other)) => Ok(one == other),
+        (None, None) => Ok(fs.final_path(one.0)? == fs.final_path(other.0)?),
+        _ => Ok(false),
     }
-    if source.attrs.contains(Attrs::ENCRYPTED) && !copy.attrs.contains(Attrs::ENCRYPTED) {
-        return Err("the copy is not encrypted and its source is".to_string());
-    }
-    if !same_time(source.times.modified, copy.times.modified) {
-        return Err("the copy did not keep the modified date".to_string());
-    }
-    Ok(())
 }
 
 /// A child as enumeration returns it: the name and the metadata read in the same
