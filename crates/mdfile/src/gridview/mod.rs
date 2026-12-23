@@ -14,7 +14,6 @@ use mdshared_ui::{
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
 pub(crate) mod thumbnail;
 
 const GAP: f32 = 8.;
@@ -229,7 +228,7 @@ impl Layout {
         p: &mut Painter,
         style: &Style,
         mut row: impl FnMut(usize) -> Option<CompactEntry<'a>>,
-        thumbnails: &mut impl Thumbnails,
+        thumbnails: &mut dyn Thumbnails,
     ) {
         p.fill(self.pane, style.pal.page);
         if self.area.w == 0. || self.area.h == 0. {
@@ -319,7 +318,6 @@ pub struct Style<'a> {
     pub hover: Option<usize>,
 }
 
-#[allow(dead_code)]
 pub enum Thumbnail<'a> {
     Ready(&'a mut Picture),
     Pending,
