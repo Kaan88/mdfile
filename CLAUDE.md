@@ -1,14 +1,14 @@
 # mdfile: working notes for agents
 
-A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-20):
-M0, M1 and the finished part of M2 (tabs, lazy restore, Details and Grid, status-bar view buttons,
-headless Tree projection and renderer) merge into `main` through #35. App code `d32b55e` passed
-`test.ps1` through `windows-ci`: 493 tests, the manual SMB probe ignored. Toolkit pin `480d3c9b`
-(2026-12-23; that run and the M1 measurements used `c8e3eaee`).
-See [M1 measurements](docs/measurements/m1.md) for the startup misses and the outstanding cold
-boots. Since then: the command palette ([contract](docs/M2-PALETTE.md)), Grid thumbnails for
-local folders ([reader](docs/M2-THUMB-READER.md), [controller](docs/M2-THUMB-CACHE.md)) and the
-live Tree view ([how it works](docs/M2-TREE.md)).
+A file manager to replace Windows Explorer, built on markdown-shared-rs. **Status (2026-12-23):
+M0, M1 and most of M2 are in `main`: tabs with lazy restore, Details, Grid and the status-bar view
+buttons (#35), the command palette (#43, [contract](docs/M2-PALETTE.md)), the live Tree view (#44,
+[how it works](docs/M2-TREE.md)) and Grid thumbnails for local folders (#45,
+[reader](docs/M2-THUMB-READER.md), [controller](docs/M2-THUMB-CACHE.md)). CI runs `test.ps1` on
+every push. Still open in M2: the sidebar's folder tree, the key editor, and rename and new folder,
+which wait for the operation engine. Toolkit pin `480d3c9b` (#46); the M1 measurements used earlier
+pins. See [M1 measurements](docs/measurements/m1.md) for the startup misses and the outstanding cold
+boots.
 For `test.ps1` use a temporary profile/settings,
 `MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, `MDFILE_SKIP_DISCOVERY=1`, Cargo offline.
 See README for the preview.**
@@ -252,7 +252,8 @@ was run and what was not, with the Windows version and the display scale. Result
   `git -C ref/markdown-shared-rs checkout 745a073`. Never edit, build or run cargo inside `ref/`.
 - Product code pins toolkit `480d3c9b` (`main`, 2026-12-23); the spikes stay on `745a073`. Since that pin a
   restored window on Windows resizes from outside its left, right and bottom edges (toolkit #393); only the
-  top 8 px (`window::EDGE`) is an in-client band, so edge scrollbars and the status bar keep the pointer.
+  top 8 px (`window::EDGE`) is an in-client band, so edge scrollbars and the status bar should keep the
+  pointer. Nobody has checked this on a real screen yet, nor moving between monitors of different scale.
   Read the toolkit's `docs/CHANGES.md` when moving the pin.
 - CI (`.github/workflows/ci.yml`) runs `test.ps1` on a hosted Windows runner for every branch push;
   a pull request shows its branch's run. The run summary names the tests that did not run. A test

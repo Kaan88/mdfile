@@ -13,8 +13,6 @@ windows-sys = { workspace = true, features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Wdk_System_SystemServices",
-    # mdshared-app volumes also needs this when testing without mdshared-ui.
-    "Win32_Graphics_Gdi",
     "Win32_System_Kernel",
     "Win32_System_Time",
     "Win32_System_Registry",

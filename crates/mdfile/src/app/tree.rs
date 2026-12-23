@@ -414,6 +414,13 @@ enum Refresh {
 /// Production Tree branch runtime backed by [`RealPaneListing`] and [`NetServices`].
 pub(crate) type RealTreeRuntime = TreeRuntime<RealBranchFactory>;
 
+struct Abandoned {
+    read: ReaderId,
+    /// The Tree it was read for, which tells the server.
+    root: FolderPath,
+    until: Instant,
+}
+
 struct ActiveRoot {
     scope_id: ScopeId,
     folder: FolderPath,
@@ -629,8 +636,9 @@ pub(crate) struct TreeRuntime<F: BranchFactory> {
     /// read may go beside it.
     branch_turn: bool,
     /// Reads that no open folder waits for but whose worker still holds a
-    /// permit, and when we give up on each.
-    abandoned: Vec<(ReaderId, Instant)>,
+    /// permit, and when we give up on each. They outlive the scope: the worker
+    /// does not end because another tab is in front.
+    abandoned: Vec<Abandoned>,
     shutdown: bool,
     stats: TreeStats,
 }
@@ -1579,16 +1587,23 @@ impl<F: BranchFactory> TreeRuntime<F> {
     /// Cancelled reads hold their permit until the worker ends, normally at
     /// once. Returns when we stop waiting for one that does not.
     fn watch_abandoned(&mut self, now: Instant) -> Option<Instant> {
-        let held = self.reads_held();
-        self.abandoned.retain(|(id, _)| held.contains(id));
-        for id in held {
-            if !self.active_read_ids().any(|active| active == id)
-                && !self.abandoned.iter().any(|(known, _)| *known == id)
-            {
-                self.abandoned.push((id, now + BUSY_LIMIT));
+        let factory = &self.factory;
+        self.abandoned
+            .retain(|gone| factory.reads_held(&gone.root).contains(&gone.read));
+        if let Some(root) = self.root.as_ref().map(|root| root.folder.clone()) {
+            for read in self.reads_held() {
+                if !self.active_read_ids().any(|active| active == read)
+                    && !self.abandoned.iter().any(|gone| gone.read == read)
+                {
+                    self.abandoned.push(Abandoned {
+                        read,
+                        root: root.clone(),
+                        until: now + BUSY_LIMIT,
+                    });
+                }
             }
         }
-        let limits = self.abandoned.iter().map(|(_, until)| *until);
+        let limits = self.abandoned.iter().map(|gone| gone.until);
         limits.filter(|until| now < *until).min()
     }
 
@@ -1610,7 +1625,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
         } else {
             let mut held = self.reads_held();
             held.retain(|id| {
-                let given_up = |(known, until): &(ReaderId, Instant)| known == id && *until <= now;
+                let given_up = |gone: &Abandoned| gone.read == *id && gone.until <= now;
                 !self.abandoned.iter().any(given_up)
             });
             // A read that just ended may still count as active.
@@ -1679,8 +1694,12 @@ impl<F: BranchFactory> TreeRuntime<F> {
     }
 
     fn clear_scope(&mut self, now: Instant) -> TreeUpdate {
-        let had_root = self.root.take().is_some();
         let pruned = self.drop_all_branches(now);
+        if pruned > 0 {
+            // Their time runs from here, not from the next look at Tree.
+            self.watch_abandoned(now);
+        }
+        let had_root = self.root.take().is_some();
         if had_root || pruned > 0 {
             let _ = self.alloc_scope_id();
         }
