@@ -752,6 +752,13 @@ fn an_address_suggestion_over_a_pane_is_pressed_not_the_pane() {
             settle(&mut app, &mut host);
             let mut want = vec!["left".to_owned(), "right".into()];
             want[focus] = format!("comp{}", row + 1);
+            // The address asks a worker about the folder before a pane goes there.
+            let end = Instant::now() + Duration::from_secs(5);
+            while shown(&mut app).0 == ["left", "right"] && Instant::now() < end {
+                app.route_message(&mut host, Msg::Address);
+                settle(&mut app, &mut host);
+                std::thread::yield_now();
+            }
             assert_eq!(shown(&mut app), (want, focus), "row {row}");
             no_launch(app, calls);
         }

@@ -1,6 +1,6 @@
-# mdfile handoff, updated 2026-12-21 (M3 tasks 1-3 checkpoint)
+# mdfile handoff, updated 2026-12-24 (the owner takes over)
 
-This is for any agent picking up mdfile or its toolkit work while the main Claude Code session is away. Read it in full before you change anything. Then read `CLAUDE.md` (working rules), `docs/BRIEF.md` (the owner's decisions, which win over everything) and `docs/PLAN.md` §6 and §9 (toolkit items and M1 tasks) on `m1/09-net`.
+Read this first, then `CLAUDE.md` (working rules), `docs/BRIEF.md` (the owner's decisions, which win over everything) and `docs/PLAN.md` §9 (milestones and tasks).
 
 Update the "State" section when the project checkpoint changes.
 
@@ -8,46 +8,112 @@ Update the "State" section when the project checkpoint changes.
 
 ## 1. State
 
-**Update (2026-12-21):** M3 is three tasks deep. Everything below the "M3
-checkpoint" block is M0-M2 history, kept for context.
+### Current handoff (2026-12-24)
 
-### M3 checkpoint (2026-12-21, the current handoff)
+On 2026-12-23 the owner asked to stop, merge what was built and take over. `main` holds what passed
+on Windows. The Recycle Bin and replace did not pass, so they wait on **`claude/handover`**, which is
+`main` plus those two, joined and with the conflicts resolved. Nothing exists only on a worker's machine.
 
-| Tree | Branch | State |
-|---|---|---|
-| `C:\Users\kaank\Desktop\mdfile-z` (main checkout) | `m3/02-crash-recovery`, tip `af3fce9`, **pushed** | M3 task 2, crash recovery (`ops/recover.rs` + `Engine::resume` + sweeps). GLM-5.4 (low) review round 2: **READY**, residual MEDIUMs recorded as follow-ups in the branch's CLAUDE.md. Gate: fmt, clippy `-D warnings`, 593 tests, 0 failed. No PR yet. |
-| same tree | `m3/01-ops-fake-core` | M3 task 1, the F3 engine core on the fake. **PR #39 open**, owner not yet merged. Tasks 2 and 3 stack on it (`2e86a03`). |
-| none | `claude/m3-file-operations-tlzx1e` | M3 task 3, the real Windows adapter over `Fs` (`crates/mdfile-win/src/ops/`), merged from `m3/03-win-fs-adapter` with its review findings fixed. Windows tests run in CI (`.github/workflows/ci.yml`). Needs a new review. |
+**In `main` and in use:** tabs, Details, Grid with thumbnails of local pictures (#45), Tree (#44, #47),
+the command palette (#43), cut and copy of files, copy path and name, and two panes in one tab. Toolkit
+pin `480d3c9b` (#46).
 
-The owner approved pushing exactly these two branches on 2026-12-21. Opening PRs
-beyond #39, pushing anything else, and every merge still need the owner's word.
+**In `main`, not wired to the window** (nothing in mdfile moves or deletes a file yet):
 
-**Next work, in order:**
+- Copy, move, undo and crash recovery with the Windows adapter (#39, #40, #42): `mdfile-core/src/ops/`,
+  `mdfile-win/src/ops/`. Five review rounds, clean.
+- What paste and "to other pane" need from the clipboard and the split:
+  [how](docs/M3-CLIPBOARD-SPLIT.md).
 
-1. Review task 3 again. Its round 1 findings and task 2's two follow-ups are
-   fixed on `claude/m3-file-operations-tlzx1e`, and so are the findings of a review
-   of the engine and the adapter together, of a second and of a third one (2026-12-23;
-   its tests are `tests/claims.rs`). The moves between two real
-   volumes and the FAT checks need volumes of their own. CI attaches them; elsewhere
-   `MDFILE_TEST_SECOND_VOLUME` and `MDFILE_TEST_FAT_VOLUME` each name a folder on
-   one. Without them those tests print a line that starts with "skipping".
-2. Before the engine is wired to the window, call
-   `RtlSetProcessPlaceholderCompatibilityMode` or its thread form with
-   `PHCM_EXPOSE_PLACEHOLDERS`, or Windows may hide that a file is a placeholder.
-3. PRs: #39 awaits the owner's merge; task-2/task-3 PRs await the owner's word.
-4. Then PLAN §9 M3 tasks 4-9: replace flow, Recycle Bin, the queue, permanent
-   delete, clipboard, real-filesystem acceptance. One branch + review each.
+**On `claude/handover`, not in `main`:** Delete to the Recycle Bin (`docs/M3-RECYCLE.md` there) and
+replacing a file on a conflict (`ops/replace.rs`). Both are headless.
 
-**How reviews were run** (recreate the pattern): builders are `general-purpose`
-subagents with exact API contracts; the independent reviewer is **GLM-5.4 at
-reasoning level low**, created via CreateSession in project "mdfile"
-(projectId `9f0ab650-447f-4328-a385-ad5078a1b594`), with a read-only brief:
-scope the exact commit range, state the PLAN section, forbid
-edits/commits/pushes/posts/builds, demand numbered HIGH/MEDIUM/LOW findings with
-file:line and a final READY/NOT READY verdict. Sessions sometimes die mid-loop
-(`proto.sessionNotFound` on SendToSession) — recreate with the round's summary.
-Loop until READY; small post-verdict findings get fixed and recorded, larger
-ones become recorded follow-ups.
+**Not built:** M3 tasks 6 (queue, conflict sheet, Operations panel, toasts), 7 (permanent delete), paste
+and "to other pane" (task 8, wait for the queue), 9 (acceptance on real drives). In M2: the
+sidebar's folder tree, the key editor, rename and new folder.
+
+### Known findings
+
+In `main`, no high or medium finding is known to be open:
+
+- **Unreviewed:** the fixes after the split and clipboard review (1 high: a click on an address suggestion
+  reached the pane under it; 1 medium: Tree's open folders were lost; 9 low) are tested, but nobody has
+  read them since.
+- **Low:** closing a stuck Tree folder starts its 15 s limit only at the next input (`tree.rs`, `collapse`).
+- **Low:** an older build starts without the saved tabs, and says so only on stderr, once a session
+  with a split was saved.
+- **Medium until shown:** a rename is not asked to reach the device before the source goes. If the power
+  fails, the drive may have lost it (`run.rs`). The fix is on `claude/handover` (`rename_durably`), unreviewed.
+
+On `claude/handover`, from its Windows run 51447794766 (three tests failed) and the reviews:
+
+- **High, Recycle Bin, cause unknown:** in `windows_deletes_what_is_larger_than_the_bin_and_stops_when_told`,
+  with the helper's size check off, Windows reported success for the first, 10-byte file, and it was neither
+  at its place nor in the bin. The engine calls that "unknown" and sends nothing more, but the file is gone.
+  A guess: Windows still used older settings of that test drive. Find out before anything is wired.
+- **Medium, replace:** `sweep_replacing_between_stand_in_volumes_on_the_disk` (call 3): after an undo on
+  NTFS a file is back with another creation date, and the undo does not say so.
+- **Medium, replace:** `a_file_of_the_job_is_not_replaced_by_another_one_of_it`: moving `x/x` up into its
+  parent works on Linux, and on Windows leaves an inner file behind with "the source changed since
+  planning". A guess: paths with mixed `/` and `\` are compared as text.
+- **Unreviewed:** the replace fixes (1 high, 6 medium, 7 low), which also change how the engine in `main`
+  renames and recovers, and the last Recycle Bin fixes.
+- **Low, replace:** after "keep both" lost its name twice across two crashes, the file can be called
+  `f1 (2) (2).txt` instead of `f1 (3).txt`. A replaced file's new version gets the folder's access rights.
+- That run also showed that Windows stops the batch once the helper returns the error.
+
+### Next work, in order
+
+1. On `claude/handover`: the three findings above, an independent review, a green run, then into `main`.
+   In `main`: a review of the last split and clipboard fixes.
+2. Before the engine is wired, call `RtlSetProcessPlaceholderCompatibilityMode` or its thread form with
+   `PHCM_EXPOSE_PLACEHOLDERS`, or Windows may hide that a file is a placeholder. With it on, folders
+   that OneDrive manages are refused for the bin until there is a test for "wholly on this PC".
+3. Task 6. The queue keeps one Recycle Bin helper and passes it on, carries `Outcome::untrusted_bins`
+   to the next job, names `Reconciliation::sent_before()` when it offers a resume, and runs every
+   job on a worker. Clean up old journals only from the abandoned ones up (`journal::standing`).
+4. Tasks 7, the rest of 8, then 9. Each moved file is read up to four times: measure that in task 9.
+
+PR #31 (thumbnail reader) is contained in #45 and can be closed. The branches `m2/*` and
+`m1/browse-sidebar` are the owner's and were not touched. The other `claude/*` branches are merged or
+contained in `claude/handover`.
+
+### Questions for the owner
+
+1. **Full bin:** mdfile refuses; Explorer deletes the oldest items for good. Keep refusing?
+2. **Links to the bin:** refused for now. Allow them once a test shows that only the link goes?
+3. **FAT and exFAT drives:** no bin in mdfile. Is a confirmed permanent delete enough?
+4. **Replace where there is no bin:** the old file stays beside the new one until task 7. All right?
+5. **Rename onto a taken name:** refuse, as now, or offer Replace?
+6. **Undo of a copy whose original was edited since:** Word and many others save by putting a new file in
+   the old one's place, so the copy stays, with that as the reason. Taking a file at the same path with the
+   same creation date for the original would let the undo go through, at a risk: Windows gives a file made
+   anew under the same name within about 15 seconds the old date.
+7. **Split:** is Alt+Shift+Left/Right all right for the divider (Alt+Shift can also switch the keyboard
+   language)? Hide the Type column while split, as in mockup 08?
+8. **Copy path:** with quotes, as now, or plain?
+9. **Thumbnails:** files over 4 MB or 4 megapixels keep the icon, which is most phone photos. Raise it? And OneDrive folders show icons only.
+10. **Tree:** remember open folders across restarts? Open cloud folders and junctions on a click?
+11. **Palette:** "Go to Home" opens the profile folder. Rename it? Keep recent commands and the hidden items setting across restarts?
+12. **Licence:** the repository is public and has none, so nobody may reuse the code.
+
+### What only the owner's PC can show
+
+- OneDrive: online-only files stay online-only while browsing, in Grid and in a delete.
+- A real, slow or dead share; a USB stick, exFAT, SMB copies; a killed process and a power cut.
+- Cut and copy to and from Explorer, a clipboard manager, the clipboard history.
+- IME, Narrator, a Turkish keyboard; the split with a mouse at 125% and 150%.
+- Resizing from the left, right and bottom edges, snapping, and moving between monitors on the new pin.
+- Exe size, startup and the 50 MB memory target. For the bin: access rights after a restore, the
+  bin window's refresh, antivirus locks, a reboot in the middle.
+
+### How it is checked
+
+CI runs `test.ps1` on Windows for every branch push, with an extra NTFS and a FAT32 volume; the
+run's summary names what did not run. On Linux five app tests are known to fail (the two flaky ones
+`completed_selection_survives…` and `page_review_empty_refresh…`, and three Tree tests that need
+Windows paths). Check lints with CI's Rust version, which is newer than most installs:
+`cargo +1.100.1 clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`.
 
 **Facts the hard way** (each cost real debugging):
 
@@ -101,12 +167,6 @@ ones become recorded follow-ups.
   fixtures), D: a 2 TB data volume (the cross-volume real leg picks the first
   non-temp volume), E:/F:/R:/Y:/Z: also present. POSIX delete works here; the
   delete-on-close fallback is unreachable and untested (task 9's matrix).
-
-**Open owner decisions:** anything from PLAN §10 pulled forward, and one about undoing a copy
-whose original was edited since. Word and many other programs save by putting a new file in the
-old one's place; the copy then stays, with that as the reason. Taking a file at the same path
-with the same creation date for the edited original would let that undo go through, at a risk:
-Windows gives a file made anew under the same name within about 15 seconds the old date.
 
 ### History: M0-M2 (through 2026-12-20)
 
