@@ -3,8 +3,9 @@
 Headless: the engine, the helper process and the bin's own files. Nothing in the
 window calls it yet. The rules are [PLAN §3.8](PLAN.md) and §5.4 ("The bin", "Bin
 policy and recovery"), the review's gates 26 to 30, and
-[S7](spikes/s7-bin-pins.md). **The Windows half has only been compiled so far (clippy
-for `x86_64-pc-windows-msvc` on Linux). It first runs in CI.**
+[S7](spikes/s7-bin-pins.md). **It has run on Windows Server 2025 in CI, but not all of it:
+[what is still to be shown](#not-known-yet).** No run has been green yet. The last one never
+started, because the repository's Actions budget was spent (2026-12-23).
 
 ## Where things are
 
@@ -25,7 +26,8 @@ where there is one.
 
 1. **Plan.** Each item's real path (links and `subst` resolved), its identity and the
    size of everything in it. Refused, each with its reason: a drive without a bin, a bin
-   that is off, more than the bin holds, more than it has room for, a link, a cloud file
+   that is off, more than the bin holds, more than it has room for (less a margin of 1/64 of
+   its capacity, 64 MB at most), an item that is gone or cannot be read, a link, a cloud file
    or a folder with one in it, a cloud service's own folder, a whole drive, something
    already in a bin, a volume without file identities, a name that is not valid Unicode
    (that item only), and anything that could not be read.
@@ -33,11 +35,13 @@ where there is one.
    identity, kind and size as they are now. A folder is measured again. This holds for a
    resume too, whatever its journal says. The first item for a volume goes alone, until
    one has reached the bin there.
-3. **Intent.** One `RecycleIntent` line per item, flushed.
+3. **Intent.** One `RecycleIntent` line per item with a file's date as it is now, flushed. An
+   edit between the plan and the delete is therefore no "change made after it was deleted".
 4. **Windows.** The helper performs one `IFileOperation` with
    `FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NO_UI | FOF_NO_CONNECTED_ELEMENTS |
    FOFX_EARLYFAILURE`. The fourth keeps Windows from taking `page_files` along with
-   `page.htm`, or the reverse: nobody selected it, and no ticket would name it.
+   `page.htm`, or the reverse. Without it Windows does that and reports only the page.
+   Right before each item the helper looks at it once more, see below.
 5. **Ticket.** One `Recycled` line per item, flushed after the batch: volume and file
    identity, original path, `$R…` name, and the deletion time from the bin's record.
 
@@ -52,11 +56,27 @@ and the path in the bin's record.
 | No answer; the helper would not end | Records the items as unknown without concluding anything, sends nothing more |
 | An item in neither place, or nobody could look | Reports it, records it as unknown, sends nothing more to that volume |
 | The drive is not there, or another has its letter | Says that. No item on it is called gone; a later look finds it |
+| A cancel | The item Windows is at is finished. The rest of the batch stays and is not called failed |
 | A crash | `reconcile` looks the same way. `resume` carries the tickets over, found ones too, and sends what is still at its place, but nothing to a volume with an unknown item. `Decisions::trust_bin_again` is the owner's word that it may |
 
-**If Windows deletes for good all the same.** `PreDeleteItem`'s flag is a guard, not a
-guarantee. `PostDeleteItem` then reports success without a new item, and the helper's sink
-answers with an error, which ends the operation. The next items are not reached. Should
+An item that was never handed over is not "missing" when its drive is away: nothing is held
+against that drive's bin. An undo does not vouch for an item that a helper which would not end
+still has, even if it is at its place. Two things are for whoever calls the engine:
+
+- `Outcome::untrusted_bins` names the drives where an item went missing. Pass them on in the
+  next job's `Decisions::untrusted_bins`, or that job sends the next one after it.
+- `Reconciliation::sent_before()` names the items that were handed over without an answer and
+  are at their place. A resume sends them again. The owner may have put one back by hand, and
+  nothing on the disk tells that apart, so the question has to name them.
+
+**If Windows deletes for good all the same.** It does. An item larger than its bin comes to
+`PreDeleteItem` with the flag that promises to recycle it, is deleted for good, and is reported
+as a success (0x00270008) without a new item. The flag was honest only for a bin that is off.
+So the helper asks no flag about size: in `PreDeleteItem` it reads the item and the bin again
+with the engine's own rules (`recycle::Room`), and it holds a file open against writers until
+Windows is done with it. A file somebody has open for writing stays. A folder cannot be held;
+the margin is what stands between it and that. Should something still go that way, the helper's
+sink answers `PostDeleteItem` with an error, which ends the operation. The next items are not reached. Should
 Windows not heed that, a bin that never worked costs the one item that went ahead, and one
 that stops working in the middle at most the rest of one batch, each reported by name.
 
@@ -89,9 +109,11 @@ the edit, and the undo reports it.
   progress. While Windows' progress moves, the helper says so once a second and the 60 s
   start again, so a very large folder has the time it needs. It ends itself after
   5 idle minutes.
+- While it works it takes one more message, `Stop`: no further item is begun.
 - `PreDeleteItem` refuses when Windows would not recycle, when the item is not the one
-  asked for (so a folder is never taken apart), and when another file has the name by
-  then. `PostDeleteItem` counts only with a new item. The parent then opens that item in
+  asked for (so a folder is never taken apart), when another file has the name by then, and
+  when it does not fit or cannot be checked. For a path over 260 characters the shell may use
+  short names; the disk is asked what they stand for. `PostDeleteItem` counts only with a new item. The parent then opens that item in
   this account's bin and compares its identity before it is a ticket.
 
 ## Policy and room
@@ -121,7 +143,7 @@ told apart safely has to be settled first.
 
 ## Tests
 
-- **On the fake** (`ops/tests/recycle.rs`, 40): every call fails, and the power or the
+- **On the fake** (`ops/tests/recycle.rs`, 47): every call fails, and the power or the
   process goes at every call, also in the middle of a batch. After each: nothing lost or
   doubled, every ticket true, resume finishes, undo restores the starting tree. Also each
   `BinTrouble`, a bin that changes at any call, a drive pulled at any call, an undo or a
@@ -142,22 +164,44 @@ told apart safely has to be settled first.
   stands.
 
 These tests touch only items they made. What is left in the bin comes out by the test's
-own tickets. The bin is never emptied. The settings are changed only on the volume that
-variable names, and put back.
+own tickets or by the item's identity. The bin is never emptied. Settings, and a drive letter,
+are changed only on a volume labelled `MDTEST` with an empty bin
+(`mdfile-win/src/ops/spare_volume.rs`); on any other the test fails before it touches anything.
+
+## What Windows did
+
+Windows Server 2025, 2026-12-23, runs 51407408633, 51412762625 and 51415241214.
+
+| Case | What happened |
+|---|---|
+| Bin off | The flag is not set. The item is refused and stays |
+| 3 MB into a bin of 2 MB, helper without its own check | Flag set, deleted for good, reported as done |
+| The same with the check | Refused, stays |
+| A bin whose settings were never written | Works |
+| `page.htm` without `FOF_NO_CONNECTED_ELEMENTS` | `page_files` goes too, and only the page is reported |
+| A path of 330 characters | Refused at first by our own comparison of names; goes and comes back since the disk is asked |
+| A volume mounted in a folder, without a letter | Goes to that volume's own bin; Windows names the place by the folder's long name |
+| A folder with a read-only file in it | "Access denied" (0x80270021), left whole; taken two seconds later |
+| A folder with a read-only or hidden folder, streams, a junction | Goes |
+| 4,000 files in 40 folders | 1.6 s; two signs of progress from Windows, 41 from our own measuring |
+| Helper ended after 0 to 217 ms in a batch of 16 | Two cuts fell between items (5 and 10 of 17 in the bin). Nothing lost, resumed and undone |
+| A cancel during the first batch | Took effect before the second one |
 
 ## Not known yet
 
-- Whether Windows sets the recycle flag honestly when the bin is off or too small. The
-  tests above print what it did. If one ever shows an item in neither place, that
-  configuration has to be blocked before release (PLAN §5.4).
-- Whether Windows heeds the error from `PostDeleteItem`. Its documentation says so, and a
-  bin that deletes for good cannot be made on purpose here.
-- Whether Windows reports progress while it counts a large folder. If not, 60 s is still
-  the limit there.
-- What Windows does with an item on a volume mounted in a folder. The test reports it.
-- What Windows does to older items when the bin is full. The test reports it.
-- Access rights after a restore, the bin window's refresh after one, OneDrive folders,
-  antivirus locks, a real reboot in the middle, and the time per batch on a full bin.
+Written as tests that print what they see, and not run, because the Actions budget was spent:
+
+- Whether Windows heeds the error from `PostDeleteItem`: small, oversized and small in one
+  batch without the helper's check (`windows_deletes_what_is_larger_than_the_bin_and_stops_when_told`).
+- At which size it starts to delete for good (`nothing_that_mdfile_lets_through_is_over_windows_limit`).
+- What it does to older items when the bin is full (`what_windows_does_when_the_bin_is_full`).
+- How soon a folder with a read-only file is taken when it is asked again
+  (`a_folder_with_a_read_only_file_is_taken_when_windows_is_asked_again`), and with it whether
+  the three tries in `ops/bin.rs` are enough.
+- An undo to a volume mounted in a folder.
+
+Beyond CI: access rights after a restore, the bin window's refresh after one, OneDrive folders,
+antivirus locks, a real reboot in the middle, and the time per batch on a full bin.
 
 ## Before it is wired to the window
 

@@ -306,13 +306,14 @@ impl Bin for WinFs {
     }
 }
 
-/// Windows often says "access denied" to a folder with a read-only file somewhere in it,
-/// leaves it whole, and takes it when it is asked again (seen on Windows Server 2025).
-/// Without this, no folder with a `.git` in it could be deleted.
+/// Windows says "access denied" to a folder with a read-only file somewhere in it and leaves
+/// it whole. Two seconds later it takes the same folder (each time on Windows Server 2025,
+/// 2026-12-23; why is not known). Without this, no folder with a `.git` in it could be
+/// deleted. The last pause is the one that was seen to do; the shorter ones are a try.
 const AGAIN_AFTER: [Duration; 3] = [
     Duration::ZERO,
     Duration::from_millis(300),
-    Duration::from_millis(1_000),
+    Duration::from_secs(2),
 ];
 
 fn as_fault(fault: HostFault) -> BinFault {
