@@ -389,9 +389,7 @@ fn left_unproven(fake: &mut FakeFs, journal_path: &Path) -> bool {
             }
             Record::Header { kind } => new_folder = *kind == OpKind::NewFolder,
             Record::Retargeted { step, from, to } => {
-                for planned in steps.iter_mut().skip(*step) {
-                    planned.retarget(Path::new(from), Path::new(to));
-                }
+                plan::retarget_from(steps.iter_mut().skip(*step), Path::new(from), Path::new(to));
             }
             Record::DestIdentity { step, .. }
             | Record::FolderCreated { step, .. }
@@ -482,6 +480,7 @@ fn assert_journal_describes_outcome(
                     Record::LeftOut { step: None, .. }
                         | Record::Lost { .. }
                         | Record::NameTaken { .. }
+                        | Record::KeepsBoth
                 )
             }) {
             Some(Record::Plan { steps }) => steps.clone(),
@@ -662,9 +661,7 @@ fn assert_move_sources_accounted(
     if let Some(mut steps) = plan_of(&records) {
         for entry in &records {
             if let Record::Retargeted { step, from, to } = &entry.record {
-                for planned in steps.iter_mut().skip(*step) {
-                    planned.retarget(Path::new(from), Path::new(to));
-                }
+                plan::retarget_from(steps.iter_mut().skip(*step), Path::new(from), Path::new(to));
             }
         }
         for (index, step) in steps.iter().enumerate() {
@@ -1888,6 +1885,7 @@ fn torn_journal_still_undoes_precisely() {
     );
 }
 
+pub mod claims;
 pub mod evidence;
 pub mod interrupted;
 pub mod links_and_metadata;

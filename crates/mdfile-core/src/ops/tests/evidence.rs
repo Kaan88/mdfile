@@ -7,26 +7,26 @@ use crate::ops::recover::{RecoverError, StepState, StepVerdict, reconcile};
 
 const EDIT: &[u8] = b"the owner's edit";
 
-type Arm = fn(&mut FakeFs, usize);
+pub(super) type Arm = fn(&mut FakeFs, usize);
 
-fn keep_both() -> Decisions {
+pub(super) fn keep_both() -> Decisions {
     choice_decisions(ConflictChoice::KeepBoth)
 }
 
-fn present(fake: &FakeFs, path: &str) -> bool {
+pub(super) fn present(fake: &FakeFs, path: &str) -> bool {
     fake.contents(Path::new(path)).is_some()
 }
 
-fn remove_by_hand(fake: &mut FakeFs, path: &str) {
+pub(super) fn remove_by_hand(fake: &mut FakeFs, path: &str) {
     let hold = fake.hold(Path::new(path)).expect("the file is there");
     fake.remove_via(&hold).expect("the owner deletes it");
 }
 
-fn undo_to(fake: &mut FakeFs, from: usize, to: usize) -> undo::UndoOutcome {
+pub(super) fn undo_to(fake: &mut FakeFs, from: usize, to: usize) -> undo::UndoOutcome {
     undo::undo(fake, &journal(from), &journal(to), t0()).expect("the undo runs")
 }
 
-fn kept_reason(undone: &undo::UndoOutcome, path: &str) -> Option<String> {
+pub(super) fn kept_reason(undone: &undo::UndoOutcome, path: &str) -> Option<String> {
     undone
         .kept_reasons()
         .into_iter()
@@ -35,7 +35,7 @@ fn kept_reason(undone: &undo::UndoOutcome, path: &str) -> Option<String> {
 }
 
 /// Every world a cut at any call leaves, with the call it was cut at.
-fn cut_worlds(
+pub(super) fn cut_worlds(
     fixture: fn() -> FakeFs,
     request: &Request,
     decisions: &Decisions,
@@ -55,7 +55,7 @@ fn cut_worlds(
 }
 
 /// Recover journal 1 into journal 2; `None` when nothing had been planned yet.
-fn resume(fake: &mut FakeFs, decisions: &Decisions) -> Option<Outcome> {
+pub(super) fn resume(fake: &mut FakeFs, decisions: &Decisions) -> Option<Outcome> {
     let report = match reconcile(fake, &journal(1)) {
         Ok(report) => report,
         Err(RecoverError::NoJournal) => return None,

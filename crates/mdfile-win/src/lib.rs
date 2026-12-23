@@ -13,6 +13,7 @@ pub mod open;
 pub mod ops;
 pub mod shell_address;
 pub mod shell_host;
+pub mod thumbnail;
 
 pub use io_cancel::WinSyncIoCanceller;
 

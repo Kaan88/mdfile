@@ -14,7 +14,8 @@
 //! MDFILE1 <seq> <checksum-hex16> <json>
 //! ```
 //!
-//! A torn tail (a crash mid-append) fails its checksum, and the parse stops there:
+//! A torn tail (a crash mid-append) fails its checksum or has no line end, and the parse
+//! stops there:
 //! recovery accepts only valid records, numbered without a gap. The one line read behind a
 //! torn tail is [`Record::TakenOver`], which only ever stops recovery. Reads see appended
 //! but unflushed lines, whether or not the process that wrote them still lives; a power
@@ -28,7 +29,7 @@
 use super::OpKind;
 use super::fs::{FileIdentity, Fs, JournalLine, VolumeId};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// The journal line format version this module writes and accepts.
@@ -119,6 +120,9 @@ pub enum Record {
         path: String,
         identity: Option<FileIdentity>,
     },
+    /// Written ahead of the plan: the owner's answer for every taken name that has none of
+    /// its own is to keep both files.
+    KeepsBoth,
     /// A file found whole at a step's destination, taken as this step's result because
     /// the owner said so. Nothing shows who made it, so undo leaves it.
     Accepted {
@@ -206,6 +210,7 @@ impl Record {
             Record::FolderMerged { .. } => "M",
             Record::LeftOut { .. } => "L",
             Record::NameTaken { .. } => "N",
+            Record::KeepsBoth => "Q",
             Record::Accepted { .. } => "A",
             Record::Continues { .. } => "J",
             Record::Undoes { .. } => "B",
@@ -218,7 +223,7 @@ impl Record {
             Record::UncertainFile { .. } => "U",
             Record::RecycleIntent { .. } => "O",
             Record::Recycled { .. } => "Y",
-            Record::RecycleUnknown { .. } => "Q",
+            Record::RecycleUnknown { .. } => "?",
             Record::Restored { .. } => "+",
             Record::Done { .. } => "Z",
         }
@@ -402,6 +407,7 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
                 optional_identity(*identity)
             ));
         }
+        Record::KeepsBoth => body.push_str("{}"),
         Record::Continues { journal } | Record::Undoes { journal } => {
             body.push_str(&format!("{{\"journal\":{}}}", json_string(journal)));
         }
@@ -584,7 +590,9 @@ enum ParseStop {
 }
 
 fn parse_line(line: &str) -> Result<JournalEntry, ParseStop> {
-    let line = line.strip_suffix('\n').unwrap_or(line);
+    // Without its line end the append was cut short, if only by that. The next line to be
+    // written would run on from it.
+    let line = line.strip_suffix('\n').ok_or(ParseStop::Torn)?;
     let line = line.strip_suffix('\r').unwrap_or(line);
     let mut parts = line.splitn(4, ' ');
     let tag = parts.next().ok_or(ParseStop::Torn)?;
@@ -792,6 +800,7 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
             path: field_str(payload, "path")?,
             identity: field_optional_identity(payload, "identity")?,
         }),
+        "Q" => Some(Record::KeepsBoth),
         "A" => Some(Record::Accepted {
             step: field_usize(payload, "step")?,
             size: field_u64(payload, "size")?,
@@ -855,7 +864,7 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
             step: field_usize(payload, "step")?,
             ticket: field_ticket(payload)?,
         }),
-        "Q" => Some(Record::RecycleUnknown {
+        "?" => Some(Record::RecycleUnknown {
             step: field_usize(payload, "step")?,
             reason: field_str(payload, "reason")?,
         }),
@@ -921,7 +930,7 @@ fn split_top_level(text: &str) -> Vec<String> {
 /// that a process that dies has said all it did. Pushing it to the device is what costs,
 /// and [batchable](Record::batchable) lines share that, up to the next destructive step.
 pub struct JournalWriter {
-    path: std::path::PathBuf,
+    path: PathBuf,
     next_seq: u64,
     /// Lines written since the last flush.
     unflushed: usize,
@@ -1125,10 +1134,7 @@ pub(super) fn hand_over(fs: &mut dyn Fs, path: &Path, by: &Path, undo: bool) -> 
 
 /// Every [`Record::TakenOver`] in the journal at `path` as `(by, undo)`, oldest first,
 /// also behind a torn tail.
-pub(super) fn takeovers(
-    fs: &mut dyn Fs,
-    path: &Path,
-) -> io::Result<Vec<(std::path::PathBuf, bool)>> {
+pub(super) fn takeovers(fs: &mut dyn Fs, path: &Path) -> io::Result<Vec<(PathBuf, bool)>> {
     Ok(fs
         .journal_read(path)?
         .iter()
@@ -1139,6 +1145,56 @@ pub(super) fn takeovers(
             _ => None,
         })
         .collect())
+}
+
+/// Whether a journal speaks for its job.
+pub(super) enum Standing {
+    Counts,
+    /// It was begun to go on with the job of this journal, which never handed over: that
+    /// one still counts.
+    NeverTookOver(PathBuf),
+    /// So was this one, and the job went on or was undone in another journal since.
+    PassedOver {
+        by: PathBuf,
+        undo: bool,
+    },
+}
+
+/// Look up whether the journal at `path`, which reads `entries`, ever took over from the
+/// one it continues. Only the older journal can say so. One that is gone says nothing
+/// against it.
+pub(super) fn standing(
+    fs: &mut dyn Fs,
+    path: &Path,
+    entries: &[JournalEntry],
+) -> io::Result<Standing> {
+    let older = entries.iter().find_map(|entry| match &entry.record {
+        Record::Continues { journal } => Some(PathBuf::from(journal)),
+        _ => None,
+    });
+    let Some(older) = older else {
+        return Ok(Standing::Counts);
+    };
+    let mut handed_over = match takeovers(fs, &older) {
+        Ok(handed_over) => handed_over,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Standing::Counts),
+        Err(error) => return Err(error),
+    };
+    for (by, _) in &handed_over {
+        // The caller may spell the path another way than the run that wrote it down.
+        if by == path
+            || matches!(
+                (fs.final_path(by), fs.final_path(path)),
+                (Ok(by), Ok(path)) if by == path
+            )
+        {
+            return Ok(Standing::Counts);
+        }
+    }
+    Ok(match handed_over.pop() {
+        Some((by, undo)) => Standing::PassedOver { by, undo },
+        None => Standing::NeverTookOver(older),
+    })
 }
 
 /// Read a journal back and parse its valid prefix, reporting why it stopped.

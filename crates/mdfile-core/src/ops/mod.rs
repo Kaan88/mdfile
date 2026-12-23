@@ -46,7 +46,7 @@ pub use fs::{
 pub use journal::{BATCH_LINES, BATCH_MILLIS, FORMAT_VERSION, Record, read_journal};
 pub use plan::{
     Conflict, ConflictChoice, Decisions, Loss, MAX_NAME_CHARS, NotRecyclable, Plan, PlanError,
-    Planner, Refusal, RefusedItem, Request, Step,
+    Planner, Refusal, RefusedItem, Request, Step, retarget_from,
 };
 pub use recover::{
     DeleteIntentRecord, Reconciliation, RecoverError, StepReconciliation, StepState, StepVerdict,
