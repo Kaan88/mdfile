@@ -13,22 +13,24 @@ For `test.ps1` use a temporary profile/settings,
 `MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, `MDFILE_SKIP_DISCOVERY=1`, Cargo offline.
 See README for the preview.**
 
-**On this branch (`m3/01-ops-fake-core`, 2026-12-21):** M3 task 1 — the F3 operation
-engine's fake-file-system core — lives in `crates/mdfile-core/src/ops/`: the `Fs`
-trait, the fault-injecting `FakeFs`, the journalled executor, the planner, undo, and
-the invariant suite (41 tests; fail the n-th call for every n per operation kind,
-crash durability, undo after any prefix, mutation scenarios for acceptance gates
-9/10/11/16, keep-both folder undo). It covers copy, move (same-volume rename and the
-verified cross-volume flow), rename (case-only) and new folder; replace, the
-Recycle Bin, permanent delete, pause/resume and crash recovery are later M3 tasks
-(PLAN §9 "M3 broken into tasks"). The full gate passes locally: fmt, clippy
-`-D warnings`, 534 tests, 0 failed. Independent GLM-5.4 review: **READY** (round 3;
-rounds 1–2 found 5 HIGH + 12 MEDIUM, all fixed; round 3's three MEDIUMs — outcome
-truth on tail journal failure, folder keep-both undo, cancel survivor check — fixed
-in 9436aba). Do not push or merge without the owner. Known accepted LOWs, recorded
-in the round-3 report: seq-continuity validation, journal_close/end-of-job hold
-release, reading fingerprints through the hold, fabricated Holds, UTF-16 journal
-names (gate 18).
+**M3 (file operations), 2026-12-23:** the engine is `crates/mdfile-core/src/ops/`: plan, journalled
+run, undo and crash recovery (`Engine::resume`), every disk call behind the `Fs` trait, proven on
+`FakeFs` by failing and crashing every call in turn. The real Windows implementation is
+`crates/mdfile-win/src/ops/` (`WinFs`), run against the same sweep driver through `FaultFs`. The
+engine is **not wired to the window yet**. Rules that cost real bugs: links and placeholder folders
+are never walked into; a directory listing cannot report alternate streams, so ask `stat` before a
+destination that cannot hold them; a verified move also compares attributes and modified time before
+its source may go; a source goes only while its flushed copy is held and still the verified one,
+whatever an old journal permits; a recorded identity says who began a file, not who worked in it
+since; identical content does not make a file ours; describe a copy (`stat`) before hashing it, never
+after; a journal that was resumed or undone is marked and never offered again, and one that never took over from the older journal it continues stays dead; a file that answers at the original's path may be the copy itself behind a junction (`same_file`); a plain copy reports every attribute or date it lost; journal records number the steps that run, after skipped ones are taken out; removing
+something from a folder moves the folder's date; when unsure who owns a file, keep it and report
+it. FAT rejects `FileAttributeTagInfo`, so read attributes from
+`FileBasicInfo`. FAT32 and exFAT give files no identity: copies work there, moves away from them are refused.
+Tests that need a second or a FAT volume use `MDFILE_TEST_SECOND_VOLUME` and
+`MDFILE_TEST_FAT_VOLUME` (a folder on each); CI makes both (`.github/ci/test-volumes.ps1`).
+Still open: replace, the Recycle Bin, the queue, permanent delete, the clipboard and real
+SMB/USB/power-loss acceptance (PLAN §9, M3 tasks 4-9).
 
 ## Read first
 

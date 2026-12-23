@@ -6,7 +6,7 @@
 //! any step, which is what the invariant suite runs against.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A volume, identified the way Windows identifies one: a serial number, not a letter.
 ///
@@ -46,6 +46,9 @@ pub struct VolumeCaps {
     pub removable: bool,
     /// A network share.
     pub network: bool,
+    /// The largest file the volume can hold, where it has a limit worth asking
+    /// about (FAT32: one byte short of 4 GB).
+    pub max_file_bytes: Option<u64>,
 }
 
 /// The volume capabilities the fake models for NTFS.
@@ -57,17 +60,20 @@ pub const NTFS: VolumeCaps = VolumeCaps {
     identity_comparable: true,
     removable: false,
     network: false,
+    max_file_bytes: None,
 };
 
-/// The volume capabilities the fake models for FAT32.
+/// The volume capabilities the fake models for FAT32. Windows gives files there no
+/// identity, so nothing on such a volume can be told apart by one.
 pub const FAT32: VolumeCaps = VolumeCaps {
     named_streams: false,
     sparse: false,
     encryption: false,
     case_sensitive_dirs: false,
-    identity_comparable: true,
+    identity_comparable: false,
     removable: false,
     network: false,
+    max_file_bytes: Some(u32::MAX as u64),
 };
 
 /// The volume capabilities the fake models for an SMB share.
@@ -79,6 +85,7 @@ pub const SMB_SHARE: VolumeCaps = VolumeCaps {
     identity_comparable: true,
     removable: false,
     network: true,
+    max_file_bytes: None,
 };
 
 /// A share whose identity queries cannot be trusted: the planner refuses
@@ -91,6 +98,7 @@ pub const OPAQUE_SHARE: VolumeCaps = VolumeCaps {
     identity_comparable: false,
     removable: false,
     network: true,
+    max_file_bytes: None,
 };
 
 /// Per-volume state the engine checks against its plan (free space is an estimate;
@@ -135,6 +143,26 @@ impl Attrs {
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
+
+    /// The attributes a folder keeps when it is copied, moved or restored. A
+    /// folder's other bits describe its volume or its content, not its owner's
+    /// choices.
+    pub const KEPT_BY_FOLDERS: Attrs = Attrs(Self::READONLY.0 | Self::HIDDEN.0 | Self::SYSTEM.0);
+
+    /// The part of `self` that `mask` names.
+    pub const fn only(self, mask: Attrs) -> Attrs {
+        Attrs(self.0 & mask.0)
+    }
+
+    /// The raw bits, for the journal.
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Bits a journal recorded, limited to what a folder keeps.
+    pub const fn folder_bits(bits: u64) -> Attrs {
+        Attrs(bits as u16).only(Self::KEPT_BY_FOLDERS)
+    }
 }
 
 /// The reparse point kind of an entry, classified before any decision to copy it
@@ -166,9 +194,11 @@ pub struct FileInfo {
     /// `None` where the volume cannot answer.
     pub identity: Option<FileIdentity>,
     pub size: u64,
-    /// Sum of named-stream bytes beyond the primary stream.
+    /// Sum of named-stream bytes beyond the primary stream. Always 0 in a
+    /// [`DirEntry`]: only [`Fs::stat`] knows.
     pub alt_stream_bytes: u64,
-    /// Whether any named stream exists at all.
+    /// Whether any named stream exists, or might (a volume that failed to
+    /// answer). Always false in a [`DirEntry`]: only [`Fs::stat`] knows.
     pub has_alt_streams: bool,
     pub times: Times,
     pub attrs: Attrs,
@@ -179,13 +209,106 @@ impl FileInfo {
     pub fn is_dir(&self) -> bool {
         self.attrs.contains(Attrs::DIRECTORY)
     }
+
+    /// A symbolic link, junction, cloud placeholder or other reparse point:
+    /// never walked into and never merged into (PLAN §5.4).
+    pub fn is_link_or_placeholder(&self) -> bool {
+        self.reparse.is_some() || self.attrs.contains(Attrs::PLACEHOLDER)
+    }
+}
+
+/// How far a copy's modified time may sit from its source's: FAT keeps
+/// two-second steps.
+pub const TIME_TOLERANCE_SECS: u64 = 2;
+
+/// Whether two dates are the same to every volume.
+pub fn same_time(one: i64, other: i64) -> bool {
+    one.abs_diff(other) <= TIME_TOLERANCE_SECS
+}
+
+/// What to say of a copy with a creation date of its own. No move is held back for it:
+/// some volumes store no such date, and the report names it.
+pub fn creation_date_lost(source: &FileInfo, copy: &FileInfo) -> Option<String> {
+    (!same_time(source.times.created, copy.times.created)).then(|| CREATION_DATE_LOST.to_string())
+}
+
+/// How every report of a lost creation date begins, an implementation's own included.
+pub const CREATION_DATE_LOST: &str = "the copy did not keep its creation date";
+
+/// Whether a verified copy kept what a content comparison cannot see. A move
+/// checks this before its source may go: "nothing is discarded silently during a
+/// move" (PLAN §5.4). The creation date is not among it; see
+/// [`creation_date_lost`].
+pub fn metadata_kept(source: &FileInfo, copy: &FileInfo) -> Result<(), String> {
+    metadata_lost(source, copy)
+        .into_iter()
+        .next()
+        .map_or(Ok(()), Err)
+}
+
+/// Everything [`metadata_kept`] looks at that the copy did not keep. A plain copy leaves its
+/// source in place, so it finishes and its report names each of these.
+pub fn metadata_lost(source: &FileInfo, copy: &FileInfo) -> Vec<String> {
+    let mut lost = attributes_changed("copy", source.attrs, copy.attrs);
+    if source.attrs.contains(Attrs::ENCRYPTED) && !copy.attrs.contains(Attrs::ENCRYPTED) {
+        lost.push("the copy is not encrypted and its source is".to_string());
+    }
+    if !same_time(source.times.modified, copy.times.modified) {
+        lost.push("the copy did not keep the modified date".to_string());
+    }
+    lost
+}
+
+/// What a folder does not show after it was given `times` and `attrs`.
+pub fn folder_info_lost(times: Times, attrs: Attrs, now: &FileInfo) -> Vec<String> {
+    let mut lost = attributes_changed("folder", attrs, now.attrs);
+    for (wanted, actual, name) in [
+        (times.created, now.times.created, "creation"),
+        (times.modified, now.times.modified, "modified"),
+    ] {
+        if !same_time(wanted, actual) {
+            lost.push(format!("the folder did not keep its {name} date"));
+        }
+    }
+    lost
+}
+
+fn attributes_changed(what: &str, wanted: Attrs, actual: Attrs) -> Vec<String> {
+    [
+        (Attrs::READONLY, "read-only"),
+        (Attrs::HIDDEN, "hidden"),
+        (Attrs::SYSTEM, "system"),
+    ]
+    .into_iter()
+    .filter(|(attr, _)| wanted.contains(*attr) != actual.contains(*attr))
+    .map(|(_, name)| format!("the {what} did not keep the {name} attribute"))
+    .collect()
+}
+
+/// Whether two paths reach one file: a link or a second name for a drive makes a file look
+/// like a copy of itself. By identity, or by where the paths really lead when neither
+/// volume has any. A file with an identity is never one without.
+pub fn same_file(
+    fs: &mut dyn Fs,
+    one: (&Path, Option<FileIdentity>),
+    other: (&Path, Option<FileIdentity>),
+) -> io::Result<bool> {
+    match (one.1, other.1) {
+        (Some(one), Some(other)) => Ok(one == other),
+        (None, None) => Ok(fs.final_path(one.0)? == fs.final_path(other.0)?),
+        _ => Ok(false),
+    }
 }
 
 /// A child as enumeration returns it: the name and the metadata read in the same
-/// call, so planning never re-opens the file to ask again.
+/// call. Named streams are the exception: Windows cannot list them, so the planner
+/// asks [`Fs::stat`] where they matter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
+    /// The real name is not valid Unicode and `name` only resembles it. No path
+    /// built from it reaches the file, so the planner refuses the item by name.
+    pub name_is_approximate: bool,
     pub info: FileInfo,
 }
 
@@ -200,7 +323,11 @@ pub struct ContentFingerprint(pub Vec<u8>);
 /// handle, so a different file that took the name cannot be deleted instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hold {
-    pub identity: FileIdentity,
+    /// What the held file is, or `None` where the volume has no identities. The
+    /// hold is a handle either way: content read under it is this file's.
+    pub identity: Option<FileIdentity>,
+    /// Which of the implementation's open handles this is.
+    pub id: u64,
 }
 
 /// How the copy should proceed, returned by the progress callback each time the
@@ -215,14 +342,35 @@ pub enum Flow {
     Cancel,
 }
 
+/// A journal line to write from inside a copy; see [`CopyProgress::journal_line`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalLine {
+    /// The journal, open in the same [`Fs`].
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+    /// Push the journal to the device as well ([`Fs::journal_flush`]).
+    pub flush: bool,
+}
+
 /// What the implementation reports during one file copy. The engine's reporter
 /// records the destination identity the first stream carries — that identity comes
 /// from the destination handle, taken when the first stream starts (PLAN §5.4).
 pub trait CopyProgress {
     fn destination_identity(&mut self, _identity: FileIdentity) {}
+    /// Asked for once, right after [`Self::destination_identity`] and before any content
+    /// is written: the line that says whose the destination is. The implementation
+    /// appends it to the journal there and then, so that a process that dies in the middle
+    /// of the file has said so, and answers with [`Self::journal_written`].
+    fn journal_line(&mut self) -> Option<JournalLine> {
+        None
+    }
+    fn journal_written(&mut self, _result: io::Result<()>) {}
     /// Bytes of the primary stream copied so far. The chunk callback in the real
     /// adapter does no allocation, formatting, journal write or UI message.
     fn progress(&mut self, _copied: u64, _total: u64) {}
+    /// Something the finished copy could not keep, in plain words. Called after the
+    /// copy, never from the chunk callback.
+    fn lost(&mut self, _what: &str) {}
     fn flow(&mut self) -> Flow {
         Flow::Continue
     }
@@ -238,14 +386,22 @@ pub trait CopyProgress {
 pub trait Fs {
     // ---- reads (planning, execution rechecks, verification) ----
 
-    /// One entry's metadata and identity. Errors with `NotFound` when absent.
+    /// One entry's metadata and identity: a link's own, never its target's.
+    /// Errors with `NotFound` when absent.
     fn stat(&mut self, path: &Path) -> io::Result<FileInfo>;
 
-    /// A directory's children, with each child's metadata read in the same call.
+    /// A directory's children, with each child's metadata read in the same call,
+    /// named streams excepted (see [`DirEntry`]).
     fn read_dir(&mut self, path: &Path) -> io::Result<Vec<DirEntry>>;
 
-    /// The volume a path sits on, with its capabilities and free space.
+    /// The volume an existing path's content sits on, with its capabilities and
+    /// free space. Links are followed: a folder that is a mount point answers for
+    /// the volume mounted there, because that is where a write would land. Errors
+    /// with `NotFound` when the path does not exist.
     fn volume(&mut self, path: &Path) -> io::Result<VolumeInfo>;
+
+    /// Where an existing path really is, with every link followed.
+    fn final_path(&mut self, path: &Path) -> io::Result<PathBuf>;
 
     /// Everything an operation must keep, digested: the primary stream and every
     /// named stream. Reads the file's current contents.
@@ -254,8 +410,9 @@ pub trait Fs {
     // ---- mutations ----
 
     /// Create one directory. An existing entry (of either kind) errors with
-    /// `AlreadyExists`; nothing is replaced.
-    fn create_dir(&mut self, path: &Path) -> io::Result<FileIdentity>;
+    /// `AlreadyExists`; nothing is replaced. The new folder's identity, or `None`
+    /// where the volume has none to compare.
+    fn create_dir(&mut self, path: &Path) -> io::Result<Option<FileIdentity>>;
 
     /// Copy one file, created exclusively at `destination` (`COPY_FILE_FAIL_IF_EXISTS`;
     /// straight to the real name for new files, owner decision of 2026-12-20).
@@ -287,6 +444,12 @@ pub trait Fs {
     /// read only. The hold lasts until [`Fs::remove_via`] or the end of the job.
     fn hold(&mut self, path: &Path) -> io::Result<Hold>;
 
+    /// Open the file and hold it against modification and deletion while it is copied or
+    /// verified. Everybody may go on reading it, and so may this `Fs`. It ends with
+    /// [`Fs::release_hold`], and nothing is deleted through it: [`Fs::hold`] fails while it
+    /// stands. Errors when another program has the file open to write or delete it.
+    fn hold_to_read(&mut self, path: &Path) -> io::Result<Hold>;
+
     /// Delete the file the hold references, by identity, not by name: a different
     /// file that took the name in the meantime stays (PLAN §5.4). Errors when the
     /// held file is already gone.
@@ -296,19 +459,33 @@ pub trait Fs {
     /// must not leave the file held (the real adapter closes its handle here).
     fn release_hold(&mut self, hold: Hold);
 
-    /// Remove a directory only while it is still empty. A child that appeared
-    /// during the operation errors with `DirectoryNotEmpty` and survives.
+    /// Remove a directory only while it is still empty, a read-only one included.
+    /// A child that appeared during the operation errors with `DirectoryNotEmpty`
+    /// and survives. A link that took the directory's name is refused.
     fn remove_dir_if_empty(&mut self, path: &Path) -> io::Result<()>;
 
-    /// Apply recorded times to a directory after its contents are in place
-    /// (PLAN §5.4: "folder attributes and times are applied after their contents").
-    fn set_dir_times(&mut self, path: &Path, times: Times) -> io::Result<()>;
+    /// Apply recorded times and attributes ([`Attrs::KEPT_BY_FOLDERS`]) to a
+    /// directory after its contents are in place (PLAN §5.4: "folder attributes and
+    /// times are applied after their contents"). A link is refused.
+    fn set_dir_info(&mut self, path: &Path, times: Times, attrs: Attrs) -> io::Result<()>;
 
     // ---- journal storage (the same fault surface as the disk) ----
 
     /// Create the journal file, exclusively owned by this process while open.
     /// A second exclusive open errors with `AlreadyExists`.
     fn journal_open(&mut self, path: &Path) -> io::Result<()>;
+
+    /// Whether everything in `partial` is also in `source`: each block of its content
+    /// and of its named streams is the source's block or still zeros. True for what an
+    /// interrupted copy leaves behind, whatever was cut off or never reached the disk,
+    /// and false for a file someone has worked in since.
+    fn adds_nothing(&mut self, partial: &Path, source: &Path) -> io::Result<bool>;
+
+    /// Take exclusive ownership of an existing journal before recovering or undoing
+    /// it, for as long as this `Fs` lives. Errors with `ResourceBusy` while another
+    /// process owns it: that job is still running. A journal this `Fs` already owns
+    /// is simply its own. What is claimed can be appended to.
+    fn journal_claim(&mut self, path: &Path) -> io::Result<()>;
 
     /// Append one prepared, checksummed line to the journal. The bytes reach the
     /// file immediately; durability comes from [`Fs::journal_flush`].
