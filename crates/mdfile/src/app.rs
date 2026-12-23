@@ -42,6 +42,7 @@ mod pages;
 mod status;
 mod tab_ui;
 mod tabs;
+mod thumbs;
 use input_host::InputHost;
 
 /// Messages sent from worker threads to the window loop.
@@ -55,6 +56,7 @@ pub enum Msg {
     Recovery(Option<mdfile_core::state::ResidencyId>),
     Places,
     Widths,
+    Thumbnails,
 }
 
 // Display only. Preserve the extension for long names; isolate directionality
@@ -204,6 +206,7 @@ pub struct MdfileApp {
     select_name: Option<String>,
     select_parent_entry: bool,
     details: Details,
+    thumbs: thumbs::Thumbs,
     pages: pages::Pages,
     toast: Option<String>,
     state: AppState,
@@ -443,6 +446,7 @@ impl MdfileApp {
             select_name: None,
             select_parent_entry: false,
             details: Details::new(skin),
+            thumbs: Default::default(),
             pages: Default::default(),
             toast: None,
             state,
@@ -604,6 +608,7 @@ impl MdfileApp {
                 || clip.2 < right
                 || clip.3 < bottom;
         }
+        self.sync_thumbnails();
         let expires = if self.home() {
             let r = self.details.pane_rect(size);
             let x = r.x + self.skin.row_inset * 2.;
@@ -763,6 +768,10 @@ impl MdfileApp {
             });
         }
         let proxy = cx.proxy();
+        self.thumbs.start(move || {
+            proxy.send(Msg::Thumbnails);
+        });
+        let proxy = cx.proxy();
         self.address.start(move || {
             proxy.send(Msg::Address);
         });
@@ -836,6 +845,7 @@ impl MdfileApp {
     }
 
     fn cancel_launches(&mut self) {
+        self.thumbs.retire();
         self.pages.cancel();
         self.files.close();
         self.address.blur();
@@ -914,6 +924,7 @@ impl MdfileApp {
         }
         self.queued_visit = None;
         self.hidden_reveal = None;
+        self.thumbs.retire();
         self.bind_initial_pane(&dest, now);
         self.commit_tab(true);
         let reveal = dest.select.as_ref().is_some_and(|f| f.hidden) || self.history.hidden(index);
@@ -1059,6 +1070,7 @@ impl MdfileApp {
             }
         }
         if target || displayed || addressed {
+            self.thumbs.retire();
             self.pages.retire();
             self.session.retire_visit();
             self.details.navigation();
@@ -1404,6 +1416,11 @@ impl MdfileApp {
                 return;
             };
             if update.changed {
+                // Reports and new scans void pictures before any later exit.
+                self.sync_thumbnails();
+                let Some(pane) = self.pane.as_mut() else {
+                    return;
+                };
                 let generation = pane.generation();
                 #[cfg(test)]
                 if matches!(pane.phase(), mdfile_core::listing::PanePhase::Ready { .. })
@@ -2033,6 +2050,11 @@ impl MdfileApp {
             Msg::Widths => {
                 if self.details.loaded() {
                     cx.request_redraw_all();
+                }
+            }
+            Msg::Thumbnails => {
+                if self.thumbs.poll() {
+                    cx.request_redraw(self.details.pane_rect(cx.size()));
                 }
             }
             Msg::Listing => self.poll_listing(cx),

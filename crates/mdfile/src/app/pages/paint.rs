@@ -96,7 +96,7 @@ impl MdfileApp {
                 .is_some_and(|p| p.kind == Kind::Lost);
         self.details
             .layout_below(size, count, if lost { self.skin.page_banner } else { 0. });
-        self.details.draw(
+        self.details.draw_with(
             p,
             &self.pal,
             self.pane.as_ref(),
@@ -105,6 +105,7 @@ impl MdfileApp {
                     || quiet_header
                     || (current == Some(Kind::Lost) && self.pages.focused.is_none())),
             self.toast.as_deref().or(status),
+            self.thumbs.controller(),
         );
         self.pages.paint(p, &self.pal, self.skin, pane_rect, focus);
         if self.pages.barrier {

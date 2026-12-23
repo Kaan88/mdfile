@@ -1,5 +1,5 @@
 use super::*;
-use crate::gridview::{Anchor, Layout, Size, Style, Thumbnail, Thumbnails};
+use crate::gridview::{Anchor, Layout, Size, Style, Thumbnail, Thumbnails, thumbnail::Controller};
 use mdfile_core::listing::CompactEntry;
 use mdfile_core::session::View;
 use mdfile_core::state::ScrollState;
@@ -186,6 +186,7 @@ impl Details {
         p: &mut Painter,
         pal: &Palette,
         pane: Option<&RealPaneListing>,
+        thumbs: Option<&mut Controller>,
     ) -> bool {
         let rect = self.grid_area();
         let clip = p.clip(rect);
@@ -201,6 +202,12 @@ impl Details {
         };
         let layout = *self.sync_grid();
         let hover = layout.hit(self.pointer.0, self.pointer.1);
+        let mut icons = Icons;
+        let mut frame = thumbs.map(|c| c.frame(p.scale));
+        let thumbnails: &mut dyn Thumbnails = match &mut frame {
+            Some(frame) => frame,
+            None => &mut icons,
+        };
         layout.draw(
             p,
             &Style {
@@ -210,7 +217,7 @@ impl Details {
                 hover,
             },
             |i| pane.row(i),
-            &mut Icons,
+            thumbnails,
         );
         if full {
             self.grid.valid = true;

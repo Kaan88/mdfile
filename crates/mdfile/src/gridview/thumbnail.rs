@@ -1,7 +1,9 @@
-//! One UI-owned controller for the active grid. Only the reader can touch a file.
+//! One UI-owned controller for the active grid. Only the source can touch a file.
 
 use self::workers::Workers;
 use super::{CompactEntry, Kind, Picture, ReparseKind, Thumbnail, Thumbnails};
+use mdfile_core::listing::Touched;
+use mdfile_win::thumbnail::{FileIdentity, Listed};
 use mdshared_text::image::{self, Image, Limits};
 use std::{
     collections::VecDeque,
@@ -32,17 +34,58 @@ const MAX_EDGE: u32 = 768;
 const MAX_ENCODED: usize = 4_000_000;
 const INPUT: Limits = Limits::new(8192, 4_000_000);
 
-type Reader = dyn Fn(
-        &Path,
-        u64,
-        Option<SystemTime>,
-        Option<SystemTime>,
-        usize,
-        &dyn Fn() -> bool,
-    ) -> io::Result<Vec<u8>>
-    + Send
-    + Sync;
+/// File access, called on a worker only. Both calls must refuse anything but
+/// the listed local file itself, and must never fetch a cloud file.
+pub(crate) trait Source: Send + Sync {
+    /// Run one whole job, decoding included, at low priority. An error
+    /// discards its result.
+    fn run(&self, job: &mut dyn FnMut()) -> io::Result<()>;
 
+    fn read(
+        &self,
+        file: &Listed<'_>,
+        max: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<(Vec<u8>, FileIdentity)>;
+
+    /// Is it still the file that was read? Does not open it.
+    fn recheck(
+        &self,
+        file: &Listed<'_>,
+        was: &FileIdentity,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<()>;
+}
+
+/// The production source. Refuses everything outside Windows.
+pub(crate) struct Local;
+
+impl Source for Local {
+    fn run(&self, job: &mut dyn FnMut()) -> io::Result<()> {
+        mdfile_win::thumbnail::background(job)
+    }
+
+    fn read(
+        &self,
+        file: &Listed<'_>,
+        max: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<(Vec<u8>, FileIdentity)> {
+        mdfile_win::thumbnail::read_listed(file, max, stop)
+    }
+
+    fn recheck(
+        &self,
+        file: &Listed<'_>,
+        was: &FileIdentity,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
+        mdfile_win::thumbnail::recheck(file, was, stop)
+    }
+}
+
+/// What a listed row and its cell ask for. No epoch: every new epoch cancels
+/// the admissions of the last one, and results match by `Arc`, not by value.
 #[derive(PartialEq, Eq)]
 struct Key {
     // Path equality would collapse separators and `.` components.
@@ -52,39 +95,79 @@ struct Key {
     created: Option<SystemTime>,
     edge: u32,
     scale: u32,
-    epoch: u64,
 }
 
 impl Key {
     fn square(&self) -> usize {
         4 * (self.edge as usize).pow(2)
     }
+}
 
-    fn load(&self, read: &Reader, cancelled: &AtomicBool) -> Option<Image> {
-        let stop = || cancelled.load(Ordering::Relaxed);
+/// One scan of the active folder.
+struct Epoch {
+    /// No later than the start of the scan.
+    scanned: SystemTime,
+    /// Set as soon as the drive changes, before the window hears of it.
+    gone: Arc<AtomicBool>,
+}
+
+struct Job {
+    key: Arc<Key>,
+    epoch: Arc<Epoch>,
+    /// Compare with this file instead of reading.
+    was: Option<FileIdentity>,
+}
+
+enum Done {
+    Image(Image, FileIdentity),
+    /// Read, but not a picture we can show.
+    Blank(FileIdentity),
+    Same,
+    Refused,
+}
+
+impl Job {
+    fn load(&self, source: &dyn Source, cancelled: &AtomicBool) -> Done {
+        let stop = || cancelled.load(Ordering::Relaxed) || self.epoch.gone.load(Ordering::Acquire);
         if stop() {
-            return None;
+            return Done::Refused;
         }
-        let bytes = read(
-            Path::new(&self.path),
-            self.size,
-            self.modified,
-            self.created,
-            MAX_ENCODED,
-            &stop,
-        )
-        .ok()?;
-        if stop() || bytes.len() as u64 != self.size || bytes.capacity() > MAX_ENCODED {
-            return None;
+        let key = &self.key;
+        let file = Listed {
+            path: Path::new(&key.path),
+            size: key.size,
+            modified: key.modified,
+            created: key.created,
+            scanned: self.epoch.scanned,
+        };
+        if let Some(was) = &self.was {
+            return match source.recheck(&file, was, &stop) {
+                Ok(()) if !stop() => Done::Same,
+                _ => Done::Refused,
+            };
         }
-        let source = image::decode(&bytes, INPUT).ok()?;
+        let Ok((bytes, id)) = source.read(&file, MAX_ENCODED, &stop) else {
+            return Done::Refused;
+        };
+        if stop() || bytes.len() as u64 != key.size || bytes.capacity() > MAX_ENCODED {
+            return Done::Refused;
+        }
+        let Ok(source) = image::decode(&bytes, INPUT) else {
+            return Done::Blank(id);
+        };
         drop(bytes);
         if stop() {
-            return None;
+            return Done::Refused;
         }
         // Even a small first frame can own the entire canvas allocation.
-        let thumb = source.scaled_to_fit(self.edge, self.edge)?;
-        (!stop() && thumb.rgba.capacity() <= self.square()).then_some(thumb)
+        let thumb = source
+            .scaled_to_fit(key.edge, key.edge)
+            .filter(|thumb| thumb.rgba.capacity() <= key.square());
+        match thumb {
+            _ if stop() => Done::Refused,
+            Some(thumb) => Done::Image(thumb, id),
+            None => Done::Blank(id),
+        }
     }
 }
 
@@ -99,22 +182,36 @@ struct Slot {
     state: State,
     charge: usize,
     visible: bool,
+    /// The file behind a picture, or behind bytes that did not decode.
+    seen: Option<FileIdentity>,
+    /// Last epoch in which `seen` was the listed file.
+    proved: u64,
+    checking: bool,
 }
 
 pub(crate) struct Controller {
     pool: Workers,
     epoch: u64,
+    scan: Arc<Epoch>,
     folder: Option<PathBuf>,
     slots: VecDeque<Slot>,
     retained: usize,
+    /// Reads and rechecks that have not been drained.
     pending: usize,
 }
 
 impl Controller {
-    pub(crate) fn new(read: Arc<Reader>, wake: impl Fn() + Send + Sync + 'static) -> Self {
+    pub(crate) fn with_source(
+        source: Arc<dyn Source>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            pool: Workers::new(read, wake),
+            pool: Workers::new(source, wake),
             epoch: 0,
+            scan: Arc::new(Epoch {
+                scanned: SystemTime::UNIX_EPOCH,
+                gone: Arc::default(),
+            }),
             folder: None,
             slots: VecDeque::new(),
             retained: 0,
@@ -122,23 +219,64 @@ impl Controller {
         }
     }
 
-    /// Call for each installed local snapshot, even a refresh with identical
-    /// stamps, folder and pane generation. The controller epoch is independent.
-    pub(crate) fn activate(&mut self, folder: &Path) {
+    /// Start afresh on a confirmed local folder. `scanned` is no later than
+    /// the start of the scan behind its rows; `gone` retires its drive.
+    pub(crate) fn open(&mut self, folder: &Path, scanned: SystemTime, gone: Arc<AtomicBool>) {
         self.retire();
+        self.scan = Arc::new(Epoch { scanned, gone });
         if folder.as_os_str().len() <= MAX_FOLDER {
             let folder = folder.to_owned();
             self.folder = (folder.capacity() <= MAX_FOLDER).then_some(folder);
         }
     }
 
+    pub(crate) fn active(&self) -> bool {
+        self.folder.is_some()
+    }
+
     pub(crate) fn retire(&mut self) {
+        self.folder = None;
+        self.forget();
+    }
+
+    /// Drop every picture and all work, but stay on the folder.
+    fn forget(&mut self) {
         self.epoch += 1;
         self.pool.clear();
-        self.folder = None;
         self.slots.clear();
         self.retained = 0;
         self.pending = 0;
+    }
+
+    /// A new scan of the same folder, even one with identical rows. Unfinished
+    /// work is void. A picture stays only until its file is compared again.
+    pub(crate) fn refresh(&mut self, scanned: SystemTime) {
+        self.epoch += 1;
+        self.pool.clear();
+        self.pending = 0;
+        self.scan = Arc::new(Epoch {
+            scanned,
+            gone: self.scan.gone.clone(),
+        });
+        let retained = &mut self.retained;
+        self.slots.retain_mut(|slot| {
+            slot.checking = false;
+            if slot.seen.is_none() {
+                *retained -= slot.charge;
+            }
+            slot.seen.is_some()
+        });
+    }
+
+    /// The watch saw a change. What it named, or everything if it could not
+    /// say, stops showing now, before the refresh that will follow.
+    pub(crate) fn touch(&mut self, touched: &Touched) {
+        if touched.all {
+            self.forget();
+        }
+        for path in &touched.paths {
+            self.invalidate(path);
+        }
     }
 
     pub(crate) fn invalidate(&mut self, path: &Path) {
@@ -151,7 +289,7 @@ impl Controller {
 
     fn remove(&mut self, i: usize) {
         let slot = self.slots.remove(i).unwrap();
-        if matches!(slot.state, State::Pending) {
+        if slot.checking || matches!(slot.state, State::Pending) {
             self.pool.cancel(|key| Arc::ptr_eq(key, &slot.key));
             self.pending -= 1;
         }
@@ -160,26 +298,42 @@ impl Controller {
 
     /// Drain on wake; redraw if anything changed (including a failure).
     pub(crate) fn poll(&mut self) -> bool {
+        if self.active() && self.scan.gone.load(Ordering::Acquire) {
+            self.retire();
+            return true;
+        }
         let mut changed = false;
-        for (key, image) in self.pool.drain() {
+        for (key, done) in self.pool.drain() {
             // Match this admission, not even a subsequent equal key.
-            let Some(slot) = self.slots.iter_mut().find(|s| Arc::ptr_eq(&s.key, &key)) else {
+            let Some(i) = self.slots.iter().position(|s| Arc::ptr_eq(&s.key, &key)) else {
                 continue;
             };
+            changed = true;
             self.pending -= 1;
+            let slot = &mut self.slots[i];
+            if std::mem::take(&mut slot.checking) {
+                if matches!(done, Done::Same) {
+                    slot.proved = self.epoch;
+                } else {
+                    // Another file, or no longer provable. Read it again.
+                    self.remove(i);
+                }
+                continue;
+            }
             self.retained -= slot.charge;
             slot.charge = key.path.capacity();
-            slot.state = match image {
-                Some(image) => {
+            (slot.state, slot.seen) = match done {
+                Done::Image(image, id) => {
                     // Grid fits into the requested device square. At cd17c64e
                     // prepare_image reserves exactly 4 * rounded_w * rounded_h.
                     slot.charge += image.rgba.capacity() + key.square();
-                    State::Ready(Picture::new(image))
+                    (State::Ready(Picture::new(image)), Some(id))
                 }
-                None => State::Failed,
+                Done::Blank(id) => (State::Failed, Some(id)),
+                Done::Same | Done::Refused => (State::Failed, None),
             };
+            slot.proved = self.epoch;
             self.retained += slot.charge;
-            changed = true;
         }
         changed
     }
@@ -196,10 +350,34 @@ impl Controller {
         }
     }
 
+    fn submit(&mut self, key: Arc<Key>, was: Option<FileIdentity>) -> bool {
+        let job = Job {
+            key,
+            epoch: self.scan.clone(),
+            was,
+        };
+        let sent = self.pool.submit(job);
+        self.pending += usize::from(sent);
+        sent
+    }
+
     fn lookup(&mut self, key: Key) -> Thumbnail<'_> {
         if let Some(i) = self.slots.iter().position(|s| *s.key == key) {
             let mut hit = self.slots.remove(i).unwrap();
             hit.visible = true;
+            // Compare once per scan, and only what is on screen. A full queue
+            // leaves the rest for the redraw that follows its next result.
+            if hit.proved != self.epoch
+                && !hit.checking
+                && let Some(was) = hit.seen
+                && self.pending < OUTSTANDING
+            {
+                hit.checking = self.submit(hit.key.clone(), Some(was));
+                if !hit.checking {
+                    self.retained -= hit.charge;
+                    return Thumbnail::Icon;
+                }
+            }
             self.slots.push_back(hit);
             return match &mut self.slots.back_mut().unwrap().state {
                 State::Ready(pic) => Thumbnail::Ready(pic),
@@ -225,8 +403,7 @@ impl Controller {
             self.remove(i);
         }
         let key = Arc::new(key);
-        let (state, charge, result) = if self.pool.submit(key.clone()) {
-            self.pending += 1;
+        let (state, charge, result) = if self.submit(key.clone(), None) {
             (State::Pending, charge, Thumbnail::Pending)
         } else {
             (State::Failed, key.path.capacity(), Thumbnail::Icon)
@@ -237,6 +414,9 @@ impl Controller {
             state,
             charge,
             visible: true,
+            seen: None,
+            proved: self.epoch,
+            checking: false,
         });
         result
     }
@@ -290,7 +470,6 @@ impl Frame<'_> {
             created: entry.created,
             edge,
             scale: self.scale.to_bits(),
-            epoch: self.controller.epoch,
         })
     }
 }
@@ -316,8 +495,15 @@ impl Thumbnails for Frame<'_> {
                 .iter()
                 .any(|s| s.visible && Arc::ptr_eq(&s.key, key))
         });
-        c.slots.retain(|slot| {
-            if slot.visible || !matches!(slot.state, State::Pending) {
+        c.slots.retain_mut(|slot| {
+            if slot.visible {
+                return true;
+            }
+            if std::mem::take(&mut slot.checking) {
+                c.pending -= 1;
+                return true;
+            }
+            if !matches!(slot.state, State::Pending) {
                 return true;
             }
             c.pending -= 1;
