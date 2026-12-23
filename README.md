@@ -30,11 +30,15 @@ Tab also visits the column headers. Hold Shift to go backwards.
 **M2 Grid preview.** The status bar has Details and Grid buttons. With the file
 list focused, Ctrl+Shift+1 selects Details and
 Ctrl+Shift+2 selects Grid. In Grid, Ctrl+wheel over the pane cycles through four
-icon sizes, remembered separately for each live tab. F1 and F2 are preview-only
-aliases for Details and Grid; they are reserved for the command palette and
-Rename respectively. Grid shows thumbnails for PNG and JPEG files of up to 4 MB and
-4 megapixels in local NTFS folders, and drawn icons for everything else, including every
-file in a OneDrive folder or on a FAT or exFAT card.
+icon sizes, remembered separately for each live tab. F2 is a preview-only alias
+for Grid; it is reserved for Rename. Grid shows thumbnails for PNG and JPEG files of up
+to 4 MB and 4 megapixels in local NTFS folders, and drawn icons for everything else,
+including every file in a OneDrive folder or on a FAT or exFAT card.
+
+**Command palette.** Ctrl+Shift+P, F1 or the ⋯ button lists what the window can do,
+each with its key. Type part of a name or an ordinary word ("reload", "thumbnails").
+A command that cannot run now stays in the list, dimmed, with the reason. Ctrl+H
+shows or hides hidden items.
 
 - [CLAUDE.md](CLAUDE.md): status, next step and working rules for agents
 - [docs/BRIEF.md](docs/BRIEF.md): the owner's decisions

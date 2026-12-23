@@ -230,7 +230,7 @@ impl MdfileApp {
         held && matches!(event, Event::PointerMove { .. } | Event::PointerLeave)
     }
 
-    fn select_view(&mut self, cx: &mut impl InputHost, view: View) {
+    pub(super) fn select_view(&mut self, cx: &mut impl InputHost, view: View) {
         self.details_disarmed = true;
         self.sidebar.blur();
         self.pages.blur();

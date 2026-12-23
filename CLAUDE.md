@@ -6,9 +6,9 @@ headless Tree projection and renderer) merge into `main` through #35. App code `
 `test.ps1` through `windows-ci`: 493 tests, the manual SMB probe ignored. Toolkit pin `480d3c9b`
 (2026-12-23; that run and the M1 measurements used `c8e3eaee`).
 See [M1 measurements](docs/measurements/m1.md) for the startup misses and the outstanding cold
-boots. Not merged: the command palette (`m2/command-palette`), the live Tree controller
-(`m2/tree-runtime`, `m2/tree-snapshot`). Grid thumbnails are live on `claude/m2-thumbnails`
-([reader](docs/M2-THUMB-READER.md), [controller](docs/M2-THUMB-CACHE.md)).
+boots. The command palette ([contract](docs/M2-PALETTE.md)) and Grid thumbnails for local
+folders ([reader](docs/M2-THUMB-READER.md), [controller](docs/M2-THUMB-CACHE.md)) followed.
+Not merged: the live Tree controller (`m2/tree-runtime`).
 For `test.ps1` use a temporary profile/settings,
 `MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, `MDFILE_SKIP_DISCOVERY=1`, Cargo offline.
 See README for the preview.**
