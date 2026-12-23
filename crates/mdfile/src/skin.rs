@@ -252,7 +252,7 @@ impl Skin {
     }
 
     pub fn status_views(&self, (w, h): (f32, f32)) -> Rect {
-        let width = 2. * self.status_view_width + self.status_view_gap;
+        let width = 3. * self.status_view_width + 2. * self.status_view_gap;
         Rect::new(
             w - self.status_right - width,
             // Look A centers the controls below the status bar's top rule.

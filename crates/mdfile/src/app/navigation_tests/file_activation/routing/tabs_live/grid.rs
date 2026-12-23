@@ -63,7 +63,7 @@ fn press(host: &mut Host, app: &mut MdfileApp, x: f32, clicks: u32) {
     host.event(app, Event::Release { button, x, y });
 }
 
-fn view_button(host: &mut Host, app: &mut MdfileApp, index: usize, down: bool) {
+pub(super) fn view_button(host: &mut Host, app: &mut MdfileApp, index: usize, down: bool) {
     let r = app
         .skin
         .status_view(app.skin.status_views(host.size), index);
@@ -275,10 +275,10 @@ fn status_view_buttons_use_look_a_geometry_at_supported_scales() {
     use mdshared_ui::theme::{DARK, LIGHT};
     let (_fixture, mut app, mut host, _calls) = start("status-view-render", 6);
     let buttons = app.skin.status_views(host.size);
-    assert_eq!(buttons, Rect::new(1214., 777.5, 58., 20.));
+    assert_eq!(buttons, Rect::new(1180., 777.5, 92., 20.));
     for (name, pal) in [("light", LIGHT), ("dark", DARK)] {
         app.pal = pal;
-        for (view, index) in [(View::Details, 0), (View::Grid, 1)] {
+        for (view, index) in [(View::Details, 0), (View::Grid, 1), (View::Tree, 2)] {
             app.details.set_view(view);
             for (percent, scale) in [(100, 1.), (125, 1.25), (150, 1.5)] {
                 let (w, h) = host.size;

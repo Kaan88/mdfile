@@ -437,6 +437,7 @@ impl MdfileApp {
             | CommandId::GridMedium
             | CommandId::GridLarge
             | CommandId::GridHuge
+            | CommandId::ViewTree
             | CommandId::SortNameAscending
             | CommandId::SortNameDescending
             | CommandId::SortNewest
@@ -600,6 +601,14 @@ impl MdfileApp {
                     Ok(())
                 }
             }
+            CommandId::ViewTree => {
+                self.rows_ready()?;
+                if self.details.view() == View::Tree {
+                    Err("already in Tree view")
+                } else {
+                    Ok(())
+                }
+            }
             CommandId::GridSmall
             | CommandId::GridMedium
             | CommandId::GridLarge
@@ -614,8 +623,8 @@ impl MdfileApp {
                 }
             }
             CommandId::ResetWidths => {
-                if self.pane.is_none() || self.details.view() != View::Details {
-                    Err("only in Details view")
+                if self.pane.is_none() || self.details.grid_view() {
+                    Err("no columns here")
                 } else {
                     Ok(())
                 }
@@ -939,17 +948,18 @@ impl MdfileApp {
             | CommandId::GridSmall
             | CommandId::GridMedium
             | CommandId::GridLarge
-            | CommandId::GridHuge => {
+            | CommandId::GridHuge
+            | CommandId::ViewTree => {
                 self.leave_fields(cx);
                 // As by its key: Enter works afterwards if it did before.
                 let disarmed = self.details_disarmed;
                 if let (Some(size), Some(pane)) = (id.grid_size(), &self.pane) {
                     self.details.set_grid_size(pane, size);
                 }
-                let view = if id == CommandId::ViewDetails {
-                    View::Details
-                } else {
-                    View::Grid
+                let view = match id {
+                    CommandId::ViewDetails => View::Details,
+                    CommandId::ViewTree => View::Tree,
+                    _ => View::Grid,
                 };
                 self.select_view(cx, view);
                 self.details_disarmed = disarmed;

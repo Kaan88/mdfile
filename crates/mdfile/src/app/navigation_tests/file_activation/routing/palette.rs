@@ -46,7 +46,7 @@ fn esc() -> Event {
     key(KeyName::Escape, Mods::default())
 }
 
-fn type_str(app: &mut MdfileApp, host: &mut Host, s: &str) {
+pub(super) fn type_str(app: &mut MdfileApp, host: &mut Host, s: &str) {
     for ch in s.chars() {
         let name = if ch == ' ' {
             KeyName::Space

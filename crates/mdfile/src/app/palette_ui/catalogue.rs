@@ -9,7 +9,7 @@ use mdshared_app::fuzzy;
 use std::borrow::Cow;
 
 /// Permanent command identities passed as `palette::Entry::id`. 26 stays free for sorting by
-/// type and 29 for the Tree view.
+/// type.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CommandId {
@@ -34,6 +34,7 @@ pub(crate) enum CommandId {
     SortNewest = 25,
     SortLargest = 27,
     ResetWidths = 28,
+    ViewTree = 29,
     GridSmall = 30,
     GridMedium = 31,
     GridLarge = 32,
@@ -68,6 +69,7 @@ pub(super) const ALL: &[CommandId] = &[
     CommandId::GridMedium,
     CommandId::GridLarge,
     CommandId::GridHuge,
+    CommandId::ViewTree,
     CommandId::SortNameAscending,
     CommandId::SortNameDescending,
     CommandId::SortNewest,
@@ -119,6 +121,7 @@ impl CommandId {
             | Self::GridMedium
             | Self::GridLarge
             | Self::GridHuge
+            | Self::ViewTree
             | Self::ToggleSidebar
             | Self::ToggleHidden
             | Self::SortNameAscending
@@ -150,6 +153,7 @@ impl CommandId {
             Self::PreviousTab => "Previous tab",
             Self::ViewDetails => "Details view",
             Self::ViewGrid => "Grid view",
+            Self::ViewTree => "Tree view",
             Self::GridSmall => "Grid: small",
             Self::GridMedium => "Grid: medium",
             Self::GridLarge => "Grid: large",
@@ -182,6 +186,7 @@ impl CommandId {
             Self::ReopenClosedTab => &["restore tab", "undo close"],
             Self::ViewDetails => &["list", "columns"],
             Self::ViewGrid => &["icons", "thumbnails", "tiles"],
+            Self::ViewTree => &["expand folders", "nested", "outline"],
             Self::GridSmall => &["small icons"],
             Self::GridMedium => &["medium icons"],
             Self::GridLarge => &["large icons", "bigger"],
@@ -217,6 +222,7 @@ impl CommandId {
             Self::PreviousTab => "Ctrl+Shift+Tab",
             Self::ViewDetails => "Ctrl+Shift+1",
             Self::ViewGrid => "Ctrl+Shift+2",
+            Self::ViewTree => "Ctrl+Shift+3",
             Self::ToggleSidebar => "Ctrl+B",
             Self::ToggleHidden => "Ctrl+H",
             Self::SelectAll => "Ctrl+A",
@@ -246,6 +252,7 @@ impl CommandId {
             | Self::GridMedium
             | Self::GridLarge
             | Self::GridHuge => glyph::GRID_VIEW,
+            Self::ViewTree => glyph::TREE_VIEW,
             Self::ToggleSidebar => glyph::SIDEBAR,
             Self::ToggleHidden => glyph::FILTER,
             Self::SortNameAscending

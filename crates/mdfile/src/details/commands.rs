@@ -28,6 +28,7 @@ impl Details {
     }
 
     fn chose_rows(&mut self) {
+        self.drop_status_rows();
         self.typeahead.reset();
         self.focus_rows();
         self.claim_rows();

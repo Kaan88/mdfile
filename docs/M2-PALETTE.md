@@ -12,7 +12,7 @@ that menu exists.
 |---|---|
 | Go | Back, Forward, Up, Refresh, Go to folder… |
 | Tabs | New, Duplicate, Close, Close others, Close to the right, Reopen closed, Next, Previous |
-| View | Details, Grid, Grid: small/medium/large/huge, Sort by name (A to Z, Z to A), date (newest, oldest first) and size (largest, smallest first), Show hidden items, Toggle sidebar, Reset column widths |
+| View | Details, Grid, Tree, Grid: small/medium/large/huge, Sort by name (A to Z, Z to A), date (newest, oldest first) and size (largest, smallest first), Show hidden items, Toggle sidebar, Reset column widths |
 | Select | All, None, Invert |
 | File | Open in new tab (one selected folder, as Ctrl+Enter) |
 | Places | "Go to …" for each pin and each resolved drive of the sidebar |
@@ -85,13 +85,13 @@ need a new field in its format.
 
 **Adding a command:** a variant in `CommandId` with a new number, a line in `ALL`,
 the compiler-checked `group`, `label` and retired-drive matches, `command_availability`
-and `run_command`. Number 29 is kept for the Tree view, 26 for sorting by type.
+and `run_command`. Number 26 is kept for sorting by type.
 
 ## Not here yet (PLAN §3.6)
 
 | Missing | Why |
 |---|---|
-| Tree, Expand all, Collapse all, Reveal in tree, Toggle folder tree | Live Tree is a separate branch |
+| Expand all, Collapse all, Reveal in tree, Toggle folder tree | Not built yet. "Tree view" is in the list |
 | Home in the same tab | Only New tab reaches Home today |
 | Recent folders | Nothing records them |
 | Sort by type | The listing sorts Kind, not the shown extension |

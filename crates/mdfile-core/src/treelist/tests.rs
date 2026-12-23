@@ -1444,3 +1444,30 @@ fn snapshot_prepared_through_projection_and_mispaired_binding() {
     let mispaired_case_root = Projection::new(&wrong_case_docs, &docs_snap, std::iter::empty());
     assert!(mispaired_case_root.is_empty());
 }
+
+#[test]
+fn root_spans_locate_the_roots_own_rows_around_open_folders() {
+    let root = test_root("spans");
+    let a = root.join("a");
+    let view = default_view();
+    let root_rows = snapshot(
+        vec![folder(&root, "a"), folder(&root, "b"), file(&root, "c", 1)],
+        &view,
+    );
+    let a_rows = snapshot(vec![file(&a, "x", 1), file(&a, "y", 1)], &view);
+    let spans = |expanded: Vec<(&Path, Branch<'_>)>| {
+        Projection::new(&root, &root_rows, expanded)
+            .root_spans()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(spans(vec![]), [(0, 0..3)]);
+    assert_eq!(
+        spans(vec![(&a, Branch::Listed(&a_rows))]),
+        [(0, 0..1), (3, 1..3)]
+    );
+    let b = root.join("b");
+    assert_eq!(
+        spans(vec![(&a, Branch::Listed(&a_rows)), (&b, Branch::Loading)]),
+        [(0, 0..1), (3, 1..2), (5, 2..3)]
+    );
+}
