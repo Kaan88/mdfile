@@ -42,6 +42,8 @@ mod pages;
 mod status;
 mod tab_ui;
 mod tabs;
+#[allow(dead_code)]
+mod tree;
 use input_host::InputHost;
 
 /// Messages sent from worker threads to the window loop.
