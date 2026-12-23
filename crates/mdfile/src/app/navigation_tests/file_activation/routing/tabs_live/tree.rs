@@ -681,6 +681,68 @@ fn the_remembered_set_of_one_folder_is_bounded() {
     no_launch(app, calls);
 }
 
+#[test]
+fn a_top_row_of_the_folder_itself_returns_below_open_folders() {
+    let (fixture, mut app, mut host, calls, base) = start("tree-scroll-root");
+    fs::remove_file(fixture.0.join("beta/notes.txt")).unwrap();
+    for n in 0..200 {
+        fs::write(fixture.0.join(format!("beta/in{n:03}")), []).unwrap();
+    }
+    fs::write(fixture.0.join("zz.txt"), []).unwrap();
+    app.control(&mut host, Control::Refresh);
+    until(&mut host, &mut app, |app| rows(app).len() == 5);
+    open(&mut host, &mut app, "0:beta");
+    // `beta` on top, its 200 files below it. Without them nothing scrolls.
+    let wheel = |host: &mut Host, app: &mut MdfileApp, dy| {
+        host.event(app, Event::PointerMove { x: 530., y: 300. });
+        host.event(
+            app,
+            Event::Wheel {
+                dx: 0.,
+                dy,
+                precise: true,
+            },
+        );
+    };
+    let top = |app: &MdfileApp| rows(app)[app.details.top_row_for_test()].clone();
+    wheel(&mut host, &mut app, -(28. + 9.));
+    let (row, offset) = (top(&app), app.details.scroll_for_test());
+    assert_eq!(row, "0:beta+");
+    for how in ["back", "back at once", "tab", "evicted tab"] {
+        if how.starts_with("back") {
+            app.navigate(&mut host, folder(base.join_segment("alpha")));
+            until_rows(&mut host, &mut app, &["0:deep", "0:inner.txt"]);
+            app.control(&mut host, Control::Back);
+        } else {
+            ctrl(&mut host, &mut app, KeyName::Char('t'), false);
+            step_home(&mut host, &mut app);
+            if how == "evicted tab" {
+                let deadline = app.window().next_eviction().unwrap();
+                app.sync_tabs(&mut host, deadline, false);
+            }
+            ctrl(&mut host, &mut app, KeyName::Char('w'), false);
+        }
+        if how == "back at once" {
+            // Leaves again before `beta` has loaded.
+            host.drain_until(&mut app, ready);
+            app.navigate(&mut host, folder(base.join_segment("alpha")));
+            until_rows(&mut host, &mut app, &["0:deep", "0:inner.txt"]);
+            app.control(&mut host, Control::Back);
+        }
+        until(&mut host, &mut app, |app| {
+            ready(app) && rows(app).len() == 205
+        });
+        assert_eq!(
+            (top(&app), app.details.scroll_for_test()),
+            (row.clone(), offset),
+            "{how}"
+        );
+        step(&mut host, &mut app);
+        assert_eq!(app.details.scroll_for_test(), offset);
+    }
+    no_launch(app, calls);
+}
+
 /// A symlink, or on Windows a junction, which needs no privilege.
 fn link_folder(target: &std::path::Path, link: &std::path::Path) -> bool {
     #[cfg(unix)]

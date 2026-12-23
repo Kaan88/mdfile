@@ -150,6 +150,8 @@ impl Frame {
 pub(super) struct Mark {
     selected: Vec<OsString>,
     cursor: Option<OsString>,
+    /// Of any row: one of the pane's own may only fit once the folders around
+    /// it have their rows again.
     top: Option<(OsString, f32)>,
 }
 
@@ -529,9 +531,11 @@ impl Details {
         }
     }
 
-    /// Nested part of the selection and scroll. Rows of the pane itself use the
-    /// ordinary bookmark. A selection over 256 rows keeps only those.
+    /// The scroll and the nested part of the selection. Selected rows of the
+    /// pane itself use the ordinary bookmark. A selection over 256 rows keeps
+    /// only those.
     pub(super) fn mark(&mut self) -> Option<Mark> {
+        self.note_scroll();
         let mut mark = self
             .tree
             .restore
@@ -547,9 +551,11 @@ impl Details {
                 mark.selected.extend(value.iter().filter_map(name));
             }
             mark.cursor = value.cursor().map_or(mark.cursor, name);
-            let top = self.rows.visible().start;
-            mark.top =
-                name(top).map(|name| (name, self.rows.scroll - top as f32 * self.rows.row_h));
+            if mark.top.is_none() {
+                let top = self.rows.visible().start;
+                let offset = self.rows.scroll - top as f32 * self.rows.row_h;
+                mark.top = frame.relative(&projection, top).map(|name| (name, offset));
+            }
         }
         (!mark.is_empty()).then_some(mark)
     }
@@ -562,7 +568,8 @@ impl Details {
         });
     }
 
-    /// Names saved by a tab: the nested ones wait for their folders.
+    /// Names saved by a tab: the nested ones wait for their folders, and so
+    /// does the scroll.
     pub(super) fn keep_tab_mark(&mut self, saved: &mdfile_core::state::PaneState) {
         let s = &saved.selection;
         let mark = Mark {
@@ -572,7 +579,6 @@ impl Details {
                 .scroll
                 .top
                 .clone()
-                .filter(|n| nested(n))
                 .map(|name| (name, saved.scroll.offset)),
         };
         self.keep_mark((!mark.is_empty()).then_some(mark));
@@ -652,14 +658,18 @@ impl Details {
         if cursor.is_some() {
             restore.mark.cursor = None;
         }
-        let top = restore.mark.top.as_ref().map(|(name, _)| row(name));
         let mut moved = !found.is_empty();
-        if let Some(Some(row)) = top {
-            let (_, offset) = restore.mark.top.take().unwrap();
-            self.rows.scroll = self
-                .rows
-                .clamp_scroll(row as f32 * self.rows.row_h + offset);
-            moved = true;
+        if let Some((name, offset)) = &restore.mark.top
+            && let Some(row) = row(name)
+        {
+            let wanted = row as f32 * self.rows.row_h + offset;
+            let scroll = self.rows.clamp_scroll(wanted);
+            moved |= scroll != self.rows.scroll;
+            self.rows.scroll = scroll;
+            if scroll == wanted {
+                restore.mark.top = None;
+            }
+            // Else the rows below it are still to come. `tree_settled` ends it.
         }
         restore.scroll = self.rows.scroll;
         if !restore.mark.is_empty() {

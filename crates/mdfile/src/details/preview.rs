@@ -245,6 +245,9 @@ impl Details {
                 Some(KeyName::F(2)) if k.mods.none() => Some(View::Grid),
                 // The host supplies logical characters, including shifted
                 // punctuation on US, UK and Turkish layouts.
+                // It does not say which key was pressed. So `^`, Shift+3 on a
+                // Turkish layout, also makes Ctrl+Shift+6 on a US one choose
+                // Tree. No other command uses that shortcut.
                 Some(KeyName::Char(c))
                     if k.mods.ctrl && k.mods.shift && !k.mods.alt && !k.mods.control =>
                 {

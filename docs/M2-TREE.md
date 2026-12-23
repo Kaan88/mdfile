@@ -3,7 +3,9 @@
 Tree is the third view beside Details and Grid: a folder opens in place, with
 the columns, selection and sorting of Details. The status bar has a third
 button, and Ctrl+Shift+3 selects Tree with the file list focused (also `#`, `£`
-and `^`, the characters that Shift+3 gives on US, UK and Turkish layouts).
+and `^`, the characters that Shift+3 gives on US, UK and Turkish layouts). The
+host reports characters, not keys, so on a US layout Ctrl+Shift+6 (`^`) selects
+Tree as well. Nothing else uses it.
 A restored session tab saved as Tree opens as a live Tree.
 
 ## What it does
@@ -23,7 +25,9 @@ A restored session tab saved as Tree opens as a live Tree.
 - Open folders are remembered per folder, for 64 folders, until the window
   closes. They come back with Back, a tab switch, an evicted tab and a change of
   view. Closing a folder keeps what was open below it. A folder that was deleted
-  or replaced by a link is forgotten.
+  or replaced by a link is forgotten. Up to 96 are remembered below one folder,
+  the ones opened longest ago leave first. When more come back than may be open
+  at once, the rest stay closed, are forgotten, and a notice says so once.
 
 Links, junctions, mount points and online-only folders have no chevron and are
 never read in place, also when asked for. `app/tree/validate.rs` decides.
@@ -51,15 +55,29 @@ nothing that nobody chose. A deleted file leaves no cursor, as in Details.
 
 A tab or a Back bookmark stores nested rows by relative path. They return as
 their folders load, unless the user has chosen another row or scrolled since.
+The top row is stored whether it is nested or not: a row of the folder itself
+may only fit at the top once the open folders have their rows again.
 Up to 256 selected rows are restored that way; above that, only the ones in the
 folder itself.
 
-Limits: 64 open folders and 16 levels per Tree, four local loads at a time. On
-a share it is one at a time, because a server admits two operations across the
-whole process and the pane, other tabs and address completion need the other.
-A branch refused by a full server waits and tries again every 200 ms for up to
-15 s before it shows an error. F5 and focus gain refresh open folders within the
-same limit.
+Limits: 24 open folders and 16 levels per Tree, four local loads at a time. The
+toolkit allows 64 folder watches in the whole process, and every local watch is
+renewed each 30 s, with the old and the new one alive together. 24 folders use
+48 at worst and leave 16 for the pane and other tabs. A local folder whose watch
+could not be registered is read again every 30 s, and each time tries for a
+watch once.
+
+On a share the runtime starts every read of an open folder: the first one, the
+catch-up after its watch starts, the reconnect, live changes and F5. The pane
+only says that a read is due (`PaneListing::set_managed`, `read_due`,
+`start_due_read`). They go one at a time, first loads before the rest, because a
+server admits two operations across the whole process and the pane, other tabs
+and address completion need the other. While the pane itself is reading or has
+lost its connection, its open folders wait, so the folder on screen returns
+first and the open ones follow. A full server is asked again every 200 ms: a
+first load gives up with an error after 15 s, a later read keeps its turn and
+does not use up its one reconnect. During quarantine nothing is read. A share
+folder without a watch is not polled. F5 and focus gain read it.
 
 Accessibility: the list is a tree and rows are tree items with level, expanded
 state and Expand/Collapse actions. Positions count all visible rows, as in
@@ -70,7 +88,8 @@ Details, because the Windows adapter reads the set size from the container.
 
 `routing/tabs_live/tree.rs` drives the production router, painter, workers and
 session store on temporary folders. `details/tree_live_tests.rs` covers rows in
-every branch state, `app/tree/tests.rs` the runtime with fake readers. Two of
+every branch state, `app/tree/tests.rs` the runtime with fake readers, including a slow share that
+drops and returns. Two of
 them need a drive letter and report a skip elsewhere: drive retirement, and
 permits and quarantine on a drive classified as a share. No real share, UIA
 client, physical mouse or IME was used.
