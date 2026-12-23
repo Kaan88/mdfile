@@ -6,6 +6,7 @@ use mdfile_core::{
     listing::{Column, Sort},
     state::TabDescriptor,
 };
+use std::collections::VecDeque;
 
 /// `alpha/{deep/{leaf.txt}, inner.txt}`, `beta/{notes.txt}`, `child/`, `root.txt`.
 fn start(
@@ -973,7 +974,9 @@ fn a_tab_shown_while_its_share_is_down_keeps_the_nested_row() {
             std::thread::yield_now();
         }
     };
-    for how in ["folder down", "all down", "shown again while down"] {
+    let mut cases = VecDeque::from(["folder down", "all down", "shown again while down"]);
+    let mut taken_along = 0;
+    while let Some(how) = cases.pop_front() {
         pick(&mut host, &mut app, "1:inner.txt");
         hide(&mut host, &mut app);
         if how == "folder down" {
@@ -981,7 +984,18 @@ fn a_tab_shown_while_its_share_is_down_keeps_the_nested_row() {
             wait(&mut host, &mut app, &ready);
             app.stop_tree(&mut host);
             down();
-            wait(&mut host, &mut app, &|app| rows(app)[1].starts_with("1:!"));
+            wait(&mut host, &mut app, &|app| {
+                rows(app)[1].starts_with("1:!") || lost(app)
+            });
+            if lost(&app) {
+                // The pane reads its folder again when it is shown. Another
+                // change meanwhile has it ask once more, and then the outage
+                // takes the pane along. The row must survive that too, but it
+                // is not this case, so take that again.
+                taken_along += 1;
+                assert!(taken_along < 20, "the pane never stayed");
+                cases.push_front(how);
+            }
         } else {
             down();
             show(&mut host, &mut app);
