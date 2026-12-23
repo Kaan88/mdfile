@@ -280,10 +280,20 @@ impl FakeReadControl {
         self.inner.borrow().cancelled
     }
 
-    /// Holds a server permit.
+    /// Holds a server permit. A cancelled read does too, until its worker ends.
     pub(super) fn in_flight(&self) -> bool {
-        let inner = self.inner.borrow();
-        !inner.finished && !inner.cancelled
+        !self.inner.borrow().finished
+    }
+
+    fn of_branch(&self) -> bool {
+        self.wake.scope_id.get() != 0
+    }
+
+    /// The worker of a cancelled read ends. Nobody takes its rows.
+    pub(super) fn end_cancelled(&self) {
+        assert!(self.is_cancelled());
+        self.inner.borrow_mut().finished = true;
+        self.wakes.lock().unwrap().push_back(self.wake);
     }
 
     pub(super) fn complete_ok(&self, snapshot: Snapshot) {
@@ -299,6 +309,7 @@ impl FakeReadControl {
     }
 
     pub(super) fn complete_err(&self, error: io::Error) {
+        self.inner.borrow_mut().finished = true;
         self.inner
             .borrow_mut()
             .events
@@ -474,7 +485,9 @@ pub(super) struct SharedFakeEnv {
     pub(super) start_read_errors: BTreeMap<PathBuf, io::ErrorKind>,
     /// Reads the server admits at once. Unlimited when `None`.
     pub(super) permits: Option<usize>,
-    pub(super) most_in_flight: usize,
+    /// Most permits that open folders ever held together. The root pane reads
+    /// with scope 0 and is not counted.
+    pub(super) most_by_branches: usize,
 }
 
 impl SharedFakeEnv {
@@ -487,6 +500,11 @@ impl SharedFakeEnv {
 
     pub(super) fn in_flight(&self) -> usize {
         self.reads.iter().filter(|read| read.in_flight()).count()
+    }
+
+    pub(super) fn held_by_branches(&self) -> usize {
+        let of_branch = |read: &&FakeReadControl| read.in_flight() && read.of_branch();
+        self.reads.iter().filter(of_branch).count()
     }
 
     pub(super) fn reads_for(&self, path: &Path) -> Vec<FakeReadControl> {
@@ -559,7 +577,7 @@ impl FolderReader for FakeReader {
             wakes: Arc::clone(&env.wakes),
         };
         env.reads.push(ctrl);
-        env.most_in_flight = env.most_in_flight.max(env.in_flight());
+        env.most_by_branches = env.most_by_branches.max(env.held_by_branches());
         Ok(FakeReadHandle { id, inner })
     }
 
@@ -707,6 +725,10 @@ impl BranchFactory for FakeBranchFactory {
             },
         )
     }
+
+    fn reads_held(&self, _: &FolderPath) -> usize {
+        self.env.borrow().held_by_branches()
+    }
 }
 
 /// Convenience helper for building a `RootSnapshot` in tests.
@@ -722,6 +744,7 @@ pub(super) fn ready_root<'a>(
         phase: RootPhase::Ready,
         view,
         source: Some(source),
-        reading_share: false,
+        share: false,
+        share_read: None,
     }
 }

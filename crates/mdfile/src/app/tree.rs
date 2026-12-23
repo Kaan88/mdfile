@@ -78,8 +78,10 @@ use std::time::{Duration, Instant};
 
 use mdfile_core::listing::{
     CompactView, FolderReader, FolderWatcher, Generation, ListingErrorKind, LoadStage, PaneListing,
-    PanePhase, Reachability, WatchStatus,
-    real::{RealFolderReader, RealFolderWatcher, RealPaneListing, real_pane_listing},
+    PanePhase, Reachability, ReaderId, WatchStatus,
+    real::{
+        HeldReads, RealFolderReader, RealFolderWatcher, RealPaneListing, real_pane_listing_held,
+    },
 };
 use mdfile_core::location::{FolderPath, Location};
 use mdfile_core::net::{NetServices, ReachabilityCache};
@@ -88,7 +90,7 @@ use mdfile_core::treelist::{Branch, ListingSource, Projection};
 use mdshared_app::dirlist::BatchOptions;
 
 pub(crate) use validate::IneligibleReason;
-use validate::{lookup_and_validate_child, source_matches_directory};
+use validate::{ValidatedChild, lookup_and_validate_child, source_matches_directory};
 
 const DISCONNECTED_STATUS_TEXT: &str = "Connection lost.";
 const BINDING_MISMATCH_TEXT: &str = "Folder listing did not match the requested directory.";
@@ -98,6 +100,7 @@ const DEFAULT_BRANCH_BATCH_MAX_ENTRIES: usize = 4096;
 
 /// A share admits two blocking operations at once, across every tab and the
 /// address bar. A branch refused by a full lane waits its turn this long.
+/// The limit is also how long reads wait for a closed folder's stuck worker.
 const BUSY_RETRY: Duration = Duration::from_millis(200);
 const BUSY_LIMIT: Duration = Duration::from_secs(15);
 
@@ -182,8 +185,10 @@ pub(crate) struct RootSnapshot<'a> {
     pub(crate) phase: RootPhase,
     pub(crate) view: CompactView,
     pub(crate) source: Option<&'a dyn ListingSource>,
-    /// The root is reading its own folder from a share. Branches let it finish.
-    pub(crate) reading_share: bool,
+    /// Every read of this root and its branches takes one of the server's permits.
+    pub(crate) share: bool,
+    /// The root's own read in progress on a share.
+    pub(crate) share_read: Option<ReaderId>,
 }
 
 impl<'a> RootSnapshot<'a> {
@@ -219,7 +224,8 @@ impl<'a> RootSnapshot<'a> {
             phase,
             view,
             source: Some(source),
-            reading_share: pane.active_read_id().is_some() && pane.is_remote(),
+            share: pane.is_remote(),
+            share_read: pane.active_read_id().filter(|_| pane.is_remote()),
         })
     }
 }
@@ -330,7 +336,7 @@ pub(crate) struct TreeStats {
 /// Injectable factory constructing per-branch [`PaneListing`] instances.
 ///
 /// Production code uses [`RealBranchFactory`], which delegates directly to
-/// [`real_pane_listing`] and the process-wide [`NetServices`]. Tests inject a
+/// [`real_pane_listing_held`] and the process-wide [`NetServices`]. Tests inject a
 /// deterministic fake factory with fake readers, fake watchers, and fake wakes.
 pub(crate) trait BranchFactory {
     type Reader: FolderReader;
@@ -341,11 +347,17 @@ pub(crate) trait BranchFactory {
         &mut self,
         wake: BranchWake,
     ) -> PaneListing<Self::Reader, Self::Watcher, Self::Reachability>;
+
+    /// Permits of `folder`'s server that reads of these branches hold,
+    /// cancelled reads included until their worker ends. That end wakes the
+    /// branch it belonged to.
+    fn reads_held(&self, folder: &FolderPath) -> usize;
 }
 
-/// Production [`BranchFactory`] wired to [`real_pane_listing`] and shared [`NetServices`].
+/// Production [`BranchFactory`] wired to [`real_pane_listing_held`] and shared [`NetServices`].
 pub(crate) struct RealBranchFactory {
     net: NetServices,
+    held: HeldReads,
     batch_options: BatchOptions,
     on_wake: Arc<dyn Fn(BranchWake) + Send + Sync>,
 }
@@ -357,6 +369,7 @@ impl RealBranchFactory {
     ) -> Self {
         Self {
             net,
+            held: HeldReads::default(),
             batch_options: BatchOptions::new().with_max_entries(DEFAULT_BRANCH_BATCH_MAX_ENTRIES),
             on_wake: Arc::new(on_wake),
         }
@@ -379,9 +392,14 @@ impl BranchFactory for RealBranchFactory {
 
     fn create_branch(&mut self, wake: BranchWake) -> RealPaneListing {
         let on_wake = Arc::clone(&self.on_wake);
-        let mut pane = real_pane_listing(&self.net, move || on_wake(wake));
+        let mut pane = real_pane_listing_held(&self.net, self.held.clone(), move || on_wake(wake));
         pane.set_batch_options(self.batch_options);
         pane
+    }
+
+    fn reads_held(&self, folder: &FolderPath) -> usize {
+        let server = self.net.reachability().server_key_for_folder(folder);
+        server.map_or(0, |server| self.held.count(&server))
     }
 }
 
@@ -403,7 +421,8 @@ struct ActiveRoot {
     generation: Generation,
     phase: RootPhase,
     view: CompactView,
-    reading_share: bool,
+    share: bool,
+    share_read: Option<ReaderId>,
 }
 
 enum BranchState<R, W, C>
@@ -456,17 +475,6 @@ where
         matches!(
             &self.state,
             BranchState::Live { pane, .. } if pane.phase().is_loading()
-        )
-    }
-
-    /// Occupies the load limit. On a share every read does, because each one
-    /// takes a permit; a local rescan does not hold up a folder being opened.
-    fn is_loading_or_reads_share(&self) -> bool {
-        matches!(
-            &self.state,
-            BranchState::Live { pane, .. }
-                if pane.phase().is_loading()
-                    || pane.active_read_id().is_some() && pane.is_remote()
         )
     }
 
@@ -553,12 +561,6 @@ where
     }
 }
 
-type FactoryState<F> = BranchState<
-    <F as BranchFactory>::Reader,
-    <F as BranchFactory>::Watcher,
-    <F as BranchFactory>::Reachability,
->;
-
 /// What a branch shows apart from its rows, which announce themselves in remaps.
 fn presentation<R, W, C>(
     pane: &PaneListing<R, W, C>,
@@ -607,18 +609,22 @@ pub(crate) struct TreeRuntime<F: BranchFactory> {
     branches: BTreeMap<PathBuf, FactoryBranch<F>>,
     /// Reverse lookup for O(log n) wake routing by [`BranchId`].
     id_to_path: BTreeMap<BranchId, PathBuf>,
-    /// FIFO queue of admitted `BranchState::Queued` branches waiting for a load slot.
+    /// Branches waiting for their first read, in the order they were opened.
     load_queue: VecDeque<BranchId>,
-    /// Non-`None` when a load slot freed (e.g. via collapse) while `load_queue`
-    /// still has waiting entries.
-    promote_due_at: Option<Instant>,
-    /// Hold every start after a server refused an initial read.
-    busy_until: Option<Instant>,
-    /// Open branches still to read again, in turn and within the load limit.
-    /// Branches on a share never start a read themselves.
+    /// Open branches still to read again. Branches on a share never start a
+    /// read themselves.
     refresh_queue: VecDeque<(BranchId, Refresh)>,
-    /// When a branch in `refresh_queue`, or one about to join it, may start.
-    refresh_due_at: Option<Instant>,
+    /// The server refused a read or is quarantined. Nothing starts before.
+    retry_at: Option<Instant>,
+    /// When [`Self::schedule`] has something to do without any other event.
+    due_at: Option<Instant>,
+    /// The root went from one share read straight into the next, so one branch
+    /// read may go beside it.
+    branch_turn: bool,
+    /// Since when a closed folder's worker holds a permit, and how many such
+    /// workers we no longer wait for.
+    abandoned_since: Option<Instant>,
+    given_up: usize,
     shutdown: bool,
     stats: TreeStats,
 }
@@ -648,10 +654,12 @@ impl<F: BranchFactory> TreeRuntime<F> {
             branches: BTreeMap::new(),
             id_to_path: BTreeMap::new(),
             load_queue: VecDeque::new(),
-            promote_due_at: None,
-            busy_until: None,
             refresh_queue: VecDeque::new(),
-            refresh_due_at: None,
+            retry_at: None,
+            due_at: None,
+            branch_turn: false,
+            abandoned_since: None,
+            given_up: 0,
             shutdown: false,
             stats: TreeStats::default(),
         }
@@ -734,8 +742,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
         }
     }
 
-    /// Earliest timer deadline across all live branches, or an immediate
-    /// promotion deadline when queued branches can now start.
+    /// Earliest timer deadline across all live branches and the scheduler.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         if self.shutdown || self.root.is_none() {
             return None;
@@ -748,10 +755,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
                 BranchState::Queued | BranchState::BindingMismatch => None,
             })
             .min();
-        [branch_min, self.promote_due_at, self.refresh_due_at]
-            .into_iter()
-            .flatten()
-            .min()
+        [branch_min, self.due_at].into_iter().flatten().min()
     }
 
     /// Synchronizes the controller with the active pane's root [`PaneListing`].
@@ -832,8 +836,10 @@ impl<F: BranchFactory> TreeRuntime<F> {
                 generation: root_snap.generation,
                 phase: root_snap.phase,
                 view: root_snap.view.clone(),
-                reading_share: root_snap.reading_share,
+                share: root_snap.share,
+                share_read: root_snap.share_read,
             });
+            self.branch_turn = false;
             update.changed = true;
             update.next_deadline = self.next_deadline();
             return update;
@@ -841,7 +847,13 @@ impl<F: BranchFactory> TreeRuntime<F> {
 
         let mut changed = false;
         if let Some(active) = self.root.as_mut() {
-            active.reading_share = root_snap.reading_share;
+            active.share = root_snap.share;
+            let last = std::mem::replace(&mut active.share_read, root_snap.share_read);
+            if root_snap.share_read.is_none() {
+                self.branch_turn = false;
+            } else if last.is_some() && last != root_snap.share_read {
+                self.branch_turn = true;
+            }
             if active.phase != root_snap.phase {
                 active.phase = root_snap.phase;
                 changed = true;
@@ -858,11 +870,8 @@ impl<F: BranchFactory> TreeRuntime<F> {
         if pruned > 0 {
             changed = true;
         }
-        let started = self.promote_queued_loads(root_source, now);
-        if started > 0 {
-            changed = true;
-        }
-        changed |= self.pump_refreshes(now);
+        let (started, refreshed) = self.schedule(root_source, now);
+        changed |= started > 0 || refreshed;
 
         TreeUpdate {
             changed,
@@ -990,29 +999,8 @@ impl<F: BranchFactory> TreeRuntime<F> {
             return ExpandOutcome::Rejected(ExpandReject::MaxBranchesReached);
         }
 
-        let scope_id = active.scope_id;
-        let view = active.view.clone();
-        let branch_id = self.alloc_branch_id();
-        let (state, busy_since) =
-            self.admit_branch(scope_id, branch_id, &validated.folder, &view, now);
-        let queued = matches!(state, BranchState::Queued);
-
-        self.id_to_path
-            .insert(branch_id, validated.native_path.clone());
-        self.branches.insert(
-            validated.native_path.clone(),
-            BranchSlot {
-                id: branch_id,
-                folder: validated.folder,
-                native_path: validated.native_path,
-                parent_path: parent_native,
-                depth,
-                state,
-                revision: 0,
-                busy_since,
-            },
-        );
-
+        let (branch_id, queued) =
+            self.admit_branch(validated, parent_native, depth, root_source, now);
         ExpandOutcome::Expanded { branch_id, queued }
     }
 
@@ -1036,7 +1024,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
         };
 
         let pruned = self.drop_subtree(&canonical, now);
-        self.refresh_promote_due(now);
+        self.schedule_soon(now);
         TreeUpdate {
             changed: pruned > 0,
             pruned_branches: pruned,
@@ -1077,16 +1065,10 @@ impl<F: BranchFactory> TreeRuntime<F> {
         }
         let _ = self.sync_root(Some(root), now);
 
-        let Some((scope_id, root_folder, root_native, root_phase, view)) =
-            self.root.as_ref().map(|r| {
-                (
-                    r.scope_id,
-                    r.folder.clone(),
-                    r.native_path.clone(),
-                    r.phase,
-                    r.view.clone(),
-                )
-            })
+        let Some((root_folder, root_native, root_phase)) = self
+            .root
+            .as_ref()
+            .map(|r| (r.folder.clone(), r.native_path.clone(), r.phase))
         else {
             return RetryOutcome::Rejected(ExpandReject::NoActiveRoot);
         };
@@ -1168,26 +1150,8 @@ impl<F: BranchFactory> TreeRuntime<F> {
         if self.limits.max_concurrent_loads == 0 {
             return RetryOutcome::Rejected(ExpandReject::MaxBranchesReached);
         }
-        let branch_id = self.alloc_branch_id();
-        let (state, busy_since) =
-            self.admit_branch(scope_id, branch_id, &validated.folder, &view, now);
-        let queued = matches!(state, BranchState::Queued);
-
-        self.id_to_path.insert(branch_id, canonical.clone());
-        self.branches.insert(
-            canonical.clone(),
-            BranchSlot {
-                id: branch_id,
-                folder: validated.folder,
-                native_path: canonical,
-                parent_path,
-                depth,
-                state,
-                revision: 0,
-                busy_since,
-            },
-        );
-
+        let (branch_id, queued) =
+            self.admit_branch(validated, parent_path, depth, root_source, now);
         RetryOutcome::Retried { branch_id, queued }
     }
 
@@ -1243,17 +1207,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
             }
         }
 
-        if let Some(root_source) = root.and_then(|r| r.source)
-            && self.root.is_some()
-        {
-            let started = self.promote_queued_loads(root_source, now);
-            if started > 0 {
-                update.changed = true;
-                update.started_branches += started;
-            }
-        }
-
-        update.changed |= self.pump_refreshes(now);
+        self.schedule_into(&mut update, root, now);
         update.next_deadline = self.next_deadline();
         update
     }
@@ -1316,17 +1270,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
             }
         }
 
-        if let Some(root_source) = root.and_then(|r| r.source)
-            && self.root.is_some()
-        {
-            let started = self.promote_queued_loads(root_source, now);
-            if started > 0 {
-                update.changed = true;
-                update.started_branches += started;
-            }
-        }
-
-        update.changed |= self.pump_refreshes(now);
+        self.schedule_into(&mut update, root, now);
         update.next_deadline = self.next_deadline();
         update
     }
@@ -1353,17 +1297,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
             update.pruned_branches += pruned;
         }
 
-        if let Some(root_source) = root.and_then(|r| r.source)
-            && self.root.is_some()
-        {
-            let started = self.promote_queued_loads(root_source, now);
-            if started > 0 {
-                update.changed = true;
-                update.started_branches += started;
-            }
-        }
-
-        update.changed |= self.pump_refreshes(now);
+        self.schedule_into(&mut update, root, now);
         update.next_deadline = self.next_deadline();
         update
     }
@@ -1379,7 +1313,8 @@ impl<F: BranchFactory> TreeRuntime<F> {
         if self.root.is_none() {
             return update;
         }
-        update.changed |= self.queue_refresh(Refresh::Visible, now);
+        self.queue_refresh(Refresh::Visible);
+        self.schedule_into(&mut update, Some(root), now);
         update.next_deadline = self.next_deadline();
         update
     }
@@ -1395,7 +1330,8 @@ impl<F: BranchFactory> TreeRuntime<F> {
         if self.root.is_none() {
             return update;
         }
-        update.changed |= self.queue_refresh(Refresh::Remote, now);
+        self.queue_refresh(Refresh::Remote);
+        self.schedule_into(&mut update, Some(root), now);
         update.next_deadline = self.next_deadline();
         update
     }
@@ -1434,7 +1370,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
                 pruned += self.drop_subtree(&path, now);
             }
         }
-        self.refresh_promote_due(now);
+        self.schedule_soon(now);
         TreeUpdate {
             changed: pruned > 0,
             pruned_branches: pruned,
@@ -1528,7 +1464,7 @@ impl<F: BranchFactory> TreeRuntime<F> {
 
     // --- Internal helpers ----------------------------------------------------
 
-    fn queue_refresh(&mut self, kind: Refresh, now: Instant) -> bool {
+    fn queue_refresh(&mut self, kind: Refresh) {
         // Parents first: a failed parent takes its queued children with it.
         for path in self.paths_by_depth() {
             let slot = &self.branches[&path];
@@ -1544,29 +1480,64 @@ impl<F: BranchFactory> TreeRuntime<F> {
                 self.refresh_queue.push_back((slot.id, kind));
             }
         }
-        self.pump_refreshes(now)
     }
 
-    /// A share root that is lost or reading goes first. Its children wait.
-    fn root_holds_reads(&self) -> bool {
-        self.root
+    /// Starts every read of a branch: first loads in the order the folders
+    /// were opened, then whatever is to be read again. Returns the first loads
+    /// started and whether anything else changed.
+    ///
+    /// On a share all of them take turns (`max_concurrent_loads` is 1 there),
+    /// and the root goes first: a lost root is waited for, and while it reads
+    /// back to back one branch read goes with each of its reads.
+    fn schedule(&mut self, root_source: &dyn ListingSource, now: Instant) -> (usize, bool) {
+        self.due_at = None;
+        let later = self.queue_due_reads(now);
+        let given_up_at = self.watch_abandoned(now);
+        if self
+            .root
             .as_ref()
-            .is_none_or(|root| root.phase != RootPhase::Ready || root.reading_share)
+            .is_none_or(|r| r.phase != RootPhase::Ready)
+        {
+            // Its next update comes back here.
+            return (0, false);
+        }
+        self.retry_at = self.retry_at.filter(|at| now < *at);
+        let started = self.start_loads(root_source, now);
+        let refreshed = self.start_refreshes(now);
+        self.due_at = later;
+        if !(self.load_queue.is_empty() && self.refresh_queue.is_empty()) {
+            // Anything else that holds a turn wakes us when it ends.
+            self.due_at = [later, self.retry_at, given_up_at]
+                .into_iter()
+                .flatten()
+                .min();
+        }
+        (started, refreshed)
     }
 
-    fn load_slot_free(&self) -> bool {
-        let busy = self
-            .branches
-            .values()
-            .filter(|slot| slot.is_loading_or_reads_share())
-            .count();
-        busy < self.limits.max_concurrent_loads
-            && !self.root.as_ref().is_some_and(|root| root.reading_share)
+    fn schedule_into(
+        &mut self,
+        update: &mut TreeUpdate,
+        root: Option<&RootSnapshot<'_>>,
+        now: Instant,
+    ) {
+        if let Some(source) = root.and_then(|root| root.source) {
+            let (started, refreshed) = self.schedule(source, now);
+            update.changed |= started > 0 || refreshed;
+            update.started_branches += started;
+        }
     }
 
-    /// Start queued refreshes while fewer than the load limit are reading.
-    fn pump_refreshes(&mut self, now: Instant) -> bool {
-        // Parents first, behind whatever already waits.
+    /// Branches went away without a root at hand. Look at the queues next.
+    fn schedule_soon(&mut self, now: Instant) {
+        if !(self.load_queue.is_empty() && self.refresh_queue.is_empty()) {
+            self.due_at = Some(now);
+        }
+    }
+
+    /// Queue the branches that ask for a read by now, parents first, behind
+    /// whatever waits already. Returns when the next one will ask.
+    fn queue_due_reads(&mut self, now: Instant) -> Option<Instant> {
         let mut later: Option<Instant> = None;
         for path in self.paths_by_depth() {
             let slot = &self.branches[&path];
@@ -1581,19 +1552,58 @@ impl<F: BranchFactory> TreeRuntime<F> {
                 _ => {}
             }
         }
-        self.refresh_due_at = None;
-        if self.root_holds_reads() {
-            // Its next update comes back here.
-            return false;
-        }
-        let mut changed = false;
-        while !self.refresh_queue.is_empty()
-            && self.active_reads() < self.limits.max_concurrent_loads
-        {
-            if let Some(at) = self.busy_until.filter(|at| now < *at) {
-                later = Some(later.map_or(at, |old| old.min(at)));
-                break;
+        later
+    }
+
+    fn reads_held(&self) -> usize {
+        self.root
+            .as_ref()
+            .filter(|root| root.share)
+            .map_or(0, |root| self.factory.reads_held(&root.folder))
+    }
+
+    /// Cancelled reads hold their permit until the worker ends, normally at
+    /// once. Returns when we stop waiting for one that does not.
+    fn watch_abandoned(&mut self, now: Instant) -> Option<Instant> {
+        let held = self.reads_held();
+        // A read that just ended may still count as active.
+        let abandoned = held.saturating_sub(self.active_reads());
+        self.given_up = self.given_up.min(held);
+        if abandoned > self.given_up {
+            let until = *self.abandoned_since.get_or_insert(now) + BUSY_LIMIT;
+            if now < until {
+                return Some(until);
             }
+            self.given_up = abandoned;
+        }
+        self.abandoned_since = None;
+        None
+    }
+
+    fn may_read(&self, first_load: bool) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        let limit = self.limits.max_concurrent_loads;
+        if self.retry_at.is_some() {
+            false
+        } else if !root.share {
+            // A rescan does not hold up a folder being opened.
+            let busy = if first_load {
+                self.active_initial_loads()
+            } else {
+                self.active_reads()
+            };
+            busy < limit
+        } else {
+            let held = self.reads_held().saturating_sub(self.given_up);
+            held.max(self.active_reads()) < limit && (root.share_read.is_none() || self.branch_turn)
+        }
+    }
+
+    fn start_refreshes(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        while self.may_read(false) {
             let Some((id, kind)) = self.refresh_queue.pop_front() else {
                 break;
             };
@@ -1607,12 +1617,6 @@ impl<F: BranchFactory> TreeRuntime<F> {
             let BranchState::Live { pane, .. } = &mut slot.state else {
                 continue;
             };
-            if let Some(at) = pane.read_due().filter(|at| now < *at) {
-                // Refused or quarantined a moment ago. So would be the others.
-                self.refresh_queue.push_front((id, kind));
-                later = Some(later.map_or(at, |old| old.min(at)));
-                break;
-            }
             let shown = presentation(pane);
             match kind {
                 Refresh::Visible => pane.refresh_visible(now),
@@ -1622,11 +1626,14 @@ impl<F: BranchFactory> TreeRuntime<F> {
             pane.start_due_read(now);
             slot.revision += u64::from(shown != presentation(pane));
             changed = true;
-            if pane.read_due().is_some() {
+            if let Some(at) = pane.read_due() {
+                // Refused or quarantined. So would be the others.
                 self.refresh_queue.push_front((id, Refresh::Due));
+                self.retry_at = Some(at);
+            } else if pane.active_read_id().is_some() {
+                self.branch_turn = false;
             }
         }
-        self.refresh_due_at = later;
         changed
     }
 
@@ -1671,9 +1678,8 @@ impl<F: BranchFactory> TreeRuntime<F> {
         self.id_to_path.clear();
         self.load_queue.clear();
         self.refresh_queue.clear();
-        self.refresh_due_at = None;
-        self.promote_due_at = None;
-        self.busy_until = None;
+        self.retry_at = None;
+        self.due_at = None;
         for slot in old.values_mut() {
             slot.cancel_and_prepare_drop(now);
         }
@@ -1822,7 +1828,6 @@ impl<F: BranchFactory> TreeRuntime<F> {
             }
         }
 
-        self.refresh_promote_due(now);
         total_pruned
     }
 
@@ -1922,7 +1927,6 @@ impl<F: BranchFactory> TreeRuntime<F> {
             }
         }
 
-        self.refresh_promote_due(now);
         (changed, pruned, freed_load_or_watch)
     }
 
@@ -1951,7 +1955,6 @@ impl<F: BranchFactory> TreeRuntime<F> {
                 changed = true;
             }
         }
-        self.refresh_promote_due(now);
         (changed, pruned)
     }
 
@@ -1999,35 +2002,22 @@ impl<F: BranchFactory> TreeRuntime<F> {
         pruned
     }
 
-    /// Promotes queued branches in FIFO order up to [`TreeLimits::max_concurrent_loads`],
-    /// re-validating each queued branch against its current parent snapshot before
-    /// starting a read.
-    fn promote_queued_loads(&mut self, root_source: &dyn ListingSource, now: Instant) -> usize {
-        let Some((scope_id, root_folder, root_native, root_phase, view)) =
-            self.root.as_ref().map(|r| {
-                (
-                    r.scope_id,
-                    r.folder.clone(),
-                    r.native_path.clone(),
-                    r.phase,
-                    r.view.clone(),
-                )
-            })
-        else {
+    /// Re-validates each queued branch against its parent's current rows
+    /// before its first read.
+    fn start_loads(&mut self, root_source: &dyn ListingSource, now: Instant) -> usize {
+        let Some((scope_id, root_folder, root_native, view)) = self.root.as_ref().map(|r| {
+            (
+                r.scope_id,
+                r.folder.clone(),
+                r.native_path.clone(),
+                r.view.clone(),
+            )
+        }) else {
             return 0;
         };
-        if root_phase != RootPhase::Ready {
-            self.promote_due_at = None;
-            return 0;
-        }
-        if self.busy_until.is_some_and(|at| now < at) {
-            self.refresh_promote_due(now);
-            return 0;
-        }
-        self.busy_until = None;
 
         let mut started = 0;
-        while self.load_slot_free() {
+        while self.may_read(true) {
             let Some(branch_id) = self.load_queue.pop_front() else {
                 break;
             };
@@ -2076,13 +2066,16 @@ impl<F: BranchFactory> TreeRuntime<F> {
 
             let pane = self.start_branch_pane(scope_id, branch_id, &folder, &view, now);
             let busy = refused_as_busy(&pane);
+            if pane.active_read_id().is_some() {
+                self.branch_turn = false;
+            }
             if let Some(slot) = self.branches.get_mut(&path) {
                 if busy {
                     let since = *slot.busy_since.get_or_insert(now);
                     if now.saturating_duration_since(since) < BUSY_LIMIT {
                         // Keep its place. The lane may be full of other panes' work.
                         self.load_queue.push_front(branch_id);
-                        self.busy_until = Some(now + BUSY_RETRY);
+                        self.retry_at = Some(now + BUSY_RETRY);
                         break;
                     }
                 }
@@ -2095,50 +2088,41 @@ impl<F: BranchFactory> TreeRuntime<F> {
             }
         }
 
-        self.refresh_promote_due(now);
         started
     }
 
-    fn refresh_promote_due(&mut self, now: Instant) {
-        if !self.load_queue.is_empty()
-            && self.load_slot_free()
-            && self
-                .root
-                .as_ref()
-                .is_some_and(|r| r.phase == RootPhase::Ready)
-        {
-            self.promote_due_at = Some(self.busy_until.map_or(now, |at| at.max(now)));
-        } else {
-            self.promote_due_at = None;
-        }
-    }
-
-    /// Start an initial read, or queue it behind the load limit or a full
-    /// server lane.
+    /// Queue a branch for its first read, which starts now if it is its turn.
     fn admit_branch(
         &mut self,
-        scope_id: ScopeId,
-        branch_id: BranchId,
-        folder: &FolderPath,
-        view: &CompactView,
+        child: ValidatedChild,
+        parent_path: PathBuf,
+        depth: usize,
+        root_source: &dyn ListingSource,
         now: Instant,
-    ) -> (FactoryState<F>, Option<Instant>) {
-        if self.busy_until.is_some_and(|at| now < at) || !self.load_slot_free() {
-            self.load_queue.push_back(branch_id);
-            return (BranchState::Queued, None);
-        }
-        let pane = self.start_branch_pane(scope_id, branch_id, folder, view, now);
-        if refused_as_busy(&pane) {
-            self.load_queue.push_back(branch_id);
-            self.busy_until = Some(now + BUSY_RETRY);
-            self.promote_due_at = self.busy_until;
-            return (BranchState::Queued, Some(now));
-        }
-        let state = BranchState::Live {
-            pane,
-            ready_generation: None,
-        };
-        (state, None)
+    ) -> (BranchId, bool) {
+        let id = self.alloc_branch_id();
+        let path = child.native_path;
+        self.id_to_path.insert(id, path.clone());
+        self.branches.insert(
+            path.clone(),
+            BranchSlot {
+                id,
+                folder: child.folder,
+                native_path: path.clone(),
+                parent_path,
+                depth,
+                state: BranchState::Queued,
+                revision: 0,
+                busy_since: None,
+            },
+        );
+        self.load_queue.push_back(id);
+        self.schedule(root_source, now);
+        let queued = self
+            .branches
+            .get(&path)
+            .is_some_and(|slot| matches!(slot.state, BranchState::Queued));
+        (id, queued)
     }
 
     fn start_branch_pane(

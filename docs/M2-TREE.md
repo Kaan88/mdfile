@@ -49,12 +49,16 @@ every row index in Details is a projected row; without one it is a row of the
 pane's own listing. A new frame moves selection, cursor and scroll by native
 path, on the Details worker above 256 selected rows. It waits while Details
 still owns the old rows. A press on rows that moved but have not been painted is
-ignored and disarms Enter. When an open folder fails or loses its connection, a
+ignored and disarms Enter. A rescan that leaves every name in its place moves
+nothing: input goes on, and only a changed size, date or attribute asks for a
+paint. Folders over 10,000 items are not compared and count as moved. When an
+open folder fails or loses its connection, a
 cursor inside it moves to the folder without selecting it, so Enter opens
 nothing that nobody chose. A deleted file leaves no cursor, as in Details.
 
 A tab or a Back bookmark stores nested rows by relative path. They return as
 their folders load, unless the user has chosen another row or scrolled since.
+Leaving again before that keeps the ones still missing, cursor included.
 The top row is stored whether it is nested or not: a row of the folder itself
 may only fit at the top once the open folders have their rows again.
 Up to 256 selected rows are restored that way; above that, only the ones in the
@@ -70,14 +74,24 @@ watch once.
 On a share the runtime starts every read of an open folder: the first one, the
 catch-up after its watch starts, the reconnect, live changes and F5. The pane
 only says that a read is due (`PaneListing::set_managed`, `read_due`,
-`start_due_read`). They go one at a time, first loads before the rest, because a
-server admits two operations across the whole process and the pane, other tabs
-and address completion need the other. While the pane itself is reading or has
-lost its connection, its open folders wait, so the folder on screen returns
-first and the open ones follow. A full server is asked again every 200 ms: a
-first load gives up with an error after 15 s, a later read keeps its turn and
-does not use up its one reconnect. During quarantine nothing is read. A share
-folder without a watch is not polled. F5 and focus gain read it.
+`start_due_read`). `TreeRuntime::schedule` is the one place that starts them.
+They go one at a time, first loads before the rest, because a server admits two
+operations across the whole process and the pane, other tabs and address
+completion need the other. A read that was cancelled, as when its folder is
+closed, counts until its worker ends (`HeldReads`), because it still holds its
+permit. A worker that has not ended after 15 s is no longer waited for.
+
+While the pane has lost its connection its open folders wait, so the folder on
+screen returns first and the open ones follow. They also let the pane finish a
+read. When the pane reads again at once, because somebody keeps writing to the
+share, one branch read goes beside each of its reads.
+
+A full server is asked again every 200 ms: a first load gives up with an error
+after 15 s, a later read keeps its turn and does not use up its one reconnect.
+During quarantine nothing is read. A folder whose own read timed out shows its
+message until F5. A folder that nobody has tried yet shows that the server
+cannot be reached and is read once the quarantine is over. A share folder
+without a watch is not polled. F5 and focus gain read it.
 
 Accessibility: the list is a tree and rows are tree items with level, expanded
 state and Expand/Collapse actions. Positions count all visible rows, as in
@@ -88,8 +102,8 @@ Details, because the Windows adapter reads the set size from the container.
 
 `routing/tabs_live/tree.rs` drives the production router, painter, workers and
 session store on temporary folders. `details/tree_live_tests.rs` covers rows in
-every branch state, `app/tree/tests.rs` the runtime with fake readers, including a slow share that
-drops and returns. Two of
+every branch state, `app/tree/tests.rs` the runtime with fake readers, including a slow share with
+a real root listing that is driven by wakes and deadlines alone. Two of
 them need a drive letter and report a skip elsewhere: drive retirement, and
 permits and quarantine on a drive classified as a share. No real share, UIA
 client, physical mouse or IME was used.

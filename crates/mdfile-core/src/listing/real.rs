@@ -46,12 +46,54 @@ pub fn real_pane_listing(
     net: &NetServices,
     wake: impl Fn() + Send + Sync + 'static,
 ) -> RealPaneListing {
+    real_pane_listing_held(net, HeldReads::default(), wake)
+}
+
+/// As [`real_pane_listing`]. `held` counts its share reads with those of the
+/// owner's other listings.
+pub fn real_pane_listing_held(
+    net: &NetServices,
+    held: HeldReads,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> RealPaneListing {
     let wake: WakeFn = Arc::new(wake);
     let reader_wake = Arc::clone(&wake);
     let watcher_wake = wake;
-    let reader = RealFolderReader::with_net(net.clone(), move || reader_wake());
+    let mut reader = RealFolderReader::with_net(net.clone(), move || reader_wake());
+    reader.held = held;
     let watcher = RealFolderWatcher::with_net(net.clone(), move || watcher_wake());
     PaneListing::with_reachability(reader, watcher, net.reachability().clone())
+}
+
+/// Share reads of one owner whose worker has not ended. A cancelled read counts
+/// until then, because it still holds a permit of its server.
+#[derive(Clone, Default)]
+pub struct HeldReads(Arc<Mutex<Vec<ServerKey>>>);
+
+impl HeldReads {
+    pub fn count(&self, server: &ServerKey) -> usize {
+        let lane = server.lane();
+        let held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        held.iter().filter(|key| **key == lane).count()
+    }
+
+    fn hold(&self, server: &ServerKey) -> HeldRead {
+        let lane = server.lane();
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        held.push(lane.clone());
+        HeldRead(self.clone(), lane)
+    }
+}
+
+struct HeldRead(HeldReads, ServerKey);
+
+impl Drop for HeldRead {
+    fn drop(&mut self) {
+        let mut held = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = held.iter().position(|key| *key == self.1) {
+            held.swap_remove(at);
+        }
+    }
 }
 
 /// Production [`FolderReader`] backed by [`CompactRead::start`] (local) and
@@ -61,6 +103,7 @@ pub fn real_pane_listing(
 pub struct RealFolderReader {
     net: NetServices,
     wake: WakeFn,
+    held: HeldReads,
 }
 
 impl RealFolderReader {
@@ -77,6 +120,7 @@ impl RealFolderReader {
         Self {
             net,
             wake: Arc::new(wake),
+            held: HeldReads::default(),
         }
     }
 
@@ -95,8 +139,9 @@ impl RealFolderReader {
         let (permit, permit_handle) = self
             .net
             .limiter()
-            .try_acquire(Some(server_key), OpKind::FolderRead)
+            .try_acquire(Some(server_key.clone()), OpKind::FolderRead)
             .map_err(|busy| io::Error::new(io::ErrorKind::WouldBlock, busy))?;
+        let held = self.held.hold(&server_key);
 
         let cancel = CancelSignal::new();
         let worker_cancel = cancel.clone();
@@ -114,6 +159,7 @@ impl RealFolderReader {
             RemoteReadWorkerGuard {
                 cancel_scope,
                 permit: Some(permit),
+                held: Some(held),
                 wake: Some(slot_wake),
             }
         });
@@ -174,11 +220,13 @@ impl FolderReader for RealFolderReader {
 ///
 /// Drops in explicit order on the worker thread on every exit path:
 /// 1. [`CancelScopeGuard`] closes the thread cancel handle on the registering thread.
-/// 2. [`ServerPermit`] releases the per-server concurrency slot.
+/// 2. [`ServerPermit`] releases the per-server concurrency slot, and the owner's
+///    [`HeldReads`] forgets it.
 /// 3. `wake` notifies callers that a remote server slot freed.
 struct RemoteReadWorkerGuard {
     cancel_scope: Option<CancelScopeGuard>,
     permit: Option<ServerPermit>,
+    held: Option<HeldRead>,
     wake: Option<WakeFn>,
 }
 
@@ -186,6 +234,7 @@ impl Drop for RemoteReadWorkerGuard {
     fn drop(&mut self) {
         drop(self.cancel_scope.take());
         drop(self.permit.take());
+        drop(self.held.take());
         if let Some(wake) = self.wake.take() {
             wake();
         }

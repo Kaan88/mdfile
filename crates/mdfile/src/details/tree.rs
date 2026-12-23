@@ -32,6 +32,56 @@ pub(crate) struct OpenBranch {
     pub stale: Option<String>,
 }
 
+/// Larger folders count as moved: this runs on the UI thread.
+const COMPARED: usize = 10_000;
+
+impl OpenBranch {
+    /// Whether every row keeps its name and place below an unchanged root, and
+    /// if so, whether anything else about them differs.
+    fn compare(&self, new: &OpenBranch) -> Installed {
+        if self.path != new.path {
+            return Installed::Moved;
+        }
+        if self.key == new.key {
+            return Installed::Same;
+        }
+        let mut same = self.stale == new.stale;
+        match (&self.content, &new.content) {
+            (Content::Loading, Content::Loading) => {}
+            (Content::Failed(old), Content::Failed(new)) => same &= old == new,
+            (Content::Listed(old), Content::Listed(new))
+                if old.len() == new.len() && new.len() <= COMPARED =>
+            {
+                for row in 0..new.len() {
+                    let (Some(a), Some(b)) = (old.entry(row), new.entry(row)) else {
+                        return Installed::Moved;
+                    };
+                    if a.name != b.name || a.kind != b.kind {
+                        return Installed::Moved;
+                    }
+                    same &= (a.size, a.modified, a.created, a.attributes)
+                        == (b.size, b.modified, b.created, b.attributes);
+                }
+            }
+            _ => return Installed::Moved,
+        }
+        if same {
+            Installed::Same
+        } else {
+            Installed::Redraw
+        }
+    }
+}
+
+/// What installing branches did to the rows on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Installed {
+    Same,
+    /// Every row is where it was. Something else about one changed.
+    Redraw,
+    Moved,
+}
+
 pub(crate) struct Frame {
     root: PathBuf,
     generation: Generation,
@@ -406,40 +456,65 @@ impl Details {
         self.tree.toggle.take()
     }
 
-    /// Mount the runtime's branches under the pane's current rows. Returns
-    /// whether any row may have moved. The caller waits out `blocks_listing`.
+    /// Mount the runtime's branches under the pane's current rows. The caller
+    /// waits out `blocks_listing`.
     pub fn install_branches(
         &mut self,
         pane: &RealPaneListing,
         branches: Vec<OpenBranch>,
         by_user: bool,
-    ) -> bool {
+    ) -> Installed {
         let (Some(rows), Some(folder)) = (
             pane.listing(),
             pane.content_location().and_then(|l| l.as_folder()),
         ) else {
-            return false;
+            return Installed::Same;
         };
         let current = self
             .tree
             .frame
-            .as_ref()
+            .clone()
             .filter(|f| f.generation == pane.generation());
-        if current.is_some_and(|frame| {
-            frame.branches.len() == branches.len()
-                && frame
-                    .branches
-                    .iter()
-                    .zip(&branches)
-                    .all(|(a, b)| a.path == b.path && a.key == b.key)
-        }) {
-            return self.restore_mark();
+        let change = match &current {
+            Some(frame) if frame.branches.len() == branches.len() => frame
+                .branches
+                .iter()
+                .zip(&branches)
+                .map(|(old, new)| old.compare(new))
+                .max()
+                .unwrap_or(Installed::Same),
+            _ => Installed::Moved,
+        };
+        let known = |frame: &Frame| {
+            let mut pairs = frame.branches.iter().zip(&branches);
+            pairs.all(|(old, new)| old.key == new.key)
+        };
+        if let Some(frame) = current.as_ref().filter(|_| change != Installed::Moved) {
+            if !known(frame) {
+                // Rows, selection, hit boxes and what was painted stay good.
+                self.tree.frame = Some(Arc::new(Frame {
+                    root: frame.root.clone(),
+                    generation: frame.generation,
+                    rows: frame.rows.clone(),
+                    branches: branches.into_iter().map(Arc::new).collect(),
+                    len: frame.len,
+                    root_rows: frame.root_rows.clone(),
+                    status_rows: frame.status_rows.clone(),
+                    open: frame.open,
+                }));
+            }
+            return if self.restore_mark() {
+                Installed::Moved
+            } else {
+                change
+            };
         }
+        let branches = branches.into_iter().map(Arc::new).collect();
         let next = Arc::new(Frame::new(
             folder.to_path_buf(),
             pane.generation(),
             rows.clone(),
-            branches.into_iter().map(Arc::new).collect(),
+            branches,
         ));
         let moved = next.open > 0 || current.is_some_and(|frame| frame.open > 0);
         let painted = self.tree.painted;
@@ -448,7 +523,11 @@ impl Details {
             // The same rows as before. Nobody asks for a new paint.
             self.tree.painted = painted;
         }
-        self.restore_mark() || moved
+        if self.restore_mark() || moved {
+            Installed::Moved
+        } else {
+            Installed::Same
+        }
     }
 
     /// The pane's own rows changed. Keep the open folders below them.
@@ -550,7 +629,11 @@ impl Details {
             if value.iter().nth(256).is_none() {
                 mark.selected.extend(value.iter().filter_map(name));
             }
-            mark.cursor = value.cursor().map_or(mark.cursor, name);
+            // A saved cursor that still waits for its folder. Leaving moved
+            // the present one to that folder.
+            if mark.cursor.is_none() {
+                mark.cursor = value.cursor().and_then(name);
+            }
             if mark.top.is_none() {
                 let top = self.rows.visible().start;
                 let offset = self.rows.scroll - top as f32 * self.rows.row_h;

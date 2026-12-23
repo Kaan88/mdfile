@@ -81,7 +81,7 @@ impl ServerKey {
 
     // Replacement mappings have independent quarantine, but an abandoned worker
     // still occupies its letter's lane, including the watch registration lane.
-    fn lane(&self) -> Self {
+    pub(crate) fn lane(&self) -> Self {
         if self.0.starts_with("drive:")
             && let Some((drive, _)) = self.0.split_once('@')
         {

@@ -1673,6 +1673,10 @@ where
             self.previous = None;
             self.listing = None;
             self.phase = PanePhase::Failed(ListingError::unreachable(location, reason));
+            if self.managed {
+                // Nobody tried it. Its owner does, once the server may answer.
+                self.read_due = Some(now + views::QUARANTINE_CHECK);
+            }
             return ListingUpdate {
                 changed: true,
                 remaps: Vec::new(),

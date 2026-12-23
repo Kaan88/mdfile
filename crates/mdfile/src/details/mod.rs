@@ -10,7 +10,7 @@ mod paint;
 mod preview;
 mod remap;
 mod tree;
-pub(crate) use tree::{Content, OpenBranch, Toggle};
+pub(crate) use tree::{Content, Installed, OpenBranch, Toggle};
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]

@@ -1285,12 +1285,18 @@ fn remote_quarantine_and_watch_loss_follow_pane_listing_policies() {
         other => panic!("expected quarantined Unreachable, got {other:?}"),
     }
 
-    // Explicit retry after quarantine expires starts a fresh read on `b`.
+    // `b` was never tried, so it is read once the quarantine is over. `a` was
+    // tried and waits for an explicit retry.
+    let _ = rt.poll(Some(&root), at_secs(46));
+    assert_eq!(env.borrow().reads_for(&branch_b).len(), 0);
+    let _ = rt.poll(Some(&root), at_secs(50));
+    assert_eq!(env.borrow().reads_for(&branch_b).len(), 1);
+    assert_eq!(env.borrow().reads_for(&branch_a).len(), 1);
     assert!(matches!(
-        rt.retry_branch(&root, &branch_b, at_secs(50)),
+        rt.retry_branch(&root, &branch_a, at_secs(50)),
         RetryOutcome::Retried { queued: false, .. }
     ));
-    assert_eq!(env.borrow().reads_for(&branch_b).len(), 1);
+    assert_eq!(env.borrow().reads_for(&branch_a).len(), 2);
 }
 
 #[test]
@@ -1653,7 +1659,8 @@ fn root_disconnected_blocks_new_expansions_but_preserves_ready_projection() {
         phase: super::RootPhase::Disconnected,
         view,
         source: Some(&root_snap),
-        reading_share: false,
+        share: false,
+        share_read: None,
     };
     let upd = rt.sync_root(Some(&root_disc), at_ms(30));
     assert!(upd.changed);
@@ -2087,19 +2094,32 @@ fn refresh_reads_open_folders_within_the_load_limit() {
     assert_eq!(reads(), [2, 2, 1]);
 }
 
-/// Folders of one share, a server that takes `read_ms` per read, and a clock.
+type FakePane = PaneListing<
+    super::harness::FakeReader,
+    super::harness::FakeWatcher,
+    super::harness::FakeReachability,
+>;
+
+/// Folders of one share below a real root pane, and a server with two permits
+/// that takes `read_ms` per read. Runs on wakes and deadlines alone: what
+/// nobody asks to be called for does not happen.
 struct Share {
     fx: PreparedTreeFixture,
-    root: mdfile_core::listing::Snapshot,
     env: std::rc::Rc<std::cell::RefCell<super::harness::SharedFakeEnv>>,
+    pane: FakePane,
     rt: TreeRuntime<FakeBranchFactory>,
     names: Vec<String>,
-    generation: Generation,
     read_ms: u64,
-    started: std::collections::HashMap<mdfile_core::listing::ReaderId, u64>,
+    /// Reads of these folders never answer.
+    hung: Vec<PathBuf>,
+    /// A cancelled worker ends this long after the cancel, if at all.
+    cancel_ms: Option<u64>,
+    ends: std::collections::HashMap<mdfile_core::listing::ReaderId, u64>,
     watches: Vec<super::harness::FakeWatchControl>,
+    /// Somebody writes to the root folder this often.
+    root_changes_every: Option<u64>,
+    next_change: u64,
     now: u64,
-    root_reading: bool,
 }
 
 impl Share {
@@ -2109,7 +2129,7 @@ impl Share {
         for name in &names {
             fx.create_dir(&[name]);
         }
-        let (factory, env) = FakeBranchFactory::new();
+        let (mut factory, env) = FakeBranchFactory::new();
         {
             let mut env = env.borrow_mut();
             env.remote_posix = true;
@@ -2118,99 +2138,197 @@ impl Share {
                 env.remote_drives.insert(letter);
             }
         }
+        let pane = super::BranchFactory::create_branch(
+            &mut factory,
+            BranchWake {
+                scope_id: ScopeId(0),
+                branch_id: super::BranchId(0),
+            },
+        );
         let mut rt = TreeRuntime::with_factory(factory, TreeLimits::default());
         rt.set_load_limit(1);
-        Self {
-            root: fx.snapshot(&[], CompactView::default()),
+        let mut share = Self {
             fx,
             env,
+            pane,
             rt,
             names,
-            generation: Generation::from_raw_for_test(1),
             read_ms,
-            started: Default::default(),
+            hung: vec![],
+            cancel_ms: Some(20),
+            ends: Default::default(),
             watches: vec![],
+            root_changes_every: None,
+            next_change: 0,
             now: 0,
-            root_reading: false,
-        }
+        };
+        let root = Location::folder(share.fx.root_folder().clone());
+        share.pane.navigate(root, at_ms(0));
+        // The first read and the catch-up after its watch started.
+        share.run(2 * read_ms + 100);
+        assert!(share.root_ready() && share.pane.active_read_id().is_none());
+        share
     }
 
-    fn with_root<T>(
-        &mut self,
-        f: impl FnOnce(&mut TreeRuntime<FakeBranchFactory>, &RootSnapshot<'_>, Instant) -> T,
-    ) -> T {
-        let mut root = ready_root(
-            self.fx.root_folder(),
-            self.generation,
-            &self.root,
-            CompactView::default(),
-        );
-        root.reading_share = self.root_reading;
-        f(&mut self.rt, &root, at_ms(self.now))
+    fn path(&self, n: usize) -> PathBuf {
+        self.fx.path(&[&self.names[n]])
+    }
+
+    fn root_ready(&self) -> bool {
+        matches!(self.pane.phase(), PanePhase::Ready { .. })
+    }
+
+    fn open(&mut self, n: usize) {
+        let path = self.path(n);
+        self.rt.expand_for_pane(&self.pane, &path, at_ms(self.now));
+        self.settle();
     }
 
     fn open_all(&mut self) {
-        for name in self.names.clone() {
-            let path = self.fx.path(&[&name]);
-            self.with_root(|rt, root, now| rt.expand(root, &path, now));
+        for n in 0..self.names.len() {
+            self.open(n);
         }
     }
 
-    fn step(&mut self, step_ms: u64) {
-        self.now += step_ms;
-        let reads = self.env.borrow().reads.clone();
-        for read in reads.iter().filter(|read| read.in_flight()) {
-            let since = *self.started.entry(read.id).or_insert(self.now);
-            if self.now - since >= self.read_ms {
-                let path = read.path.to_path_buf();
-                let name = path.file_name().unwrap().to_str().unwrap();
-                read.complete_ok(self.fx.snapshot(&[name], read.view.clone()));
+    fn refresh(&mut self) {
+        let root = RootSnapshot::from_pane(&self.pane).unwrap();
+        self.rt.refresh_visible(&root, at_ms(self.now));
+        self.settle();
+    }
+
+    /// Everything that is due at this instant, as the window would do it.
+    fn settle(&mut self) {
+        let now = at_ms(self.now);
+        for turn in 0.. {
+            assert!(turn < 200, "spins at {} ms", self.now);
+            let reads = self.env.borrow().reads.clone();
+            for read in reads.iter().filter(|read| read.in_flight()) {
+                let hangs = self.hung.contains(&read.path.to_path_buf());
+                let end = self.ends.entry(read.id).or_insert(if hangs {
+                    u64::MAX
+                } else {
+                    self.now + self.read_ms
+                });
+                if read.is_cancelled()
+                    && let Some(ms) = self.cancel_ms
+                {
+                    *end = (*end).min(self.now + ms);
+                }
+                if *end <= self.now {
+                    if read.is_cancelled() {
+                        read.end_cancelled();
+                    } else {
+                        let folder = read.path.to_path_buf();
+                        let rel = folder.strip_prefix(self.fx.root_path()).unwrap();
+                        let rel: Vec<_> = rel.iter().map(|part| part.to_str().unwrap()).collect();
+                        read.complete_ok(self.fx.snapshot(&rel, read.view.clone()));
+                    }
+                }
             }
+            let pending = std::mem::take(&mut self.env.borrow_mut().pending_watches);
+            for pending in pending {
+                self.watches.push(pending.finish_ready());
+            }
+            self.watches.retain(|watch| !watch.is_dropped());
+            let wake = self.env.borrow().pop_wake();
+            if let Some(wake) = wake {
+                if wake.scope_id == ScopeId(0) {
+                    self.pane.poll(now);
+                } else {
+                    let root = RootSnapshot::from_pane(&self.pane);
+                    self.rt.poll_wake(wake, root.as_ref(), now);
+                }
+            } else if self.pane.next_deadline().is_some_and(|at| at <= now) {
+                self.pane.poll(now);
+            } else if self.rt.next_deadline().is_some_and(|at| at <= now) {
+                self.rt.poll_for_pane(Some(&self.pane), now);
+            } else {
+                return;
+            }
+            self.rt.sync_root_pane(Some(&self.pane), now);
         }
-        let pending = std::mem::take(&mut self.env.borrow_mut().pending_watches);
-        self.watches
-            .extend(pending.iter().map(|pending| pending.finish_ready()));
-        self.with_root(|rt, root, now| rt.poll(Some(root), now));
     }
 
     fn run(&mut self, ms: u64) {
         let end = self.now + ms;
-        while self.now < end {
-            self.step(50);
+        loop {
+            self.settle();
+            let timers = [self.pane.next_deadline(), self.rt.next_deadline()];
+            let timers = timers.into_iter().flatten().map(|at| {
+                let wait = at - at_ms(0);
+                wait.as_micros().div_ceil(1_000) as u64
+            });
+            let env = self.env.borrow();
+            let reads = env.reads.iter().filter(|read| read.in_flight());
+            let reads = reads.filter_map(|read| self.ends.get(&read.id).copied());
+            let change = self.root_changes_every.map(|_| self.next_change);
+            let next = timers.chain(reads).chain(change).min();
+            drop(env);
+            let Some(next) = next.filter(|next| *next <= end) else {
+                self.now = end;
+                return;
+            };
+            self.now = self.now.max(next);
+            if let Some(every) = self.root_changes_every
+                && self.now >= self.next_change
+            {
+                self.next_change = self.now + every;
+                self.signal(true, false, Signal::Rescan);
+            }
+        }
+    }
+
+    fn signal(&mut self, root: bool, branches: bool, signal: Signal) {
+        for watch in &self.watches {
+            if (watch.wake.scope_id == ScopeId(0) && root)
+                || (watch.wake.scope_id != ScopeId(0) && branches)
+            {
+                watch.emit(signal.clone());
+            }
         }
     }
 
     fn ready(&self) -> usize {
         let ready = Some(BranchStatus::Ready);
-        self.names
-            .iter()
-            .filter(|name| self.rt.branch_status(&self.fx.path(&[name])) == ready)
+        (0..self.names.len())
+            .filter(|n| self.rt.branch_status(&self.path(*n)) == ready)
             .count()
     }
 
-    fn drop_connection(&mut self) {
-        for watch in self.watches.drain(..) {
-            watch.emit(Signal::Lost);
-        }
-        self.step(50);
-        assert_eq!(self.ready(), 0);
+    fn reads(&self, n: usize) -> usize {
+        self.env.borrow().reads_for(&self.path(n)).len()
+    }
+
+    fn root_reads(&self) -> usize {
+        self.env.borrow().reads_for(self.fx.root_path()).len()
+    }
+
+    fn all_reads(&self) -> usize {
+        self.env.borrow().reads.len()
+    }
+
+    fn most_by_branches(&self) -> usize {
+        self.env.borrow().most_by_branches
     }
 }
 
 #[test]
 fn every_open_folder_returns_after_a_dropped_share() {
-    for read_ms in [100, 300, 1_000] {
+    for (read_ms, root_too) in [(100, false), (300, false), (1_000, false), (300, true)] {
         let mut share = Share::new("share-return", 8, read_ms);
         share.open_all();
         share.run(20 * read_ms + 2_000);
         assert_eq!((share.ready(), share.env.borrow().in_flight()), (8, 0));
-        let before = share.env.borrow().reads.len();
-        share.drop_connection();
+        let before = share.all_reads();
+        share.signal(root_too, true, Signal::Lost);
+        share.settle();
+        assert_eq!(share.ready(), 0);
         share.run(29_000);
-        assert_eq!(share.env.borrow().reads.len(), before, "no early probe");
-        share.run(1_000 + 10 * read_ms + 20 * 100);
+        assert_eq!(share.all_reads(), before, "no early probe");
+        share.run(1_000 + 12 * read_ms + 20 * 100);
         assert_eq!(share.ready(), 8, "{read_ms} ms per read");
-        assert_eq!(share.env.borrow().most_in_flight, 1);
+        assert!(share.root_ready());
+        assert_eq!(share.most_by_branches(), 1);
     }
 }
 
@@ -2219,7 +2337,7 @@ fn a_full_server_does_not_use_up_a_reconnect() {
     let mut share = Share::new("share-busy-return", 4, 100);
     share.open_all();
     share.run(5_000);
-    share.drop_connection();
+    share.signal(false, true, Signal::Lost);
     // Other tabs hold both permits long after the reconnect is due.
     share.env.borrow_mut().permits = Some(0);
     share.run(40_000);
@@ -2237,12 +2355,11 @@ fn opening_folders_on_a_share_leaves_one_permit_free() {
     share.open_all();
     share.run(10_000);
     assert_eq!(share.ready(), 6);
-    let env = share.env.borrow();
-    for name in &share.names {
+    for n in 0..6 {
         // The first read and the catch-up after its watch started.
-        assert_eq!(env.reads_for(&share.fx.path(&[name])).len(), 2);
+        assert_eq!(share.reads(n), 2);
     }
-    assert_eq!(env.most_in_flight, 1);
+    assert_eq!(share.most_by_branches(), 1);
 }
 
 #[test]
@@ -2250,33 +2367,122 @@ fn live_changes_on_a_share_take_turns_and_the_root_reads_first() {
     let mut share = Share::new("share-live", 4, 100);
     share.open_all();
     share.run(5_000);
-    let before = share.env.borrow().reads.len();
-    for watch in &share.watches {
-        watch.emit(Signal::Rescan);
-    }
-    share.root_reading = true;
-    share.run(1_000);
-    assert_eq!(share.env.borrow().reads.len(), before, "root still reads");
-    share.root_reading = false;
+    let before = share.all_reads();
+    share.signal(true, false, Signal::Rescan);
+    share.settle();
+    share.signal(false, true, Signal::Rescan);
+    share.run(90);
+    assert_eq!(share.all_reads(), before + 1, "root still reads");
     share.run(2_000);
-    assert_eq!(share.env.borrow().reads.len(), before + 4);
-    assert_eq!(share.env.borrow().most_in_flight, 1);
+    assert_eq!(share.all_reads(), before + 5);
+    assert_eq!(share.most_by_branches(), 1);
+}
+
+#[test]
+fn open_folders_load_while_the_root_keeps_changing() {
+    for (read_ms, every) in [(400, 300), (1_200, 1_000), (100, 300), (300, 1)] {
+        let mut share = Share::new("share-busy-root", 6, read_ms);
+        share.root_changes_every = Some(every);
+        share.next_change = share.now;
+        share.run(3 * read_ms);
+        share.open_all();
+        share.run(20 * (read_ms + every));
+        assert_eq!(share.ready(), 6, "{read_ms} ms, a change every {every}");
+        // F5 and live changes get their turn as well.
+        let before = share.reads(5);
+        share.refresh();
+        share.run(10 * (read_ms + every));
+        assert!(share.reads(5) > before);
+        assert_eq!(share.most_by_branches(), 1);
+        // The folder on screen was not held up.
+        let elapsed = share.now;
+        let root_reads = share.root_reads() as u64;
+        assert!(root_reads * (read_ms + every) + 5 * read_ms >= elapsed);
+    }
+}
+
+#[test]
+fn folders_that_were_never_tried_return_after_a_quarantine() {
+    let mut share = Share::new("share-quarantine", 5, 100);
+    share.hung = vec![share.path(0)];
+    share.open_all();
+    share.run(16_000);
+    let unreachable = |share: &Share, n: usize| {
+        matches!(share.rt.branch_status(&share.path(n)),
+            Some(BranchStatus::Failed(f)) if f.kind == BranchFailureKind::Listing(ListingErrorKind::Unreachable))
+    };
+    // No endless "Loading…" meanwhile, and nothing is read.
+    assert!((1..5).all(|n| unreachable(&share, n)));
+    share.run(28_000);
+    assert!((1..5).all(|n| unreachable(&share, n) && share.reads(n) == 0));
+    let wait = share.rt.next_deadline().unwrap() - at_ms(share.now);
+    assert!((1..=1_000).contains(&wait.as_millis()), "{wait:?}");
+    share.run(3_000);
+    assert_eq!(share.ready(), 4);
+    // The one that timed out was tried. It waits for F5.
+    assert_eq!(share.reads(0), 1);
+    share.hung.clear();
+    share.refresh();
+    share.run(1_000);
+    assert_eq!(share.ready(), 5);
+    assert_eq!(share.most_by_branches(), 1);
+    assert!(share.root_ready());
+}
+
+#[test]
+fn a_closed_folder_keeps_its_permit_until_its_read_ends() {
+    let mut share = Share::new("share-closed", 2, 5_000);
+    share.cancel_ms = Some(700);
+    share.open(0);
+    share.run(100);
+    let path = share.path(0);
+    share.rt.collapse(&path, at_ms(share.now));
+    share.settle();
+    share.open(1);
+    // The root finds the other permit free.
+    share.signal(true, false, Signal::Rescan);
+    share.settle();
+    assert!(share.pane.active_read_id().is_some());
+    assert_eq!(share.reads(1), 0);
+    share.run(12_000);
+    assert_eq!(share.most_by_branches(), 1);
+    assert!(share.reads(1) >= 1);
+    share.run(12_000);
+    assert_eq!(share.ready(), 1);
+}
+
+#[test]
+fn a_worker_that_never_ends_does_not_stop_the_other_folders() {
+    let mut share = Share::new("share-stuck", 5, 100);
+    share.cancel_ms = None;
+    share.hung = vec![share.path(0)];
+    share.open(0);
+    let path = share.path(0);
+    share.rt.collapse(&path, at_ms(share.now));
+    for n in 1..5 {
+        share.open(n);
+    }
+    share.run(14_000);
+    assert_eq!(share.reads(1), 0);
+    share.run(3_000);
+    assert_eq!(share.ready(), 4);
+    assert_eq!(share.most_by_branches(), 2);
 }
 
 #[test]
 fn f5_on_a_failed_share_folder_waits_for_the_server_and_keeps_its_message() {
     let mut share = Share::new("share-f5", 1, 100);
-    let path = share.fx.path(&["d0"]);
+    let path = share.path(0);
     share.open_all();
     let read = share.env.borrow().latest_read_for(&path).unwrap();
     read.complete_err(io::ErrorKind::TimedOut.into());
-    share.step(0);
+    share.settle();
     let failed = share.rt.branch_status(&path);
     assert!(matches!(failed, Some(BranchStatus::Failed(_))));
     // The timeout quarantined the server for 30 s. F5 is kept, not lost.
-    share.with_root(|rt, root, now| rt.refresh_visible(root, now));
+    share.refresh();
     share.run(29_000);
-    assert_eq!(share.env.borrow().reads.len(), 1);
+    assert_eq!(share.reads(0), 1);
     share.env.borrow_mut().permits = Some(0);
     share.run(3_000);
     assert_eq!(share.rt.branch_status(&path), failed);

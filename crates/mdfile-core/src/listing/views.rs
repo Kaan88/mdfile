@@ -7,7 +7,7 @@ const RECONCILE_AFTER: Duration = Duration::from_secs(30);
 /// Between attempts of a managed listing that its server refused.
 const QUEUED_RETRY: Duration = Duration::from_millis(200);
 /// While the server is quarantined. No I/O, only the cache is asked.
-const QUARANTINE_CHECK: Duration = Duration::from_secs(1);
+pub(super) const QUARANTINE_CHECK: Duration = Duration::from_secs(1);
 /// Refusals in a row (about 15 s) before the listing says that it is stale.
 /// It keeps trying.
 const REFUSALS_SHOWN: u8 = 75;
@@ -66,7 +66,8 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
     /// Hand scheduling to an owner of many listings. On a share this listing
     /// then never starts a background scan itself: catch-up after a watch
     /// starts, reconnect, live changes and F5 only set [`Self::read_due`], and
-    /// a refusal by a busy server does not use up the reconnect. A local
+    /// a refusal by a busy server does not use up the reconnect. A first scan
+    /// refused during quarantine fails and stays due. A local
     /// listing whose watch could not be registered is scanned every 30 s.
     pub fn set_managed(&mut self) {
         self.managed = true;

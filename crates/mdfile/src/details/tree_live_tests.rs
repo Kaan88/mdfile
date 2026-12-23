@@ -233,10 +233,37 @@ fn rows_above_the_viewport_do_not_move_what_is_in_view() {
         key: (1, 2),
         ..branch(root.0.join("a"), 1, Content::Loading)
     }];
-    assert!(!d.install_branches(&pane, same, false));
+    assert_eq!(d.install_branches(&pane, same, false), Installed::Same);
     assert!(d.tree.painted);
     install(&mut d, &pane, vec![]);
     assert_eq!(top(&d), before);
+}
+
+#[test]
+fn a_rescan_only_counts_as_moved_when_a_row_moved() {
+    let (root, mut pane, mut d) = setup("tree-rescan");
+    click(&mut d, &mut pane, 6, Mods::default());
+    let c = root.0.join("c");
+    let mut revision = 1;
+    let mut rescan = |d: &mut Details| {
+        d.tree.painted = true;
+        revision += 1;
+        let mut next = branches(&root, listed(&c));
+        next[2].key.1 = revision;
+        let installed = d.install_branches(&pane, next, false);
+        (installed, d.tree.painted)
+    };
+    assert_eq!(rescan(&mut d), (Installed::Same, true));
+    std::fs::write(c.join("two"), [0; 9]).unwrap();
+    assert_eq!(rescan(&mut d), (Installed::Redraw, true));
+    assert_eq!(rescan(&mut d), (Installed::Same, true));
+    std::fs::rename(c.join("two"), c.join("zwei")).unwrap();
+    assert_eq!(rescan(&mut d), (Installed::Moved, false));
+    std::fs::remove_file(c.join("zwei")).unwrap();
+    std::fs::create_dir(c.join("zwei")).unwrap();
+    // Folders sort first.
+    assert_eq!(rescan(&mut d), (Installed::Moved, false));
+    assert_eq!(d.tree_rows_for_test()[4..7], ["0:c+", "1:zwei", "1:one"]);
 }
 
 #[test]

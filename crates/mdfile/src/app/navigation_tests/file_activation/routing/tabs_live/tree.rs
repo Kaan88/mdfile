@@ -507,6 +507,63 @@ fn newer_row_input_wins_over_a_nested_bookmark() {
 }
 
 #[test]
+fn leaving_again_before_folders_load_keeps_the_nested_row_and_its_cursor() {
+    let (fixture, mut app, mut host, calls, base) = start("tree-twice");
+    open(&mut host, &mut app, "0:alpha");
+    let all = rows(&app);
+    let file = fixture.0.join("alpha").join("inner.txt");
+    for how in ["tab", "evicted tab", "back"] {
+        pick(&mut host, &mut app, "1:inner.txt");
+        for _ in 0..3 {
+            if how == "back" {
+                app.navigate(&mut host, folder(base.join_segment("beta")));
+                until_rows(&mut host, &mut app, &["0:notes.txt"]);
+                app.control(&mut host, Control::Back);
+                host.drain_until(&mut app, ready);
+            } else {
+                ctrl(&mut host, &mut app, KeyName::Char('t'), false);
+                assert!(app.home());
+                if how == "evicted tab" {
+                    let deadline = app.window().next_eviction().unwrap();
+                    app.sync_tabs(&mut host, deadline, false);
+                }
+                ctrl(&mut host, &mut app, KeyName::Char('w'), false);
+            }
+        }
+        until(&mut host, &mut app, |app| ready(app) && rows(app) == all);
+        assert_eq!(selected(&app), ["1:inner.txt"], "{how}");
+        assert_eq!(cursor(&app).as_deref(), Some("1:inner.txt"), "{how}");
+        host.event(&mut app, enter());
+        assert_eq!(calls.recv_timeout(STORE_WAIT).unwrap(), file, "{how}");
+        failed_open(&mut host, &mut app);
+    }
+    no_launch(app, calls);
+}
+
+#[test]
+fn a_rescan_that_moves_no_row_does_not_hold_up_input() {
+    let (fixture, mut app, mut host, calls, _) = start("tree-rescan");
+    open(&mut host, &mut app, "0:alpha");
+    pick(&mut host, &mut app, "1:inner.txt");
+    fs::write(fixture.0.join("alpha/inner.txt"), vec![0; 5 << 10]).unwrap();
+    app.tree.refresh(app.pane.as_ref().unwrap(), Instant::now());
+    let end = Instant::now() + Duration::from_secs(5);
+    while !app.details.status_text(app.pane.as_ref()).contains("5 KB") {
+        assert!(Instant::now() < end);
+        step(&mut host, &mut app);
+        std::thread::yield_now();
+    }
+    // Not painted since.
+    assert!(!app.details_disarmed);
+    press(&mut host, &mut app, KeyName::Down);
+    assert_eq!(selected(&app), ["0:beta"]);
+    let inner = at(&app, "1:inner.txt");
+    host.click(&mut app, inner, 1);
+    assert_eq!(selected(&app), ["1:inner.txt"]);
+    no_launch(app, calls);
+}
+
+#[test]
 fn hidden_and_evicted_tabs_hold_no_branches_and_come_back_as_they_were() {
     let (_fixture, mut app, mut host, calls, _) = start("tree-tabs");
     open(&mut host, &mut app, "0:alpha");

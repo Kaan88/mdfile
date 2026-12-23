@@ -3,7 +3,7 @@
 //! other folders keep just the list of folders that were open.
 use super::super::*;
 use super::*;
-use crate::details::{Activation, Content, OpenBranch, Toggle};
+use crate::details::{Activation, Content, Installed, OpenBranch, Toggle};
 use std::collections::{BTreeMap, HashMap};
 
 /// Folders whose open branches are remembered, least recently used first out.
@@ -338,13 +338,13 @@ impl MdfileApp {
         let runtime = self.tree.runtime.as_ref().unwrap();
         // A remap still owns the old rows. The Details timer comes back here.
         if !self.details.blocks_listing() {
-            if self
+            let installed = self
                 .details
-                .install_branches(pane, runtime.open_branches(), by_user)
-            {
-                if !by_user {
-                    self.pages.rows_changed();
-                }
+                .install_branches(pane, runtime.open_branches(), by_user);
+            if installed == Installed::Moved && !by_user {
+                self.pages.rows_changed();
+            }
+            if installed != Installed::Same {
                 cx.request_redraw_all();
             }
             if !runtime.loading() {

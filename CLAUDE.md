@@ -5,8 +5,8 @@ M0, M1 and the finished part of M2 (tabs, lazy restore, Details and Grid, status
 headless Tree projection and renderer) merge into `main` through #35. App code `d32b55e` passed
 `test.ps1` through `windows-ci`: 493 tests, the manual SMB probe ignored. Toolkit pin `c8e3eaee`.
 See [M1 measurements](docs/measurements/m1.md) for the startup misses and the outstanding cold
-boots. Not merged: the command palette (`m2/command-palette`), the live Tree controller
-(`m2/tree-runtime`, `m2/tree-snapshot`) and the thumbnail reader (#31).
+boots. The live Tree view is in ([how it works](docs/M2-TREE.md)). Not merged: the command palette
+(`m2/command-palette`) and the thumbnail reader (#31).
 For `test.ps1` use a temporary profile/settings,
 `MDFILE_NO_STATE=1`, `MDFILE_SKIP_NET_TESTS=1`, `MDFILE_SKIP_DISCOVERY=1`, Cargo offline.
 See README for the preview.**
