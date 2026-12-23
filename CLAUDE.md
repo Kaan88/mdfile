@@ -18,8 +18,13 @@ run, undo and crash recovery (`Engine::resume`), every disk call behind the `Fs`
 engine is **not wired to the window yet**. Rules that cost real bugs: links and placeholder folders
 are never walked into; a directory listing cannot report alternate streams, so ask `stat` before a
 destination that cannot hold them; a verified move also compares attributes and modified time before
-its source may go; when unsure who owns a file, keep it and report it. Tests that need a second or
-a FAT volume use `MDFILE_TEST_SECOND_VOLUME` and `MDFILE_TEST_FAT_VOLUME` (a folder on each).
+its source may go; a source goes only while its flushed copy is held and still the verified one,
+whatever an old journal permits; a recorded identity says who began a file, not who worked in it
+since; journal records number the steps that run, after skipped ones are taken out; removing
+something from a folder moves the folder's date; when unsure who owns a file, keep it and report
+it. FAT32 and exFAT give files no identity: copies work there, moves away from them are refused.
+Tests that need a second or a FAT volume use `MDFILE_TEST_SECOND_VOLUME` and
+`MDFILE_TEST_FAT_VOLUME` (a folder on each); CI makes both (`.github/ci/test-volumes.ps1`).
 Still open: replace, the Recycle Bin, the queue, permanent delete, the clipboard and real
 SMB/USB/power-loss acceptance (PLAN §9, M3 tasks 4-9).
 

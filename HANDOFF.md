@@ -25,10 +25,11 @@ beyond #39, pushing anything else, and every merge still need the owner's word.
 **Next work, in order:**
 
 1. Review task 3 again. Its round 1 findings and task 2's two follow-ups are
-   fixed on `claude/m3-file-operations-tlzx1e`. The moves between two real volumes
-   and the FAT checks need a second volume: `MDFILE_TEST_SECOND_VOLUME` and
-   `MDFILE_TEST_FAT_VOLUME` each name a folder on one. Without them those tests
-   print a line that starts with "skipping".
+   fixed on `claude/m3-file-operations-tlzx1e`, and so are the findings of a review
+   of the engine and the adapter together (2026-12-23). The moves between two real
+   volumes and the FAT checks need volumes of their own. CI attaches them; elsewhere
+   `MDFILE_TEST_SECOND_VOLUME` and `MDFILE_TEST_FAT_VOLUME` each name a folder on
+   one. Without them those tests print a line that starts with "skipping".
 2. Before the engine is wired to the window, call
    `RtlSetProcessPlaceholderCompatibilityMode` or its thread form with
    `PHCM_EXPOSE_PLACEHOLDERS`, or Windows may hide that a file is a placeholder.
@@ -54,7 +55,9 @@ ones become recorded follow-ups.
   and sets `crashed` — every later trait call fails at the door. `disarm()`
   stands in for booting the fresh process; crash-then-inspect tests MUST disarm.
   A `Copied` completion line is NOT proof the bytes survived; the reconciler
-  re-proves recorded copies against live content.
+  re-proves recorded copies against live content. `FakeFs::kill` ends only the
+  process: cached bytes stay visible and are not durable. `tests/interrupted.rs`
+  cuts every scenario both ways at every call.
 - Fingerprint formats diverge by design: fake FNV-64 (tests) vs real BCrypt
   SHA-256 over primary + named streams (format in reads.rs). Never compared
   across implementations.
