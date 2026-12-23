@@ -58,6 +58,10 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         if: steps.earlier.outputs.passed != 'true'
+      - name: volumes for the file operation tests
+        id: volumes
+        if: steps.earlier.outputs.passed != 'true'
+        run: ./.github/ci/test-volumes.ps1 -Folder "$env:RUNNER_TEMP\volumes"
       - name: test.ps1
         id: gate
         if: steps.earlier.outputs.passed != 'true'
@@ -68,3 +72,6 @@ jobs:
       - name: tests that did not run
         if: ${{ !cancelled() && steps.gate.outcome != 'skipped' }}
         run: ./.github/ci/skipped-tests.ps1 -TestLog "$env:RUNNER_TEMP\tests.log"
+      - name: detach the volumes
+        if: ${{ always() && steps.volumes.outcome != 'skipped' }}
+        run: ./.github/ci/test-volumes.ps1 -Folder "$env:RUNNER_TEMP\volumes" -Detach
