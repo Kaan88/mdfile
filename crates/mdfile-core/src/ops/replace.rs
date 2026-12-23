@@ -158,9 +158,14 @@ impl<'a> Planning<'a> {
                 "another of the chosen files replaces the one with this name already".to_string(),
             );
         }
-        // The old file's own capitals. A volume that cannot name a path back has none to give.
+        // The old file's own capitals. A volume that cannot name a path back has none to give,
+        // and a file with two names may answer with the other one.
         let real = self.fs.final_path(destination).ok();
-        let own_name = real.as_deref().and_then(Path::file_name).unwrap_or(name);
+        let own_name = real
+            .as_deref()
+            .and_then(Path::file_name)
+            .filter(|real| folded(Path::new(real)) == folded(Path::new(name)))
+            .unwrap_or(name);
         let old = Replaced {
             path: folder.join(own_name),
             identity: info.identity,

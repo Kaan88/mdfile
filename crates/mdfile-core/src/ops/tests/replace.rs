@@ -1440,3 +1440,46 @@ fn a_later_replace_is_not_about_a_stranger() {
     assert!(!outcome.completed);
     assert_eq!(files(&fake), before);
 }
+
+/// What a later run reads is what was written, with and without identities, and with every
+/// letter that JSON has to escape.
+#[test]
+fn a_replace_step_reads_back_as_it_was_written() {
+    use journal::JournalWriter;
+    let identity = |file| {
+        Some(FileIdentity {
+            volume: VolumeId(7),
+            file,
+        })
+    };
+    let step = |known: bool| Step::Replace {
+        source: "C:/src/a \"b\".txt".into(),
+        source_identity: identity(u128::MAX).filter(|_| known),
+        destination: "D:/dst/é, {x}.txt".into(),
+        parent_identity: identity(2).filter(|_| known),
+        temporary: known.then(|| "D:/dst/~mdfile-0000000a.tmp".into()),
+        old: Replaced {
+            path: "D:/dst/É, {x}.txt".into(),
+            identity: identity(3).filter(|_| known),
+            size: u64::MAX,
+            modified: -5,
+        },
+        backup: "D:/dst/É, {x} (replaced 00000a).txt".into(),
+    };
+    let steps = vec![step(true), step(false)];
+    let moving = Record::Moving {
+        step: 1,
+        from: "D:/dst/É, {x}.txt".into(),
+        to: "D:/dst/É, {x} (replaced 00000a).txt".into(),
+    };
+    let mut fake = fixture();
+    let mut writer = JournalWriter::create(&mut fake, &journal(1), OpKind::Copy, &[], &steps)
+        .expect("it is written");
+    writer.write_now(&mut fake, &moving).expect("it is written");
+    let read: Vec<Record> = read_journal(&mut fake, &journal(1))
+        .expect("it reads")
+        .into_iter()
+        .map(|entry| entry.record)
+        .collect();
+    assert_eq!(read[1..], [Record::Plan { steps }, moving]);
+}
