@@ -32,7 +32,7 @@ use crate::ops::WinFs;
 use crate::ops::reads::{HandleGuard, final_path_of, identity_of_handle, open_query_handle};
 use mdfile_core::ops::fs::{FileIdentity, Fs, VolumeId};
 use mdfile_core::ops::plan::NotRecyclable;
-use mdfile_core::ops::recycle::Room;
+use mdfile_core::ops::recycle::{Measure, Room, unfit};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs::File;
@@ -110,20 +110,25 @@ pub(crate) fn recycle(items: &[Item], shell: Shell) -> Vec<Answer> {
     // Whatever goes wrong before Windows is asked, no item was touched.
     match Apartment::enter() {
         Ok(apartment) => perform(&apartment, items, Rc::new(shell)),
-        Err(code) => vec![failed(code); items.len()],
+        Err(code) => vec![not_asked(code); items.len()],
     }
 }
 
-fn failed(code: HRESULT) -> Answer {
-    not_sent(State::Failed, code)
+fn not_asked(code: HRESULT) -> Answer {
+    without_place(State::NotAsked, code)
 }
 
-fn not_sent(state: State, code: HRESULT) -> Answer {
+fn without_place(state: State, code: HRESULT) -> Answer {
     Answer {
         state,
         code,
         place: Vec::new(),
     }
+}
+
+/// A code that says that something did not happen.
+fn failure(performed: HRESULT) -> HRESULT {
+    if performed < 0 { performed } else { E_ABORT }
 }
 
 fn perform(apartment: &Apartment, items: &[Item], shell: Rc<Shell>) -> Vec<Answer> {
@@ -132,26 +137,26 @@ fn perform(apartment: &Apartment, items: &[Item], shell: Rc<Shell>) -> Vec<Answe
         operation.set_flags(flags).map(|()| operation)
     }) {
         Ok(operation) => operation,
-        Err(code) => return vec![failed(code); items.len()],
+        Err(code) => return vec![not_asked(code); items.len()],
     };
     // Read once for the batch, and less every item that goes.
     let room = Rc::new(Cell::new(None));
     let queued: Vec<Result<Sink, Answer>> = items
         .iter()
         .map(|item| {
-            let shell_item = ShellItem::at(apartment, &item.path).map_err(failed)?;
+            let shell_item = ShellItem::at(apartment, &item.path).map_err(not_asked)?;
             // The shell reads names its own way. What it found must be what was asked for.
             let named = shell_item
                 .path()
                 .filter(|found| is_name_of(found, &item.path))
-                .ok_or_else(|| not_sent(State::Misread, 0))?;
+                .ok_or_else(|| without_place(State::Misread, E_ABORT))?;
             #[cfg(test)]
             if !same_path(&named, &item.path) {
                 println!("the shell calls it {}", String::from_utf16_lossy(&named));
             }
             let sink = Sink::new(Some(Target::new(item, named, &room)), &shell);
             // SAFETY: a live sink; the operation keeps a reference of its own.
-            unsafe { operation.delete(&shell_item, sink.0) }.map_err(failed)?;
+            unsafe { operation.delete(&shell_item, sink.0) }.map_err(not_asked)?;
             Ok(sink)
         })
         .collect();
@@ -235,8 +240,17 @@ impl Target {
         if !shell.how.measures() {
             return Ok(());
         }
+        let refused = |why| match why {
+            NotRecyclable::TooLarge { .. } | NotRecyclable::NoRoom { .. } => State::NoRoom,
+            NotRecyclable::BinOff | NotRecyclable::NoBin => State::WouldBePermanent,
+            _ => State::Unchecked,
+        };
+        // Before it is opened: nothing here may make a cloud service fetch a file.
+        if let Some(why) = unfit(&info) {
+            return Err(refused(why));
+        }
         // What goes on in a folder nobody can hold off. The margin in the room is for that.
-        if !info.is_dir() && info.reparse.is_none() {
+        if !info.is_dir() {
             let held = hold(&path)?;
             if identity_of_handle(held.as_raw_handle()) != Some(wanted) {
                 return Err(State::Exchanged);
@@ -244,16 +258,12 @@ impl Target {
             *self.held.borrow_mut() = Some(held);
             info = still(disk)?;
         }
-        let refused = |why| match why {
-            NotRecyclable::TooLarge { .. } | NotRecyclable::NoRoom { .. } => State::NoRoom,
-            NotRecyclable::BinOff | NotRecyclable::NoBin => State::WouldBePermanent,
-            _ => State::Unchecked,
-        };
         let mut room = match self.room.get() {
             Some(room) => room,
             None => Room::of(disk, &path, wanted.volume).map_err(refused)?,
         };
-        let taken = room.take(disk, &path, &info, &mut || (shell.moving)());
+        let mut moving = || (shell.moving)();
+        let taken = room.take(disk, &path, &info, Measure::WithStreams, &mut moving);
         self.room.set(Some(room));
         taken.map(|_| ()).map_err(refused)
     }
@@ -278,6 +288,8 @@ fn hold(path: &Path) -> Result<File, State> {
 struct Seen {
     /// Something was stopped, with why.
     stopped: Option<State>,
+    /// Windows was let at the item.
+    let_at_it: bool,
     /// The result for the item, and its path in the bin if there is one.
     done: Option<(HRESULT, Option<Vec<u16>>)>,
     /// A result came for something else.
@@ -286,11 +298,7 @@ struct Seen {
 
 impl Seen {
     fn answer(self, performed: HRESULT, ended_early: bool) -> Answer {
-        let unclear = |code| Answer {
-            state: State::Unclear,
-            code,
-            place: Vec::new(),
-        };
+        let unclear = |code| without_place(State::Unclear, code);
         match (self.done, self.stopped) {
             _ if self.strayed => unclear(performed),
             (Some((code, Some(place))), _) if code >= 0 => Answer {
@@ -300,21 +308,17 @@ impl Seen {
             },
             // Done, it says, and nothing in the bin: deleted for good, or left alone.
             (Some((code, _)), None) if code >= 0 => unclear(code),
-            (done, Some(state)) => Answer {
-                state,
-                code: done.map_or(performed, |(code, _)| code),
-                place: Vec::new(),
-            },
-            (Some((code, _)), None) => failed(code),
+            (Some((code, _)), Some(State::NotReached)) if code >= 0 => {
+                without_place(State::Interrupted, code)
+            }
+            (Some((code, _)), Some(state)) => without_place(state, code),
+            (None, Some(state)) => without_place(state, failure(performed)),
+            (Some((code, _)), None) => without_place(State::Failed, code),
             // Never heard of, although nothing stopped the batch.
             (None, None) if !ended_early => unclear(performed),
-            // Let through or not, another item's failure came first. The engine looks
-            // before it sends one of these again.
-            (None, None) => Answer {
-                state: State::NotReached,
-                code: performed,
-                place: Vec::new(),
-            },
+            // Another item's failure came first.
+            (None, None) if self.let_at_it => without_place(State::Interrupted, performed),
+            (None, None) => without_place(State::NotReached, failure(performed)),
         }
     }
 }
@@ -428,7 +432,9 @@ unsafe extern "system" fn pre_delete_item(this: Raw, flags: u32, item: Raw) -> H
     } else if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE as u32 == 0 {
         Some(State::WouldBePermanent)
     } else {
-        target.may_go(&sink.shell).err()
+        // Measuring a large folder takes its time, and a cancel may have come meanwhile.
+        let last = || (!(sink.shell.go_on)()).then_some(State::NotReached);
+        target.may_go(&sink.shell).err().or_else(last)
     };
     let mut seen = sink.seen.borrow_mut();
     match stop {
@@ -437,7 +443,10 @@ unsafe extern "system" fn pre_delete_item(this: Raw, flags: u32, item: Raw) -> H
             seen.stopped.get_or_insert(why);
             E_ABORT
         }
-        None => S_OK,
+        None => {
+            seen.let_at_it = true;
+            S_OK
+        }
     }
 }
 
@@ -581,13 +590,28 @@ mod tests {
             state(stopped.clone(), E_ABORT, true),
             State::WouldBePermanent
         );
+        // Whoever reads this has to see that Windows never acted on it.
+        for performed in [S_OK, E_ABORT, -1] {
+            assert!(stopped.clone().answer(performed, true).code < 0);
+        }
+        let cancelled = Seen {
+            stopped: Some(State::NotReached),
+            ..done(S_OK, None)
+        };
+        assert_eq!(state(cancelled, S_OK, true), State::Interrupted);
         // Stopped, and reported as done all the same, without a place.
         let both = Seen {
             done: Some((S_OK, None)),
             ..stopped
         };
-        assert_eq!(state(both, S_OK, true), State::WouldBePermanent);
+        assert_eq!(state(both.clone(), S_OK, true), State::WouldBePermanent);
+        assert_eq!(both.answer(S_OK, true).code, S_OK);
         assert_eq!(state(Seen::default(), S_OK, true), State::NotReached);
+        let let_at_it = Seen {
+            let_at_it: true,
+            ..Seen::default()
+        };
+        assert_eq!(state(let_at_it, E_ABORT, true), State::Interrupted);
         assert_eq!(state(Seen::default(), S_OK, false), State::Unclear);
         let strayed = Seen {
             strayed: true,

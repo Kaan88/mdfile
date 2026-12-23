@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::ops::plan::NotRecyclable;
+use crate::ops::recycle::{Measure, Room};
 use std::collections::BTreeSet;
 
 const ROOM: u64 = 10_000;
@@ -1524,4 +1525,131 @@ fn the_next_job_knows_which_bin_not_to_trust() {
     };
     decisions.trust_bin_again = true;
     assert_eq!(resume(&decisions, 3).recycled, 1);
+}
+
+// ---- the third review of 2026-12-23 ----------------------------------------------------
+
+/// Somebody renames an item right before its turn. That is no reason to mistrust the bin:
+/// only that item is left out.
+#[test]
+fn an_item_renamed_right_before_its_turn_stops_no_other() {
+    let mut fake = fixture();
+    let names = many(&mut fake, 20);
+    fake.bin_does(&names[5], BinTrouble::FindsItRenamed);
+    let outcome = sent(&mut fake, &request_for(&names), 1);
+    assert_eq!(outcome.recycled, 19, "{outcome:?}");
+    assert!(outcome.uncertain.is_empty() && outcome.untrusted_bins.is_empty());
+    assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
+    assert!(
+        outcome.failed[0].reason.contains("renamed"),
+        "{:?}",
+        outcome.failed
+    );
+    assert!(exists(&fake, &format!("{}~", names[5])));
+    let back = undone(&mut fake, 1, 2);
+    assert_eq!((back.restored, back.completed), (19, true), "{back:?}");
+}
+
+/// The same with one that the batch never got to, while the one before it was at fault.
+#[test]
+fn an_item_renamed_while_it_waits_stops_no_other() {
+    let probe = {
+        let mut fake = fixture();
+        let names = many(&mut fake, 8);
+        fake.bin_does(&names[3], BinTrouble::Refuses);
+        sent(&mut fake, &request_for(&names), 1);
+        fake.calls()
+    };
+    let mut met = 0;
+    for at in 1..=probe {
+        let mut fake = fixture();
+        let names = many(&mut fake, 8);
+        fake.bin_does(&names[3], BinTrouble::Refuses);
+        let name = names[6].clone();
+        fake.mutate_at(at, move |fake| {
+            // Nothing happens if it is in the bin by then.
+            let _ = fake.rename_noreplace(Path::new(&name), Path::new(&format!("{name}~")));
+        });
+        let outcome = sent(&mut fake, &request_for(&names), 1);
+        assert!(outcome.uncertain.is_empty(), "{at}: {outcome:?}");
+        assert!(outcome.untrusted_bins.is_empty(), "{at}: {outcome:?}");
+        if exists(&fake, &format!("{}~", names[6])) {
+            met += 1;
+            assert_eq!(outcome.recycled, 6, "{at}: {outcome:?}");
+        }
+    }
+    assert!(met > 0);
+}
+
+/// A folder is refused, asked for again, and then nothing more is heard. What had arrived in
+/// the bin before it is on record, and an undo brings it all back.
+#[test]
+fn an_answer_that_is_missing_takes_no_other_with_it() {
+    for ended in [true, false] {
+        let mut fake = fixture();
+        let names = many(&mut fake, 8);
+        fake.bin_does(&names[4], BinTrouble::FallsSilent { ended });
+        let outcome = sent(&mut fake, &request_for(&names), 1);
+        assert_eq!(fake.batches(), [1, 7], "nothing more is sent");
+        assert_eq!(outcome.recycled, if ended { 5 } else { 4 }, "{outcome:?}");
+        assert_eq!(outcome.uncertain.is_empty(), ended, "{outcome:?}");
+        assert!(names[5..].iter().all(|name| exists(&fake, name)));
+        let back = undone(&mut fake, 1, 2);
+        assert_eq!(back.completed, ended, "{back:?}");
+        assert!(names.iter().all(|name| exists(&fake, name)), "{ended}");
+    }
+}
+
+/// How much a folder weighs: the space on the disk where that is more, and with every stream
+/// in it for the last look.
+#[test]
+fn a_folder_counts_what_it_takes_on_the_disk_and_its_streams() {
+    let weigh = |fake: &mut FakeFs, measure| {
+        let path = Path::new("C:/src/sub");
+        let info = fake.stat(path).expect("it is there");
+        let volume = info.identity.expect("an identity").volume;
+        let mut room = Room::of(fake, path, volume).expect("a bin");
+        room.take(fake, path, &info, measure, &mut || {})
+    };
+    let mut fake = fixture();
+    let plain = weigh(&mut fake, Measure::Listed).expect("it fits");
+    assert_eq!(weigh(&mut fake, Measure::WithStreams), Ok(plain));
+
+    let small = "C:/src/sub/deep/d1.txt";
+    let size = info_of(&fake.tree(), small).size;
+    fake.takes_on_disk(small, 4096);
+    let on_disk = plain - size + 4096;
+    assert_eq!(weigh(&mut fake, Measure::Listed), Ok(on_disk));
+
+    fake.add_stream(small, "extra", vec![1; 100]);
+    fake.add_stream("C:/src/sub/deep", "of a folder", vec![1; 10]);
+    fake.add_stream("C:/src/sub", "its own", vec![1; 1]);
+    assert_eq!(weigh(&mut fake, Measure::Listed), Ok(on_disk + 1));
+    assert_eq!(weigh(&mut fake, Measure::WithStreams), Ok(on_disk + 111));
+
+    fake.add_stream(small, "much", vec![1; ROOM as usize]);
+    assert!(matches!(
+        weigh(&mut fake, Measure::WithStreams),
+        Err(NotRecyclable::TooLarge { .. })
+    ));
+}
+
+/// The owner's word counts for a new job as it does for a resumed one.
+#[test]
+fn a_bin_that_is_trusted_again_gets_the_next_job() {
+    let mut fake = fixture();
+    let volume = info_of(&fake.tree(), "C:/src/sub")
+        .identity
+        .expect("an identity")
+        .volume;
+    let plan = Engine::new(&mut fake)
+        .plan(&recycle_req(&["C:/src/sub"]))
+        .expect("planning works");
+    let decisions = Decisions {
+        untrusted_bins: BTreeSet::from([volume]),
+        trust_bin_again: true,
+        ..Decisions::default()
+    };
+    let outcome = run_plan(&mut fake, &plan, &decisions, 1);
+    assert!(outcome.completed, "{outcome:?}");
 }

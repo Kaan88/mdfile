@@ -293,8 +293,8 @@ impl<'a> Engine<'a> {
         control: &mut dyn JobControl,
     ) -> Result<Outcome, RunError> {
         if plan.kind == super::OpKind::Recycle {
-            let bins = &decisions.untrusted_bins;
-            return super::recycle::execute(self.fs, plan, bins, journal_path, now, control);
+            let blocked = super::recycle::blocked_bins(decisions);
+            return super::recycle::execute(self.fs, plan, blocked, journal_path, now, control);
         }
         let mut steps: Vec<(usize, Step)> = plan.steps.iter().cloned().enumerate().collect();
         let mut outcome = Outcome::default();

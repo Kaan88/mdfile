@@ -339,7 +339,7 @@ fn a_file_that_took_the_name_is_not_recycled() {
     other.identity.file ^= 1;
     let results = handed(How::Guarded, &[other]);
     assert!(
-        matches!(&results[..], [Recycled::Refused(_)]),
+        matches!(&results[..], [Recycled::Stopped(_)]),
         "{results:?}"
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "the new one");
@@ -357,7 +357,7 @@ fn an_unfit_name_ends_the_batch_and_nothing_is_guessed() {
     let results = handed(How::Guarded, &[item(&first), dotted, item(&last)]);
     let [
         Recycled::Done(ticket),
-        Recycled::Refused(_),
+        Recycled::Stopped(_),
         Recycled::NotReached,
     ] = &results[..]
     else {
@@ -473,7 +473,7 @@ fn a_lost_answer_costs_nothing() {
     seed_source_tree(&folder);
     let before = (manifest(&file), manifest(&folder));
     let mut fs = scripted(|items| {
-        let (answers, _) = recycled_here(items.to_vec(), How::Guarded);
+        let (answers, _) = recycled_here(items.to_vec(), How::Guarded, || true);
         // Windows wants to be asked again for the tree, which has a read-only file in it.
         // Its answer to that is lost too.
         for (item, answer) in items.iter().zip(&answers) {
@@ -482,7 +482,7 @@ fn a_lost_answer_costs_nothing() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(300));
-                recycled_here(vec![item.clone()], How::Guarded);
+                recycled_here(vec![item.clone()], How::Guarded, || true);
             }
         }
         // The first item goes alone and is heard of. The two after it are not.
@@ -791,8 +791,12 @@ fn a_folder_goes_whatever_is_in_it() {
         ("an empty folder", |folder| {
             std::fs::create_dir(folder.join("empty")).expect("a folder");
         }),
+        // To a folder of the test's own: if Windows ever followed it, nothing else may go.
         ("a junction", |folder| {
-            junction(&folder.join("link"), &std::env::temp_dir());
+            let target = folder.with_file_name("behind the junction");
+            std::fs::create_dir(&target).expect("a folder");
+            std::fs::write(target.join("stays.txt"), "stays").expect("a file in it");
+            junction(&folder.join("link"), &target);
         }),
         ("all the fixture has", |folder| seed_source_tree(folder)),
     ];
@@ -817,6 +821,8 @@ fn a_folder_goes_whatever_is_in_it() {
         } else {
             stayed.push((what, outcome.failed));
         }
+        let behind = place.at("behind the junction/stays.txt");
+        assert_eq!(gone(&behind), what != "a junction", "the link was followed");
         // It went as a whole or stays as a whole.
         assert_eq!(manifest(&folder), before, "{what}");
     }
@@ -850,7 +856,7 @@ fn a_folder_with_a_read_only_file_is_taken_when_windows_is_asked_again() {
         let mut refusals = 0;
         for _ in 0..8 {
             let before = manifest(&folder);
-            let (answers, _) = recycled_here(vec![asked.clone()], How::Guarded);
+            let (answers, _) = recycled_here(vec![asked.clone()], How::Guarded, || true);
             if answers[0].state == State::Recycled {
                 break;
             }
@@ -870,7 +876,7 @@ fn a_folder_with_a_read_only_file_is_taken_when_windows_is_asked_again() {
 fn a_large_folder_goes_and_is_heard_of_meanwhile() {
     let place = Place::new("large");
     for folder in 0..40 {
-        for file in 0..100 {
+        for file in 0..500 {
             place.write(&format!("folder/{folder}/{file}.txt"), "x");
         }
     }
@@ -882,17 +888,132 @@ fn a_large_folder_goes_and_is_heard_of_meanwhile() {
         file: sent.identity.file,
     };
     let started = Instant::now();
-    let (answers, moves) = recycled_here(vec![asked], How::Guarded);
+    let (answers, moves) = recycled_here(vec![asked], How::Guarded, || true);
+    let whole = started.elapsed();
+    // Ours: one for each folder that is listed and for each entry that is opened.
+    let ours = 41 + 40 + 20_000;
+    let (first, last) = (moves.first().copied(), moves.last().copied());
+    let gaps = moves.windows(2).map(|two| two[1] - two[0]);
+    let after = last.map(|last| whole.saturating_sub(last));
     println!(
-        "4,000 files in 40 folders: {:?}, {moves} signs of life in {:?}",
+        "20,000 files in 40 folders: {:?} in {whole:?}; {} signs of life, {ours} of them our \
+         own; the first after {first:?}, the last {after:?} before the end, and between two at \
+         most {:?}",
         answers[0].state,
-        started.elapsed()
+        moves.len(),
+        gaps.max()
     );
+    let late: Vec<_> = moves.iter().rev().take(5).rev().collect();
+    println!("the last five came at {late:?}");
     let (at_place, ticket) = whereabouts(&sent);
     assert!(!at_place && ticket.is_some());
     place.retrieve(&[sent]);
-    // One for each folder that was measured, at the least.
-    assert!(moves >= 41, "{moves}");
+    assert!(moves.len() >= ours, "{}", moves.len());
+}
+
+/// A cancel that comes while an item is measured keeps that item. Asked before and after each.
+#[test]
+fn a_cancel_while_an_item_is_measured_keeps_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (allowed, went) in [(4, 2), (3, 1), (2, 1), (1, 0), (0, 0)] {
+        let place = Place::new(&format!("cancelled_{allowed}"));
+        let sent = [
+            item(&place.write("f.txt", "a file")),
+            {
+                place.write("folder/in/f.txt", "a folder");
+                item(&place.at("folder"))
+            },
+            item(&place.write("last.txt", "never its turn")),
+        ];
+        let asked = sent
+            .iter()
+            .map(|item| Item {
+                path: wide(&item.path)[..wide(&item.path).len() - 1].to_vec(),
+                volume: item.identity.volume.0,
+                file: item.identity.file,
+            })
+            .collect();
+        let looks = AtomicUsize::new(0);
+        let go_on = move || looks.fetch_add(1, Ordering::Relaxed) < allowed;
+        let (answers, _) = recycled_here(asked, How::Guarded, go_on);
+        let found: Vec<_> = sent.iter().map(whereabouts).collect();
+        place.retrieve(&sent);
+        for (n, (answer, (at_place, ticket))) in answers.iter().zip(&found).enumerate() {
+            assert_eq!(*at_place, n >= went, "{allowed}, {n}: {answer:?}");
+            assert_eq!(ticket.is_some(), n < went, "{allowed}, {n}: {answer:?}");
+            let state = if n < went {
+                State::Recycled
+            } else {
+                State::NotReached
+            };
+            assert_eq!(answer.state, state, "{allowed}, {n}: {answers:?}");
+        }
+    }
+}
+
+/// Asking again for a refused folder goes wrong. What was said about the others stands, and
+/// only the folder's own answer is missing.
+#[test]
+fn what_arrived_before_a_lost_answer_is_not_lost_with_it() {
+    const DENIED: i32 = 0x8027_0021_u32 as i32;
+    let not_sent = HostFault::NotSent("no helper".to_string());
+    let unknown = |ended| HostFault::Unknown {
+        reason: "no answer".to_string(),
+        ended,
+    };
+    for (n, fault) in [not_sent, unknown(true), unknown(false)]
+        .into_iter()
+        .enumerate()
+    {
+        let place = Place::new(&format!("faults_{n}"));
+        let first = place.write("first.txt", "first");
+        let second = place.write("second.txt", "second");
+        place.write("folder/f.txt", "in a folder");
+        let folder = place.at("folder");
+        let last = place.write("last.txt", "last");
+        let (refused, silence) = (item(&folder).identity.file, fault.clone());
+        let mut fs = scripted(move |items| {
+            if items.len() == 1 && items[0].file == refused {
+                return Err(silence.clone());
+            }
+            let before = items.iter().take_while(|item| item.file != refused).count();
+            let (mut answers, _) = recycled_here(items[..before].to_vec(), How::Guarded, || true);
+            for n in before..items.len() {
+                let (state, code) = if n == before {
+                    (State::Failed, DENIED)
+                } else {
+                    (State::NotReached, DENIED)
+                };
+                answers.push(Answer {
+                    state,
+                    code,
+                    place: Vec::new(),
+                });
+            }
+            Ok(answers)
+        });
+        let outcome = deleted(
+            &mut fs,
+            &[&first, &second, &folder, &last],
+            &place.journal(1),
+        );
+        // Whoever is not certain to be gone may still have the folder.
+        let lingers = matches!(fault, HostFault::Unknown { ended: false, .. });
+        let sent = matches!(fault, HostFault::NotSent(_));
+        assert_eq!(
+            outcome.recycled,
+            2 + usize::from(sent),
+            "{fault:?}: {outcome:?}"
+        );
+        assert_eq!(outcome.uncertain.len(), usize::from(lingers), "{outcome:?}");
+        assert!(gone(&first) && gone(&second) && !gone(&folder));
+        assert_eq!(gone(&last), sent, "nothing goes after a silence");
+        assert_eq!(place.tickets(1).len(), outcome.recycled);
+        let back = undone(&mut fs, &place.journal(1), &place.journal(2));
+        assert_eq!(back.restored, outcome.recycled, "{back:?}");
+        assert_eq!(back.completed, !lingers, "{back:?}");
+        assert!(!gone(&first) && !gone(&second) && !gone(&last));
+    }
 }
 
 /// The control for `a_saved_page_and_its_folder_go_one_by_one`: without the flag Windows
@@ -967,8 +1088,12 @@ fn windows_deletes_what_is_larger_than_the_bin_and_stops_when_told() {
     let results = handed(How::Guarded, &items);
     let found: Vec<_> = items.iter().map(|item| whereabouts(item).0).collect();
     place.retrieve(&items);
+    println!("the same with the guard: {results:?}");
     assert_eq!(found, [false, true, true], "{results:?}");
-    assert!(matches!(results[1], Recycled::Refused(_)), "{results:?}");
+    assert!(
+        matches!(results[1], Recycled::Stopped(_) | Recycled::Refused(_)),
+        "{results:?}"
+    );
 }
 
 /// Where Windows draws the line, and that ours is well before it.
@@ -1009,6 +1134,69 @@ fn nothing_that_mdfile_lets_through_is_over_windows_limit() {
         place.retrieve(&[one]);
         let _ = std::fs::remove_file(place.at("one.bin"));
     }
+}
+
+/// How Windows counts a folder against its bin is not known. This says so for one that is
+/// larger on the disk than its content, one whose size is in a stream, and one on each side of
+/// the line; and whatever it does, the guard keeps back all that Windows would destroy.
+#[test]
+fn no_folder_that_mdfile_lets_through_is_over_windows_limit() {
+    let Some(volume) = SpareVolume::take("how large a folder the bin takes") else {
+        return;
+    };
+    volume.set("NukeOnDelete", Some(0));
+    volume.set("MaxCapacity", Some(2));
+    let place = Place::on(&volume.folder, "folders");
+    type Make = fn(&Path);
+    fn fill(folder: &Path, files: usize, bytes: usize) {
+        for n in 0..files {
+            std::fs::write(folder.join(format!("{n}.bin")), vec![b'x'; bytes]).expect("a file");
+        }
+    }
+    let cases: [(&str, bool, Make); 5] = [
+        ("8 files, just under our limit", true, |folder| {
+            fill(folder, 8, 240 << 10)
+        }),
+        ("8 files, just over the bin", false, |folder| {
+            fill(folder, 8, 260 << 10)
+        }),
+        (
+            "700 files of 1,000 bytes, 2.7 MB on the disk",
+            false,
+            |folder| fill(folder, 700, 1_000),
+        ),
+        ("a file with 3 MB in a stream", false, |folder| {
+            fill(folder, 1, 10);
+            std::fs::write(folder.join("0.bin:extra"), vec![b'x'; 3 << 20]).expect("a stream");
+        }),
+        ("3 MB in a stream of the folder itself", false, |folder| {
+            let stream = format!("{}:extra", folder.display());
+            std::fs::write(stream, vec![b'x'; 3 << 20]).expect("a stream");
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (n, (what, fits, make)) in cases.into_iter().enumerate() {
+        for how in [How::Unmeasured, How::Guarded] {
+            let folder = place.at(&format!("{n} {how:?}"));
+            std::fs::create_dir(&folder).expect("a folder");
+            make(&folder);
+            let sent = item(&folder);
+            let results = handed(how, std::slice::from_ref(&sent));
+            let (at_place, ticket) = whereabouts(&sent);
+            println!(
+                "a bin of 2 MB, {what}, {how:?}: at its place: {at_place}, in the bin: {}, \
+                 {results:?}",
+                ticket.is_some()
+            );
+            // Without the guard Windows may do as it likes with the ones that do not fit.
+            let safe = at_place != ticket.is_some();
+            if (how == How::Guarded || fits) && (!safe || ticket.is_some() != fits) {
+                wrong.push(format!("{what}, {how:?}: {results:?}"));
+            }
+            place.retrieve(&[sent]);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// What Windows does with what is in a full bin. Every item is this test's own.

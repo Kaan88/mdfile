@@ -34,7 +34,7 @@ use crate::bin_record::{self, BinRecord, same_path};
 use crate::shell_host::protocol::{Answer, Item, MAX_PATH_UNITS, State};
 #[cfg(test)]
 use crate::shell_host::recycle::How;
-use crate::shell_host::{HostFault, ShellHost};
+use crate::shell_host::{HostFault, ShellHost, again};
 use mdfile_core::ops::bin::{
     Bin, BinFault, BinRoom, BinState, BinTicket, MAX_BATCH, RecycleItem, Recycled,
 };
@@ -46,7 +46,6 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GENERIC_READ, LocalFree, MAX_PATH,
@@ -62,7 +61,6 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
-use windows_sys::Win32::UI::Shell::COPYENGINE_E_ACCESS_DENIED_SRC;
 
 const SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume";
 const POLICIES: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
@@ -91,30 +89,34 @@ impl Recycler {
         match self {
             Recycler::Host(host) => host.recycle(items, go_on),
             #[cfg(test)]
-            Recycler::Here(how) => Ok(recycled_here(items, *how).0),
+            Recycler::Here(how) => Ok(recycled_here(items, *how, || true).0),
             #[cfg(test)]
             Recycler::Scripted(answer) => answer(&items),
         }
     }
 }
 
-/// Have Windows recycle the items on a thread of this process. Also how often it got
-/// further.
+/// Have Windows recycle the items on a thread of this process. Also when it got further.
 #[cfg(test)]
-pub(super) fn recycled_here(items: Vec<Item>, how: How) -> (Vec<Answer>, usize) {
+pub(super) fn recycled_here(
+    items: Vec<Item>,
+    how: How,
+    go_on: impl Fn() -> bool + Send + 'static,
+) -> (Vec<Answer>, Vec<std::time::Duration>) {
     let work = move || {
-        let moves = std::rc::Rc::new(std::cell::Cell::new(0));
+        let started = std::time::Instant::now();
+        let moves = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let count = std::rc::Rc::clone(&moves);
         let shell = crate::shell_host::recycle::Shell {
             disk: std::rc::Rc::new(std::cell::RefCell::new(WinFs::new())),
-            moving: Box::new(move || count.set(count.get() + 1)),
-            go_on: Box::new(|| true),
+            moving: Box::new(move || count.borrow_mut().push(started.elapsed())),
+            go_on: Box::new(go_on),
             how,
         };
         let answers = crate::shell_host::recycle::recycle(&items, shell);
         // For the log, when a test fails or looks into what Windows does.
         println!("Windows, {how:?}: {}", said(&answers));
-        (answers, moves.get())
+        (answers, moves.take())
     };
     std::thread::spawn(work).join().expect("no panic")
 }
@@ -161,6 +163,8 @@ impl Bin for WinFs {
             })
             .collect();
         let sendable = sent.len();
+        // An item that was asked for again, and that nothing was heard of since.
+        let mut silent = None;
         let answers = if sent.is_empty() {
             Vec::new()
         } else {
@@ -173,27 +177,14 @@ impl Bin for WinFs {
                 }
             };
             let mut answers = recycler.recycle(sent.clone(), go_on).map_err(as_fault)?;
-            // See `AGAIN_AFTER`. The items behind it were not reached; the engine sends them.
-            let refused = answers.iter().position(|answer| {
-                answer.state == State::Failed && answer.code == COPYENGINE_E_ACCESS_DENIED_SRC
-            });
-            if let Some(index) = refused.filter(|index| is_folder(&items[*index].path)) {
-                for pause in AGAIN_AFTER {
-                    std::thread::sleep(pause);
-                    if !go_on() {
-                        break;
-                    }
-                    let again = vec![sent[index].clone()];
-                    let answer = recycler.recycle(again, go_on).map_err(as_fault)?;
-                    let Some(answer) = answer.into_iter().next() else {
-                        break;
-                    };
-                    let still = answer.code == COPYENGINE_E_ACCESS_DENIED_SRC;
-                    answers[index] = answer;
-                    if !still {
-                        break;
-                    }
-                }
+            // The items behind it were not reached; the engine sends them.
+            if let Some(index) =
+                again::refused(&answers).filter(|index| is_folder(&items[*index].path))
+            {
+                let asked = again::ask(&mut answers[index], &again::PAUSES, go_on, |go_on| {
+                    recycler.recycle(vec![sent[index].clone()], go_on)
+                });
+                silent = asked.err().map(|no_answer| (index, no_answer));
             }
             answers
         };
@@ -201,12 +192,19 @@ impl Bin for WinFs {
         let mut results: Vec<Recycled> = items
             .iter()
             .zip(answers)
-            .map(|(item, answer)| self.outcome(item, answer))
+            .enumerate()
+            .map(|(index, (item, answer))| match &silent {
+                Some((of, no_answer)) if *of == index => Recycled::NoAnswer {
+                    reason: no_answer.reason.clone(),
+                    ended: no_answer.ended,
+                },
+                _ => self.outcome(item, answer),
+            })
             .collect();
         for index in sendable..items.len() {
             results.push(if index == sendable && all_done {
                 let why = "Windows' shell has no way to name it";
-                Recycled::Refused(why.to_string())
+                Recycled::Stopped(why.to_string())
             } else {
                 Recycled::NotReached
             });
@@ -306,16 +304,6 @@ impl Bin for WinFs {
     }
 }
 
-/// Windows says "access denied" to a folder with a read-only file somewhere in it and leaves
-/// it whole. Two seconds later it takes the same folder (each time on Windows Server 2025,
-/// 2026-12-23; why is not known). Without this, no folder with a `.git` in it could be
-/// deleted. The last pause is the one that was seen to do; the shorter ones are a try.
-const AGAIN_AFTER: [Duration; 3] = [
-    Duration::ZERO,
-    Duration::from_millis(300),
-    Duration::from_secs(2),
-];
-
 fn as_fault(fault: HostFault) -> BinFault {
     match fault {
         HostFault::NotSent(reason) => BinFault::NotSent(reason),
@@ -340,32 +328,44 @@ fn same_folder(one: &Path, other: &Path) -> bool {
 impl WinFs {
     /// Turn what Windows said into what is so.
     fn outcome(&mut self, item: &RecycleItem, answer: Answer) -> Recycled {
+        // The helper stopped it, unless Windows calls it done all the same.
+        let stopped = |why: &str| {
+            if answer.code < 0 {
+                Recycled::Stopped(why.to_string())
+            } else {
+                Recycled::Refused(why.to_string())
+            }
+        };
         match answer.state {
             State::Recycled => match self.ticket(item, &answer.place) {
                 Ok(ticket) => Recycled::Done(ticket),
                 Err(why) => Recycled::Unknown(format!("what Windows put in the bin: {why}")),
             },
             State::NotReached => Recycled::NotReached,
-            State::Unclear => Recycled::Unknown(format!(
+            // It is there, and the batch has ended: it may go again. The engine looks too.
+            State::Interrupted
+                if self
+                    .stat_impl(&item.path)
+                    .is_ok_and(|info| info.identity == Some(item.identity)) =>
+            {
+                Recycled::NotReached
+            }
+            State::Unclear | State::Interrupted => Recycled::Unknown(format!(
                 "Windows did not say what became of it ({:#010x})",
                 answer.code
             )),
-            State::WouldBePermanent => {
-                Recycled::Refused("Windows would have deleted it for good".to_string())
+            State::WouldBePermanent => stopped("Windows would have deleted it for good"),
+            // The item was gone from its place before Windows was asked for a yes, so
+            // whatever Windows reports is not about the item.
+            State::Exchanged => Recycled::Stopped("another file has its name now".to_string()),
+            State::Strayed => stopped("Windows would have taken it apart"),
+            State::NoRoom => stopped("the Recycle Bin has no room for it any more"),
+            State::Unchecked => {
+                stopped("it could not be checked against the Recycle Bin right before the delete")
             }
-            State::Exchanged => Recycled::Refused("another file has its name now".to_string()),
-            State::Strayed => Recycled::Refused("Windows would have taken it apart".to_string()),
-            State::NoRoom => {
-                Recycled::Refused("the Recycle Bin has no room for it any more".to_string())
-            }
-            State::Unchecked => Recycled::Refused(
-                "it could not be checked against the Recycle Bin right before the delete"
-                    .to_string(),
-            ),
-            State::InUse => Recycled::Refused("another program has it open".to_string()),
-            State::Misread => {
-                Recycled::Refused("Windows' shell takes its path for another one".to_string())
-            }
+            State::InUse => stopped("another program has it open"),
+            State::Misread => stopped("Windows' shell takes its path for another one"),
+            State::NotAsked => Recycled::Stopped(reason(answer.code)),
             State::Failed => Recycled::Refused(reason(answer.code)),
         }
     }

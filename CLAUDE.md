@@ -29,7 +29,8 @@ it. FAT rejects `FileAttributeTagInfo`, so read attributes from
 `FileBasicInfo`. FAT32 and exFAT give files no identity: copies work there, moves away from them are refused.
 Tests that need a second or a FAT volume use `MDFILE_TEST_SECOND_VOLUME` and
 `MDFILE_TEST_FAT_VOLUME` (a folder on each); CI makes both (`.github/ci/test-volumes.ps1`).
-Still open: replace, the Recycle Bin, the queue, permanent delete, the clipboard and real
+Delete to the Recycle Bin is built and headless ([how](docs/M3-RECYCLE.md)); no Windows run of it has
+been green yet. Still open: replace, the queue, permanent delete, the clipboard and real
 SMB/USB/power-loss acceptance (PLAN §9, M3 tasks 4-9).
 
 ## Read first

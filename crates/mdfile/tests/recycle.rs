@@ -87,7 +87,7 @@ impl Place {
 impl Drop for Place {
     fn drop(&mut self) {
         let mut fs = WinFs::new();
-        for n in 0..10 {
+        for n in 0..40 {
             for entry in read_journal(&mut fs, &self.journal(n)).unwrap_or_default() {
                 if let Record::Recycled { ticket, .. } = entry.record {
                     self.take_out(&ticket);
@@ -261,6 +261,19 @@ fn a_helper_ended_at_any_moment_loses_nothing() {
             .expect("the resume runs");
         drop(fs);
         assert!(outcome.completed, "{within:?}: {outcome:?}");
+        // Only what was still at its place was sent again.
+        assert_eq!(outcome.recycled, SENT - in_bin, "{within:?}: {outcome:?}");
+        let mut again: Vec<usize> = read_journal(&mut WinFs::new(), &place.journal(2))
+            .expect("the journal reads")
+            .into_iter()
+            .filter_map(|entry| match entry.record {
+                Record::RecycleIntent { step, .. } => Some(step),
+                _ => None,
+            })
+            .collect();
+        again.sort_unstable();
+        let left: Vec<usize> = (0..SENT).filter(|n| found[*n].0).collect();
+        assert_eq!(again, left, "{within:?}");
         assert!(paths.iter().all(|path| !path.exists()));
         let back = undone(&mut disk(), &place.journal(2), &place.journal(3));
         assert!(back.completed, "{within:?}: {back:?}");
@@ -272,15 +285,18 @@ fn a_helper_ended_at_any_moment_loses_nothing() {
     assert!(cut_in_the_middle > 0, "no cut fell between two items");
 }
 
-/// A cancel reaches the helper while it works: what it is at is finished, and the rest of
-/// the batch stays.
+/// A cancel reaches the helper while it works on a batch: what it is at is finished, and the
+/// rest of the batch stays. The first item goes alone, so only a run that ends with more than
+/// one and fewer than all in the bin was stopped inside a batch.
 #[test]
 fn a_cancel_stops_the_helper_between_two_items() {
-    struct Cancel(usize);
+    const SENT: usize = 17;
+    /// Says stop as soon as the second item is gone.
+    struct Cancel(Vec<PathBuf>);
     impl JobControl for Cancel {
         fn flow(&mut self) -> Flow {
-            self.0 = self.0.saturating_sub(1);
-            if self.0 == 0 {
+            let gone = self.0.iter().filter(|path| !path.exists()).count();
+            if gone >= 2 {
                 Flow::Cancel
             } else {
                 Flow::Continue
@@ -288,54 +304,50 @@ fn a_cancel_stops_the_helper_between_two_items() {
         }
     }
     let place = Place::temp("cancel");
-    let paths: Vec<PathBuf> = (0..17)
-        .map(|n| place.write(&format!("{n}.txt"), format!("file {n}").as_bytes()))
+    // Folders with something in them, so that a batch takes longer than the time between two
+    // looks.
+    let paths: Vec<PathBuf> = (0..SENT)
+        .map(|n| {
+            for file in 0..60 {
+                place.write(&format!("{n}/{file}.txt"), b"x");
+            }
+            place.path.join(n.to_string())
+        })
         .collect();
     let items: Vec<RecycleItem> = paths.iter().map(|path| item(path)).collect();
-    // The second batch has just been asked for: before it, once for each batch and once or
-    // more while the first one was waited for.
-    let mut asked = 0;
-    let outcome = loop {
-        asked += 1;
+    let mut stopped_inside = false;
+    for round in 0..20 {
+        let journals = (place.journal(2 * round), place.journal(2 * round + 1));
         let mut fs = disk();
         let outcome = Engine::new(&mut fs)
             .execute_request(
                 &request(&paths),
                 &Decisions::default(),
-                &place.journal(asked),
+                &journals.0,
                 Instant::now(),
-                &mut Cancel(asked + 2),
+                &mut Cancel(paths.clone()),
             )
             .expect("a cancel is no error");
-        println!(
-            "cancelled at look {}: {} of 17 went",
-            asked + 2,
-            outcome.recycled
-        );
+        drop(fs);
+        let found: Vec<_> = items.iter().map(whereabouts).collect();
+        let in_bin = found.iter().filter(|(_, ticket)| ticket.is_some()).count();
+        println!("cancelled once two were gone: {in_bin} of {SENT} went");
+        let told_apart = found
+            .iter()
+            .all(|(there, ticket)| *there != ticket.is_some());
+        let back = undone(&mut disk(), &journals.0, &journals.1);
+        assert!(told_apart, "{found:?}");
         assert!(outcome.failed.is_empty(), "{outcome:?}");
         assert!(outcome.uncertain.is_empty(), "{outcome:?}");
-        let found: Vec<_> = items.iter().map(whereabouts).collect();
-        assert!(
-            found
-                .iter()
-                .all(|(there, ticket)| *there != ticket.is_some())
-        );
-        let in_bin = found.iter().filter(|(_, ticket)| ticket.is_some()).count();
         assert_eq!(outcome.recycled, in_bin);
-        if in_bin > 0 {
-            drop(fs);
-            let back = undone(
-                &mut disk(),
-                &place.journal(asked),
-                &place.journal(100 + asked),
-            );
-            assert!(back.completed, "{back:?}");
+        assert!(back.completed, "{back:?}");
+        if in_bin > 1 && in_bin < SENT {
+            assert!(outcome.cancelled && !outcome.completed, "{outcome:?}");
+            stopped_inside = true;
+            break;
         }
-        if outcome.recycled >= 1 || asked == 9 {
-            break outcome;
-        }
-    };
-    assert!(outcome.cancelled && outcome.recycled < 17, "{outcome:?}");
+    }
+    assert!(stopped_inside, "no cancel fell inside a batch");
 }
 
 #[test]
@@ -573,7 +585,10 @@ fn nothing_is_deleted_for_good_when_the_bin_is_too_small() {
     let found: Vec<bool> = items.iter().map(|item| whereabouts(item).0).collect();
     place.retrieve(&items);
     assert_eq!(found, [false, false, true]);
-    assert!(matches!(results[2], Recycled::Refused(_)));
+    assert!(matches!(
+        results[2],
+        Recycled::Stopped(_) | Recycled::Refused(_)
+    ));
 }
 
 /// A volume that has no letter where the item is has its bin all the same.

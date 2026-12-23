@@ -310,6 +310,8 @@ pub struct DirEntry {
     /// built from it reaches the file, so the planner refuses the item by name.
     pub name_is_approximate: bool,
     pub info: FileInfo,
+    /// The bytes that the primary stream takes up on the disk, as the listing says.
+    pub on_disk: u64,
 }
 
 /// A content fingerprint: everything the operation must keep, digested. On the

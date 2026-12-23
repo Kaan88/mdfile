@@ -56,6 +56,8 @@ const MARGIN: (u64, u64) = (64, 64 << 20);
 
 const NO_BIN: &str = "no Recycle Bin can be reached from here";
 const NOWHERE: &str = "it is neither at its place nor in the Recycle Bin";
+/// Nothing is held against the bin then: Windows was never let at the item.
+const LEFT: &str = "it was renamed, moved or saved anew before its turn, and was not deleted";
 const MAY_STILL_GO: &str = "it is at its place, but Windows' helper had it and would not end, \
                             so it may still go to the Recycle Bin";
 
@@ -153,7 +155,7 @@ impl Planner<'_> {
             .entry(volume)
             .or_insert_with(|| Room::of(self.fs, &source, volume));
         let taken = match room {
-            Ok(room) => room.take(self.fs, &source, &info, &mut || {}),
+            Ok(room) => room.take(self.fs, &source, &info, Measure::Listed, &mut || {}),
             Err(why) => Err(why.clone()),
         };
         let size = match taken {
@@ -170,7 +172,7 @@ impl Planner<'_> {
 }
 
 /// Why an item of this kind is not sent, whatever its size.
-fn unfit(info: &FileInfo) -> Option<NotRecyclable> {
+pub fn unfit(info: &FileInfo) -> Option<NotRecyclable> {
     if info.attrs.contains(Attrs::PLACEHOLDER) {
         return Some(NotRecyclable::Placeholder);
     }
@@ -183,18 +185,31 @@ fn unfit(info: &FileInfo) -> Option<NotRecyclable> {
     }
 }
 
-/// Every byte in an item, as it is now. `moving` is called for every folder in it.
+/// How closely a folder is measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Measure {
+    /// By its listings, which cannot say what is in named streams. For the plan and before a
+    /// batch: enough to say no early.
+    Listed,
+    /// Each file is opened for its streams too. For the moment before Windows gets the item.
+    WithStreams,
+}
+
+/// Every byte in an item, as it is now. How Windows counts a folder is not known, so a file
+/// in one counts with its content or with the space it takes on the disk, whichever is more.
+/// `moving` is called as this gets on.
 fn size_of(
     fs: &mut dyn Fs,
     item: &Path,
     info: &FileInfo,
+    measure: Measure,
     moving: &mut dyn FnMut(),
 ) -> Result<u64, NotRecyclable> {
     if !info.is_dir() {
         return Ok(info.size.saturating_add(info.alt_stream_bytes));
     }
     // Links in a folder are not followed: they go along as they are.
-    let mut size = 0u64;
+    let mut size = info.alt_stream_bytes;
     let mut folders = vec![item.to_path_buf()];
     while let Some(folder) = folders.pop() {
         moving();
@@ -214,7 +229,22 @@ fn size_of(
                 },
                 Some(why) => return Err(why),
             }
-            size = size.saturating_add(entry.info.size);
+            size = size.saturating_add(entry.info.size.max(entry.on_disk));
+            // A name that cannot be read opens nothing, so its streams go uncounted.
+            if measure == Measure::WithStreams && !entry.name_is_approximate {
+                moving();
+                match fs.stat(&folder.join(&entry.name)) {
+                    Ok(exact) => size = size.saturating_add(exact.alt_stream_bytes),
+                    // It left meanwhile.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(unclear(&format!(
+                            "has {} in it, which cannot be read: {error}",
+                            entry.name
+                        )));
+                    }
+                }
+            }
             if entry.info.is_dir() {
                 if entry.name_is_approximate {
                     return Err(unclear("has a folder in it whose name cannot be read"));
@@ -266,12 +296,13 @@ impl Room {
         fs: &mut dyn Fs,
         item: &Path,
         info: &FileInfo,
+        measure: Measure,
         moving: &mut dyn FnMut(),
     ) -> Result<u64, NotRecyclable> {
         if let Some(why) = unfit(info) {
             return Err(why);
         }
-        let size = size_of(fs, item, info, moving)?;
+        let size = size_of(fs, item, info, measure, moving)?;
         if size > self.capacity {
             return Err(NotRecyclable::TooLarge {
                 size,
@@ -379,10 +410,19 @@ pub(super) fn classify(
 
 // ---- running -------------------------------------------------------------------
 
+/// The volumes that the caller has nothing sent to.
+pub(super) fn blocked_bins(decisions: &Decisions) -> BTreeSet<VolumeId> {
+    if decisions.trust_bin_again {
+        BTreeSet::new()
+    } else {
+        decisions.untrusted_bins.clone()
+    }
+}
+
 pub(super) fn execute(
     fs: &mut dyn Fs,
     plan: &Plan,
-    untrusted: &BTreeSet<VolumeId>,
+    blocked: BTreeSet<VolumeId>,
     journal_path: &Path,
     now: Instant,
     control: &mut dyn JobControl,
@@ -408,7 +448,7 @@ pub(super) fn execute(
         outcome,
         steps: &plan.steps,
         queue: (0..plan.steps.len()).collect(),
-        blocked: untrusted.clone(),
+        blocked,
         proven: BTreeSet::new(),
         cancelled: false,
         now,
@@ -441,11 +481,7 @@ pub(super) fn resume(
         .map_err(journal_error)?;
     // All that the cut run knew, and what was found since, before anything runs.
     let mut queue = VecDeque::new();
-    let mut blocked = if decisions.trust_bin_again {
-        BTreeSet::new()
-    } else {
-        decisions.untrusted_bins.clone()
-    };
+    let mut blocked = blocked_bins(decisions);
     for (index, step) in found.steps.iter().enumerate() {
         let path = found.working[index].primary_path();
         let record = match (&step.verdict, found.tickets.get(&index)) {
@@ -644,7 +680,7 @@ impl Run<'_> {
                 _ => Room::of(self.fs, source, volume),
             };
             let checked = room.and_then(|mut room| {
-                let taken = room.take(self.fs, source, &info, &mut || {});
+                let taken = room.take(self.fs, source, &info, Measure::Listed, &mut || {});
                 bin = Some((volume, room));
                 taken
             });
@@ -691,12 +727,7 @@ impl Run<'_> {
             }
             Err(BinFault::Unknown { reason, ended }) => {
                 for (index, item, _) in batch {
-                    if ended {
-                        self.settle(index, &item, &reason);
-                    } else {
-                        // Whoever has it may still move it: what a look shows is not final.
-                        self.unknown(index, &item, &reason, false);
-                    }
+                    self.unanswered(index, &item, &reason, ended);
                 }
                 self.give_up(&format!("not sent to the Recycle Bin: {reason}"));
                 return;
@@ -704,6 +735,7 @@ impl Run<'_> {
         };
         // An item the batch did not get to goes again, unless it got to none at all.
         let mut waiting = Vec::new();
+        let mut silent = None;
         let sent = items.len();
         for ((index, item, _), result) in batch.into_iter().zip(results) {
             match result {
@@ -718,8 +750,17 @@ impl Run<'_> {
                 Recycled::Refused(reason) | Recycled::Unknown(reason) => {
                     self.settle(index, &item, &reason);
                 }
+                Recycled::NoAnswer { reason, ended } => {
+                    self.unanswered(index, &item, &reason, ended);
+                    silent = Some(reason);
+                }
+                Recycled::Stopped(reason) => match look_for(self.fs, &item) {
+                    Whereabouts::Nowhere => self.keep(index, &format!("{LEFT} ({reason})")),
+                    found => self.found(index, &item, &reason, found),
+                },
                 Recycled::NotReached => match look_for(self.fs, &item) {
                     Whereabouts::AtPlace => waiting.push(index),
+                    Whereabouts::Nowhere => self.keep(index, LEFT),
                     found => self.found(index, &item, "Windows did not get to it", found),
                 },
             }
@@ -732,6 +773,19 @@ impl Run<'_> {
             for index in waiting.into_iter().rev() {
                 self.queue.push_front(index);
             }
+        }
+        if let Some(reason) = silent {
+            self.give_up(&format!("not sent to the Recycle Bin: {reason}"));
+        }
+    }
+
+    /// It was sent, and no answer came.
+    fn unanswered(&mut self, index: usize, item: &RecycleItem, reason: &str, ended: bool) {
+        if ended {
+            self.settle(index, item, reason);
+        } else {
+            // Whoever has it may still move it: what a look shows is not final.
+            self.unknown(index, item, reason, false);
         }
     }
 
