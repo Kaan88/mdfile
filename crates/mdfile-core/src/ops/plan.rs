@@ -455,6 +455,9 @@ pub enum NotRecyclable {
     Link,
     /// A cloud placeholder, or a folder with one in it: its content is not on this PC.
     Placeholder,
+    /// A folder that a cloud service looks after, or one with such a folder in it.
+    /// Looking into it could make the service fetch what it should show.
+    CloudFolder,
     /// A whole volume.
     Volume,
     /// In a Recycle Bin already.
@@ -477,6 +480,10 @@ impl NotRecyclable {
             NotRecyclable::Link => "it is a link".to_string(),
             NotRecyclable::Placeholder => {
                 "it is, or holds, a cloud file that is not on this PC".to_string()
+            }
+            NotRecyclable::CloudFolder => {
+                "it is, or holds, a cloud service's folder, which mdfile does not look into"
+                    .to_string()
             }
             NotRecyclable::Volume => "it is a whole drive".to_string(),
             NotRecyclable::InTheBin => "it is in a Recycle Bin already".to_string(),
@@ -576,6 +583,9 @@ pub enum ConflictChoice {
 pub struct Decisions {
     pub default: Option<ConflictChoice>,
     pub per_destination: std::collections::BTreeMap<PathBuf, ConflictChoice>,
+    /// For a resumed delete to the Recycle Bin: send more to a drive where an item went
+    /// missing. Without the owner's word nothing goes there.
+    pub trust_bin_again: bool,
 }
 
 impl Decisions {
@@ -725,9 +735,11 @@ impl<'a> Planner<'a> {
     /// Build the plan for one request.
     pub fn plan(&mut self, request: &Request) -> Result<Plan, PlanError> {
         // Names must round-trip the journal losslessly before anything else;
-        // a Rust `String` always does, Windows paths may not.
+        // a Rust `String` always does, Windows paths may not. A delete refuses only the
+        // item itself.
+        let item_by_item = matches!(request, Request::Recycle { .. });
         for source in request.sources() {
-            if !is_lossless_path(&source) {
+            if !item_by_item && !is_lossless_path(&source) {
                 return Err(PlanError::NameNotRepresentable(source));
             }
         }

@@ -33,8 +33,8 @@ pub struct UnknownTable {
 #[repr(C)]
 struct FileOperationTable {
     unknown: UnknownTable,
-    advise: usize,
-    unadvise: usize,
+    advise: unsafe extern "system" fn(Raw, Raw, *mut u32) -> HRESULT,
+    unadvise: unsafe extern "system" fn(Raw, u32) -> HRESULT,
     set_operation_flags: unsafe extern "system" fn(Raw, u32) -> HRESULT,
     set_progress_message: usize,
     set_progress_dialog: usize,
@@ -170,6 +170,22 @@ impl Operation {
     pub fn set_flags(&self, flags: u32) -> Result<(), HRESULT> {
         // SAFETY: a live object and its own call.
         check(unsafe { (self.table().set_operation_flags)(self.0.0.as_ptr(), flags) })
+    }
+
+    /// Have `sink` hear of the whole operation. The number is for [`Self::unadvise`].
+    ///
+    /// # Safety
+    /// As for [`Self::delete`].
+    pub unsafe fn advise(&self, sink: Raw) -> Result<u32, HRESULT> {
+        let mut number = 0;
+        // SAFETY: live objects, the caller vouches for the sink, and a valid place.
+        check(unsafe { (self.table().advise)(self.0.0.as_ptr(), sink, &mut number) })?;
+        Ok(number)
+    }
+
+    pub fn unadvise(&self, number: u32) {
+        // SAFETY: a live object and its own call; it refuses a number it did not give.
+        unsafe { (self.table().unadvise)(self.0.0.as_ptr(), number) };
     }
 
     /// Queue the deletion of `item`, with callbacks for it alone.

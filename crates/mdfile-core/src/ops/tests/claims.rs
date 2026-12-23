@@ -29,6 +29,7 @@ fn per_destination(answers: &[(&str, ConflictChoice)]) -> Decisions {
             .iter()
             .map(|(path, choice)| (PathBuf::from(path), *choice))
             .collect(),
+        ..Decisions::default()
     }
 }
 

@@ -1,14 +1,14 @@
 //! The parent's side: start the helper when it is first needed, ask, and end it when it
 //! does not answer.
 
-use super::protocol::{Answer, Item, Message};
+use super::protocol::{Answer, Item, Message, wait_for_answer};
 use super::{ARGUMENT, IDLE};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::JobObjects::{
@@ -22,8 +22,8 @@ use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, WaitForSingleObjec
 
 /// How long a helper may take to say that it is up.
 const START_WITHIN: Duration = Duration::from_secs(20);
-/// How long one batch may take. Most take well under a second; a bin that has to make
-/// room, a sleeping disk and a scanner can take many.
+/// How long Windows may go without getting any further in a batch. Most batches take well
+/// under a second; a sleeping disk, a scanner and a very large folder can take many.
 const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 /// How long an ended process may take to be gone. A thread that waits for a device in the
 /// kernel goes only when the device answers.
@@ -80,7 +80,7 @@ impl ShellHost {
         })
     }
 
-    /// Change how long one batch may take.
+    /// Change how long Windows may go without getting any further.
     #[doc(hidden)]
     pub fn answer_within(mut self, time: Duration) -> ShellHost {
         self.answer_within = time;
@@ -120,18 +120,16 @@ impl ShellHost {
             self.end();
             return Err(HostFault::NotSent("the helper had ended".to_string()));
         }
-        let reason = match running.answers.recv_timeout(self.answer_within) {
-            Ok(Ok(Message::Recycled { id: to, answers })) if to == id && answers.len() == count => {
+        match wait_for_answer(&running.answers, id, count, self.answer_within) {
+            Ok(answers) => {
                 running.last_used = Instant::now();
-                return Ok(answers);
+                Ok(answers)
             }
-            Ok(Ok(_)) => "Windows' helper answered something else".to_string(),
-            Ok(Err(error)) => format!("Windows' helper broke off: {error}"),
-            Err(RecvTimeoutError::Timeout) => "Windows did not answer in time".to_string(),
-            Err(RecvTimeoutError::Disconnected) => "Windows' helper ended".to_string(),
-        };
-        let ended = self.end();
-        Err(HostFault::Unknown { reason, ended })
+            Err(reason) => {
+                let ended = self.end();
+                Err(HostFault::Unknown { reason, ended })
+            }
+        }
     }
 
     /// End the helper, whatever it is doing. True when it is certain to be gone.
@@ -185,16 +183,20 @@ impl Running {
             let mut next = read(&mut output);
             loop {
                 let last = next.is_err();
+                // More follows on this one without another request.
+                let working = matches!(next, Ok(Message::Working { .. }));
                 if answer.send(next).is_err() || last {
                     return;
                 }
-                let Ok(request) = to_send.recv() else {
-                    return;
+                let sent = if working {
+                    Ok(())
+                } else {
+                    let Ok(request) = to_send.recv() else {
+                        return;
+                    };
+                    input.write_all(&request).and_then(|()| input.flush())
                 };
-                next = input
-                    .write_all(&request)
-                    .and_then(|()| input.flush())
-                    .and_then(|()| read(&mut output));
+                next = sent.and_then(|()| read(&mut output));
             }
         };
         let running = Running {

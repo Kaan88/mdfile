@@ -9,8 +9,8 @@
 use mdfile_core::ops::recover::reconcile;
 use mdfile_core::ops::run::RunAll;
 use mdfile_core::ops::{
-    Bin, BinTicket, Decisions, Engine, Fs, NotRecyclable, Outcome, Plan, Record, RecycleItem,
-    Recycled, Refusal, Request, UndoOutcome, read_journal, undo,
+    Bin, BinState, BinTicket, Decisions, Engine, Fs, NotRecyclable, Outcome, Plan, Record,
+    RecycleItem, Recycled, Refusal, Request, UndoOutcome, read_journal, undo,
 };
 use mdfile_win::ops::WinFs;
 use mdfile_win::shell_host::protocol::{Item, Message};
@@ -545,6 +545,73 @@ fn nothing_is_deleted_for_good_when_the_bin_is_too_small() {
     for ticket in found.into_iter().filter_map(|(_, ticket)| ticket) {
         place.take_out(&ticket);
     }
+}
+
+/// The second volume, mounted in a folder of its own for a while.
+struct Mounted(PathBuf);
+
+impl Mounted {
+    fn new(volume: &Path) -> Option<Mounted> {
+        let drive = volume.to_str().expect("text").get(..3).expect("a drive");
+        let name = Command::new("mountvol").args([drive, "/L"]).output();
+        let name = String::from_utf8_lossy(&name.expect("mountvol runs").stdout).into_owned();
+        let folder = std::env::temp_dir().join(format!("mdfile_mounted_{}", std::process::id()));
+        std::fs::create_dir(&folder).expect("an empty folder");
+        let folder = WinFs::new().final_path(&folder).expect("its real path");
+        let done = Command::new("mountvol")
+            .arg(&folder)
+            .arg(name.trim())
+            .output()
+            .expect("mountvol runs");
+        if !done.status.success() {
+            // It takes an administrator.
+            eprintln!("skipping a volume in a folder: {done:?}");
+            let _ = std::fs::remove_dir(&folder);
+            return None;
+        }
+        Some(Mounted(folder))
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        let _ = Command::new("mountvol").arg(&self.0).arg("/D").output();
+        // Only an empty folder goes this way, and none that still leads to the volume.
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+/// A volume that has no letter where the item is has its bin all the same.
+#[test]
+fn a_volume_mounted_in_a_folder_has_a_bin() {
+    let Some(volume) = spare_volume("a volume in a folder") else {
+        return;
+    };
+    let _one = SETTINGS.lock().unwrap_or_else(|error| error.into_inner());
+    let place = Place::new(&volume, "mounted");
+    let direct = place.write("f.txt", b"by the letter");
+    let Some(mounted) = Mounted::new(&volume) else {
+        return;
+    };
+    let mut path = mounted.0.clone();
+    path.extend(direct.components().skip(2));
+    assert_eq!(item(&path).identity, item(&direct).identity);
+    let mut fs = disk();
+    let by_folder = fs.bin_room(&path).expect("the bin answers");
+    assert_eq!(by_folder, fs.bin_room(&direct).expect("the bin answers"));
+    assert!(matches!(by_folder.state, BinState::Open { .. }));
+
+    // What Windows makes of the path is not known: it has to end in one place or the other.
+    let sent = item(&path);
+    let outcome = deleted(&mut fs, std::slice::from_ref(&path), &place.journal(1));
+    let (at_place, ticket) = whereabouts(&sent);
+    println!("a volume in a folder: at its place: {at_place}, in the bin: {ticket:?}, {outcome:?}");
+    assert!(at_place != ticket.is_some());
+    if let Some(ticket) = ticket {
+        fs.restore(&ticket, &path).expect("back again");
+        let _ = fs.clear_record(&ticket);
+    }
+    assert_eq!(std::fs::read(&direct).unwrap(), b"by the letter");
 }
 
 #[test]

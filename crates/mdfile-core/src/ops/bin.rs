@@ -91,14 +91,16 @@ pub trait Bin: Fs {
     fn bin_room(&mut self, path: &Path) -> io::Result<BinRoom>;
 
     /// Send up to [`MAX_BATCH`] items of one volume, in order, with one result each. The
-    /// first one that fails ends the batch. Nothing is ever deleted for good on purpose.
+    /// first one that fails, or that leaves no item in the bin, ends the batch as far as
+    /// Windows heeds that. Nothing is ever deleted for good on purpose.
     fn recycle(&mut self, items: &[RecycleItem]) -> Result<Vec<Recycled>, BinFault>;
 
     /// Look through the bin for an item that was sent and never heard of again: the one
-    /// with this identity that the bin says came from this path. Read-only.
+    /// with this identity that the bin says came from this path. Read-only. An error when
+    /// the volume at that path is not there or is not the item's own.
     fn find_recycled(&mut self, item: &RecycleItem) -> io::Result<Option<BinTicket>>;
 
-    /// Whether the bin still holds exactly the item the ticket names.
+    /// Whether the bin still holds exactly the item the ticket names. An error as above.
     fn in_bin(&mut self, ticket: &BinTicket) -> io::Result<bool>;
 
     /// Move exactly the item the ticket names to `to`, on the same volume. `AlreadyExists`

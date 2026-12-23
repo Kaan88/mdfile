@@ -2,9 +2,12 @@
 
 use super::protocol::Message;
 use super::{IDLE, recycle};
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::os::windows::io::FromRawHandle;
+use std::rc::Rc;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
@@ -20,6 +23,9 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 const NOT_ASKED: i32 = 2;
 /// The conversation broke off.
 const BROKEN: i32 = 3;
+
+/// How often the parent hears that Windows is getting on with a batch.
+const SAY_EVERY: Duration = Duration::from_secs(1);
 
 /// `PROCESS_BASIC_INFORMATION`, of which only the parent is of interest.
 #[repr(C)]
@@ -44,7 +50,7 @@ unsafe extern "system" {
 }
 
 pub(super) fn serve() -> i32 {
-    let Some((mut input, mut output)) = pipes_of_the_parent() else {
+    let Some((mut input, output)) = pipes_of_the_parent() else {
         return NOT_ASKED;
     };
     // SAFETY: plain flags, and an empty terminated string, which takes the current folder
@@ -70,15 +76,25 @@ pub(super) fn serve() -> i32 {
     let ready = Message::Ready {
         process: std::process::id(),
     };
-    if reader.is_err() || ready.write(&mut output).is_err() {
+    // Everything on this thread writes here: the answers, and what comes before them.
+    let output = Rc::new(RefCell::new(output));
+    let say = |message: &Message| message.write(&mut *output.borrow_mut());
+    if reader.is_err() || say(&ready).is_err() {
         return BROKEN;
     }
     loop {
         match requests.recv_timeout(IDLE) {
             Ok(Ok(Some(Message::Recycle { id, items }))) => {
-                let answers = recycle::recycle(&items);
-                let answer = Message::Recycled { id, answers };
-                if answer.write(&mut output).is_err() {
+                let (to, last) = (Rc::clone(&output), Cell::new(Instant::now()));
+                let moving = move || {
+                    if last.get().elapsed() >= SAY_EVERY {
+                        last.set(Instant::now());
+                        // If nobody listens any more, the answer will find that out.
+                        let _ = Message::Working { id }.write(&mut *to.borrow_mut());
+                    }
+                };
+                let answers = recycle::recycle(&items, Rc::new(moving));
+                if say(&Message::Recycled { id, answers }).is_err() {
                     return BROKEN;
                 }
             }

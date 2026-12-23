@@ -37,7 +37,7 @@ pub mod undo;
 mod tests;
 
 pub use bin::{Bin, BinFault, BinRoom, BinState, BinTicket, MAX_BATCH, RecycleItem, Recycled};
-pub use fake::{BinTrouble, FakeFs};
+pub use fake::{BinTrouble, FakeFs, Unplugged};
 pub use fs::{
     Attrs, ContentFingerprint, CopyProgress, DirEntry, FAT32, FileIdentity, FileInfo, Flow, Fs,
     Hold, JournalLine, NTFS, OPAQUE_SHARE, Reparse, SMB_SHARE, Times, VolumeCaps, VolumeId,

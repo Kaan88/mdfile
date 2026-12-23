@@ -5,15 +5,21 @@
 //! to find out where every item really is before it says so.
 //!
 //! - **Before.** Links, cloud files, items without an identity, and everything the bin has
-//!   no room for are refused while planning. The room is looked up again before every
-//!   batch. It is an estimate either way.
+//!   no room for are refused while planning. Before every batch the room and each item's
+//!   size are looked up again, also in a resume. They are estimates either way.
 //! - **Journal.** A flushed [`Record::RecycleIntent`] goes ahead of each item, and a
 //!   [`Record::Recycled`] with its [`BinTicket`] follows. If that line is lost, the ticket
 //!   can be found again: the bin's record names the path, and the item has its identity.
 //! - **No blind retry.** Whatever answer comes, an item counts as recycled only with a
 //!   ticket and as kept only when it is seen at its place. One without an answer is looked
 //!   for at both. In neither place, it is reported as unknown, and nothing more is sent to
-//!   that volume. After a helper that stopped answering, nothing more is sent at all.
+//!   that volume, by a resume neither unless the owner says so
+//!   ([`Decisions::trust_bin_again`]). After a helper that stopped answering, nothing more
+//!   is sent at all.
+//! - **One goes ahead.** The first item for a volume goes alone, until one has reached the
+//!   bin there: a bin that deletes for good against everything Windows says costs one item.
+//! - **The right drive.** An item is gone only if its own volume says so. A drive that is
+//!   not there, or another one under its letter, is said to be that.
 //! - **Never permanent.** A failed recycle stays a failure. This module has no call that
 //!   deletes an item for good.
 //! - **Undo** restores each ticket's own item, the last one first, and never over
@@ -24,10 +30,10 @@
 //! last-access date is not compared. The engine does not read either.
 
 use super::bin::{Bin, BinFault, BinState, BinTicket, MAX_BATCH, RecycleItem, Recycled};
-use super::fs::{Attrs, FileIdentity, Flow, Fs, VolumeId};
+use super::fs::{Attrs, FileIdentity, FileInfo, Flow, Fs, Reparse, VolumeId};
 use super::journal::{JournalEntry, JournalWriter, Record, hand_over};
 use super::plan::{
-    Loss, NotRecyclable, Plan, PlanError, Planner, Refusal, RefusedItem, Step, parent_of,
+    Decisions, Loss, NotRecyclable, Plan, PlanError, Planner, Refusal, RefusedItem, Step, parent_of,
 };
 use super::recover::{Reconciliation, StepVerdict};
 use super::run::{
@@ -107,11 +113,8 @@ impl Planner<'_> {
         let (Some(parent), Some(name)) = (parent_of(item), item.file_name()) else {
             return refuse(NotRecyclable::Volume);
         };
-        if info.attrs.contains(Attrs::PLACEHOLDER) {
-            return refuse(NotRecyclable::Placeholder);
-        }
-        if info.reparse.is_some() {
-            return refuse(NotRecyclable::Link);
+        if let Some(why) = unfit(&info) {
+            return refuse(why);
         }
         // The shell gets the path without links or `subst` in it: whose bin the item goes
         // to, and where it comes back to, must not depend on what they lead to by then.
@@ -120,7 +123,7 @@ impl Planner<'_> {
             Err(error) => return refuse(NotRecyclable::Unclear(error.to_string())),
         };
         if source.to_str().is_none() {
-            return Err(PlanError::NameNotRepresentable(source));
+            return Ok(Err(Refusal::NameNotUnicode));
         }
         if source
             .components()
@@ -143,19 +146,12 @@ impl Planner<'_> {
             Ok(room) => room,
             Err(why) => return refuse(why),
         };
-        let size = if info.is_dir() {
-            match self.measure(&source) {
-                Ok(size) => size,
-                Err(why) => return refuse(why),
-            }
-        } else {
-            info.size.saturating_add(info.alt_stream_bytes)
+        let size = match size_of(self.fs, &source, &info) {
+            Ok(size) => size,
+            Err(why) => return refuse(why),
         };
-        if size > capacity {
-            return refuse(NotRecyclable::TooLarge { size, capacity });
-        }
-        if size > left {
-            return refuse(NotRecyclable::NoRoom { size, room: left });
+        if let Some(why) = no_room(size, capacity, left) {
+            return refuse(why);
         }
         bins.insert(identity.volume, Ok((capacity, left - size)));
         Ok(Ok(Step::Recycle {
@@ -165,35 +161,66 @@ impl Planner<'_> {
             modified: (!info.is_dir()).then_some(info.times.modified),
         }))
     }
+}
 
-    /// Every byte in a folder. Links in it are not followed: they go along as they are.
-    fn measure(&mut self, folder: &Path) -> Result<u64, NotRecyclable> {
-        let mut size = 0u64;
-        let mut folders = vec![folder.to_path_buf()];
-        while let Some(folder) = folders.pop() {
-            let entries = self.fs.read_dir(&folder).map_err(|error| {
-                NotRecyclable::Unclear(format!("{}: {error}", folder.display()))
-            })?;
-            for entry in entries {
-                if entry.info.attrs.contains(Attrs::PLACEHOLDER) {
-                    return Err(NotRecyclable::Placeholder);
-                }
-                if entry.info.reparse.is_some() {
-                    continue;
-                }
-                size = size.saturating_add(entry.info.size);
-                if entry.info.is_dir() {
-                    if entry.name_is_approximate {
-                        return Err(NotRecyclable::Unclear(format!(
-                            "{} has a folder in it whose name cannot be read",
-                            folder.display()
-                        )));
+/// Why an item of this kind is not sent, whatever its size.
+fn unfit(info: &FileInfo) -> Option<NotRecyclable> {
+    if info.attrs.contains(Attrs::PLACEHOLDER) {
+        return Some(NotRecyclable::Placeholder);
+    }
+    match info.reparse {
+        None => None,
+        // A cloud service marks what it looks after. A file so marked that is not a
+        // placeholder is on this PC, and is no link.
+        Some(Reparse::Placeholder) => info.is_dir().then_some(NotRecyclable::CloudFolder),
+        Some(Reparse::Symlink | Reparse::Junction | Reparse::Other) => Some(NotRecyclable::Link),
+    }
+}
+
+/// Every byte in an item, as it is now.
+fn size_of(fs: &mut dyn Fs, item: &Path, info: &FileInfo) -> Result<u64, NotRecyclable> {
+    if !info.is_dir() {
+        return Ok(info.size.saturating_add(info.alt_stream_bytes));
+    }
+    // Links in a folder are not followed: they go along as they are.
+    let mut size = 0u64;
+    let mut folders = vec![item.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let unclear = |what: &str| NotRecyclable::Unclear(format!("{} {what}", folder.display()));
+        let entries = fs
+            .read_dir(&folder)
+            .map_err(|error| unclear(&format!("cannot be read: {error}")))?;
+        for entry in entries {
+            match unfit(&entry.info) {
+                None => {}
+                Some(NotRecyclable::Link) => match entry.info.reparse {
+                    Some(Reparse::Symlink | Reparse::Junction) => continue,
+                    _ if entry.info.is_dir() => {
+                        return Err(unclear("has a folder of an unknown kind in it"));
                     }
-                    folders.push(folder.join(&entry.name));
+                    _ => {}
+                },
+                Some(why) => return Err(why),
+            }
+            size = size.saturating_add(entry.info.size);
+            if entry.info.is_dir() {
+                if entry.name_is_approximate {
+                    return Err(unclear("has a folder in it whose name cannot be read"));
                 }
+                folders.push(folder.join(&entry.name));
             }
         }
-        Ok(size)
+    }
+    Ok(size)
+}
+
+fn no_room(size: u64, capacity: u64, room: u64) -> Option<NotRecyclable> {
+    if size > capacity {
+        Some(NotRecyclable::TooLarge { size, capacity })
+    } else if size > room {
+        Some(NotRecyclable::NoRoom { size, room })
+    } else {
+        None
     }
 }
 
@@ -224,6 +251,22 @@ enum Whereabouts {
     Nowhere,
     /// Nobody could look.
     Unclear(String),
+}
+
+/// Whether the volume that `path` is on now is the one it was on. `Err` says what else is
+/// the case; until it is back, nobody can tell what became of an item there.
+fn on_its_drive(fs: &mut dyn Fs, path: &Path, volume: VolumeId) -> Result<(), String> {
+    let mut at = path;
+    while let Some(folder) = parent_of(at) {
+        at = folder;
+        match fs.volume(at) {
+            Ok(there) if there.id == volume => return Ok(()),
+            Ok(_) => return Err("another drive has its drive's letter now".to_string()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("its drive is not there".to_string())
 }
 
 fn look_for(fs: &mut dyn Fs, item: &RecycleItem) -> Whereabouts {
@@ -260,15 +303,19 @@ pub(super) fn classify(
     };
     if !open {
         // It was never handed over, or came back: whatever became of it since is not ours.
-        return match fs.stat(source) {
-            Ok(info) if info.identity == Some(identity) => (StepVerdict::NotStarted, None),
-            _ => (
-                StepVerdict::SourceChanged {
-                    reason: "it was not deleted, and is no longer at its place".to_string(),
-                },
-                None,
-            ),
+        let why = match fs.stat(source) {
+            Ok(info) if info.identity == Some(identity) => return (StepVerdict::NotStarted, None),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.to_string()),
+            _ => on_its_drive(fs, source, identity.volume),
         };
+        let verdict = match why {
+            Ok(()) => StepVerdict::SourceChanged {
+                reason: "it was not deleted, and is no longer at its place".to_string(),
+            },
+            // It may still be there. A later look can tell.
+            Err(reason) => StepVerdict::Uncertain { reason },
+        };
+        return (verdict, None);
     }
     match look_for(fs, &item) {
         Whereabouts::AtPlace => (StepVerdict::NotStarted, None),
@@ -314,17 +361,20 @@ pub(super) fn execute(
         steps: &plan.steps,
         queue: (0..plan.steps.len()).collect(),
         blocked: BTreeSet::new(),
+        proven: BTreeSet::new(),
         now,
     }
     .run(control)
 }
 
 /// Go on with a job that was cut: what is in the bin stays there, with its ticket, and
-/// what is still at its place is sent again.
+/// what is still at its place is sent again. Not to a volume where an item's whereabouts are
+/// unknown: whatever took it there may take the next one. Only the owner can say otherwise.
 pub(super) fn resume(
     fs: &mut dyn Fs,
     found: &Reconciliation,
     journal_path: &Path,
+    decisions: &Decisions,
     now: Instant,
     control: &mut dyn JobControl,
 ) -> Result<Outcome, RunError> {
@@ -342,6 +392,7 @@ pub(super) fn resume(
         .map_err(journal_error)?;
     // All that the cut run knew, and what was found since, before anything runs.
     let mut queue = VecDeque::new();
+    let mut blocked = BTreeSet::new();
     for (index, step) in found.steps.iter().enumerate() {
         let path = found.working[index].primary_path();
         let record = match (&step.verdict, found.tickets.get(&index)) {
@@ -360,6 +411,13 @@ pub(super) fn resume(
             }
             (StepVerdict::Uncertain { reason }, None) => {
                 outcome.uncertain.push(path.to_path_buf());
+                if let Step::Recycle {
+                    source_identity, ..
+                } = &found.working[index]
+                    && !decisions.trust_bin_again
+                {
+                    blocked.insert(source_identity.volume);
+                }
                 Record::RecycleUnknown {
                     step: index,
                     reason: reason.clone(),
@@ -388,7 +446,8 @@ pub(super) fn resume(
         outcome,
         steps: &found.working,
         queue,
-        blocked: BTreeSet::new(),
+        blocked,
+        proven: BTreeSet::new(),
         now,
     }
     .run(control)
@@ -401,8 +460,10 @@ struct Run<'a> {
     steps: &'a [Step],
     /// The steps still to do, in order.
     queue: VecDeque<usize>,
-    /// Volumes where an item went missing: nothing more is sent there.
+    /// Volumes where nobody knows what became of an item: nothing more is sent there.
     blocked: BTreeSet<VolumeId>,
+    /// Volumes where this run has seen an item arrive in the bin.
+    proven: BTreeSet<VolumeId>,
     now: Instant,
 }
 
@@ -459,12 +520,12 @@ impl Run<'_> {
     /// at each and at the bin.
     fn next_batch(&mut self) -> Vec<(usize, RecycleItem)> {
         let mut batch: Vec<(usize, RecycleItem)> = Vec::new();
-        let mut room = 0;
+        // The volume the batch is for, what its bin holds and what is left of that.
+        let mut bin: Option<(VolumeId, u64, u64)> = None;
         while let Some(index) = self.queue.front().copied() {
             let Step::Recycle {
                 source,
                 source_identity,
-                size,
                 ..
             } = &self.steps[index]
             else {
@@ -473,7 +534,12 @@ impl Run<'_> {
                 continue;
             };
             let volume = source_identity.volume;
-            if batch.len() == MAX_BATCH
+            let most = if self.proven.contains(&volume) {
+                MAX_BATCH
+            } else {
+                1
+            };
+            if batch.len() == most
                 || batch
                     .first()
                     .is_some_and(|(_, first)| first.identity.volume != volume)
@@ -488,32 +554,47 @@ impl Run<'_> {
                 );
                 continue;
             }
-            if batch.is_empty() {
-                match open_room(self.fs, source, volume) {
-                    Ok((_, left)) => room = left,
-                    Err(why) => {
-                        self.keep(index, &Refusal::NotRecyclable(why).reason());
-                        continue;
+            let info = match self.fs.stat(source) {
+                Ok(info) if info.identity == Some(*source_identity) => info,
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    self.keep(index, &format!("it cannot be read: {error}"));
+                    continue;
+                }
+                other => {
+                    let why = match on_its_drive(self.fs, source, volume) {
+                        Err(why) => why,
+                        Ok(()) if other.is_ok() => "something else has its name now".to_string(),
+                        Ok(()) => "it is no longer there".to_string(),
+                    };
+                    self.keep(index, &why);
+                    continue;
+                }
+            };
+            // Hours can lie between the plan and this, and days before a resume.
+            let checked = match unfit(&info) {
+                Some(why) => Err(why),
+                None => size_of(self.fs, source, &info).and_then(|size| {
+                    let (_, capacity, room) = match bin {
+                        Some(bin) if bin.0 == volume => bin,
+                        _ => {
+                            let (capacity, room) = open_room(self.fs, source, volume)?;
+                            (volume, capacity, room)
+                        }
+                    };
+                    bin = Some((volume, capacity, room));
+                    match no_room(size, capacity, room) {
+                        Some(why) => Err(why),
+                        None => Ok((volume, capacity, room - size)),
                     }
-                }
-            }
-            if *size > room {
-                let why = NotRecyclable::NoRoom { size: *size, room };
-                self.keep(index, &Refusal::NotRecyclable(why).reason());
-                continue;
-            }
-            match self.fs.stat(source) {
-                Ok(info) if info.identity == Some(*source_identity) => {}
-                Ok(_) => {
-                    self.keep(index, "something else has its name now");
-                    continue;
-                }
-                Err(error) => {
-                    self.keep(index, &format!("it is no longer there: {error}"));
+                }),
+            };
+            match checked {
+                Ok(left) => bin = Some(left),
+                Err(why) => {
+                    self.keep(index, &Refusal::NotRecyclable(why).reason());
                     continue;
                 }
             }
-            room -= size;
             batch.push((
                 index,
                 RecycleItem {
@@ -606,6 +687,7 @@ impl Run<'_> {
                 self.unknown(index, &item.path, &format!("{NOWHERE} ({reason})"));
             }
             Whereabouts::Unclear(what) => {
+                self.blocked.insert(item.identity.volume);
                 self.unknown(index, &item.path, &format!("{reason}; {what}"));
             }
         }
@@ -613,6 +695,7 @@ impl Run<'_> {
 
     fn recycled(&mut self, index: usize, ticket: BinTicket) {
         self.outcome.recycled += 1;
+        self.proven.insert(ticket.identity.volume);
         let path = ticket.original.clone();
         let record = Record::Recycled {
             step: index,
@@ -782,7 +865,14 @@ fn put_back(
     let back = |info: &super::fs::FileInfo| info.identity == Some(ticket.identity);
     let there = match fs.stat(to) {
         Ok(info) if back(&info) => true,
-        Ok(_) => return Ok(Some(TAKEN.to_string())),
+        // On its own drive, that is: this fails on any other.
+        Ok(_) => {
+            return Ok(Some(match bin_of(fs).and_then(|bin| bin.in_bin(ticket)) {
+                Ok(true) => TAKEN.to_string(),
+                Ok(false) => "it is no longer in the Recycle Bin".to_string(),
+                Err(error) => error.to_string(),
+            }));
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Ok(Some(error.to_string())),
     };

@@ -422,7 +422,7 @@ fn sweep_copy_keep_both() {
         &copy_req(&["C:/src/f1.txt"], "C:/dst"),
         &Decisions {
             default: Some(ConflictChoice::KeepBoth),
-            per_destination: Default::default(),
+            ..Decisions::default()
         },
         OpKind::Copy,
         "C:/dst",

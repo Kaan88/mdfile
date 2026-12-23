@@ -9,7 +9,12 @@
 //! one whose answer went missing.
 //!
 //! With these flags Windows asks nothing, and deletes for good what it cannot recycle.
-//! `PreDeleteItem` is where it says so in advance.
+//! `PreDeleteItem` is where it says so in advance. That is a guard and no guarantee, so
+//! `PostDeleteItem` ends the whole operation as soon as an item went and nothing came into
+//! the bin: whatever did that must not get the next one.
+//!
+//! Windows also ties a saved web page to its folder of pictures and deletes the two
+//! together. mdfile deletes what was selected and says what it deleted, so that is off.
 
 use super::com::{
     Apartment, IID_IFILE_OPERATION_PROGRESS_SINK, IID_IUNKNOWN, Operation, ProgressSinkTable, Raw,
@@ -23,22 +28,28 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::rc::Rc;
 use windows_sys::Win32::Foundation::{E_ABORT, E_NOINTERFACE, E_POINTER, S_OK};
 use windows_sys::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_NO_UI, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
+    FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NO_UI, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
     TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows_sys::core::{GUID, HRESULT, PCWSTR};
 
-/// Recycle rather than delete, ask nothing, and stop at the first failure.
-const FLAGS: u32 = FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NO_UI | FOFX_EARLYFAILURE;
+/// Recycle rather than delete, ask nothing, take nothing along that was not named, and stop
+/// at the first failure.
+const FLAGS: u32 = FOFX_RECYCLEONDELETE
+    | FOF_ALLOWUNDO
+    | FOF_NO_UI
+    | FOF_NO_CONNECTED_ELEMENTS
+    | FOFX_EARLYFAILURE;
 
 /// Send the items to the bin as one operation, and say what became of each. The thread
-/// must not have started COM.
-pub(crate) fn recycle(items: &[Item]) -> Vec<Answer> {
+/// must not have started COM. `moving` is called whenever Windows says it got further.
+pub(crate) fn recycle(items: &[Item], moving: Rc<dyn Fn()>) -> Vec<Answer> {
     // Whatever goes wrong before Windows is asked, no item was touched.
     match Apartment::enter() {
-        Ok(apartment) => perform(&apartment, items),
+        Ok(apartment) => perform(&apartment, items, moving),
         Err(code) => vec![failed(code); items.len()],
     }
 }
@@ -51,7 +62,7 @@ fn failed(code: HRESULT) -> Answer {
     }
 }
 
-fn perform(apartment: &Apartment, items: &[Item]) -> Vec<Answer> {
+fn perform(apartment: &Apartment, items: &[Item], moving: Rc<dyn Fn()>) -> Vec<Answer> {
     let operation = match Operation::new(apartment)
         .and_then(|operation| operation.set_flags(FLAGS).map(|()| operation))
     {
@@ -69,14 +80,22 @@ fn perform(apartment: &Apartment, items: &[Item]) -> Vec<Answer> {
             {
                 return Err(E_ABORT);
             }
-            let sink = Sink::new(item.clone());
+            let sink = Sink::new(Some(item.clone()), None);
             // SAFETY: a live sink; the operation keeps a reference of its own.
             unsafe { operation.delete(&shell_item, sink.0)? };
             Ok(sink)
         })
         .collect();
     let performed = if queued.iter().any(Result::is_ok) {
-        operation.perform()
+        // Without it a batch has the time it has, and no more.
+        let watcher = Sink::new(None, Some(moving));
+        // SAFETY: a live sink; the operation keeps a reference of its own.
+        let advised = unsafe { operation.advise(watcher.0) };
+        let performed = operation.perform();
+        if let Ok(number) = advised {
+            operation.unadvise(number);
+        }
+        performed
     } else {
         S_OK
     };
@@ -136,26 +155,32 @@ impl Seen {
     }
 }
 
-/// The COM object behind an item's callbacks. Windows calls it on the thread that
+/// The COM object behind an item's callbacks, or behind those of the whole operation when it
+/// has no item: that one only hears how far things are. Windows calls it on the thread that
 /// performs the operation, and on no other.
 #[repr(C)]
 struct SinkObject {
     table: *const ProgressSinkTable,
     references: Cell<u32>,
-    item: Item,
+    item: Option<Item>,
     seen: RefCell<Seen>,
+    moving: Option<Rc<dyn Fn()>>,
+    /// What Windows last said it had done, and of how much.
+    progress: Cell<(u32, u32)>,
 }
 
 /// Our own reference to a [`SinkObject`].
 struct Sink(Raw);
 
 impl Sink {
-    fn new(item: Item) -> Sink {
+    fn new(item: Option<Item>, moving: Option<Rc<dyn Fn()>>) -> Sink {
         let object = Box::new(SinkObject {
             table: &TABLE,
             references: Cell::new(1),
             item,
             seen: RefCell::default(),
+            moving,
+            progress: Cell::default(),
         });
         Sink(Box::into_raw(object).cast())
     }
@@ -229,12 +254,15 @@ unsafe extern "system" fn release(this: Raw) -> u32 {
 unsafe extern "system" fn pre_delete_item(this: Raw, flags: u32, item: Raw) -> HRESULT {
     // SAFETY: COM passes a live object and a live item.
     let (sink, path) = unsafe { (object(this), path_of(item)) };
-    let ours = path.is_some_and(|path| same_path(&path, &sink.item.path));
+    let Some(wanted) = &sink.item else {
+        return S_OK;
+    };
+    let ours = path.is_some_and(|path| same_path(&path, &wanted.path));
     let stop = if !ours {
         Some(State::Strayed)
     } else if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE as u32 == 0 {
         Some(State::WouldBePermanent)
-    } else if !is_still(&sink.item) {
+    } else if !is_still(wanted) {
         Some(State::Exchanged)
     } else {
         None
@@ -258,12 +286,30 @@ unsafe extern "system" fn post_delete_item(
 ) -> HRESULT {
     // SAFETY: COM passes a live object, and items that are live or null.
     let (sink, path, place) = unsafe { (object(this), path_of(item), path_of(new_item)) };
-    let ours = path.is_none_or(|path| same_path(&path, &sink.item.path));
+    let Some(wanted) = &sink.item else {
+        return S_OK;
+    };
+    let ours = path.is_none_or(|path| same_path(&path, &wanted.path));
+    // It went, and not into the bin; or something went that nobody asked for. An error from
+    // here ends the operation before it gets to the next item.
+    let went_wrong = result >= 0 && (!ours || place.is_none());
     let mut seen = sink.seen.borrow_mut();
     if ours && seen.done.is_none() {
         seen.done = Some((result, place));
     } else if result >= 0 {
         seen.strayed = true;
+    }
+    if went_wrong { E_ABORT } else { S_OK }
+}
+
+/// Only a change counts: a call that repeats itself is no sign that anything moves.
+unsafe extern "system" fn update_progress(this: Raw, total: u32, done: u32) -> HRESULT {
+    // SAFETY: COM passes a live object.
+    let sink = unsafe { object(this) };
+    if sink.progress.replace((total, done)) != (total, done)
+        && let Some(moving) = &sink.moving
+    {
+        moving();
     }
     S_OK
 }
@@ -298,7 +344,7 @@ static TABLE: ProgressSinkTable = ProgressSinkTable {
     post_delete_item,
     pre_new_item: nothing_named,
     post_new_item: nothing_made,
-    update_progress: nothing_done_so_far,
+    update_progress,
     reset_timer: nothing,
     pause_timer: nothing,
     resume_timer: nothing,
@@ -350,9 +396,6 @@ unsafe extern "system" fn nothing_made(
 ) -> HRESULT {
     S_OK
 }
-unsafe extern "system" fn nothing_done_so_far(_: Raw, _: u32, _: u32) -> HRESULT {
-    S_OK
-}
 
 #[cfg(test)]
 mod tests {
@@ -402,11 +445,7 @@ mod tests {
 
     #[test]
     fn the_sink_counts_its_references_and_knows_its_interfaces() {
-        let sink = Sink::new(Item {
-            path: Vec::new(),
-            volume: 0,
-            file: 0,
-        });
+        let sink = Sink::new(Some(nothing_real()), None);
         let mut out = std::ptr::null_mut();
         // SAFETY: the sink is live, and each reference taken here is given back.
         unsafe {
@@ -422,5 +461,57 @@ mod tests {
             assert_eq!(pre_delete_item(sink.0, 0x80, std::ptr::null_mut()), E_ABORT);
         }
         assert_eq!(sink.seen().stopped, Some(State::Strayed));
+    }
+
+    fn nothing_real() -> Item {
+        Item {
+            path: Vec::new(),
+            volume: 0,
+            file: 0,
+        }
+    }
+
+    /// Success with nothing in the bin was a delete for good. The next item must not follow.
+    #[test]
+    fn a_delete_that_leaves_nothing_in_the_bin_ends_the_operation() {
+        let null = std::ptr::null_mut();
+        for (result, answer) in [
+            (S_OK, E_ABORT),
+            // What Windows says when it left the item out, which is no failure to it.
+            (0x0027_000B, E_ABORT),
+            (E_ABORT, S_OK),
+        ] {
+            let sink = Sink::new(Some(nothing_real()), None);
+            // SAFETY: a live sink, and no items.
+            let returned = unsafe { post_delete_item(sink.0, 0x80, null, result, null) };
+            assert_eq!(returned, answer, "{result:#x}");
+            assert_eq!(sink.seen().done, Some((result, None)));
+        }
+        // A second result for one item is one for something else.
+        let sink = Sink::new(Some(nothing_real()), None);
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(post_delete_item(sink.0, 0, null, E_ABORT, null), S_OK);
+            assert_eq!(post_delete_item(sink.0, 0, null, S_OK, null), E_ABORT);
+        }
+        assert!(sink.seen().strayed);
+    }
+
+    #[test]
+    fn only_progress_that_moves_is_passed_on() {
+        let count = Rc::new(Cell::new(0));
+        let counter = Rc::clone(&count);
+        let sink = Sink::new(None, Some(Rc::new(move || counter.set(counter.get() + 1))));
+        let null = std::ptr::null_mut();
+        // SAFETY: a live sink, and no items.
+        unsafe {
+            for (total, done) in [(10, 1), (10, 1), (10, 2), (20, 2), (20, 2)] {
+                assert_eq!(update_progress(sink.0, total, done), S_OK);
+            }
+            // It has no say in what happens to any item.
+            assert_eq!(pre_delete_item(sink.0, 0, null), S_OK);
+            assert_eq!(post_delete_item(sink.0, 0, null, S_OK, null), S_OK);
+        }
+        assert_eq!(count.get(), 3);
     }
 }

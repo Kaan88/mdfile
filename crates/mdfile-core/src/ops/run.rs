@@ -696,7 +696,14 @@ impl<'a> Engine<'a> {
             ));
         }
         if reconciliation.kind == super::OpKind::Recycle {
-            return super::recycle::resume(self.fs, reconciliation, journal_path, now, control);
+            return super::recycle::resume(
+                self.fs,
+                reconciliation,
+                journal_path,
+                decisions,
+                now,
+                control,
+            );
         }
         self.resuming = true;
         self.not_ours.clear();
@@ -707,7 +714,7 @@ impl<'a> Engine<'a> {
             default: decisions.default.or(reconciliation
                 .keeps_both
                 .then_some(ConflictChoice::KeepBoth)),
-            per_destination: decisions.per_destination.clone(),
+            ..decisions.clone()
         };
         let kind = reconciliation.kind;
         let mut outcome = Outcome {

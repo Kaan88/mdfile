@@ -84,6 +84,8 @@ pub struct WinFs {
     pub(super) claimed: BTreeMap<PathBuf, JournalFile>,
     /// Who recycles; `None` until something is to be.
     pub(super) recycler: Option<bin::Recycler>,
+    /// What the bins' records said when they were last read, by the bin's folder.
+    pub(super) bin_sizes: BTreeMap<PathBuf, bin::RecordSizes>,
 }
 
 impl WinFs {
@@ -94,6 +96,7 @@ impl WinFs {
             journals: BTreeMap::new(),
             claimed: BTreeMap::new(),
             recycler: None,
+            bin_sizes: BTreeMap::new(),
         }
     }
 

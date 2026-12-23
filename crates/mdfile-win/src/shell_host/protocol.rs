@@ -12,6 +12,8 @@
 
 use mdfile_core::ops::bin::MAX_BATCH;
 use std::io::{self, Read, Write};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
 
 /// Both sides are the same program, so there is one version and no negotiation. It
 /// differs only when the program was replaced under a running mdfile.
@@ -87,6 +89,8 @@ pub enum Message {
     Recycle { id: u32, items: Vec<Item> },
     /// The answer to the request with this number, one for each item.
     Recycled { id: u32, answers: Vec<Answer> },
+    /// The request with this number is not done, and Windows is getting on with it.
+    Working { id: u32 },
 }
 
 impl Message {
@@ -117,6 +121,10 @@ impl Message {
                     put_path(&mut body, &answer.place)?;
                 }
                 3
+            }
+            Message::Working { id } => {
+                body.extend(id.to_le_bytes());
+                4
             }
         };
         debug_assert!(body.len() <= MAX_BODY);
@@ -187,12 +195,38 @@ impl Message {
                     })
                 })?,
             },
+            4 => Message::Working {
+                id: u32::from_le_bytes(body.take()?),
+            },
             _ => return Err(malformed("no such message")),
         };
         if !body.0.is_empty() {
             return Err(malformed("the message has more in it than it says"));
         }
         Ok(Some(message))
+    }
+}
+
+/// The parent's wait for the answer to request `id`, which asked about `count` items. It may
+/// take as long as it needs, but the helper has to say something every `quiet`. An error
+/// says why there is no answer; the helper may still have acted on the request.
+pub fn wait_for_answer(
+    answers: &Receiver<io::Result<Message>>,
+    id: u32,
+    count: usize,
+    quiet: Duration,
+) -> Result<Vec<Answer>, String> {
+    loop {
+        return match answers.recv_timeout(quiet) {
+            Ok(Ok(Message::Working { id: of })) if of == id => continue,
+            Ok(Ok(Message::Recycled { id: to, answers })) if to == id && answers.len() == count => {
+                Ok(answers)
+            }
+            Ok(Ok(_)) => Err("Windows' helper answered something else".to_string()),
+            Ok(Err(error)) => Err(format!("Windows' helper broke off: {error}")),
+            Err(RecvTimeoutError::Timeout) => Err("Windows did not answer in time".to_string()),
+            Err(RecvTimeoutError::Disconnected) => Err("Windows' helper ended".to_string()),
+        };
     }
 }
 
@@ -289,6 +323,7 @@ mod tests {
                     },
                 ],
             },
+            Message::Working { id: 8 },
         ]
     }
 
@@ -340,6 +375,63 @@ mod tests {
             items: vec![longer],
         };
         assert!(longer.to_bytes().is_err());
+    }
+
+    /// A batch that gets on may take longer than the time it has between two signs of life.
+    #[test]
+    fn progress_buys_time_and_nothing_else_does() {
+        use std::sync::mpsc;
+        const QUIET: Duration = Duration::from_millis(400);
+        let answers = vec![Answer {
+            state: State::NotReached,
+            code: 0,
+            place: Vec::new(),
+        }];
+        let done = Message::Recycled {
+            id: 7,
+            answers: answers.clone(),
+        };
+        let (send, receive) = mpsc::channel();
+        let expected = answers.clone();
+        let helper = std::thread::spawn(move || {
+            for _ in 0..12 {
+                std::thread::sleep(QUIET / 8);
+                send.send(Ok(Message::Working { id: 7 })).expect("heard");
+            }
+            send.send(Ok(done)).expect("heard");
+        });
+        assert_eq!(wait_for_answer(&receive, 7, 1, QUIET), Ok(expected));
+        helper.join().expect("it ends");
+
+        let said = |messages: Vec<io::Result<Message>>| {
+            let (send, receive) = mpsc::channel();
+            for message in messages {
+                send.send(message).expect("the other end is here");
+            }
+            let short = Duration::from_millis(1);
+            let answer = wait_for_answer(&receive, 7, 1, short);
+            drop(send);
+            answer
+        };
+        // Silence, another request's progress or answer, too few answers, and an end.
+        assert!(said(Vec::new()).is_err_and(|why| why.contains("in time")));
+        assert!(said(vec![Ok(Message::Working { id: 7 })]).is_err_and(|why| why.contains("time")));
+        for wrong in [
+            Message::Working { id: 6 },
+            Message::Ready { process: 7 },
+            Message::Recycled {
+                id: 6,
+                answers: answers.clone(),
+            },
+            Message::Recycled {
+                id: 7,
+                answers: Vec::new(),
+            },
+        ] {
+            assert!(said(vec![Ok(wrong)]).is_err_and(|why| why.contains("something else")));
+        }
+        let broken = Err(io::ErrorKind::UnexpectedEof.into());
+        assert!(said(vec![broken]).is_err_and(|why| why.contains("broke off")));
     }
 
     #[test]

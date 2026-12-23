@@ -36,7 +36,8 @@ use crate::shell_host::{HostFault, ShellHost};
 use mdfile_core::ops::bin::{
     Bin, BinFault, BinRoom, BinState, BinTicket, MAX_BATCH, RecycleItem, Recycled,
 };
-use mdfile_core::ops::fs::VolumeId;
+use mdfile_core::ops::fs::{FileIdentity, FileInfo, VolumeId};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -82,14 +83,14 @@ impl Recycler {
         match self {
             Recycler::Host(host) => host.recycle(items),
             #[cfg(test)]
-            Recycler::Here => {
-                std::thread::spawn(move || crate::shell_host::recycle::recycle(&items))
-                    .join()
-                    .map_err(|_| HostFault::Unknown {
-                        reason: "it panicked".to_string(),
-                        ended: true,
-                    })
-            }
+            Recycler::Here => std::thread::spawn(move || {
+                crate::shell_host::recycle::recycle(&items, std::rc::Rc::new(|| {}))
+            })
+            .join()
+            .map_err(|_| HostFault::Unknown {
+                reason: "it panicked".to_string(),
+                ended: true,
+            }),
             #[cfg(test)]
             Recycler::Scripted(answer) => answer(&items),
         }
@@ -162,7 +163,7 @@ impl Bin for WinFs {
     }
 
     fn find_recycled(&mut self, item: &RecycleItem) -> io::Result<Option<BinTicket>> {
-        let bin = BinFolder::of(&item.path)?;
+        let bin = BinFolder::on_volume(&item.path, item.identity.volume)?;
         let entries = match self.read_dir_impl(&bin.path) {
             Ok(entries) => entries,
             // Nothing was ever recycled there.
@@ -278,7 +279,7 @@ impl WinFs {
     /// The ticket for an item that Windows says is at `place`, once it is seen there.
     fn ticket(&mut self, item: &RecycleItem, place: &[u16]) -> io::Result<BinTicket> {
         let place = PathBuf::from(OsString::from_wide(place));
-        let bin = BinFolder::of(&item.path)?;
+        let bin = BinFolder::on_volume(&item.path, item.identity.volume)?;
         let in_the_bin = place
             .parent()
             .is_some_and(|folder| same_path(&wide(folder), &wide(&bin.path)));
@@ -307,7 +308,7 @@ impl WinFs {
     }
 
     fn bin_state(&mut self, root: &Path) -> io::Result<BinState> {
-        let wide = to_wide(root);
+        let wide = root_name(root);
         // SAFETY: a terminated path that ends in a separator.
         if unsafe { GetDriveTypeW(wide.as_ptr()) } != DRIVE_FIXED {
             return Ok(BinState::Missing);
@@ -349,18 +350,52 @@ impl WinFs {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error),
         };
-        Ok(entries
+        let by_name: HashMap<&str, &FileInfo> = entries
             .iter()
-            .filter_map(|entry| {
-                let record = bin_record::record_name(&entry.name)?;
-                let size = read_record(&bin.path.join(record))
-                    .ok()
-                    .flatten()
-                    .map_or(entry.info.size, |record| record.size);
-                Some(size)
-            })
-            .fold(0, u64::saturating_add))
+            .map(|entry| (entry.name.as_str(), &entry.info))
+            .collect();
+        let before = self.bin_sizes.remove(&bin.path).unwrap_or_default();
+        let mut now = RecordSizes::new();
+        let mut held = 0u64;
+        for entry in &entries {
+            let Some(record) = bin_record::record_name(&entry.name) else {
+                continue;
+            };
+            // Windows writes a record once. The same file of the same date says the same.
+            let key = by_name
+                .get(record.as_str())
+                .and_then(|info| Some((info.identity?, info.times.modified)));
+            let known = key.and_then(|key| before.get(&key).copied());
+            let read = || {
+                let record = read_record(&bin.path.join(&record)).ok().flatten();
+                record.map(|record| record.size)
+            };
+            let size = known.or_else(read);
+            if let (Some(key), Some(size)) = (key, size) {
+                now.insert(key, size);
+            }
+            held = held.saturating_add(size.unwrap_or(entry.info.size));
+        }
+        self.bin_sizes.insert(bin.path.clone(), now);
+        Ok(held)
     }
+}
+
+/// What the records of one bin said, by the record file and its date: a job looks at the
+/// bin before every batch, and opening every record again each time takes longer the more
+/// it has put there.
+pub(super) type RecordSizes = HashMap<(FileIdentity, i64), u64>;
+
+/// The name of a volume's root as the calls about volumes take it, which insist on the
+/// separator at its end. A path loses that one when the volume is mounted in a folder.
+fn root_name(root: &Path) -> Vec<u16> {
+    let mut wide = to_wide(root);
+    wide.pop();
+    if wide.last() != Some(&u16::from(b'\\')) {
+        wide.push(u16::from(b'\\'));
+    }
+    wide.push(0);
+    wide
 }
 
 /// This account's bin on one volume.
@@ -383,23 +418,21 @@ impl BinFolder {
         Ok(BinFolder { path })
     }
 
-    /// The bin of the volume that `path` is on, whether or not `path` is still there.
-    fn of(path: &Path) -> io::Result<BinFolder> {
-        BinFolder::on(&volume_root(path)?)
-    }
-
-    /// The same, if the volume is there and is the ticket's: another one may have its
-    /// letter now.
-    fn for_ticket(ticket: &BinTicket) -> io::Result<BinFolder> {
-        let root = volume_root(&ticket.original)?;
-        let volume: Option<VolumeId> = open_query_handle(&root)
-            .map(HandleGuard)
-            .map_err(|error| io::Error::other(format!("its drive is not there: {error}")))
-            .map(|handle| identity_of_handle(handle.0).map(|identity| identity.volume))?;
-        if volume != Some(ticket.identity.volume) {
+    /// The bin of the volume that `path` is on, whether or not `path` is still there, if that
+    /// volume is there and is the one that is meant: another one may have its letter now.
+    fn on_volume(path: &Path, meant: VolumeId) -> io::Result<BinFolder> {
+        let not_there =
+            |error: io::Error| io::Error::other(format!("its drive is not there: {error}"));
+        let root = volume_root(path).map_err(not_there)?;
+        let handle = HandleGuard(open_query_handle(&root).map_err(not_there)?);
+        if identity_of_handle(handle.0).map(|identity| identity.volume) != Some(meant) {
             return Err(io::Error::other("another drive has its drive's letter now"));
         }
         BinFolder::on(&root)
+    }
+
+    fn for_ticket(ticket: &BinTicket) -> io::Result<BinFolder> {
+        BinFolder::on_volume(&ticket.original, ticket.identity.volume)
     }
 
     fn payload(&self, ticket: &BinTicket) -> io::Result<PathBuf> {
@@ -607,14 +640,13 @@ fn reason(code: i32) -> String {
 /// The bin's folder, for tests that look into it.
 #[cfg(test)]
 pub(super) fn folder_of(path: &Path) -> PathBuf {
-    BinFolder::of(path).expect("a bin folder").path
+    let root = volume_root(path).expect("a volume");
+    BinFolder::on(&root).expect("a bin folder").path
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdfile_core::ops::fs::FileIdentity;
-
     #[test]
     fn only_names_that_the_shell_reads_the_same_way_are_sent() {
         let sent =
@@ -654,6 +686,62 @@ mod tests {
         // A value of another kind is not taken for "not set".
         let version = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
         assert!(setting(HKEY_LOCAL_MACHINE, version, "ProductName").is_err());
+    }
+
+    /// Records are read once each, and new ones are seen at the next look.
+    #[test]
+    fn what_a_bin_holds_is_not_read_twice() {
+        let folder = std::env::temp_dir().join(format!("mdfile_records_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir(&folder).expect("a folder that looks like a bin");
+        let put = |name: &str, size: u64| {
+            std::fs::write(folder.join(format!("$R{name}")), "item").expect("an item");
+            let mut record = 2u64.to_le_bytes().to_vec();
+            record.extend(size.to_le_bytes());
+            record.extend(7u64.to_le_bytes());
+            record.extend(2u32.to_le_bytes());
+            record.extend([b'a', 0, 0, 0]);
+            let path = folder.join(format!("$I{name}"));
+            let date = std::fs::metadata(&path).and_then(|record| record.modified());
+            std::fs::write(&path, record).expect("a record");
+            if let Ok(date) = date {
+                let file = std::fs::File::options().write(true).open(&path);
+                let file = file.expect("our own file");
+                file.set_modified(date).expect("its date back");
+            }
+        };
+        let bin = BinFolder {
+            path: folder.clone(),
+        };
+        let mut fs = WinFs::new();
+        put("ONE.txt", 100);
+        put("TWO", 20);
+        // An item without its record counts as large as it is; a record without its item
+        // counts nothing.
+        std::fs::write(folder.join("$RBARE"), "four").expect("an item");
+        std::fs::write(folder.join("$ILEFT"), "nothing").expect("a leftover");
+        assert_eq!(fs.held(&bin).expect("it reads"), 124);
+        // Changed behind its back, with the date it had: not opened again.
+        put("ONE.txt", 5_000);
+        put("THREE", 3);
+        assert_eq!(fs.held(&bin).expect("it reads"), 127);
+        assert_eq!(WinFs::new().held(&bin).expect("it reads"), 5_027);
+        std::fs::remove_file(folder.join("$RONE.txt")).expect("the item goes");
+        assert_eq!(fs.held(&bin).expect("it reads"), 27);
+        std::fs::remove_dir_all(&folder).expect("our own folder");
+    }
+
+    #[test]
+    fn a_volumes_name_ends_in_a_separator() {
+        let name = |root: &str| {
+            let wide = root_name(Path::new(root));
+            assert_eq!(wide.last(), Some(&0));
+            String::from_utf16(&wide[..wide.len() - 1]).expect("text")
+        };
+        assert_eq!(name(r"C:\"), r"\\?\C:\");
+        // `volume_root` gives a mounted folder with the separator, and `Path` drops it.
+        assert_eq!(name(r"C:\mnt\data\"), r"\\?\C:\mnt\data\");
+        assert_eq!(name(r"C:\mnt\data"), r"\\?\C:\mnt\data\");
     }
 
     #[test]

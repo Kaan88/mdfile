@@ -322,6 +322,58 @@ fn an_unfit_name_ends_the_batch_and_nothing_is_guessed() {
     assert_eq!(std::fs::read_to_string(&first).unwrap(), "1");
 }
 
+/// Windows ties a saved page to its folder of pictures and moves the two together. Only what
+/// was selected goes, whichever of them it is.
+#[test]
+fn a_saved_page_and_its_folder_go_one_by_one() {
+    let place = Place::new("connected");
+    let page = place.write("page.htm", "<img src=\"page_files/a.txt\">");
+    let folder = place.at("page_files");
+    let picture = place.write("page_files/a.txt", "a picture");
+    for (n, (selected, other)) in [(&page, &folder), (&folder, &page)].into_iter().enumerate() {
+        let before = manifest(other);
+        let mut fs = disk();
+        let outcome = deleted(&mut fs, &[selected], &place.journal(2 * n));
+        assert!(outcome.completed, "{}: {outcome:?}", selected.display());
+        assert!(gone(selected));
+        assert_eq!(manifest(other), before, "{}", other.display());
+        let back = undone(&mut fs, &place.journal(2 * n), &place.journal(2 * n + 1));
+        assert!(back.completed, "{back:?}");
+        assert!(!gone(&page) && !gone(&picture));
+    }
+}
+
+/// An item is not "nowhere" because its drive is: that is said, and nothing else.
+#[test]
+fn a_drive_that_is_not_the_items_own_is_no_answer() {
+    let place = Place::new("drive");
+    let file = place.write("f.txt", "x");
+    let mut stranger = item(&file);
+    stranger.identity.volume.0 ^= 1;
+    let mut fs = WinFs::new();
+    let error = fs.find_recycled(&stranger).expect_err("another drive");
+    assert!(error.to_string().contains("another drive"), "{error}");
+
+    // SAFETY: a call without arguments.
+    let drives = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    let free = (b'D'..=b'Z')
+        .rev()
+        .find(|letter| drives & (1 << (letter - b'A')) == 0)
+        .map(|letter| PathBuf::from(format!("{}:\\", letter as char)))
+        .expect("a letter without a drive");
+    let missing = RecycleItem {
+        path: free.join("folder").join("f.txt"),
+        ..item(&file)
+    };
+    let error = fs.find_recycled(&missing).expect_err("no drive");
+    assert!(error.to_string().contains("not there"), "{error}");
+    // The engine's own look, at an item that was never sent, says the same.
+    let error = fs.stat(&missing.path).expect_err("no drive");
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+    let error = fs.volume(&free).expect_err("no drive");
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+}
+
 // ---- what the helper says is only a claim ---------------------------------------------
 
 #[test]
@@ -367,23 +419,30 @@ fn a_claim_that_the_disk_does_not_bear_out_is_no_ticket() {
 #[test]
 fn a_lost_answer_costs_nothing() {
     let place = Place::new("lost");
+    let first = place.write("first.txt", "first");
     let file = place.write("f.txt", "alpha");
     let folder = place.at("tree");
     seed_source_tree(&folder);
     let before = (manifest(&file), manifest(&folder));
     let mut fs = scripted(|items| {
         let items = items.to_vec();
-        std::thread::spawn(move || crate::shell_host::recycle::recycle(&items))
-            .join()
-            .expect("it runs");
+        let answers = std::thread::spawn(move || {
+            crate::shell_host::recycle::recycle(&items, std::rc::Rc::new(|| {}))
+        })
+        .join()
+        .expect("it runs");
+        // The first item goes alone and is heard of. The two after it are not.
+        if answers.len() == 1 {
+            return Ok(answers);
+        }
         Err(HostFault::Unknown {
             reason: "the answer was lost".to_string(),
             ended: true,
         })
     });
-    let outcome = deleted(&mut fs, &[&file, &folder], &place.journal(1));
+    let outcome = deleted(&mut fs, &[&first, &file, &folder], &place.journal(1));
     assert!(outcome.completed, "{outcome:?}");
-    assert_eq!(place.tickets(1).len(), 2);
+    assert_eq!(place.tickets(1).len(), 3);
     let back = undone(&mut fs, &place.journal(1), &place.journal(2));
     assert!(back.completed, "{back:?}");
     assert_eq!((manifest(&file), manifest(&folder)), before);
@@ -393,6 +452,8 @@ fn a_lost_answer_costs_nothing() {
 #[test]
 fn a_new_process_finds_what_the_old_one_never_heard_of() {
     let place = Place::new("fresh");
+    // It goes alone, before the two that this is about.
+    let first = place.write("first.txt", "first");
     let one = place.write("one/same.txt", "one");
     let two = place.write("two/same.txt", "two");
     // The process dies after its n-th call. The first one that leaves the items gone is the
@@ -403,7 +464,7 @@ fn a_new_process_finds_what_the_old_one_never_heard_of() {
             let mut fs = disk();
             let mut fault = FaultFs::new(&mut fs);
             fault.crash_at(n);
-            let _ = delete(&mut fault, &[&one, &two], &journal);
+            let _ = delete(&mut fault, &[&first, &one, &two], &journal);
             journal
         })
         .find(|_| gone(&one))
@@ -413,8 +474,8 @@ fn a_new_process_finds_what_the_old_one_never_heard_of() {
     let mut fs = disk();
     let found = reconcile(&mut fs, &cut).expect("the journal reads");
     assert!(!found.done_recorded);
-    assert_eq!(found.tickets.len(), 2, "{found:?}");
-    for step in &found.steps {
+    assert_eq!(found.tickets.len(), 3, "{found:?}");
+    for step in &found.steps[1..] {
         assert_eq!(step.verdict, StepVerdict::CompleteSurvivor);
     }
     let outcome = Engine::new(&mut fs)

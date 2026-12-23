@@ -201,13 +201,25 @@ struct FakeBin {
     on: bool,
 }
 
+/// A drive that [`FakeFs::unplug`] took away.
+#[derive(Debug)]
+pub struct Unplugged {
+    root: String,
+    volume: Volume,
+    nodes: Vec<(String, Node)>,
+    bin: Option<FakeBin>,
+}
+
 /// How Windows misbehaves with one item sent to the bin; see [`FakeFs::bin_does`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinTrouble {
     /// It says no, and the item stays.
     Refuses,
-    /// It deletes the item for good and names nothing in the bin.
+    /// It deletes the item for good and names nothing in the bin. The helper stops the
+    /// batch there, and Windows heeds that.
     Destroys,
+    /// The same, and Windows does not heed it: the rest of the batch goes that way too.
+    DestroysTheRest,
     /// It moves the item and says that it failed.
     LiesAboutFailing,
     /// It moves the item and says that it never got to it.
@@ -572,6 +584,42 @@ impl FakeFs {
     /// Turn the bin at `root` on or off, as its properties do.
     pub fn switch_bin(&mut self, root: &str, on: bool) {
         self.fixture_bin(root).on = on;
+    }
+    /// Take the drive at `root` away with everything on it.
+    pub fn unplug(&mut self, root: &str) -> Unplugged {
+        let root = fixture_norm(root);
+        let inside = format!("{root}/");
+        let keys: Vec<String> = self
+            .nodes
+            .keys()
+            .filter(|key| **key == root || key.starts_with(&inside))
+            .cloned()
+            .collect();
+        Unplugged {
+            nodes: keys
+                .into_iter()
+                .map(|key| {
+                    let node = self.nodes.remove(&key).expect("fake: listed just now");
+                    (key, node)
+                })
+                .collect(),
+            volume: self
+                .volumes
+                .remove(&root)
+                .unwrap_or_else(|| panic!("fake fixture: nothing is mounted at {root}")),
+            bin: self.bins.remove(&root),
+            root,
+        }
+    }
+    /// Give a drive its letter back; whatever has it now goes.
+    pub fn plug_in(&mut self, drive: Unplugged) {
+        if self.volumes.contains_key(&drive.root) {
+            self.unplug(&drive.root);
+        }
+        self.nodes.extend(drive.nodes);
+        self.bins
+            .extend(drive.bin.map(|bin| (drive.root.clone(), bin)));
+        self.volumes.insert(drive.root, drive.volume);
     }
     /// Change how much the bin at `root` holds.
     pub fn resize_bin(&mut self, root: &str, capacity: u64) {
@@ -1531,13 +1579,15 @@ impl FakeFs {
         self.batches.push(items.len());
         let half = items.len().div_ceil(2);
         let mut results = Vec::new();
+        let mut unstoppable = false;
         for (index, item) in items.iter().enumerate() {
             if self.cut_copy && index == half {
                 return Err(BinFault::NotSent("the process died".to_string()));
             }
-            if results
-                .iter()
-                .any(|result| !matches!(result, Recycled::Done(_)))
+            if !unstoppable
+                && results
+                    .iter()
+                    .any(|result| !matches!(result, Recycled::Done(_)))
             {
                 results.push(Recycled::NotReached);
                 continue;
@@ -1556,7 +1606,10 @@ impl FakeFs {
                 results.push(Recycled::Refused("it would be permanent".to_string()));
                 continue;
             }
-            let trouble = normalize(&item.path).and_then(|path| self.bin_trouble.remove(&path));
+            let trouble = normalize(&item.path)
+                .and_then(|path| self.bin_trouble.remove(&path))
+                .or(unstoppable.then_some(BinTrouble::DestroysTheRest));
+            unstoppable |= trouble == Some(BinTrouble::DestroysTheRest);
             let unanswered = |ended| BinFault::Unknown {
                 reason: "Windows stopped answering".to_string(),
                 ended,
@@ -1564,7 +1617,7 @@ impl FakeFs {
             results.push(match trouble {
                 None => Recycled::Done(self.move_to_bin(&key, &item.path)),
                 Some(BinTrouble::Refuses) => Recycled::Refused("the file is in use".to_string()),
-                Some(BinTrouble::Destroys) => {
+                Some(BinTrouble::Destroys | BinTrouble::DestroysTheRest) => {
                     let inside = format!("{key}/");
                     self.nodes
                         .retain(|other, _| *other != key && !other.starts_with(&inside));
@@ -1591,6 +1644,7 @@ impl FakeFs {
     fn find_recycled_impl(&mut self, item: &RecycleItem) -> io::Result<Option<BinTicket>> {
         let from = normalize(&item.path).ok_or_else(not_found)?;
         let root = volume_of_key(&from).to_string();
+        self.same_drive(&root, item.identity.volume)?;
         let found = self.in_the_bin(&root).into_iter().find(|(name, original)| {
             self.nodes[&format!("{root}/{BIN}/{name}")].identity == item.identity
                 && normalize(Path::new(original)).as_ref() == Some(&from)
@@ -1605,11 +1659,26 @@ impl FakeFs {
             payload,
         }))
     }
+    /// The drive at `root` is there and is the one that is meant.
+    fn same_drive(&self, root: &str, volume: VolumeId) -> io::Result<()> {
+        match self.volumes.get(root) {
+            None => Err(io::Error::other("its drive is not there")),
+            Some(there) if there.id != volume => {
+                Err(io::Error::other("another drive has its drive's letter now"))
+            }
+            Some(_) => Ok(()),
+        }
+    }
     /// The key of the ticket's item, while the bin holds it.
     fn payload_key(&self, ticket: &BinTicket) -> Option<String> {
         let original = normalize(&ticket.original)?;
         let key = format!("{}/{BIN}/{}", volume_of_key(&original), ticket.payload);
         (self.nodes.get(&key)?.identity == ticket.identity).then_some(key)
+    }
+    fn in_bin_impl(&mut self, ticket: &BinTicket) -> io::Result<bool> {
+        let original = normalize(&ticket.original).ok_or_else(not_found)?;
+        self.same_drive(volume_of_key(&original), ticket.identity.volume)?;
+        Ok(self.payload_key(ticket).is_some())
     }
     fn restore_impl(&mut self, ticket: &BinTicket, to: &Path) -> io::Result<()> {
         let key = self.payload_key(ticket).ok_or_else(not_found)?;
@@ -1697,7 +1766,7 @@ impl Bin for FakeFs {
         self.guarded(|fs| fs.find_recycled_impl(item))
     }
     fn in_bin(&mut self, ticket: &BinTicket) -> io::Result<bool> {
-        self.guarded(|fs| Ok(fs.payload_key(ticket).is_some()))
+        self.guarded(|fs| fs.in_bin_impl(ticket))
     }
     fn restore(&mut self, ticket: &BinTicket, to: &Path) -> io::Result<()> {
         self.guarded(|fs| fs.restore_impl(ticket, to))
