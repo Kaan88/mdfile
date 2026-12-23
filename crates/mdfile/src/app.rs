@@ -39,6 +39,7 @@ use crate::skin::Skin;
 
 mod input_host;
 mod pages;
+mod palette_ui;
 mod status;
 mod tab_ui;
 mod tabs;
@@ -191,6 +192,7 @@ pub struct MdfileApp {
     queued_visit: Option<(Destination, Option<u64>)>,
     hidden_reveal: Option<(mdfile_core::listing::Generation, u64)>,
     history_menu: Option<mdshared_ui::menu::Menu<u64>>,
+    commands: palette_ui::CommandPalette,
     // Losing an input owner asynchronously is not consent to activate the
     // selection underneath. Only fresh Details intent can rearm it.
     details_disarmed: bool,
@@ -234,6 +236,7 @@ impl MdfileApp {
     }
 
     fn layout_content(&mut self, size: (f32, f32)) -> Rect {
+        self.commands.set_window_size(size);
         let owned = self.sidebar.has_focus() || self.sidebar.captures_pointer();
         let area = self.sidebar.layout(Rect::new(0., 0., size.0, size.1));
         let old = self.details.pane_rect(size);
@@ -427,6 +430,7 @@ impl MdfileApp {
             queued_visit: None,
             hidden_reveal: None,
             history_menu: None,
+            commands: Default::default(),
             details_disarmed: false,
             places,
             sidebar: Sidebar::new(skin, Default::default(), &[]),
@@ -633,6 +637,7 @@ impl MdfileApp {
                 size,
                 focused
                     && matches!(self.region(), Region::Header | Region::Rows)
+                    && !self.commands.is_open()
                     && !self.title.modal()
                     && self.history_menu.is_none(),
                 now,
@@ -646,13 +651,15 @@ impl MdfileApp {
             &self.pal,
             self.skin,
             Rect::new(0.0, 0.0, size.0, size.1),
-            focused,
+            focused && !self.commands.is_open(),
         );
         if let Some(menu) = &mut self.history_menu {
             menu.draw(p, &self.pal, size.0, size.1);
         }
         self.title.draw_popup(p, &self.pal, size, self.skin.title_h);
-        let ime = if self.title.modal() || self.history_menu.is_some() || self.sidebar.has_focus() {
+        let ime = if self.commands.is_open() {
+            self.draw_command_palette(p, size, focused)
+        } else if self.title.modal() || self.history_menu.is_some() || self.sidebar.has_focus() {
             None
         } else if focused && !self.home() && !self.address.active() && !self.page_blocks_details() {
             self.details.ime()
@@ -1080,6 +1087,7 @@ impl MdfileApp {
         let update = self.places.poll_drives(&mut self.sidebar)?;
         if update.topology_changed() {
             self.retire_drives(&update, cx.now());
+            self.on_drives_changed_for_palette(cx, &update);
             cx.schedule_address(&self.address);
             self.layout_content(cx.size());
             self.schedule_listing(cx);
@@ -1196,12 +1204,12 @@ impl MdfileApp {
     fn advance_details(&mut self, now: Instant) -> bool {
         let active = self.pane.as_mut().is_some_and(|pane| {
             let active = self.details.tick(pane, now);
-            if self.details.replay_claimed_rows() {
+            if !self.commands.is_open() && self.details.replay_claimed_rows() {
                 self.details_disarmed = false;
             }
             active
         });
-        if self.address.active() {
+        if self.address.active() || self.commands.is_open() {
             self.queued_visit = None;
         }
         if self.queued_visit.is_some()
@@ -1261,6 +1269,7 @@ impl MdfileApp {
             || self.address.active()
             || self.sidebar.has_focus()
             || self.sidebar.captures_pointer()
+            || self.commands.busy()
             || self.title.busy()
             || self.history_menu.is_some()
             || self.queued_visit.is_some()
@@ -1284,6 +1293,7 @@ impl MdfileApp {
             && !self.address.active()
             && !self.sidebar.has_focus()
             && !self.sidebar.captures_pointer()
+            && !self.commands.busy()
             && !self.title.busy()
             && self.history_menu.is_none()
             && self.queued_visit.is_none()
@@ -1346,6 +1356,7 @@ impl MdfileApp {
             && cx.focused()
             && !self.address.active()
             && !self.sidebar.has_focus()
+            && !self.commands.busy()
             && !self.title.busy()
             && self.history_menu.is_none()
             && self.queued_visit.is_none()
@@ -1428,6 +1439,7 @@ impl MdfileApp {
                     cx.timer_at("toast", cx.now() + Duration::from_secs(3));
                 }
                 self.schedule_details(cx);
+                self.sync_open_command_palette(cx);
                 if let Some((initial, deadline)) = self.initial_paint
                     && cx.now() < deadline
                     && self
@@ -1545,12 +1557,17 @@ impl MdfileApp {
         // The served tree may still predate an opening menu. History owns
         // its entire dispatch; address menus share the normal input path.
         accepts(request.target_node)
-            && (self.history_menu.is_some() || self.address.accepts_target(request.target_node))
+            && (self.commands.is_open()
+                || self.history_menu.is_some()
+                || self.address.accepts_target(request.target_node))
     }
 
     #[cfg(feature = "a11y")]
     fn build_nodes(&self, tree: &mut a11y::Tree, title: &str, scale: f32) -> accesskit::NodeId {
         let root = tree.root();
+        if let Some(focus) = self.command_palette_nodes(tree, title, scale) {
+            return focus;
+        }
         if let Some(focus) = self.title.popup_nodes(tree, title, scale) {
             return focus;
         }
@@ -1582,6 +1599,7 @@ impl MdfileApp {
             tree.add(id, node);
             children.push(id);
         }
+        self.command_button_node(tree, &mut children);
         // Keep the menu owner in front too, so its Collapse action remains
         // reachable. Completions are non-modal and keep focus in the field.
         if let Some(popup) = nodes.popup
@@ -1701,7 +1719,8 @@ impl MdfileApp {
         if !self.accepts_input(event, |node| cx.accessibility_accepts(node)) {
             return true;
         }
-        if self.interrupt_view_press(cx, event) {
+        // First, so a key that opens the palette also ends a held view button.
+        if self.interrupt_view_press(cx, event) || self.command_palette_input(cx, event) {
             return true;
         }
         if self.title_barrier(cx, event) {
@@ -1803,7 +1822,7 @@ impl MdfileApp {
                 }
                 None => {}
             }
-            if self.view_button_input(cx, event) {
+            if self.command_button_input(cx, event) || self.view_button_input(cx, event) {
                 return true;
             }
             if matches!(event, Event::Press { .. }) && self.sidebar.has_focus() {
@@ -2131,6 +2150,7 @@ impl App for MdfileApp {
                 self.address.tick(cx);
                 self.message(cx, Msg::Address);
             }
+            "command-field" => self.tick_command_field(cx),
             "listing" => self.message(cx, Msg::Listing),
             "initial-paint" => self.initial_paint_due(cx),
             "recovery" => self.poll_recovery(cx),
@@ -2197,6 +2217,7 @@ impl App for MdfileApp {
             nav(self.hover),
             nav(self.pressed.held().copied()),
         );
+        self.draw_command_button(p, w);
         #[cfg(feature = "measure-m1")]
         if self.opts.measuring() {
             self.sidebar.begin_measurement(damage);
@@ -2238,6 +2259,7 @@ impl App for MdfileApp {
     fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut a11y::Tree) -> accesskit::NodeId {
         self.layout_content(cx.size());
         self.layout_title_nodes(cx.size().0);
+        self.layout_command_palette(cx.size());
         #[cfg(feature = "measure-m1")]
         if let Some(session) = &mut self.opts.measurement {
             session.accessibility_tree();
