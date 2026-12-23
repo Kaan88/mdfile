@@ -244,6 +244,9 @@ was run and what was not, with the Windows version and the display scale. Result
   `git -C ref/markdown-shared-rs checkout 745a073`. Never edit, build or run cargo inside `ref/`.
 - M1 product code pins toolkit `c8e3eaee` for allocation-free numbered-name comparison; the spikes stay on `745a073`.
   Read the toolkit's `docs/CHANGES.md` when moving the pin.
+- CI (`.github/workflows/ci.yml`) runs `test.ps1` on a hosted Windows runner for every branch push;
+  a pull request shows its branch's run. The run summary names the tests that did not run. A test
+  that bails out because the machine lacks something must print a line starting `Skipping`.
 - Cargo: use the defaults. Never set a custom target or build directory (the user's global
   CLAUDE.md explains why).
 - How work was run so far: the owner's workers (`cc-fable` for research and design,
