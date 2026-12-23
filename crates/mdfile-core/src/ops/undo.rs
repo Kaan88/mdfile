@@ -1099,7 +1099,7 @@ impl Undoing<'_> {
                 return keep(if moved {
                     "its source is gone or has changed, so this copy stays"
                 } else {
-                    "the file it was copied from is gone, so this copy stays"
+                    self.why_no_original(source, path, info.identity)
                 });
             }
             Some(original.map_err(DeleteSourceError::Failed)?)
@@ -1119,6 +1119,33 @@ impl Undoing<'_> {
             self.now,
         )?;
         Ok(None)
+    }
+
+    /// Why nothing at `source`, where the copy at `path` was made from, allows for its
+    /// deletion. What stands there may well be the owner's newer version of the file: many
+    /// programs save by putting a new one in its place, and nothing tells that from a
+    /// stranger. It is not called gone, though.
+    fn why_no_original(
+        &mut self,
+        source: &Path,
+        path: &Path,
+        copy: Option<FileIdentity>,
+    ) -> &'static str {
+        match self.fs.stat(source) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                "the file it was copied from is gone, so this copy stays"
+            }
+            Err(_) => "the file it was copied from cannot be looked at, so this copy stays",
+            Ok(info)
+                if matches!(
+                    same_file(self.fs, (source, info.identity), (path, copy)),
+                    Ok(true)
+                ) =>
+            {
+                "the place it was copied from leads back to this copy, so it stays"
+            }
+            Ok(_) => "the file it was copied from was replaced or saved anew, so this copy stays",
+        }
     }
 
     /// Whether the file at `source` is still the one the copy at `path` was made from,

@@ -5,6 +5,7 @@
 use super::evidence::{cut_worlds, keep_both, kept_reason, present, remove_by_hand, undo_to};
 use super::*;
 use crate::ops::fs::Reparse;
+use crate::ops::journal::JournalWriter;
 use crate::ops::recover::{RecoverError, reconcile};
 
 /// Resume journal `from` into journal `to` with `decisions`, taking what is complete.
@@ -53,7 +54,7 @@ fn undoing_a_copy_keeps_it_when_the_original_only_leads_to_it() {
         assert_eq!(contents_under(&fake, &copies), before, "{volume}");
         assert!(
             kept_reason(&undone, &format!("{copies}/f1.txt"))
-                .is_some_and(|reason| reason.contains("gone")),
+                .is_some_and(|reason| reason.contains("leads back")),
             "{undone:?}"
         );
     }
@@ -75,9 +76,47 @@ fn undoing_a_copy_keeps_it_when_something_else_has_the_originals_name() {
         assert!(!undone.completed && undone.restored == 1, "{undone:?}");
         assert_eq!(contents_at(&fake, "D:/dst/f1.txt"), b"alpha");
         assert!(
-            kept_reason(&undone, "D:/dst/f1.txt").is_some_and(|reason| reason.contains("gone"))
+            kept_reason(&undone, "D:/dst/f1.txt")
+                .is_some_and(|reason| reason.contains("replaced") && !reason.contains("gone")),
+            "{undone:?}"
         );
         assert!(!present(&fake, "D:/dst/f2.txt"));
+    }
+}
+
+/// The owner worked in the original with a program that saves by putting a new file in its
+/// place, or on a volume that has nothing to tell files apart by. The copy stays, and nobody
+/// is told that a file is gone that is plainly there.
+#[test]
+fn undoing_a_copy_does_not_call_a_file_gone_that_was_saved_anew() {
+    let mut saved = fixture_move_cross();
+    let request = copy_req(&["C:/src/f1.txt"], "D:/dst");
+    do_run(&mut saved, &request, &skip_decisions(), &journal(1)).expect("it copies");
+    let times = saved
+        .stat(Path::new("C:/src/f1.txt"))
+        .expect("it is there")
+        .times;
+    saved.replace_file("C:/src/f1.txt", b"saved anew".to_vec());
+    saved.set_times("C:/src/f1.txt", times);
+
+    let mut edited = fixture_opaque();
+    edited.create_dir("C:/dst");
+    let request = copy_req(&["N:/remote.txt"], "C:/dst");
+    do_run(&mut edited, &request, &skip_decisions(), &journal(1)).expect("it copies");
+    edited.overwrite_file("N:/remote.txt", b"worked in since".to_vec());
+
+    for (mut fake, copy, content) in [
+        (saved, "D:/dst/f1.txt", &b"alpha"[..]),
+        (edited, "C:/dst/remote.txt", b"far"),
+    ] {
+        let undone = undo_to(&mut fake, 1, 2);
+        assert_eq!(undone.restored, 0, "{undone:?}");
+        assert_eq!(contents_at(&fake, copy), content);
+        let reason = kept_reason(&undone, copy).expect("a reason");
+        assert!(
+            reason.contains("saved anew") && !reason.contains("gone"),
+            "{reason}"
+        );
     }
 }
 
@@ -590,5 +629,253 @@ fn an_answer_for_all_names_survives_a_cut() {
         .expect("a cut after the first copy");
         let outcome = go_on(&mut fake, 1, 2, &skip_decisions());
         assert_eq!(outcome.skipped.len(), 1, "{outcome:?}");
+    }
+}
+
+/// The line that hands the job to the second journal lost its line end in the crash, so the
+/// first one still counted and a third went on from it. Ending that line for the next one
+/// must not complete it.
+#[test]
+fn a_hand_over_that_was_cut_is_not_completed_by_the_next() {
+    let request = move_req(&["C:/src/f1.txt", "C:/src/f2.txt"], "D:/dst");
+    let mut checked = 0;
+    for (k, mut fake) in cut_worlds(
+        fixture_move_cross,
+        &request,
+        &skip_decisions(),
+        FakeFs::kill_at,
+    ) {
+        if reconcile(&mut fake, &journal(1)).is_err() {
+            continue;
+        }
+        go_on(&mut fake, 1, 2, &skip_decisions());
+        fake.kill();
+        fake.disarm();
+        fake.cut_line_end("J:/ops/1.journal");
+        go_on(&mut fake, 1, 3, &skip_decisions());
+        checked += 1;
+        let found = reconcile(&mut fake, &journal(2));
+        assert!(
+            matches!(
+                found,
+                Err(RecoverError::NoJournal | RecoverError::TakenOver { .. })
+            ),
+            "k={k}: {found:?}"
+        );
+        let refused = undo::undo(&mut fake, &journal(2), &journal(9), t0());
+        assert!(refused.is_err(), "k={k}: {refused:?}");
+        assert!(undo_to(&mut fake, 3, 4).kept.len() < 3, "k={k}");
+    }
+    assert!(checked > 5, "{checked}");
+}
+
+/// The owner first wanted both files, and at the resume to leave this one out. That is the
+/// answer that holds, also when that resume is cut and the next one is told nothing.
+#[test]
+fn the_latest_answer_about_a_name_survives_a_cut() {
+    fn fixture() -> FakeFs {
+        let mut fake = fixture_move_cross();
+        fake.write_file("D:/dst/f1.txt", b"the owner's own".to_vec());
+        fake
+    }
+    let skip = per_destination(&[("D:/dst/f1.txt", ConflictChoice::Skip)]);
+    let both = per_destination(&[("D:/dst/f1.txt", ConflictChoice::KeepBoth)]);
+    for request in [
+        copy_req(&["C:/src/f2.txt", "C:/src/f1.txt"], "D:/dst"),
+        move_req(&["C:/src/f2.txt", "C:/src/f1.txt"], "D:/dst"),
+    ] {
+        let world = || {
+            cut_worlds(fixture, &request, &keep_both(), FakeFs::kill_at)
+                .into_iter()
+                .find(|(_, fake)| {
+                    fake.journal_durable_line_count(&journal(1)) > 0
+                        && !present(fake, "D:/dst/f2.txt")
+                })
+                .expect("a cut before the first copy")
+                .1
+        };
+        // And back to keeping both, at a third go.
+        for (last, moved) in [(Decisions::default(), false), (both.clone(), true)] {
+            let mut probe = world();
+            let begun = probe.calls();
+            go_on(&mut probe, 1, 2, &skip);
+            let mut checked = 0;
+            for later in begun + 1..probe.calls() {
+                let mut fake = world();
+                fake.kill_at(later);
+                if let Ok(report) = reconcile(&mut fake, &journal(1)) {
+                    let _ = Engine::new(&mut fake).resume(
+                        &report,
+                        &journal(2),
+                        &skip,
+                        true,
+                        t0(),
+                        &mut run::RunAll,
+                    );
+                }
+                fake.disarm();
+                if reconcile(&mut fake, &journal(2)).is_err() {
+                    continue;
+                }
+                let answered = journal_records(&mut fake, &journal(2))
+                    .iter()
+                    .any(|entry| matches!(entry.record, Record::LeftOut { step: Some(_), .. }));
+                if moved && answered {
+                    // The step was left out already, and that stands.
+                    continue;
+                }
+                checked += 1;
+                let outcome = go_on(&mut fake, 2, 3, &last);
+                assert_eq!(
+                    outcome.skipped.len(),
+                    usize::from(!moved),
+                    "later={later}: {outcome:?}"
+                );
+                assert_eq!(present(&fake, "D:/dst/f1 (2).txt"), moved, "later={later}");
+                assert_eq!(contents_at(&fake, "D:/dst/f1.txt"), b"the owner's own");
+                assert!(present(&fake, "D:/dst/f2.txt"));
+                if !moved {
+                    assert_eq!(contents_at(&fake, "C:/src/f1.txt"), b"alpha");
+                }
+            }
+            assert!(checked > 3, "{checked}");
+        }
+    }
+}
+
+/// An answer about one name that is only taken once the job runs, by the first of two files
+/// that have it. It comes before the answer for all of them, after a cut too.
+#[test]
+fn an_answer_about_a_name_taken_later_survives_a_cut() {
+    let sources = ["C:/src/f1.txt", "C:/src2/f1.txt"];
+    let decisions = Decisions {
+        default: Some(ConflictChoice::KeepBoth),
+        ..per_destination(&[("D:/dst/f1.txt", ConflictChoice::Skip)])
+    };
+    for request in [copy_req(&sources, "D:/dst"), move_req(&sources, "D:/dst")] {
+        for (k, mut fake) in cut_worlds(
+            interrupted::fixture_same_names,
+            &request,
+            &decisions,
+            FakeFs::kill_at,
+        ) {
+            if reconcile(&mut fake, &journal(1)).is_err() {
+                continue;
+            }
+            let outcome = go_on(&mut fake, 1, 2, &Decisions::default());
+            assert_eq!(outcome.skipped.len(), 1, "k={k}: {outcome:?}");
+            assert_eq!(contents_at(&fake, "D:/dst/f1.txt"), b"alpha", "k={k}");
+            assert!(!present(&fake, "D:/dst/f1 (2).txt"), "k={k}");
+            assert_eq!(contents_at(&fake, "C:/src2/f1.txt"), b"second", "k={k}");
+        }
+    }
+}
+
+/// A move to a share that has no identities was taken back, and that was cut when the file
+/// stood at its old place again. The destination folder is a junction to the old place now:
+/// the file there is not an unfinished one beside its copy, it is all there is.
+#[test]
+fn a_file_that_is_back_is_not_cleared_away_for_itself() {
+    let request = move_req(&["C:/src/f1.txt", "C:/src/f2.txt"], "N:/dst");
+    let moved = || {
+        let mut fake = fixture_opaque();
+        do_run(&mut fake, &request, &skip_decisions(), &journal(1)).expect("it moves");
+        fake
+    };
+    let mut probe = moved();
+    let begun = probe.calls();
+    undo_to(&mut probe, 1, 2);
+    let mut checked = 0;
+    for k in begun + 1..probe.calls() {
+        let mut fake = moved();
+        fake.kill_at(k);
+        let _ = undo::undo(&mut fake, &journal(1), &journal(2), t0());
+        fake.disarm();
+        if !present(&fake, "C:/src/f1.txt") || !present(&fake, "N:/dst/f1.txt") {
+            continue;
+        }
+        checked += 1;
+        fake.link_over("N:/dst", "C:/src");
+        let before = contents_under(&fake, "C:");
+        let _ = undo::undo(&mut fake, &journal(1), &journal(3), t0());
+        assert_eq!(contents_under(&fake, "C:"), before, "k={k}");
+        assert_eq!(fake.holds_active(), 0);
+    }
+    assert!(checked > 0, "{checked}");
+}
+
+/// The last thing between a file and its deletion asks for itself whether the copy is
+/// another file, whoever calls it and whatever they looked at.
+#[test]
+fn a_file_is_never_deleted_on_the_strength_of_itself() {
+    for (fixture, folder) in [
+        (fixture_move_cross as fn() -> FakeFs, "C:/src"),
+        (fixture_opaque, "N:"),
+    ] {
+        let mut fake = fixture();
+        let file = if folder == "N:" {
+            "N:/pack/inner/deep.txt"
+        } else {
+            "C:/src/f1.txt"
+        };
+        let (real, name) = file.rsplit_once('/').expect("a folder");
+        let link = format!("{folder}/link");
+        fake.create_dir(&link);
+        fake.link_over(&link, real);
+        let (file, seen) = (PathBuf::from(file), PathBuf::from(format!("{link}/{name}")));
+        let before = fake.tree();
+        let mut writer = JournalWriter::create(&mut fake, &journal(1), OpKind::Move, &[], &[])
+            .expect("a journal");
+        let expected = run::VerifiedSource {
+            identity: fake.stat(&file).expect("it is there").identity,
+            fingerprint: fake.fingerprint(&file).expect("it reads").0,
+            kept_in: Some(run::VerifiedCopy::read(&mut fake, &seen).expect("it is there")),
+        };
+        let kept =
+            run::delete_source_verified(&mut fake, &file, 0, &expected, None, &mut writer, t0());
+        assert!(
+            matches!(&kept, Err(run::DeleteSourceError::Failed(reason)) if reason.contains("same file")),
+            "{kept:?}"
+        );
+        assert_eq!(
+            tree_without_journal(&fake.tree()),
+            tree_without_journal(&before)
+        );
+        assert_eq!(fake.holds_active(), 0);
+    }
+}
+
+/// `f1.txt` is taken and gets a free name. The next free one is what another selected file
+/// is called, and that file is as much a part of the job.
+#[test]
+fn a_free_name_is_not_one_that_a_later_file_is_to_have() {
+    for other in ["f1 (2).txt", "F1 (2).TXT"] {
+        let sources = ["C:/src/f1.txt".to_string(), format!("C:/src2/{other}")];
+        let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+        let fixture = || {
+            let mut fake = fixture_move_cross();
+            fake.write_file("D:/dst/f1.txt", b"the owner's own".to_vec());
+            fake.write_file(sources[1], b"second".to_vec());
+            fake
+        };
+        let named = per_destination(&[("D:/dst/f1.txt", ConflictChoice::KeepBoth)]);
+        for request in [copy_req(&sources, "D:/dst"), move_req(&sources, "D:/dst")] {
+            let mut fake = fixture();
+            let outcome = do_run(&mut fake, &request, &named, &journal(1)).expect("it runs");
+            assert!(outcome.completed, "{outcome:?}");
+            assert_eq!(contents_at(&fake, "D:/dst/f1.txt"), b"the owner's own");
+            assert_eq!(contents_at(&fake, "D:/dst/f1 (3).txt"), b"alpha");
+            assert_eq!(contents_at(&fake, &format!("D:/dst/{other}")), b"second");
+            let undone = undo_to(&mut fake, 1, 2);
+            assert!(undone.completed, "{undone:?}");
+            assert_eq!(
+                contents_under(&fake, "C:"),
+                contents_under(&fixture(), "C:")
+            );
+            assert_eq!(
+                contents_under(&fake, "D:"),
+                contents_under(&fixture(), "D:")
+            );
+        }
     }
 }
