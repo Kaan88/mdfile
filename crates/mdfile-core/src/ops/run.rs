@@ -316,6 +316,7 @@ impl<'a> Engine<'a> {
         if decisions.default == Some(ConflictChoice::KeepBoth) {
             taken.push(Record::KeepsBoth);
         }
+        taken.extend(answer_records(decisions));
 
         // The ask is answered before anything runs (PLAN §3.8); conflicts
         // without a decision skip, the safe default.
@@ -710,10 +711,18 @@ impl<'a> Engine<'a> {
         self.made.clear();
         self.kept_both = reconciliation.taken.keys().cloned().collect();
         // What the caller leaves open stays as it was answered.
+        let mut answers = reconciliation.answers.clone();
+        answers.extend(
+            decisions
+                .per_destination
+                .iter()
+                .map(|(path, choice)| (path.clone(), *choice)),
+        );
         let decisions = &Decisions {
             default: decisions.default.or(reconciliation
                 .keeps_both
                 .then_some(ConflictChoice::KeepBoth)),
+            per_destination: answers,
             ..decisions.clone()
         };
         let kind = reconciliation.kind;
@@ -1001,6 +1010,7 @@ impl<'a> Engine<'a> {
         if decisions.default == Some(ConflictChoice::KeepBoth) {
             preface.push(Record::KeepsBoth);
         }
+        preface.extend(answer_records(decisions));
         preface.extend(
             reconciliation
                 .taken
@@ -2115,7 +2125,11 @@ impl<'a> Engine<'a> {
                 });
                 Err(())
             }
-            ConflictChoice::KeepBoth => match keep_both_destination(self.fs, destination) {
+            ConflictChoice::KeepBoth => match keep_both_destination(
+                self.fs,
+                destination,
+                steps.iter().skip(position + 1).map(|(_, step)| step),
+            ) {
                 Some(new_destination) => {
                     // Journal the retarget under the documented convention
                     // before anything is written at the new name.
@@ -3355,7 +3369,18 @@ fn run_remove_dir_if_empty(
 /// Compute the keep-both destination against the live filesystem
 /// ("name (2).ext"; a dotfile's leading dot is not an extension separator).
 /// A candidate must not push the name past the component limit (PLAN §5.4).
-fn keep_both_destination(fs: &mut dyn Fs, destination: &Path) -> Option<PathBuf> {
+/// Nor may it be a name that one of the `later` steps is to use.
+fn keep_both_destination<'s>(
+    fs: &mut dyn Fs,
+    destination: &Path,
+    later: impl Iterator<Item = &'s Step>,
+) -> Option<PathBuf> {
+    // Most volumes take two names that differ in case for one.
+    let name_of = |path: &Path| path.to_string_lossy().to_lowercase();
+    let spoken_for: BTreeSet<String> = later
+        .filter(|step| step.source_side_path().is_none())
+        .map(|step| name_of(step.primary_path()))
+        .collect();
     let name = destination.file_name()?.to_str()?;
     let dir = destination.parent()?;
     let (stem, extension) = match name.rsplit_once('.') {
@@ -3373,11 +3398,30 @@ fn keep_both_destination(fs: &mut dyn Fs, destination: &Path) -> Option<PathBuf>
             return None;
         }
         let candidate = dir.join(candidate);
-        if fs.stat(&candidate).is_err() {
+        if !spoken_for.contains(&name_of(&candidate)) && fs.stat(&candidate).is_err() {
             return Some(candidate);
         }
     }
     None
+}
+
+/// The owner's answers for single names, for the journal: the process they were given to may
+/// die. "Replace" is not among them, so it has to be asked for again.
+fn answer_records(decisions: &Decisions) -> impl Iterator<Item = Record> + '_ {
+    decisions
+        .per_destination
+        .iter()
+        .filter_map(|(path, choice)| {
+            let keep_both = match choice {
+                ConflictChoice::Skip => false,
+                ConflictChoice::KeepBoth => true,
+                ConflictChoice::Replace => return None,
+            };
+            Some(Record::Answered {
+                path: path.to_str()?.to_string(),
+                keep_both,
+            })
+        })
 }
 
 pub(super) fn journal_error(error: io::Error) -> RunError {

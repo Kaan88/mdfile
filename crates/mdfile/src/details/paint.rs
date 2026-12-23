@@ -16,7 +16,6 @@ use std::cell::Cell;
 use std::{cell::RefCell, path::Path};
 
 thread_local! {
-    #[allow(dead_code)] // Used by the headless Tree slice until live Tree wiring lands.
     static ITALIC: RefCell<RichLayouts> = RefCell::default();
 }
 
@@ -46,7 +45,6 @@ fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
     (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
-#[allow(dead_code)]
 fn italic_key(text: &str) -> u64 {
     text.as_bytes()
         .iter()
@@ -55,7 +53,6 @@ fn italic_key(text: &str) -> u64 {
         })
 }
 
-#[allow(dead_code)]
 fn draw_italic_text(
     p: &mut Painter,
     size: f32,
@@ -116,7 +113,7 @@ struct TreeLead {
     expanded: bool,
 }
 
-#[allow(dead_code)] // Headless Tree slice geometry shared with the Tree render fixture and future disclosure hits.
+/// Shared by painting, disclosure hits and the Tree render fixture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TreeRowGeometry {
     /// Unclipped Name column cell (padding box) in horizontally scrolled grid coordinates.
@@ -276,7 +273,6 @@ impl Details {
     /// `hit_clip` use the Name cell's padding box (`cell0.x..cell0.right()`),
     /// matching CSS `overflow: hidden` with `padding: 0 10px` on `.row>div`,
     /// while text elision subtracts `s.cell_pad` for the inner content box.
-    #[allow(dead_code)]
     pub(crate) fn tree_row_geometry(&self, i: usize, depth: usize) -> TreeRowGeometry {
         let s = self.skin;
         let row = self.rows.rect(self.body, i);
@@ -370,7 +366,9 @@ impl Details {
                     // overflow: hidden with padding: 0 10px on .row>div), while
                     // eliding text against the inner content box.
                     let name_clip = p.clip(paint_clip);
-                    if folder && intersect_rect(geo.chevron, paint_clip).is_some() {
+                    if super::tree::expandable(&entry)
+                        && intersect_rect(geo.chevron, paint_clip).is_some()
+                    {
                         p.icon(
                             if lead.expanded {
                                 glyph::DOWN
@@ -456,7 +454,6 @@ impl Details {
         }
     }
 
-    #[allow(dead_code)]
     fn paint_status_row(
         &self,
         p: &mut Painter,
@@ -538,6 +535,7 @@ impl Details {
         if covered && self.provisional {
             self.painted_stream = Some(self.rows);
         }
+        self.tree.painted |= covered;
         covered
     }
 
@@ -556,6 +554,11 @@ impl Details {
             self.preview_band();
         }
         let clip = p.clip(self.body);
+        // Rows still arriving in Tree view already sit where they will stay.
+        let lead = self.tree_view().then_some(TreeLead {
+            depth: 0,
+            expanded: false,
+        });
         if let Some(pane) = pane {
             for i in self.rows.visible() {
                 if let Some(entry) = pane.row(i) {
@@ -563,7 +566,7 @@ impl Details {
                     if entry.kind == Kind::File {
                         self.painted_files += 1;
                     }
-                    self.paint_entry_row(p, pal, i, entry, focus, None);
+                    self.paint_entry_row(p, pal, i, entry, focus, lead);
                 }
             }
         }
@@ -577,7 +580,6 @@ impl Details {
 
     /// Paint a projected Tree view using Details' header, column layout, row
     /// fills, icons and scrollbars. Status rows stay unselectable and inert.
-    #[allow(dead_code)]
     pub(crate) fn paint_tree(
         &mut self,
         p: &mut Painter,
@@ -657,7 +659,10 @@ impl Details {
             self.painted_files = 0;
         }
         let grid = self.paint_grid(p, pal, pane, thumbs);
-        if !grid {
+        if let Some(frame) = self.tree.frame.clone().filter(|_| !grid) {
+            let sort = pane.and_then(|p| p.displayed_view()).map(|v| v.sort);
+            self.paint_tree(p, pal, &frame.projection(), sort, focus);
+        } else if !grid {
             self.paint_table(p, pal, pane, focus);
         }
         let r = self.status;
@@ -700,25 +705,42 @@ impl Details {
         if let Some(e) = pane.refresh_error() {
             return format!("{} · Showing previous items · F5 to retry", e.summary);
         }
+        if let Some(error) = self.tree_error() {
+            return error;
+        }
         if let Some(e) = pane.view_error() {
             return format!("Could not update view: {e}");
         }
         let n = self.rows.count;
-        let mut label = format!(
-            "{} {}",
-            fmt::count(n as u64),
-            if n == 1 { "item" } else { "items" }
-        );
+        let mut label = self.tree_status().unwrap_or_else(|| {
+            format!(
+                "{} {}",
+                fmt::count(n as u64),
+                if n == 1 { "item" } else { "items" }
+            )
+        });
         let sel = self.selection();
         if self.pending() {
             label.push_str(" · Updating selection…");
         } else if !sel.is_empty() {
-            let count = self.preview_count.unwrap_or_else(|| self.selected.count());
+            let count = self
+                .preview_count
+                .unwrap_or_else(|| self.selected.count())
+                .saturating_sub(self.selected_status_rows());
             label.push_str(&format!(" · {} selected", fmt::count(count as u64)));
             // Never walk a large selection during paint.
+            let frame = self.tree.frame.as_ref();
+            let projection = frame.map(|frame| frame.projection());
+            let entry = |i| match &projection {
+                Some(projection) => match projection.row(i)? {
+                    treelist::Row::Entry { entry, .. } => Some(entry),
+                    treelist::Row::Status { .. } => None,
+                },
+                None => pane.row(i),
+            };
             if count <= 64
                 && let Some(bytes) = sel.iter().try_fold(0u64, |sum, i| {
-                    let entry = pane.row(i)?;
+                    let entry = entry(i)?;
                     (entry.kind == Kind::File).then(|| sum.saturating_add(entry.size))
                 })
             {

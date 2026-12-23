@@ -148,6 +148,16 @@ impl Sidebar {
         sidebar
     }
 
+    /// The pins and the drives a click could open, with their titles and icons.
+    pub fn destinations(&self) -> impl Iterator<Item = (Target, String, &'static str)> + '_ {
+        let pins = PINS.map(|(alias, title, icon)| (Target::Known(alias), title.into(), icon));
+        pins.into_iter()
+            .chain(self.drives.iter().filter(|d| !d.unresolved).map(|d| {
+                let title = format!("{}{}", d.label, d.suffix);
+                (Target::Drive(d.letter), title, d.icon)
+            }))
+    }
+
     pub fn set_drives(&mut self, volumes: &[Volume]) {
         self.replace_drives(volumes, |_| false, |_| false);
     }

@@ -481,6 +481,7 @@ fn assert_journal_describes_outcome(
                         | Record::Lost { .. }
                         | Record::NameTaken { .. }
                         | Record::KeepsBoth
+                        | Record::Answered { .. }
                 )
             }) {
             Some(Record::Plan { steps }) => steps.clone(),

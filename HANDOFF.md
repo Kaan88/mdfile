@@ -83,6 +83,8 @@ ones become recorded follow-ups.
   back to the same file. `fs::same_file` decides, and in doubt nothing is deleted.
 - A resume's own journal counts only once the old one names it in `TakenOver`
   (`journal::standing`). Recovery and undo both ask.
+- A line cut only before its line end counts as torn, and stays so: `hand_over` ends it with
+  ` cut`, or the next line would complete it.
 - The fake's name lookup is ASCII-case-insensitive: a case-variant path
   answering with the source's identity does NOT mean a case-only rename executed.
 - Engine ordering: flush before every destructive step; a dead journal stops
@@ -101,17 +103,21 @@ ones become recorded follow-ups.
   non-temp volume), E:/F:/R:/Y:/Z: also present. POSIX delete works here; the
   delete-on-close fallback is unreachable and untested (task 9's matrix).
 
-**Open owner decisions:** merge #39; open task-2/task-3 PRs; anything from
-PLAN §10 pulled forward.
+**Open owner decisions:** anything from PLAN §10 pulled forward, and one about undoing a copy
+whose original was edited since. Word and many other programs save by putting a new file in the
+old one's place; the copy then stays, with that as the reason. Taking a file at the same path
+with the same creation date for the edited original would let that undo go through, at a risk:
+Windows gives a file made anew under the same name within about 15 seconds the old date.
 
 ### History: M0-M2 (through 2026-12-20)
 
 **Update (2026-12-20):** the main Claude Code session has the project back and the outside agents
 have stopped. The owner approved merging M0, M1 and the finished M2 work; all of it goes into `main`
 through #35. `d32b55e` passed the full serial Windows gate through `windows-ci` (mdfile is now
-registered there). Branch new work from `main`. `m2-command-palette`, `m2-tree-runtime`,
-`m2/tree-snapshot` and `m2-tree-projection` hold uncommitted work from 2026-12-18: the owner asked
-to wait before anyone continues it. The stack and worktree tables below are history.
+registered there). Branch new work from `main`. **2026-12-23:** the note that stood here about
+uncommitted work in the `m2-*` worktrees is outdated (the owner's word). The palette, the live Tree
+and Grid thumbnails were finished from the pushed branches and are in `main` through #43, #44 and
+#45.
 
 ## 2. Workflow the owner expects
 

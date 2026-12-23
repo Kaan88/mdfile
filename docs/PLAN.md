@@ -378,7 +378,7 @@ across restarts.
 |---|---|---|
 | Rename | Rename back | The old name is taken again: ask |
 | Move | Move back | A source folder is gone: recreate it |
-| Copy | Delete the copies that are still unchanged since we wrote them | Changed copies are kept and listed. So are copies whose original is gone (2026-12-23, the safer reading): each may be the last one. An original counts as there only when it is the file that was copied, edited or not, or another with the same content; a link back to the copy is neither |
+| Copy | Delete the copies that are still unchanged since we wrote them | Changed copies are kept and listed. So are copies whose original is gone (2026-12-23, the safer reading): each may be the last one. An original counts as there only when it is the file that was copied, edited or not, or another with the same content; a link back to the copy is neither. Many programs save by putting a new file in the old one's place: that cannot be told from a stranger, so the copy stays, and the reason says that the original was replaced or saved anew, not that it is gone |
 | Replace | The replaced file went to the Recycle Bin first; restore it | No bin on that volume: the question said "cannot be undone" and offered Keep both |
 | Delete to the bin | Restore the exact journalled ticket. If the destination is occupied, use the conflict sheet before restoring. [S7 bin results](spikes/s7-bin-pins.md#deletion-and-restore) | The bin was emptied: say so |
 | New folder / file | Delete it if still empty / unchanged | — |
@@ -698,7 +698,8 @@ its four trade-offs (BRIEF, "Follow-up: file operation safety").
 
   A file is never deleted only because its completion line is missing, and its full size never
   counts as proof that it is complete. "Keep both" stays answered: the journal has it, and a
-  resume asks again only about names nobody answered for.
+  resume asks again only about names nobody answered for. So does an answer for a single name;
+  the latest one holds.
 - **Finish and undo.** The completed journal is the undo record. Undo runs it backwards through
   the same engine as a job in the same queue. It never removes a file whose current contents
   cannot be matched to what mdfile wrote (size and time are not enough: use a content

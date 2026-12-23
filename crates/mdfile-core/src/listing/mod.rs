@@ -890,6 +890,10 @@ where
     reconnect_used: bool,
     refresh_failures: u8,
     refresh_error: Option<ListingError>,
+    /// One of many listings that somebody else schedules.
+    managed: bool,
+    /// A managed share listing wants a scan, not before this time.
+    read_due: Option<Instant>,
     // Observation only: neither latch changes recovery or publication policy.
     had_item_error: bool,
     invalidated_or_replaced: bool,
@@ -960,6 +964,8 @@ where
             reconnect_used: false,
             refresh_failures: 0,
             refresh_error: None,
+            managed: false,
+            read_due: None,
             had_item_error: false,
             invalidated_or_replaced: false,
             dirty: false,
@@ -1660,6 +1666,7 @@ where
         self.reconnect_used = false;
         self.refresh_failures = 0;
         self.refresh_error = None;
+        self.read_due = None;
         self.dirty = false;
         if let Some(pending) = self.pending_watch.take() {
             self.abandon_pending_watch(pending);
@@ -1687,6 +1694,10 @@ where
             self.previous = None;
             self.listing = None;
             self.phase = PanePhase::Failed(ListingError::unreachable(location, reason));
+            if self.managed {
+                // Nobody tried it. Its owner does, once the server may answer.
+                self.read_due = Some(now + views::QUARANTINE_CHECK);
+            }
             return ListingUpdate {
                 changed: true,
                 remaps: Vec::new(),
@@ -1989,6 +2000,10 @@ where
             attempts,
             next_retry_at,
         };
+        if self.managed && next_retry_at.is_none() && self.reconcile_at.is_none() {
+            // Nothing will report changes, so look for them.
+            self.schedule_reconcile(now);
+        }
     }
 
     fn read_timed_out(&mut self, target: Location, now: Instant) {

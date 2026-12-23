@@ -123,6 +123,13 @@ pub enum Record {
     /// Written ahead of the plan: the owner's answer for every taken name that has none of
     /// its own is to keep both files.
     KeepsBoth,
+    /// Written ahead of the plan: the owner's own answer for the name `path`, taken or not.
+    /// It comes before what [`Record::NameTaken`] and [`Record::KeepsBoth`] say.
+    Answered {
+        path: String,
+        /// Keep both files. Otherwise the new one is left out.
+        keep_both: bool,
+    },
     /// A file found whole at a step's destination, taken as this step's result because
     /// the owner said so. Nothing shows who made it, so undo leaves it.
     Accepted {
@@ -211,6 +218,7 @@ impl Record {
             Record::LeftOut { .. } => "L",
             Record::NameTaken { .. } => "N",
             Record::KeepsBoth => "Q",
+            Record::Answered { .. } => "=",
             Record::Accepted { .. } => "A",
             Record::Continues { .. } => "J",
             Record::Undoes { .. } => "B",
@@ -408,6 +416,12 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
             ));
         }
         Record::KeepsBoth => body.push_str("{}"),
+        Record::Answered { path, keep_both } => {
+            body.push_str(&format!(
+                "{{\"path\":{},\"both\":{keep_both}}}",
+                json_string(path)
+            ));
+        }
         Record::Continues { journal } | Record::Undoes { journal } => {
             body.push_str(&format!("{{\"journal\":{}}}", json_string(journal)));
         }
@@ -801,6 +815,10 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
             identity: field_optional_identity(payload, "identity")?,
         }),
         "Q" => Some(Record::KeepsBoth),
+        "=" => Some(Record::Answered {
+            path: field_str(payload, "path")?,
+            keep_both: field_bool(payload, "both")?,
+        }),
         "A" => Some(Record::Accepted {
             step: field_usize(payload, "step")?,
             size: field_u64(payload, "size")?,
@@ -1124,8 +1142,9 @@ pub(super) fn hand_over(fs: &mut dyn Fs, path: &Path, by: &Path, undo: bool) -> 
         )
     })?;
     if end != JournalEnd::Complete {
-        // End the line the crash cut off, or this one would be part of it.
-        fs.journal_append(path, b"\n")?;
+        // End the line the crash cut off, or this one would be part of it. It did not count
+        // so far, and must not begin to where nothing but its end was missing.
+        fs.journal_append(path, b" cut\n")?;
     }
     let line = line_of(entries.len() as u64 + 1, &Record::TakenOver { by, undo })?;
     fs.journal_append(path, &line)?;

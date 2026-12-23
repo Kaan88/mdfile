@@ -1054,6 +1054,33 @@ fn rereview2_complete_returns_provisional_to_final_remap_for_streaming_selection
     assert_eq!(u_direct.remaps[0].get(2), Some(1)); // z.txt shifted 2 -> 1
 }
 
+/// A watch event can start a read while a view is being prepared. That read brings the new
+/// settings in, so they are pending until it ends.
+#[test]
+fn a_view_taken_over_by_a_background_read_stays_pending() {
+    let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());
+    let dir = local_folder(&["Busy"]);
+    let rows = || vec![make_entry(&dir, "a", Kind::File)];
+    pane.navigate(dir.clone(), at_ms(0));
+    pane.reader().latest().complete_ok(rows());
+    pane.poll(at_ms(1));
+    assert!(!pane.view_pending());
+    // A plain refresh is no change of view.
+    pane.refresh_visible(at_ms(2));
+    assert!(!pane.view_pending());
+    pane.reader().latest().complete_ok(rows());
+    pane.poll(at_ms(3));
+
+    pane.set_show_hidden(true, at_ms(10));
+    pane.refresh_visible(at_ms(11));
+    assert!(!pane.displayed_view().unwrap().show_hidden);
+    assert!(pane.view_pending());
+    pane.reader().latest().complete_ok(rows());
+    pane.poll(at_ms(12));
+    assert!(pane.displayed_view().unwrap().show_hidden);
+    assert!(!pane.view_pending());
+}
+
 #[test]
 fn view_queue_pressure_backs_off_and_preserves_the_committed_rows() {
     let mut pane = PaneListing::new(FakeReader::new(), FakeWatcher::new());

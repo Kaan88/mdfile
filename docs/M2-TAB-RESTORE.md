@@ -33,7 +33,7 @@ Home. Reopen adds the restored descriptor under its new identity. Core's
 Closed-tab history and runtime identities never go to disk.
 
 Ready commits use the displayed sort and the tab's selected view. Grid
-renders drawn icons. Tree retains its descriptor and renders through Details.
+renders drawn icons. Tree opens live with every folder closed ([Tree](M2-TREE.md)).
 Pending sorts and failed navigation leave the previous visit intact.
 When a disconnected visit owns interactive rows, a window-local override keeps
 the last good descriptor until Ready, even during a reorder. Home departures

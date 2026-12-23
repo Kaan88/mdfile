@@ -53,7 +53,7 @@ use super::OpKind;
 use super::bin::BinTicket;
 use super::fs::{Attrs, FileIdentity, Fs, TIME_TOLERANCE_SECS, Times, same_file};
 use super::journal::{JournalEnd, Record, Standing, read_journal_checked, standing, takeovers};
-use super::plan::{Loss, Step, retarget_from};
+use super::plan::{ConflictChoice, Loss, Step, retarget_from};
 use super::run::Skipped;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -178,6 +178,8 @@ pub struct Reconciliation {
     /// Every other name that turns out to be taken was to be answered the same way
     /// ([`Record::KeepsBoth`]).
     pub keeps_both: bool,
+    /// The owner's answers for single names, which come before both ([`Record::Answered`]).
+    pub answers: BTreeMap<PathBuf, ConflictChoice>,
     /// The steps exactly as the `Plan` record carries them, in order. The
     /// planned destinations here are NOT rewritten by `Retargeted` records —
     /// the classification (and `steps`) works on the retargeted names, this
@@ -342,6 +344,7 @@ struct JournalFacts {
     losses: Vec<Loss>,
     taken: BTreeMap<PathBuf, Option<FileIdentity>>,
     keeps_both: bool,
+    answers: BTreeMap<PathBuf, ConflictChoice>,
 }
 
 /// One step's journalled facts, folded from the valid prefix in order.
@@ -416,6 +419,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
         losses: Vec::new(),
         taken: BTreeMap::new(),
         keeps_both: false,
+        answers: BTreeMap::new(),
     };
     if let Some((by, undo)) = takeovers(fs, journal_path)
         .map_err(RecoverError::Journal)?
@@ -465,6 +469,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
                         | Record::Lost { .. }
                         | Record::NameTaken { .. }
                         | Record::KeepsBoth
+                        | Record::Answered { .. }
                 );
                 if !plan_seen && !known_ahead {
                     run_records_before_plan += 1;
@@ -632,6 +637,7 @@ pub fn reconcile(fs: &mut dyn Fs, journal_path: &Path) -> Result<Reconciliation,
         skipped: journal_facts.skipped,
         losses: journal_facts.losses,
         taken: journal_facts.taken,
+        answers: journal_facts.answers,
         keeps_both: journal_facts.keeps_both,
         plan,
         working,
@@ -805,6 +811,14 @@ fn fold_record(
             journal_facts.taken.insert(path.into(), *identity);
         }
         Record::KeepsBoth => journal_facts.keeps_both = true,
+        Record::Answered { path, keep_both } => {
+            let choice = if *keep_both {
+                ConflictChoice::KeepBoth
+            } else {
+                ConflictChoice::Skip
+            };
+            journal_facts.answers.insert(path.into(), choice);
+        }
         // The caller handles the header, the plan and the other journals.
         Record::Header { .. }
         | Record::Plan { .. }
