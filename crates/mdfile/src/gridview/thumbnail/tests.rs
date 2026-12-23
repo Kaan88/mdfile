@@ -214,9 +214,18 @@ fn identity_uses_exact_name_stamps_scale_and_edge_not_position() {
         Thumbnail::Pending
     ));
     idle(&c);
-    c.invalidate(&Path::new("photos").join("x.png"));
     c.poll();
-    assert_eq!(c.slots.len(), 1);
+    c.invalidate(&Path::new("photos").join("x.png"));
+    // Left: the picture of the other name, and the icon of the refused size.
+    let failed = |slot: &&Slot| matches!(slot.state, State::Failed);
+    assert_eq!(c.slots.iter().filter(failed).count(), 1);
+    assert!(
+        c.slots
+            .iter()
+            .filter(|slot| !failed(slot))
+            .all(|slot| { slot.key.path == Path::new("photos").join("X.png").as_os_str() })
+    );
+    assert_eq!(c.slots.len(), 2);
     assert!(matches!(
         c.frame(1.).request(0, &entry, 2),
         Thumbnail::Pending

@@ -110,6 +110,10 @@ after reading. No decoding, cache, shell dispatch or persistent state.
 
 ## Remaining limits
 
+- A file whose change time lies in the future (a drive last written on a PC with
+  a fast clock) shows its icon until the clock has passed it.
+- A program that reserves the full size and fills the file while keeping it open
+  can give a partly grey JPEG. The watch report at close drops it.
 - Only local drive letters on filesystems with extended directory
   information. FAT and exFAT cards and sticks are expected to show icons.
 - Any open file gets in the way of three things, whatever it shares: a program
@@ -139,7 +143,7 @@ accepted only after a later scan; a rewrite with restored dates; a file changed
 as the scan starts; and the real thread mode, starting from
 `PHCM_DISGUISE_PLACEHOLDER`, at every cancellation check.
 
-**Added after that run, first executed by the next one:** a rename, a delete
+**CI run 51382439662 (2026-12-23) also passed** a rename, a delete
 followed by a new file, a save in place and a replace by rename, each tried at
 every point where a read or a recheck pauses; a folder typed in another case.
 

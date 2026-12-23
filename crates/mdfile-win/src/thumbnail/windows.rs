@@ -186,7 +186,8 @@ fn open(parent: Option<&File>, name: &[u16], directory: bool) -> io::Result<File
             null(),
             0,
             // The user comes first: nobody may fail to save, rename or delete
-            // because of a picture. Changes are caught by comparing instead.
+            // because of a picture. Changes are caught by comparing instead;
+            // a writer that keeps the file open may show only when it closes.
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
             kind | FILE_OPEN_NO_RECALL | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
