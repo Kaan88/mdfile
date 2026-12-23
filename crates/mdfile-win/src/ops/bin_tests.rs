@@ -1,0 +1,637 @@
+//! The Recycle Bin of the real disk, with Windows' engine on a thread of the test and not
+//! in the helper process; `crates/mdfile/tests/recycle.rs` runs the real helper.
+//!
+//! Every item these tests touch is one they made, in a folder of their own under the temp
+//! directory. What is still in the bin when a test ends goes back to that folder, by the
+//! tickets in the test's own journals, and is removed with it. Nothing else in the bin is
+//! opened to be changed, and nothing here empties it.
+
+use super::WinFs;
+use super::bin::{Recycler, folder_of};
+use super::fault::FaultFs;
+use super::testing::{Root, junction, seed_source_tree, settle, wide};
+use crate::bin_record::{BinRecord, record_name};
+use crate::shell_host::HostFault;
+use crate::shell_host::protocol::{Answer, Item, State};
+use mdfile_core::ops::bin::{Bin, BinFault, BinState, BinTicket, RecycleItem, Recycled};
+use mdfile_core::ops::recover::{StepVerdict, reconcile};
+use mdfile_core::ops::run::RunAll;
+use mdfile_core::ops::{
+    ContentFingerprint, Decisions, Engine, FileIdentity, FileInfo, Fs, Outcome, Record, Request,
+    RunError, UndoOutcome, read_journal, undo,
+};
+use std::collections::BTreeMap;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY};
+
+/// A folder of our own, and whatever its journals say went from it to the bin.
+struct Place {
+    root: Root,
+}
+
+impl Place {
+    fn new(tag: &str) -> Place {
+        let root = Root::temp(&format!("bin_{tag}"));
+        std::fs::create_dir(root.path.join("journals")).expect("a folder for journals");
+        Place { root }
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.root.path.join(name)
+    }
+
+    fn write(&self, name: &str, content: &str) -> PathBuf {
+        let path = self.at(name);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("make the folder");
+        std::fs::write(&path, content).expect("write a file");
+        path
+    }
+
+    fn journal(&self, n: usize) -> PathBuf {
+        self.at("journals").join(format!("{n}.journal"))
+    }
+
+    fn tickets(&self, n: usize) -> Vec<BinTicket> {
+        let mut fs = WinFs::new();
+        read_journal(&mut fs, &self.journal(n))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|entry| match entry.record {
+                Record::Recycled { ticket, .. } => Some(ticket),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut fs = WinFs::new();
+        for n in 0..10 {
+            for (index, ticket) in self.tickets(n).into_iter().enumerate() {
+                let to = self.at(&format!("left {n} {index}"));
+                if fs.in_bin(&ticket).unwrap_or(false) && fs.restore(&ticket, &to).is_ok() {
+                    let _ = fs.clear_record(&ticket);
+                }
+            }
+        }
+    }
+}
+
+/// The disk, with Windows asked from a thread of this process.
+fn disk() -> WinFs {
+    let mut fs = WinFs::new();
+    fs.recycler = Some(Recycler::Here);
+    fs
+}
+
+fn scripted(answer: impl FnMut(&[Item]) -> Result<Vec<Answer>, HostFault> + 'static) -> WinFs {
+    let mut fs = WinFs::new();
+    fs.recycler = Some(Recycler::Scripted(Box::new(answer)));
+    fs
+}
+
+fn delete(fs: &mut dyn Fs, items: &[&Path], journal: &Path) -> Result<Outcome, RunError> {
+    let request = Request::Recycle {
+        items: items.iter().map(|item| item.to_path_buf()).collect(),
+    };
+    Engine::new(fs).execute_request(
+        &request,
+        &Decisions::default(),
+        journal,
+        Instant::now(),
+        &mut RunAll,
+    )
+}
+
+fn deleted(fs: &mut dyn Fs, items: &[&Path], journal: &Path) -> Outcome {
+    delete(fs, items, journal).expect("the run ends by itself")
+}
+
+fn undone(fs: &mut dyn Fs, original: &Path, own: &Path) -> UndoOutcome {
+    undo(fs, original, own, Instant::now()).expect("the undo runs")
+}
+
+fn item(path: &Path) -> RecycleItem {
+    let info = WinFs::new().stat(path).expect("the item is there");
+    RecycleItem {
+        path: path.to_path_buf(),
+        identity: info.identity.expect("the temp volume has identities"),
+    }
+}
+
+type Manifest = BTreeMap<PathBuf, (FileInfo, Option<ContentFingerprint>)>;
+
+/// Everything at and below `path`: identities, sizes, streams, dates, attributes, content.
+fn manifest(path: &Path) -> Manifest {
+    fn add(fs: &mut WinFs, path: &Path, to: &mut Manifest) {
+        let info = fs.stat(path).expect("an entry");
+        let content = (!info.is_dir() && info.reparse.is_none())
+            .then(|| fs.fingerprint(path).expect("its content"));
+        let folder = info.is_dir() && info.reparse.is_none();
+        to.insert(path.to_path_buf(), (info, content));
+        if folder {
+            for entry in fs.read_dir(path).expect("its entries") {
+                add(fs, &path.join(&entry.name), to);
+            }
+        }
+    }
+    let mut manifest = Manifest::new();
+    add(&mut WinFs::new(), path, &mut manifest);
+    manifest
+}
+
+fn gone(path: &Path) -> bool {
+    WinFs::new()
+        .stat(path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Where the identity is now, the place first and the bin second.
+fn whereabouts(item: &RecycleItem) -> (bool, Option<BinTicket>) {
+    let mut fs = WinFs::new();
+    let at_place = fs
+        .stat(&item.path)
+        .is_ok_and(|info| info.identity == Some(item.identity));
+    let ticket = fs.find_recycled(item).expect("the bin can be read");
+    (at_place, ticket)
+}
+
+#[test]
+fn every_kind_of_item_goes_to_the_bin_and_comes_back_whole() {
+    let place = Place::new("kinds");
+    let plain = place.write("plain.txt", "plain");
+    let read_only = place.write("read only.txt", "read only");
+    settle(&read_only, 1_600_000_000, FILE_ATTRIBUTE_READONLY);
+    let hidden = place.write("hidden", "no extension");
+    settle(&hidden, 1_600_000_100, FILE_ATTRIBUTE_HIDDEN);
+    let unicode = place.write("ş \u{1F4C4} [1] %41.txt", "names");
+    let empty = place.write("empty.txt", "");
+    let tree = place.at("tree");
+    seed_source_tree(&tree);
+    let outside = place.write("outside/keep.txt", "not to be followed");
+    junction(&tree.join("link"), outside.parent().expect("a folder"));
+
+    let items = [&plain, &read_only, &hidden, &unicode, &empty, &tree];
+    let before: Vec<Manifest> = items.iter().map(|path| manifest(path)).collect();
+    let paths: Vec<&Path> = items.iter().map(|path| path.as_path()).collect();
+    let mut fs = disk();
+    let outcome = deleted(&mut fs, &paths, &place.journal(1));
+    assert!(outcome.completed, "{outcome:?}");
+    assert_eq!(outcome.recycled, items.len());
+
+    let bin = folder_of(&plain);
+    let tickets = place.tickets(1);
+    assert_eq!(tickets.len(), items.len());
+    for (path, ticket) in items.iter().zip(&tickets) {
+        assert!(gone(path), "{}", path.display());
+        assert_eq!(&&ticket.original, path);
+        assert!(fs.in_bin(ticket).expect("the bin can be read"));
+        // Windows' own record says the same, and a search finds the same ticket.
+        let record = record_name(&ticket.payload).expect("a payload's name");
+        let record = std::fs::read(bin.join(record)).expect("Windows wrote a record");
+        let record = BinRecord::parse(&record).expect("a whole record");
+        assert_eq!(Some(record.deleted), ticket.deleted);
+        assert!(record.came_from(&wide(path)[..wide(path).len() - 1]));
+        let item = RecycleItem {
+            path: path.to_path_buf(),
+            identity: ticket.identity,
+        };
+        assert_eq!(whereabouts(&item), (false, Some(ticket.clone())));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "not to be followed"
+    );
+
+    let back = undone(&mut fs, &place.journal(1), &place.journal(2));
+    assert!(back.completed, "{back:?}");
+    for (path, before) in items.iter().zip(before) {
+        assert_eq!(manifest(path), before, "{}", path.display());
+    }
+    for ticket in tickets {
+        let record = record_name(&ticket.payload).expect("a payload's name");
+        assert!(gone(&bin.join(&ticket.payload)) && gone(&bin.join(record)));
+    }
+}
+
+#[test]
+fn an_item_with_a_long_path_goes_and_comes_back() {
+    let place = Place::new("long");
+    let deep = format!("{0}\\{0}\\{0}\\long.txt", "n".repeat(90));
+    let long = place.write(&deep, "a long path");
+    assert!(wide(&long).len() > 280);
+    let before = manifest(&long);
+    let outcome = deleted(&mut disk(), &[&long], &place.journal(1));
+    assert!(outcome.completed, "{outcome:?}");
+    let back = undone(&mut disk(), &place.journal(1), &place.journal(2));
+    assert!(back.completed, "{back:?}");
+    assert_eq!(manifest(&long), before);
+}
+
+#[test]
+fn an_item_in_use_stays_and_the_others_go() {
+    let place = Place::new("in_use");
+    let files: Vec<PathBuf> = (0..5)
+        .map(|n| place.write(&format!("{n}.txt"), &format!("file {n}")))
+        .collect();
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&files[2])
+        .expect("open one for ourselves");
+    let paths: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+    let outcome = deleted(&mut disk(), &paths, &place.journal(1));
+    drop(open);
+    assert_eq!(outcome.recycled, 4, "{outcome:?}");
+    assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.failed[0].path, files[2]);
+    assert!(outcome.uncertain.is_empty(), "{outcome:?}");
+    for (n, file) in files.iter().enumerate() {
+        assert_eq!(gone(file), n != 2, "{n}");
+    }
+    let back = undone(&mut disk(), &place.journal(1), &place.journal(2));
+    assert!(back.completed, "{back:?}");
+}
+
+/// A folder with a file in use in it goes as a whole or stays as a whole.
+#[test]
+fn a_folder_is_never_taken_apart() {
+    let place = Place::new("whole");
+    for name in ["a.txt", "b.txt", "in/c.txt"] {
+        place.write(&format!("folder/{name}"), name);
+    }
+    let folder = place.at("folder");
+    let before = manifest(&folder);
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(folder.join("in/c.txt"))
+        .expect("open one for ourselves");
+    let outcome = deleted(&mut disk(), &[&folder], &place.journal(1));
+    drop(open);
+    if outcome.completed {
+        let back = undone(&mut disk(), &place.journal(1), &place.journal(2));
+        assert!(back.completed, "{back:?}");
+    } else {
+        assert!(outcome.uncertain.is_empty(), "{outcome:?}");
+    }
+    assert_eq!(manifest(&folder), before);
+}
+
+#[test]
+fn a_file_that_took_the_name_is_not_recycled() {
+    let place = Place::new("exchanged");
+    let file = place.write("f.txt", "the new one");
+    let mut other = item(&file);
+    other.identity.file ^= 1;
+    let results = disk().recycle(&[other]).expect("an answer");
+    assert!(
+        matches!(&results[..], [Recycled::Refused(_)]),
+        "{results:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "the new one");
+}
+
+#[test]
+fn an_unfit_name_ends_the_batch_and_nothing_is_guessed() {
+    let place = Place::new("unfit");
+    let first = place.write("first.txt", "1");
+    let last = place.write("last.txt", "3");
+    let dotted = RecycleItem {
+        path: place.at("dotted."),
+        ..item(&last)
+    };
+    let results = disk()
+        .recycle(&[item(&first), dotted, item(&last)])
+        .expect("an answer");
+    let [
+        Recycled::Done(ticket),
+        Recycled::Refused(_),
+        Recycled::NotReached,
+    ] = &results[..]
+    else {
+        panic!("{results:?}");
+    };
+    assert!(!gone(&last));
+    let mut fs = WinFs::new();
+    fs.restore(ticket, &first).expect("back again");
+    fs.clear_record(ticket).expect("its record too");
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "1");
+}
+
+// ---- what the helper says is only a claim ---------------------------------------------
+
+#[test]
+fn a_claim_that_the_disk_does_not_bear_out_is_no_ticket() {
+    let place = Place::new("claims");
+    let file = place.write("f.txt", "still here");
+    let other = place.write("other.txt", "another file");
+    let bin = folder_of(&file);
+    let claims = [
+        // Somewhere else, a place that is not there, one that is no payload's, and nothing.
+        wide(&other),
+        wide(&bin.join("$RMDFILE-not-there.txt")),
+        wide(&bin.join("desktop.ini")),
+        wide(&bin),
+        vec![0],
+    ];
+    for (n, claim) in claims.into_iter().enumerate() {
+        let claimed = claim[..claim.len() - 1].to_vec();
+        let mut fs = scripted(move |items| {
+            assert_eq!(items.len(), 1);
+            Ok(vec![Answer {
+                state: State::Recycled,
+                code: 0,
+                place: claimed.clone(),
+            }])
+        });
+        let results = fs.recycle(&[item(&file)]).expect("an answer");
+        assert!(
+            matches!(&results[..], [Recycled::Unknown(_)]),
+            "{results:?}"
+        );
+        // The engine then sees that the file is where it was.
+        let journal = place.at("journals").join(format!("claim {n}.journal"));
+        let outcome = deleted(&mut fs, &[&file], &journal);
+        assert_eq!(outcome.recycled, 0, "{outcome:?}");
+        assert_eq!(outcome.failed.len(), 1);
+        assert!(outcome.uncertain.is_empty());
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "still here");
+}
+
+/// Windows did it and the answer was lost: the item is found again by what it is.
+#[test]
+fn a_lost_answer_costs_nothing() {
+    let place = Place::new("lost");
+    let file = place.write("f.txt", "alpha");
+    let folder = place.at("tree");
+    seed_source_tree(&folder);
+    let before = (manifest(&file), manifest(&folder));
+    let mut fs = scripted(|items| {
+        let items = items.to_vec();
+        std::thread::spawn(move || crate::shell_host::recycle::recycle(&items))
+            .join()
+            .expect("it runs");
+        Err(HostFault::Unknown {
+            reason: "the answer was lost".to_string(),
+            ended: true,
+        })
+    });
+    let outcome = deleted(&mut fs, &[&file, &folder], &place.journal(1));
+    assert!(outcome.completed, "{outcome:?}");
+    assert_eq!(place.tickets(1).len(), 2);
+    let back = undone(&mut fs, &place.journal(1), &place.journal(2));
+    assert!(back.completed, "{back:?}");
+    assert_eq!((manifest(&file), manifest(&folder)), before);
+}
+
+/// The same with this process gone too: only the journal's intents are left.
+#[test]
+fn a_new_process_finds_what_the_old_one_never_heard_of() {
+    let place = Place::new("fresh");
+    let one = place.write("one/same.txt", "one");
+    let two = place.write("two/same.txt", "two");
+    // The process dies after its n-th call. The first one that leaves the items gone is the
+    // call to the bin: it was made, and its answer is the last thing nobody wrote down.
+    let cut = (1..60)
+        .map(|n| {
+            let journal = place.at("journals").join(format!("cut {n}.journal"));
+            let mut fs = disk();
+            let mut fault = FaultFs::new(&mut fs);
+            fault.crash_at(n);
+            let _ = delete(&mut fault, &[&one, &two], &journal);
+            journal
+        })
+        .find(|_| gone(&one))
+        .expect("the bin is called");
+    assert!(gone(&two));
+
+    let mut fs = disk();
+    let found = reconcile(&mut fs, &cut).expect("the journal reads");
+    assert!(!found.done_recorded);
+    assert_eq!(found.tickets.len(), 2, "{found:?}");
+    for step in &found.steps {
+        assert_eq!(step.verdict, StepVerdict::CompleteSurvivor);
+    }
+    let outcome = Engine::new(&mut fs)
+        .resume(
+            &found,
+            &place.journal(2),
+            &Decisions::default(),
+            false,
+            Instant::now(),
+            &mut RunAll,
+        )
+        .expect("the resume runs");
+    assert!(outcome.completed, "{outcome:?}");
+    // Two items of one name, the last one first, each to its own place (gate 29).
+    let back = undone(&mut fs, &place.journal(2), &place.journal(3));
+    assert!(back.completed, "{back:?}");
+    assert_eq!(std::fs::read_to_string(&one).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(&two).unwrap(), "two");
+}
+
+/// The review's gate 1 for the bin, on the disk: every call fails once. Whatever happened,
+/// each item is at its place or in the bin, the outcome says which, and an undo brings
+/// everything back.
+#[test]
+fn a_failure_at_any_call_loses_nothing() {
+    let mut calls = usize::MAX;
+    let mut n = 0;
+    while n < calls {
+        n += 1;
+        let place = Place::new("sweep");
+        let file = place.write("f.txt", "alpha");
+        let same = place.write("other/f.txt", "beta");
+        let folder = place.at("folder");
+        place.write("folder/in/deep.txt", "gamma");
+        let all = [&file, &same, &folder];
+        let items: Vec<RecycleItem> = all.iter().map(|path| item(path)).collect();
+        let before: Vec<Manifest> = all.iter().map(|path| manifest(path)).collect();
+        let mut fs = disk();
+        let mut fault = FaultFs::new(&mut fs);
+        fault.fail_at(n);
+        let result = delete(&mut fault, &[&file, &same, &folder], &place.journal(1));
+        // The last round is the one in which nothing failed.
+        if fault.calls() < n {
+            calls = n;
+        }
+        let outcome = match result {
+            Ok(outcome) => Some(outcome),
+            Err(RunError::Stopped(outcome)) => Some(*outcome),
+            Err(_) => None,
+        };
+        let mut in_bin = 0;
+        for item in &items {
+            let (at_place, ticket) = whereabouts(item);
+            assert!(
+                at_place != ticket.is_some(),
+                "n={n}: {}",
+                item.path.display()
+            );
+            in_bin += usize::from(ticket.is_some());
+        }
+        match &outcome {
+            Some(outcome) => assert_eq!(outcome.recycled, in_bin, "n={n}: {outcome:?}"),
+            None => assert_eq!(in_bin, 0, "n={n}"),
+        }
+        if in_bin > 0 {
+            let back = undone(&mut fs, &place.journal(1), &place.journal(2));
+            assert!(back.completed, "n={n}: {back:?}");
+        }
+        let after: Vec<Manifest> = all.iter().map(|path| manifest(path)).collect();
+        assert_eq!(after, before, "n={n}");
+        assert!(n < 200, "the run never gets shorter than its faults");
+    }
+    assert!(calls > 10);
+}
+
+// ---- restoring ---------------------------------------------------------------------------
+
+#[test]
+fn nothing_is_restored_over_anything() {
+    let place = Place::new("occupied");
+    let file = place.write("f.txt", "the old one");
+    let mut fs = disk();
+    assert!(deleted(&mut fs, &[&file], &place.journal(1)).completed);
+    place.write("f.txt", "the new one");
+    let ticket = place.tickets(1).remove(0);
+    let error = fs.restore(&ticket, &file).expect_err("the name is taken");
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    let back = undone(&mut fs, &place.journal(1), &place.journal(2));
+    assert_eq!(back.restored, 0);
+    assert_eq!(back.kept_reasons().len(), 1);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "the new one");
+    assert!(fs.in_bin(&ticket).expect("the bin can be read"));
+    // A folder in the way is not merged into either.
+    std::fs::remove_file(&file).expect("our own file");
+    std::fs::create_dir(&file).expect("a folder of that name");
+    let error = fs.restore(&ticket, &file).expect_err("the name is taken");
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    // Another name is free.
+    let beside = place.at("f (2).txt");
+    fs.restore(&ticket, &beside).expect("another name");
+    fs.clear_record(&ticket).expect("its record");
+    assert_eq!(std::fs::read_to_string(&beside).unwrap(), "the old one");
+}
+
+#[test]
+fn a_ticket_takes_its_own_item_and_clears_its_own_record() {
+    let place = Place::new("own");
+    let file = place.write("f.txt", "alpha");
+    let mut fs = disk();
+    assert!(deleted(&mut fs, &[&file], &place.journal(1)).completed);
+    let ticket = place.tickets(1).remove(0);
+    let record = folder_of(&file).join(record_name(&ticket.payload).expect("a payload"));
+
+    let stranger = BinTicket {
+        identity: FileIdentity {
+            file: ticket.identity.file ^ 1,
+            ..ticket.identity
+        },
+        ..ticket.clone()
+    };
+    assert!(!fs.in_bin(&stranger).expect("the bin can be read"));
+    let error = fs.restore(&stranger, &file).expect_err("another item");
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    let elsewhere = BinTicket {
+        identity: FileIdentity {
+            volume: mdfile_core::ops::VolumeId(ticket.identity.volume.0 ^ 1),
+            ..ticket.identity
+        },
+        ..ticket.clone()
+    };
+    fs.in_bin(&elsewhere).expect_err("another drive");
+
+    // The record stays while its item is there, and for a ticket that says otherwise.
+    fs.clear_record(&ticket).expect_err("its item is there");
+    fs.restore(&ticket, &file).expect("back again");
+    for other in [
+        BinTicket {
+            deleted: ticket.deleted.map(|time| time + 1),
+            ..ticket.clone()
+        },
+        BinTicket {
+            original: place.at("other.txt"),
+            ..ticket.clone()
+        },
+    ] {
+        fs.clear_record(&other).expect_err("another item's record");
+        assert!(record.exists());
+    }
+    fs.clear_record(&ticket).expect("its own record");
+    assert!(!record.exists());
+    fs.clear_record(&ticket).expect("once more changes nothing");
+}
+
+/// A write through another hard link reaches the file in the bin (gate 13).
+#[test]
+fn a_change_through_another_name_comes_back_and_is_reported() {
+    let place = Place::new("alias");
+    let file = place.write("f.txt", "before");
+    let alias = place.at("alias.txt");
+    std::fs::hard_link(&file, &alias).expect("a second name");
+    settle(&file, 1_600_000_000, 0);
+    let mut fs = disk();
+    let outcome = deleted(&mut fs, &[&file], &place.journal(1));
+    assert!(outcome.completed, "{outcome:?}");
+    std::fs::write(&alias, "after").expect("write through the other name");
+    let back = undone(&mut fs, &place.journal(1), &place.journal(2));
+    assert_eq!(back.restored, 1, "{back:?}");
+    assert_eq!(back.losses.len(), 1, "{back:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    assert_eq!(item(&file).identity, item(&alias).identity);
+}
+
+// ---- the bin itself ------------------------------------------------------------------------
+
+#[test]
+fn the_bin_says_what_it_holds() {
+    let place = Place::new("room");
+    let file = place.write("f.txt", &"x".repeat(100_000));
+    let mut fs = disk();
+    let mut held = || match fs.bin_room(&place.root.path).expect("the bin answers") {
+        room if room.volume != item(&place.root.path).identity.volume => panic!("{room:?}"),
+        room => match room.state {
+            BinState::Open { capacity, held } => {
+                assert!(capacity > 0);
+                held
+            }
+            other => panic!("the temp volume's bin is {other:?}"),
+        },
+    };
+    let before = held();
+    assert!(deleted(&mut disk(), &[&file], &place.journal(1)).completed);
+    // Other tests come and go in the same bin, all of them with less than this.
+    assert!(held() >= before.saturating_sub(50_000) + 100_000);
+}
+
+#[test]
+fn a_volume_without_identities_is_not_guessed_at() {
+    let Some(fat) = std::env::var_os("MDFILE_TEST_FAT_VOLUME") else {
+        eprintln!("skipping the bin of a FAT volume: MDFILE_TEST_FAT_VOLUME names none");
+        return;
+    };
+    let root = Root::new(Path::new(&fat), "bin_fat");
+    let file = root.path.join("f.txt");
+    std::fs::write(&file, "fat").expect("a file");
+    let journal = std::env::temp_dir().join(format!("mdfile-bin-fat-{}", std::process::id()));
+    let outcome = deleted(&mut disk(), &[&file], &journal);
+    let _ = std::fs::remove_file(&journal);
+    assert_eq!(outcome.recycled, 0);
+    assert_eq!(outcome.refused.len(), 1, "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fat");
+}
+
+#[test]
+fn a_batch_over_the_limit_is_not_sent() {
+    let place = Place::new("limit");
+    let file = place.write("f.txt", "x");
+    let mut fs = scripted(|_| panic!("nothing is to be sent"));
+    let items = vec![item(&file); mdfile_core::ops::MAX_BATCH + 1];
+    assert!(matches!(fs.recycle(&items), Err(BinFault::NotSent(_))));
+}

@@ -77,8 +77,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use mdfile_core::ops::{
-    Attrs, ContentFingerprint, CopyProgress, DirEntry, FileIdentity, FileInfo, Fs, Hold, Times,
-    VolumeInfo,
+    Attrs, Bin, BinFault, BinRoom, BinTicket, ContentFingerprint, CopyProgress, DirEntry,
+    FileIdentity, FileInfo, Fs, Hold, RecycleItem, Recycled, Times, VolumeInfo,
 };
 
 /// The one-shot fault an arm holds; only one arm is active at a time, and
@@ -211,6 +211,15 @@ impl<'a> FaultFs<'a> {
 /// Every disk call, counted and guarded — the journal included, so a fault
 /// hits the journal and the disk alike (the trait's own contract).
 impl Fs for FaultFs<'_> {
+    /// Its own, over the inner's; asking is no disk call and is not counted.
+    fn bin(&mut self) -> Option<&mut dyn Bin> {
+        if self.inner.bin().is_some() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     fn stat(&mut self, path: &Path) -> io::Result<FileInfo> {
         self.guarded(|inner| inner.stat(path))
     }
@@ -304,6 +313,46 @@ impl Fs for FaultFs<'_> {
 
     fn journal_read(&mut self, path: &Path) -> io::Result<Vec<Vec<u8>>> {
         self.guarded(|inner| inner.journal_read(path))
+    }
+}
+
+fn no_bin() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "the inner has no Recycle Bin")
+}
+
+/// The Recycle Bin's calls, counted and guarded like the disk's.
+impl Bin for FaultFs<'_> {
+    fn bin_room(&mut self, path: &Path) -> io::Result<BinRoom> {
+        self.guarded(|inner| inner.bin().ok_or_else(no_bin)?.bin_room(path))
+    }
+
+    fn recycle(&mut self, items: &[RecycleItem]) -> Result<Vec<Recycled>, BinFault> {
+        let mut answer = None;
+        let sent = self.guarded(|inner| {
+            answer = Some(inner.bin().ok_or_else(no_bin)?.recycle(items));
+            Ok(())
+        });
+        // Without an answer the inner was never asked.
+        answer.unwrap_or_else(|| {
+            let why = sent.map_or_else(|error| error.to_string(), |()| String::new());
+            Err(BinFault::NotSent(why))
+        })
+    }
+
+    fn find_recycled(&mut self, item: &RecycleItem) -> io::Result<Option<BinTicket>> {
+        self.guarded(|inner| inner.bin().ok_or_else(no_bin)?.find_recycled(item))
+    }
+
+    fn in_bin(&mut self, ticket: &BinTicket) -> io::Result<bool> {
+        self.guarded(|inner| inner.bin().ok_or_else(no_bin)?.in_bin(ticket))
+    }
+
+    fn restore(&mut self, ticket: &BinTicket, to: &Path) -> io::Result<()> {
+        self.guarded(|inner| inner.bin().ok_or_else(no_bin)?.restore(ticket, to))
+    }
+
+    fn clear_record(&mut self, ticket: &BinTicket) -> io::Result<()> {
+        self.guarded(|inner| inner.bin().ok_or_else(no_bin)?.clear_record(ticket))
     }
 }
 

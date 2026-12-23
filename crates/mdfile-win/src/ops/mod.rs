@@ -12,6 +12,8 @@
 //!   `remove_dir_if_empty`, `set_dir_info`.
 //! - [`journal`]: the journal file's own storage behind the same trait, so a
 //!   fault can hit the journal and the disk alike.
+//! - `bin`: the Recycle Bin ([`Bin`](mdfile_core::ops::Bin)), through the helper
+//!   process of [`crate::shell_host`].
 //! - [`fault`]: the call-counting wrapper (`fail_at`) that runs the fake's
 //!   invariant sweeps against this adapter.
 //!
@@ -40,6 +42,9 @@
 // Submodule declarations for the partition above. (Added by task 3's reads/
 // journal builder so the mandated `mdfile_win::ops::reads`/`...::journal`
 // test filters resolve; the stubs of the other two builders compile as-is.)
+mod bin;
+#[cfg(test)]
+mod bin_tests;
 pub mod fault;
 pub mod journal;
 pub mod reads;
@@ -77,6 +82,8 @@ pub struct WinFs {
     pub(super) journals: BTreeMap<PathBuf, JournalFile>,
     /// Journals of earlier runs, owned while they are recovered or undone.
     pub(super) claimed: BTreeMap<PathBuf, JournalFile>,
+    /// Who recycles; `None` until something is to be.
+    pub(super) recycler: Option<bin::Recycler>,
 }
 
 impl WinFs {
@@ -86,6 +93,24 @@ impl WinFs {
             next_hold: 1,
             journals: BTreeMap::new(),
             claimed: BTreeMap::new(),
+            recycler: None,
+        }
+    }
+
+    /// Use this helper process for the Recycle Bin, not one of this very program.
+    #[doc(hidden)]
+    pub fn with_shell_host(host: crate::shell_host::ShellHost) -> Self {
+        let mut fs = WinFs::new();
+        fs.recycler = Some(bin::Recycler::Host(host));
+        fs
+    }
+
+    /// The helper's process, if there is one now.
+    #[doc(hidden)]
+    pub fn shell_host_process(&self) -> Option<u32> {
+        match &self.recycler {
+            Some(bin::Recycler::Host(host)) => host.process(),
+            _ => None,
         }
     }
 }
@@ -123,6 +148,10 @@ impl Drop for WinFs {
 // `writes.rs`'s bodies resolve once task 3's write-surface builder lands
 // them; nothing else in this impl carries logic.)
 impl mdfile_core::ops::Fs for WinFs {
+    fn bin(&mut self) -> Option<&mut dyn mdfile_core::ops::Bin> {
+        Some(self)
+    }
+
     // ---- reads (reads.rs) ----
     fn stat(&mut self, path: &std::path::Path) -> std::io::Result<mdfile_core::ops::FileInfo> {
         self.stat_impl(path)

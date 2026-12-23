@@ -126,6 +126,10 @@ fn options(entered: Instant, _origin: Option<Instant>) -> Result<RunOptions, Str
 
 fn main() {
     let entered = Instant::now();
+    // The helper process: no window, no settings, nothing else of this program.
+    if mdfile_win::shell_host::is_requested(std::env::args_os().skip(1)) {
+        std::process::exit(mdfile_win::shell_host::serve());
+    }
     let process_start = mdfile_win::process_start();
     let mut trace = StartupTrace::new(process_start.unwrap_or(entered), process_start.is_some());
     trace.mark("main", entered);

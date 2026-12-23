@@ -115,7 +115,7 @@ const TICKS_PER_SECOND: i128 = 10_000_000;
 /// `DirectoryNotEmpty` for a child that appeared, an interruption for an
 /// aborted copy — then fall back to reads.rs's shared mapping for the kinds
 /// both surfaces name. The OS message rides along in every case.
-fn io_error_from_win32_write(code: u32) -> io::Error {
+pub(super) fn io_error_from_win32_write(code: u32) -> io::Error {
     match code {
         ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -242,7 +242,7 @@ impl Drop for ReadOnlyLifted<'_> {
 
 /// Open one entry with the given rights, sharing everything. `flags` decide whether
 /// a link is opened as itself.
-fn open_shared(path: &Path, access: u32, flags: u32) -> io::Result<HandleGuard> {
+pub(super) fn open_shared(path: &Path, access: u32, flags: u32) -> io::Result<HandleGuard> {
     let name = to_wide(path);
     // SAFETY: null-terminated UTF-16 buffer outliving the call.
     let handle = unsafe {
@@ -295,7 +295,7 @@ fn open_streams_for_write(path: &Path) -> io::Result<Vec<HandleGuard>> {
 /// Delete the entry an open handle holds, read-only or not. The handle needs DELETE
 /// access, and the caller closes it at once: without POSIX semantics that close is
 /// what takes the name away.
-fn delete_held(handle: HANDLE) -> io::Result<()> {
+pub(super) fn delete_held(handle: HANDLE) -> io::Result<()> {
     let set_disposition = |class, info: *const c_void, size: usize| {
         // SAFETY: the caller's live handle, and a stack struct of the exact size.
         if unsafe { SetFileInformationByHandle(handle, class, info, size as u32) } != 0 {
@@ -513,7 +513,11 @@ fn keep_creation_time(
 /// carries one `FileName` slot inline and the name continues it in memory, so
 /// the buffer is laid out by field offsets (`offset_of!`, exact because every
 /// field is at least 2-byte aligned). Returns the raw Win32 code on failure.
-fn set_rename_info(handle: HANDLE, to: &Path, replace_if_exists: bool) -> Result<(), u32> {
+pub(super) fn set_rename_info(
+    handle: HANDLE,
+    to: &Path,
+    replace_if_exists: bool,
+) -> Result<(), u32> {
     let name = to_wide(to);
     // offset_of is correct here: the Windows layout of FILE_RENAME_INFO is
     // exactly this `#[repr(C)]` struct's layout.

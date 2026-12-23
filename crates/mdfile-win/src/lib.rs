@@ -2,6 +2,8 @@
 //!
 //! Every `unsafe` line and COM call of the application lives in this crate (PLAN §5.1).
 
+/// The records Windows keeps beside each item in the Recycle Bin.
+pub mod bin_record;
 pub mod io_cancel;
 
 pub mod open;
@@ -10,6 +12,7 @@ pub mod open;
 #[cfg(windows)]
 pub mod ops;
 pub mod shell_address;
+pub mod shell_host;
 
 pub use io_cancel::WinSyncIoCanceller;
 
