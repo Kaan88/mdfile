@@ -246,8 +246,13 @@ impl Sidebar {
     }
 
     /// Call before dispatch and paint. Returned width is the space reserved from Details.
+    /// Where `layout` puts it, without doing so.
+    pub fn area(&self, window: Rect) -> Rect {
+        self.skin.sidebar_rect(window, self.prefs.hidden)
+    }
+
     pub fn layout(&mut self, window: Rect) -> Rect {
-        let area = self.skin.sidebar_rect(window, self.prefs.hidden);
+        let area = self.area(window);
         let resized = area != self.area;
         if resized {
             self.input.cancel_pointer();

@@ -365,3 +365,189 @@ fn matching_local_ids_do_not_share_residency_or_closed_history() {
     assert_eq!(changes.release, [left_id]);
     assert_eq!(changes.load.unwrap().0.tab, reopened);
 }
+
+fn descriptors(tab: &TabState) -> Vec<TabDescriptor> {
+    tab.panes.iter().map(|p| p.descriptor.clone()).collect()
+}
+
+/// Commit `name` in whichever pane the calls mean now.
+fn visit(win: &mut WindowState, name: &str, now: Instant) -> ResidencyId {
+    let id = match win.take_listing_changes(now).load {
+        Some((id, _)) => id,
+        None => win.active_tab().slot().listing.as_ref().unwrap().id,
+    };
+    let pane = PaneState {
+        descriptor: folder(name),
+        ..Default::default()
+    };
+    assert!(win.commit_active_pane(id, pane));
+    id
+}
+
+#[test]
+fn a_split_starts_on_the_same_folder_and_later_returns_to_its_own() {
+    let mut win = WindowState::new(WindowKey(1));
+    let now = Instant::now();
+    win.open_tab(folder("left"), Foreground, now);
+    let left = visit(&mut win, "left", now);
+    assert!(win.split());
+    assert!(!win.split(), "never three");
+    assert_eq!(win.active_tab().active_pane, 1);
+    assert_eq!(
+        descriptors(win.active_tab()),
+        [folder("left"), folder("left")]
+    );
+    let right = visit(&mut win, "right", now);
+    assert_ne!(left.pane, right.pane);
+
+    // Closing the right pane from the left one.
+    assert!(win.focus_other_pane());
+    assert!(win.is_active_residency(left));
+    assert!(win.unsplit(false));
+    assert!(!win.unsplit(false));
+    assert_eq!(win.take_listing_changes(now).release, [right]);
+    assert!(win.is_active_residency(left));
+    assert!(win.split());
+    assert_eq!(
+        descriptors(win.active_tab()),
+        [folder("left"), folder("right")]
+    );
+
+    // A closed left pane comes back on the left.
+    win.focus_other_pane();
+    assert!(win.unsplit(true));
+    assert_eq!(descriptors(win.active_tab()), [folder("right")]);
+    win.split();
+    assert_eq!(win.active_tab().active_pane, 0);
+    assert_eq!(
+        descriptors(win.active_tab()),
+        [folder("left"), folder("right")]
+    );
+}
+
+#[test]
+fn swapped_panes_keep_their_listings_and_the_focus_stays_with_its_folder() {
+    let mut win = WindowState::new(WindowKey(1));
+    let now = Instant::now();
+    win.open_tab(folder("a"), Foreground, now);
+    let a = visit(&mut win, "a", now);
+    win.split();
+    let b = visit(&mut win, "b", now);
+    assert!(win.swap_panes());
+    assert_eq!(descriptors(win.active_tab()), [folder("b"), folder("a")]);
+    assert!(win.is_active_residency(b));
+    win.focus_other_pane();
+    assert!(win.is_active_residency(a));
+    assert!(win.take_listing_changes(now).release.is_empty());
+}
+
+#[test]
+fn both_panes_wait_expire_and_reload_with_their_tab() {
+    let mut win = WindowState::new(WindowKey(1));
+    let now = Instant::now();
+    let home = win.active_tab().id();
+    let tab = win.open_tab(folder("a"), Foreground, now);
+    let a = visit(&mut win, "a", now);
+    win.split();
+    let b = visit(&mut win, "b", now);
+    win.activate(home, now);
+    assert_eq!(win.next_eviction(), Some(now + KEEP_INACTIVE));
+    // A hidden pane that is not the focused one can still finish an edit.
+    let saved = PaneState {
+        descriptor: folder("a"),
+        scroll: ScrollState {
+            top: Some("row".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(win.update_hidden_bookmark(a, saved.clone()));
+    win.activate(tab, now);
+    assert_eq!(win.next_eviction(), None);
+    assert_eq!(win.active_tab().panes[0], saved);
+    win.activate(home, now);
+    let late = now + KEEP_INACTIVE;
+    win.defer_eviction(a, late, late + Duration::from_millis(1));
+    assert_eq!(win.take_listing_changes(late).release, [b]);
+    win.activate(tab, late + Duration::from_millis(1));
+    let changes = win.take_listing_changes(late);
+    assert_eq!(changes.release, [a]);
+    let (again, _) = changes.load.unwrap();
+    assert_eq!(again.pane, b.pane);
+    assert!(win.visit_other_pane());
+    assert_eq!(win.take_listing_changes(late).load.unwrap().0.pane, a.pane);
+    win.visit_other_pane();
+}
+
+#[test]
+fn visiting_the_other_pane_never_moves_the_focus_in_a_session() {
+    let mut win = WindowState::new(WindowKey(1));
+    let now = Instant::now();
+    assert!(!win.visit_other_pane(), "nothing to visit");
+    win.open_tab(folder("a"), Foreground, now);
+    visit(&mut win, "a", now);
+    win.split();
+    visit(&mut win, "b", now);
+    win.set_split_ratio(250);
+    let saved = |win: &WindowState| {
+        let tabs: Vec<_> = win.session_tabs().cloned().collect();
+        (tabs, win.session_splits().collect::<Vec<_>>())
+    };
+    let before = saved(&win);
+    assert_eq!(before.0, [TabDescriptor::Home, folder("b")]);
+    let half = SavedSplit {
+        other: folder("a"),
+        active_right: true,
+        ratio: 250,
+    };
+    assert_eq!(before.1, [(1, half)]);
+    win.visit_other_pane();
+    assert_eq!(saved(&win), before);
+    // A failed replacement of the visited pane keeps its last good folder.
+    win.defer_active_visit();
+    visit(&mut win, "gone", now);
+    assert_eq!(saved(&win), before);
+    assert!(win.confirm_active_visit());
+    win.visit_other_pane();
+    assert_eq!(saved(&win).1[0].1.other, folder("gone"));
+    assert!(!win.confirm_active_visit());
+
+    let (tabs, splits) = before;
+    let mut next = WindowState::new(WindowKey(2));
+    next.restore_tabs(tabs.clone(), 1, None);
+    for (index, split) in splits.clone() {
+        next.restore_split(index, split);
+    }
+    assert_eq!(saved(&next), (tabs, splits));
+    assert_eq!(next.active_tab().active_pane, 1);
+}
+
+#[test]
+fn a_duplicate_and_a_reopened_tab_keep_both_panes() {
+    let mut win = WindowState::new(WindowKey(1));
+    let now = Instant::now();
+    let tab = win.open_tab(folder("a"), Foreground, now);
+    visit(&mut win, "a", now);
+    win.split();
+    visit(&mut win, "b", now);
+    win.focus_other_pane();
+    win.set_split_ratio(300);
+    let copy = win.duplicate(tab, now).unwrap();
+    let both = [folder("a"), folder("b")];
+    let same = |win: &WindowState| {
+        let tab = win.active_tab();
+        assert_eq!(descriptors(tab), both);
+        assert_eq!((tab.active_pane, tab.split_ratio()), (0, 300));
+        assert!(!tab.is_resident());
+    };
+    same(&win);
+    let _ = win.close_tab(copy, now);
+    let _ = win.close_tab(tab, now);
+    assert_eq!(win.take_listing_changes(now).release.len(), 2);
+    win.retire_bookmarks(|f| f == &local("b"));
+    win.reopen(now);
+    same(&win);
+    assert!(win.active_tab().panes[1].activation_blocked);
+    win.reopen(now);
+    same(&win);
+}

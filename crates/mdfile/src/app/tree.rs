@@ -64,7 +64,7 @@
 
 mod live;
 mod validate;
-pub(super) use live::Live;
+pub(super) use live::{Folders, Live};
 
 #[cfg(test)]
 mod harness;

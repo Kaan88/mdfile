@@ -791,6 +791,21 @@ impl AddressBar {
             || (self.bar.is_popup_open() && !self.bar.is_completion_open())
     }
 
+    /// Whether the suggestions or the message, as last painted, are over this point.
+    pub fn covers(&self, x: f32, y: f32) -> bool {
+        self.layout.message_rect().is_some_and(|r| r.contains(x, y))
+            || self.completion_card.is_some_and(|r| r.contains(x, y))
+    }
+
+    pub fn cursor_at(&self, x: f32, y: f32) -> mdshared_ui::cursor::Cursor {
+        self.bar.cursor_at(&self.layout, x, y)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn card(&self) -> Option<Rect> {
+        self.completion_card
+    }
+
     pub fn dragging(&self) -> bool {
         self.bar.field_input().is_dragging()
     }
@@ -804,7 +819,7 @@ impl AddressBar {
         };
         let (taken, redraw, action) = self.route(gfx, scale, mods, event, now);
         if let host::Event::PointerMove { x, y } = event {
-            cx.set_cursor(self.bar.cursor_at(&self.layout, *x, *y));
+            cx.set_cursor(self.cursor_at(*x, *y));
         }
         if redraw {
             cx.request_redraw_all();
@@ -860,8 +875,6 @@ impl AddressBar {
             let (redraw, action) = self.begin_edit(now);
             return (true, redraw, action);
         }
-        let bar = &mut self.bar;
-        let layout = &self.layout;
         let point = match event {
             E::Press { x, y, .. } | E::Release { x, y, .. } | E::PointerMove { x, y } => {
                 Some((*x, *y))
@@ -871,10 +884,9 @@ impl AddressBar {
         };
         // Hit the rectangles actually painted last frame, including padding
         // and the noninteractive footer, before handling dismissal.
-        let overlay = point.is_some_and(|(x, y)| {
-            layout.message_rect().is_some_and(|r| r.contains(x, y))
-                || self.completion_card.is_some_and(|r| r.contains(x, y))
-        });
+        let overlay = point.is_some_and(|(x, y)| self.covers(x, y));
+        let bar = &mut self.bar;
+        let layout = &self.layout;
         if overlay && matches!(event,E::Press{button,..} if *button!=Button::Left) {
             return (true, false, None);
         }

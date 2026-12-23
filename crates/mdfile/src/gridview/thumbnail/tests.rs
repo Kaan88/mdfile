@@ -149,6 +149,7 @@ fn decoded_pixels_reach_grid_and_preparation_is_precharged() {
                 pal: &LIGHT,
                 selected: &Default::default(),
                 hover: None,
+                cut: None,
             },
             |i| {
                 Some(if i == 0 {
@@ -373,6 +374,7 @@ fn reverse_scroll_keeps_four_prepared_squares_without_rereading() {
                 pal: &LIGHT,
                 selected: &Default::default(),
                 hover: None,
+                cut: None,
             },
             |i| {
                 Some(CompactEntry {
@@ -451,6 +453,7 @@ fn reverse_scroll_preserves_all_fifteen_overlapping_admissions() {
                 pal: &LIGHT,
                 selected: &Default::default(),
                 hover: None,
+                cut: None,
             },
             |i| Some(file(&names[i])),
             &mut c.frame(1.),
@@ -511,6 +514,7 @@ fn sparse_and_empty_viewports_cancel_obsolete_work_but_keep_ready_images() {
                 pal: &LIGHT,
                 selected: &Default::default(),
                 hover: None,
+                cut: None,
             },
             |_| Some(file("new.png")),
             &mut c.frame(1.),

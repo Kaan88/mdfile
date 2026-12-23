@@ -6,7 +6,7 @@ use crate::{
     location::FolderPath,
     state::TabDescriptor,
 };
-use std::{io, path::Path};
+use std::{collections::BTreeMap, io, path::Path};
 
 mod codec;
 mod store;
@@ -74,12 +74,24 @@ pub struct Snapshot {
     pub window: WindowSession,
 }
 
+/// The half of a split tab that did not have the focus.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSplit {
+    pub other: TabDescriptor,
+    /// Which side had the focus.
+    pub active_right: bool,
+    /// The left pane's share, in thousandths.
+    pub ratio: u16,
+}
+
 /// Complete settings. The original snapshot projects only the active folder
 /// (None for Home). Keep that projection and the strip in sync by construction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TabSession {
     snapshot: Snapshot,
+    /// Of a split tab, the pane with the focus.
     tabs: Vec<TabDescriptor>,
+    splits: BTreeMap<usize, SavedSplit>,
     active_index: usize,
 }
 
@@ -106,32 +118,53 @@ impl TabSession {
         self.active_index
     }
 
+    /// The other half of the split tabs, by position in `tabs`.
+    pub fn splits(&self) -> &BTreeMap<usize, SavedSplit> {
+        &self.splits
+    }
+
     /// Can the single-visit Details host save this without losing tab state?
     pub fn fits_single_visit(&self) -> bool {
-        matches!(
-            self.tabs(),
-            [] | [TabDescriptor::Folder(Tab {
-                view: View::Details,
-                ..
-            })]
-        )
+        self.splits.is_empty()
+            && matches!(
+                self.tabs(),
+                [] | [TabDescriptor::Folder(Tab {
+                    view: View::Details,
+                    ..
+                })]
+            )
     }
 
     /// Replace the whole strip or fail without changing any settings.
     pub fn set_tabs(&mut self, tabs: &[TabDescriptor], active_index: usize) -> io::Result<()> {
-        if active_index >= tabs.len() || !codec::valid_tabs(tabs) {
+        self.set_split_tabs(tabs, BTreeMap::new(), active_index)
+    }
+
+    pub fn set_split_tabs(
+        &mut self,
+        tabs: &[TabDescriptor],
+        splits: BTreeMap<usize, SavedSplit>,
+        active_index: usize,
+    ) -> io::Result<()> {
+        if active_index >= tabs.len() || !codec::valid_tabs(tabs, &splits) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.install(tabs.to_vec(), active_index);
+        self.install(tabs.to_vec(), splits, active_index);
         Ok(())
     }
 
-    fn install(&mut self, tabs: Vec<TabDescriptor>, active_index: usize) {
+    fn install(
+        &mut self,
+        tabs: Vec<TabDescriptor>,
+        splits: BTreeMap<usize, SavedSplit>,
+        active_index: usize,
+    ) {
         self.snapshot.window.tab = match tabs.get(active_index) {
             Some(TabDescriptor::Folder(tab)) => Some(tab.clone()),
             _ => None,
         };
         self.tabs = tabs;
+        self.splits = splits;
         self.active_index = active_index;
     }
 }

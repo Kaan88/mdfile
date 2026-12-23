@@ -21,6 +21,7 @@ mod tree_tests;
 mod widths;
 
 use crate::skin::Skin;
+use mdfile_core::clipboard::Marks;
 use mdfile_core::listing::{Column, ListingUpdate, PanePhase, real::RealPaneListing};
 use mdfile_core::{session::View, state::ScrollState};
 use mdshared_ui::{
@@ -33,7 +34,7 @@ use mdshared_ui::{
     select::{Marquee, Selection, TypeAhead},
     table::{HeaderHit, Table},
 };
-use std::time::Instant;
+use std::{collections::HashSet, ffi::OsString, sync::Arc, time::Instant};
 
 const SORT: [Column; 4] = [Column::Name, Column::Modified, Column::Kind, Column::Size];
 
@@ -119,6 +120,15 @@ impl Activation {
         })
     }
 }
+/// Where this pane lies in the window, besides its left edge. Zero for a tab that is not split.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Inset {
+    /// The pane's own strip above it.
+    pub top: f32,
+    /// What the other pane takes at the right.
+    pub right: f32,
+}
+
 struct FirstPress {
     item: Activation,
     point: (f32, f32),
@@ -137,6 +147,9 @@ struct DeferredInput {
 
 pub struct Details {
     owner: u64,
+    inset: Inset,
+    /// Another pane has the focus, and with it the status bar.
+    quiet: bool,
     pub(super) stream_scroll: Option<SavedScroll>,
     reveal_pending: bool,
     input_revision: u64,
@@ -165,6 +178,8 @@ pub struct Details {
     focus_epoch: u64,
     grid: preview::Preview,
     tree: tree::Tree,
+    /// What is cut to the clipboard, in any folder.
+    cut: Option<Arc<Marks>>,
     preview_count: Option<usize>,
     pointer: (f32, f32),
     keyboard: bool,
@@ -184,7 +199,16 @@ pub struct Details {
     painted_files: usize,
 }
 
+/// The names in the folder on show that are cut.
+fn cut_here<'a>(marks: &'a Marks, pane: &RealPaneListing) -> Option<&'a HashSet<OsString>> {
+    marks.folder(&pane.content_location()?.as_folder()?.to_path_buf())
+}
+
 impl Details {
+    pub fn set_cut(&mut self, marks: Option<&Arc<Marks>>) {
+        self.cut = marks.cloned();
+    }
+
     pub fn composing(&self) -> bool {
         self.composing
     }
@@ -214,6 +238,54 @@ impl Details {
         std::mem::swap(&mut self.widths, &mut next.widths);
         std::mem::swap(&mut self.table, &mut next.table);
         std::mem::replace(self, next)
+    }
+
+    /// The other half of a split tab. Its nodes and gestures never share an identity with the
+    /// ones of a pane made earlier: `serial` is new for every split.
+    pub fn for_split(&self, serial: u32) -> Self {
+        let mut other = Self::new(self.skin);
+        other.owner = u64::from(serial) << 32;
+        other.copy_columns(self);
+        other
+    }
+
+    /// Column widths belong to the window, so both panes show the same ones.
+    pub fn copy_columns(&mut self, from: &Self) {
+        let differ = |(a, b): (&mdshared_ui::table::Column, &mdshared_ui::table::Column)| {
+            a.width != b.width || a.flex != b.flex
+        };
+        let mut columns = self.table.columns().iter().zip(from.table.columns());
+        if columns.any(differ) {
+            self.table = from.table.clone();
+            self.table.release();
+            self.table.layout(self.body.w);
+        }
+    }
+
+    /// The one worker that saves the widths follows the pane that has the focus.
+    pub fn take_widths(&mut self, from: &mut Self) {
+        std::mem::swap(&mut self.widths, &mut from.widths);
+    }
+
+    #[cfg(test)]
+    pub fn header_edge_for_test(&self, k: usize) -> f32 {
+        self.table.cell(self.grid(self.header), k).right()
+    }
+
+    pub fn left(&self) -> f32 {
+        self.skin.sidebar_w
+    }
+
+    pub fn inset(&self) -> Inset {
+        self.inset
+    }
+
+    pub fn place(&mut self, inset: Inset, quiet: bool) {
+        self.quiet = quiet;
+        if self.inset != inset {
+            self.invalidate_coordinates();
+            self.inset = inset;
+        }
     }
 
     pub fn suspend(&mut self) {
@@ -365,6 +437,8 @@ impl Details {
         let empty = Rect::new(0., 0., 0., 0.);
         let mut result = Self {
             owner: 0,
+            inset: Inset::default(),
+            quiet: false,
             stream_scroll: None,
             reveal_pending: false,
             input_revision: 0,
@@ -391,6 +465,7 @@ impl Details {
             focus_epoch: 0,
             grid: Default::default(),
             tree: Default::default(),
+            cut: None,
             preview_count: None,
             pointer: (-1., -1.),
             keyboard: false,
@@ -511,11 +586,11 @@ impl Details {
 
     pub fn pane_rect(&self, (w, h): (f32, f32)) -> Rect {
         let s = self.skin;
-        let y = s.bar_rect(w).bottom();
+        let y = s.bar_rect(w).bottom() + self.inset.top;
         Rect::new(
             s.sidebar_w,
             y,
-            (w - s.sidebar_w).max(0.),
+            (w - s.sidebar_w - self.inset.right).max(0.),
             (h - y - s.status_h).max(0.),
         )
     }
@@ -529,7 +604,7 @@ impl Details {
         self.header = Rect::new(
             x,
             pane.y + banner,
-            (w - x - s.row_inset).max(0.),
+            (pane.right() - x - s.row_inset).max(0.),
             s.header_h,
         );
         let y = self.header.bottom() + s.rows_pad;
@@ -1188,7 +1263,11 @@ impl Details {
 
     fn press(&mut self, button: Button, clicks: u32, mods: Mods) -> bool {
         let (x, y) = self.pointer;
-        if x < self.header.x || y < self.header.y || y >= self.status.y {
+        if x < self.header.x
+            || y < self.header.y
+            || y >= self.status.y
+            || (self.inset.right > 0. && x >= self.header.right() + self.skin.row_inset)
+        {
             return false;
         }
         self.cancel_gesture();

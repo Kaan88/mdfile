@@ -131,6 +131,7 @@ fn huge_deep_scroll_hits_exact_pixels() {
             pal: &LIGHT,
             selected: &Selection::default(),
             hover: None,
+            cut: None,
         },
         |_| Some(file("a.png")),
         &mut requests,
@@ -178,6 +179,7 @@ fn transparent_picture_preserves_cell_fill_inside_border() {
             pal: &LIGHT,
             selected: &selected,
             hover: Some(2),
+            cut: None,
         },
         |_| Some(file("transparent.png")),
         &mut thumbnails,
@@ -227,6 +229,7 @@ fn rejects_unsafe_entries_before_request() {
             pal: &LIGHT,
             selected: &Selection::default(),
             hover: None,
+            cut: None,
         },
         |i| {
             let mut e = file("a.jpg");
@@ -269,6 +272,7 @@ fn hundred_thousand_touches_only_intersecting_rows() {
                     pal: &LIGHT,
                     selected: &selection,
                     hover: None,
+                    cut: None,
                 },
                 |i| {
                     reads += 1;
@@ -369,6 +373,7 @@ fn look_a_mockup_04() {
                     pal: &pal,
                     selected: &selected,
                     hover: Some(9),
+                    cut: None,
                 },
                 |i| {
                     let mut e = file(NAMES[i]);
