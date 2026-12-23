@@ -31,8 +31,9 @@ Tab also visits the column headers. Hold Shift to go backwards.
 list focused, Ctrl+Shift+1 selects Details and
 Ctrl+Shift+2 selects Grid. In Grid, Ctrl+wheel over the pane cycles through four
 icon sizes, remembered separately for each live tab. F2 is a preview-only alias
-for Grid; it is reserved for Rename. Grid uses drawn icons while thumbnail loading
-is disabled.
+for Grid; it is reserved for Rename. Grid shows thumbnails for PNG and JPEG files of up
+to 4 MB and 4 megapixels in local NTFS folders, and drawn icons for everything else,
+including every file in a OneDrive folder or on a FAT or exFAT card.
 
 **Command palette.** Ctrl+Shift+P, F1 or the ⋯ button lists what the window can do,
 each with its key. Type part of a name or an ordinary word ("reload", "thumbnails").

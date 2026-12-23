@@ -5,6 +5,7 @@
 pub mod io_cancel;
 pub mod open;
 pub mod shell_address;
+pub mod thumbnail;
 
 pub use io_cancel::WinSyncIoCanceller;
 
