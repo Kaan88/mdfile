@@ -27,9 +27,11 @@ Windows default action. File opening skips remote files, reparse points and offl
 Ctrl+B toggles Pinned and Drives. F6 moves between the address, sidebar and file list;
 Tab also visits the column headers. Hold Shift to go backwards.
 
-**M2 Grid preview.** The status bar has Details and Grid buttons. With the file
-list focused, Ctrl+Shift+1 selects Details and
-Ctrl+Shift+2 selects Grid. In Grid, Ctrl+wheel over the pane cycles through four
+**M2 Tree and Grid preview.** The status bar has Details, Grid and Tree buttons.
+With the file list focused, Ctrl+Shift+1 selects Details, Ctrl+Shift+2 Grid and
+Ctrl+Shift+3 Tree. In Tree, click a chevron or press Right to open a folder in
+place and Left to close it. Open folders are remembered until the window closes.
+Links and online-only folders do not open in place. In Grid, Ctrl+wheel over the pane cycles through four
 icon sizes, remembered separately for each live tab. F1 and F2 are preview-only
 aliases for Details and Grid; they are reserved for the command palette and
 Rename respectively. Grid uses drawn icons while thumbnail loading is disabled.
