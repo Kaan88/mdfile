@@ -10,6 +10,18 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
         self.scanned_at
     }
 
+    /// The read behind the displayed committed rows. Sorting and filtering keep
+    /// it; every refresh replaces it, even one that found nothing different.
+    pub fn scan(&self) -> Option<Scan> {
+        self.listing()?;
+        self.scan
+    }
+
+    /// What the live watch reported in this generation since the last call.
+    pub fn take_touched(&mut self) -> Touched {
+        std::mem::take(&mut self.touched)
+    }
+
     /// Requested settings, which may still be in flight.
     pub fn sort(&self) -> Sort {
         self.target_view.sort
@@ -248,6 +260,7 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
         let admission_token = self.reachability.admission_token(&location);
         let server_key = self.reachability.remote_key(&location);
         let view = self.target_view.clone();
+        let admitted_wall = SystemTime::now();
         match self
             .reader
             .start_read(path, self.batch_options, view.clone())
@@ -260,6 +273,7 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
                     target: location,
                     generation: self.generation,
                     admitted_at: now,
+                    admitted_wall,
                     admission_token,
                     server_key,
                     view,
@@ -354,6 +368,11 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
                         ),
                         Ok(next) => {
                             self.scanned_at = Some(now);
+                            self.scan = Some(Scan {
+                                serial: self.scan.map_or(1, |scan| scan.serial + 1),
+                                started: read.admitted_at,
+                                wall: read.admitted_wall,
+                            });
                             self.refresh_failures = 0;
                             self.refresh_error = None;
                             self.reachability.reachable_for(
