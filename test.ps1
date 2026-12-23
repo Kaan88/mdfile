@@ -1,4 +1,7 @@
-# CI-less verification script for mdfile: formatting, clippy, and tests.
+# The verification gate for mdfile: formatting, clippy, and tests. CI runs this same script.
+# -TestLog keeps a copy of the test output, with what passing tests printed, and runs every
+# test binary even after one fails.
+param([string]$TestLog)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -26,7 +29,12 @@ try {
         cargo check --locked -p mdfile --no-default-features
     }
     Invoke-Step 'cargo test --locked --workspace' {
-        cargo test --locked --workspace
+        if ($TestLog) {
+            cargo test --locked --workspace --no-fail-fast -- --show-output |
+                Tee-Object -FilePath $TestLog
+        } else {
+            cargo test --locked --workspace
+        }
     }
     Write-Host 'All checks passed.'
 } finally {

@@ -533,6 +533,7 @@ mod tests {
         if let Err(e) = symlink_file(&target, &file) {
             fs::remove_dir_all(root).unwrap();
             assert_eq!(e.raw_os_error(), Some(1314), "{e}");
+            eprintln!("Skipping symlink checks: Windows symlink privilege unavailable");
             return;
         }
         let replaced = check();

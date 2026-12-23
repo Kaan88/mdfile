@@ -1,0 +1,70 @@
+name: CI
+
+# Every branch gets a Windows run on push, and a pull request shows its branch's push run,
+# so one commit is not run once for the push and again for the pull request.
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+# A newer push to the same branch cancels the run before it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  # What CLAUDE.md sets for test.ps1: no saved state, no real SMB attempt, no drive discovery.
+  MDFILE_NO_STATE: 1
+  MDFILE_SKIP_NET_TESTS: 1
+  MDFILE_SKIP_DISCOVERY: 1
+
+jobs:
+  test:
+    name: test.ps1
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # A new branch, or main after a fast-forward, can point at a commit that already
+      # passed. Run workflow (workflow_dispatch) always runs the checks.
+      - name: look for an earlier pass of this commit
+        id: earlier
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $url = gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$env:GITHUB_SHA&status=success" --jq '.workflow_runs[0].html_url // ""'
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host 'Could not list earlier runs; running the checks.'
+            $url = ''
+          }
+          if ($url) {
+            "This commit already passed: $url" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+            'passed=true' >> $env:GITHUB_OUTPUT
+          }
+          exit 0
+      - uses: actions/checkout@v5
+        if: steps.earlier.outputs.passed != 'true'
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.earlier.outputs.passed != 'true'
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        if: steps.earlier.outputs.passed != 'true'
+      - name: test.ps1
+        id: gate
+        if: steps.earlier.outputs.passed != 'true'
+        env:
+          # The skip report parses plain libtest output.
+          CARGO_TERM_COLOR: never
+        run: ./test.ps1 -TestLog "$env:RUNNER_TEMP\tests.log"
+      - name: tests that did not run
+        if: ${{ !cancelled() && steps.gate.outcome != 'skipped' }}
+        run: ./.github/ci/skipped-tests.ps1 -TestLog "$env:RUNNER_TEMP\tests.log"
