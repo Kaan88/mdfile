@@ -13,9 +13,10 @@ Update the "State" section when the project checkpoint changes.
 **Update (2026-12-20):** the main Claude Code session has the project back and the outside agents
 have stopped. The owner approved merging M0, M1 and the finished M2 work; all of it goes into `main`
 through #35. `d32b55e` passed the full serial Windows gate through `windows-ci` (mdfile is now
-registered there). Branch new work from `main`. `m2-command-palette`, `m2-tree-runtime`,
-`m2-tree-snapshot` and `m2-tree-projection` hold uncommitted work from 2026-12-18: the owner asked
-to wait before anyone continues it. The stack and worktree tables below are history.
+registered there). Branch new work from `main`. `m2-tree-runtime`, `m2-tree-snapshot` and
+`m2-tree-projection` hold uncommitted work from 2026-12-18: the owner asked to wait before anyone
+continues it. The command palette no longer waits: on 2026-12-23 the owner had it finished from the
+pushed `m2/command-palette`, and it goes into `main` with `docs/M2-PALETTE.md`. The stack and worktree tables below are history.
 
 **Current handoff (2026-12-16):** The desktop M2 preview is `0894f15`
 ([PR #35](https://github.com/Kaan88/mdfile/pull/35)); live tabs, lazy restore,
@@ -24,8 +25,8 @@ status-bar view buttons and contains the headless Tree projection and renderer.
 It passed 482 default and 493 measurement-enabled headless tests, independent
 review and an isolated 48-file release startup smoke. The full serial Windows
 gate did not start while other builds were active; the desktop still runs
-`0894f15`. The command palette (`m2/command-palette`) and live Tree branch
-controller (`m2/tree-runtime`) are separate work in progress. Neon performs
+`0894f15`. The live Tree branch controller (`m2/tree-runtime`) is separate
+work in progress. Neon performs
 delegated work and independent reviews at the owner's request. Live photo
 thumbnails remain disabled pending placeholder and scan-identity guarantees.
 M1's new warm campaign (`m1-72810b9-20261216-750fc02f`) completed all 65 runs:

@@ -25,7 +25,7 @@ whose feature does not exist are not listed.
 Typing ranks with `mdshared_app::fuzzy`. The toolkit ranks labels only, so
 `search` scores the labels and the synonyms itself and hands over a literal list,
 best match first. A synonym matches from the start of any of its words; a label
-that holds the same word wins. As in the toolkit's own ranking, there are no group
+that holds the same word wins. Spaces around the query do not count. As in the toolkit's own ranking, there are no group
 headers while a query is typed. Mockup 12 draws them.
 
 Every key printed beside a command works without the palette, and a test compares
@@ -39,15 +39,19 @@ column header still turns the order round.
 **Hidden items** are a setting of the window. Every tab, new or old, and every later
 folder follows it, and turning it off also clears what Back would have brought back.
 Going to a hidden item still shows hidden items for that one visit without changing
-the setting. It works while a folder is loading. It is not saved: `settings.ini` holds
+the setting; the visit itself remembers that, so Esc on a later load brings the folder
+back as it was, and Ctrl+H ends it for good. The setting can change while a folder is
+loading, on Home and on an error page. It is not saved: `settings.ini` holds
 the tabs, the window's place and one process-wide preference, so a window setting would
 need a new field in its format.
 
 ## Ownership
 
 - The card is modal. Opening it cancels presses, hover, queued travel, address
-  work and composition underneath. The palette itself never opens a file, and an
-  Enter held down after choosing a command does nothing.
+  work and composition underneath. The palette itself never opens a file.
+- The key that closed the card, or ended a press on the ⋯ button, does nothing more
+  while it is held (`spent_key`), whatever has the focus by then. Pressed again, it is
+  an ordinary key.
 - When the card closes, Enter works on the selected row or page button if it did
   before the card opened and the tab, the folder read and the user's own input there
   are unchanged. Otherwise it waits for a fresh row gesture. The three Select commands
@@ -63,8 +67,12 @@ need a new field in its format.
   and once more when the card is drawn). If the highlighted row stops being
   available, the toolkit moves the highlight. The same happens when the best match of
   a query cannot run. `displaced` remembers the row that was meant: Enter does nothing
-  until the user moves the highlight, and the row gets it back when it can run. A mouse
-  press ends when the rows change under it.
+  until the user chooses a row, and the row gets the highlight back when it can run.
+  The first Down chooses the row the highlight is on. Any other step, a hover that moves
+  the highlight, a press on a row, wherever it ends, and a screen reader's focus choose
+  too. A mouse press ends when the rows change under it.
+- A press on the ⋯ button that does not open the card changes nothing: Enter works on
+  the rows as before.
 - Only plain Enter chooses. Losing the window's focus closes the card and forgets held
   buttons, whose releases may go elsewhere.
 - A drive that changed while the card was open blocks commands and places that
@@ -115,7 +123,12 @@ cargo test --locked -p mdfile --bin mdfile
 cargo test --locked -p mdfile --bin mdfile --features measure-m1
 ```
 
-Each fix from the review was also taken out on its own to see its test fail.
+Each fix from the two reviews was also taken out on its own to see its test fail.
+
+The Windows run on `4b47e72` failed in `hidden_items_are_a_setting_of_the_window`. The
+likely cause: a watch event can hand a pending view to a background read, and
+`view_pending()` said false until that read ended. It now says true, which also keeps
+a reveal from giving up too early. Windows has not run since.
 
 `completed_selection_survives_paused_remap_at_switch_and_expiry` and
 `page_review_empty_refresh_cancels_resize_and_scroll_capture` fail in some runs

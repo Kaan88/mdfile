@@ -7,6 +7,8 @@ use mdfile_core::{
     sidebar::DriveUpdate,
     state::TabDescriptor,
 };
+mod hidden;
+mod input;
 
 fn chord(id: CommandId) -> Event {
     let chord = mdshared_ui::keys::parse(id.shortcut()).unwrap();
@@ -276,12 +278,13 @@ fn the_empty_list_puts_recent_first_and_what_cannot_run_last_in_its_group() {
         ViewGrid,
         GridHuge,
         SortNameAscending,
-        ToggleHidden,
         SelectAll,
         ResetWidths,
     ] {
         assert!(!can_run(&mut app, &mut host, id), "{id:?} on Home");
     }
+    // A setting of the window, not of a folder.
+    assert!(can_run(&mut app, &mut host, ToggleHidden));
     assert!(can_run(&mut app, &mut host, GoToFolder));
     app.navigate(&mut host, folder(base));
     settle(&mut app, &mut host);

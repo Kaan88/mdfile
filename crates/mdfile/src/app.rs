@@ -194,9 +194,6 @@ pub struct MdfileApp {
     /// The window's own setting. A pane can also show hidden items for one visit, when the
     /// user goes to one.
     show_hidden: bool,
-    /// The generation it was last changed in. Cancelling that one would bring back a view from
-    /// before the change.
-    hidden_set_in: Option<mdfile_core::listing::Generation>,
     history_menu: Option<mdshared_ui::menu::Menu<u64>>,
     commands: palette_ui::CommandPalette,
     // Losing an input owner asynchronously is not consent to activate the
@@ -436,7 +433,6 @@ impl MdfileApp {
             queued_visit: None,
             hidden_reveal: None,
             show_hidden: false,
-            hidden_set_in: None,
             history_menu: None,
             commands: Default::default(),
             details_disarmed: false,
@@ -989,10 +985,11 @@ impl MdfileApp {
         self.pages.cancel();
         let Some(pane) = &mut self.pane else { return };
         let retry_origin = self.history.retry_origin(pane);
-        let changed = self.hidden_set_in == Some(pane.generation());
         let update = pane.cancel(now);
-        if changed || self.show_hidden {
-            pane.set_show_hidden(self.show_hidden, now);
+        // The view that comes back can be older than the setting.
+        let hidden = self.show_hidden || self.history.reveals(pane);
+        if pane.show_hidden() != hidden {
+            pane.set_show_hidden(hidden, now);
         }
         self.history.clear_request();
         self.hidden_reveal = None;
@@ -1028,9 +1025,6 @@ impl MdfileApp {
             // The previous content was also provisional, with no committed
             // visit to return to. Stop the implicit reload started by cancel.
             pane.cancel(now);
-            if changed || self.show_hidden {
-                pane.set_show_hidden(self.show_hidden, now);
-            }
             self.details.navigation();
         }
     }
@@ -1192,6 +1186,7 @@ impl MdfileApp {
         {
             if !pane.show_hidden() {
                 pane.set_show_hidden(true, Instant::now());
+                self.history.reveal();
             }
             if pane.view_pending() {
                 self.hidden_reveal = Some((pane.generation(), self.details.input_revision()));

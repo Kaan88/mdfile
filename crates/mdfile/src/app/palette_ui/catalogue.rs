@@ -307,7 +307,7 @@ impl Choice {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Row {
     pub(super) choice: Choice,
-    label: Cow<'static, str>,
+    pub(super) label: Cow<'static, str>,
     icon: &'static str,
     /// Why it cannot run now.
     pub(super) blocked: Option<&'static str>,
@@ -361,7 +361,7 @@ impl Row {
 }
 
 fn word_score(needle: &str, words: &str) -> Option<i32> {
-    let needle = needle.trim_end().to_lowercase();
+    let needle = needle.to_lowercase();
     words
         .match_indices(' ')
         .map(|(i, _)| &words[i + 1..])
@@ -423,12 +423,11 @@ impl MdfileApp {
 
     fn command_row(&self, id: CommandId) -> Row {
         let blocked = self.command_availability(id).err();
-        let label = match (id, &self.pane) {
-            (CommandId::ToggleHidden, Some(pane)) if blocked.is_none() => {
-                let state = if pane.show_hidden() { "on" } else { "off" };
-                format!("{}: {state}", id.label()).into()
-            }
-            _ => id.label().into(),
+        let label = if id == CommandId::ToggleHidden {
+            let state = if self.hidden_shown() { "on" } else { "off" };
+            format!("{}: {state}", id.label()).into()
+        } else {
+            id.label().into()
         };
         Row {
             choice: Choice::Command(id),

@@ -92,6 +92,8 @@ struct Visit {
     id: u64,
     folder: FolderPath,
     bookmark: Option<Bookmark>,
+    /// The folder showed hidden items on this visit. A change of the window's setting clears
+    /// it, so while that is off this is always a visit to a hidden item.
     hidden: bool,
 }
 struct Pending {
@@ -255,7 +257,6 @@ impl History {
             )
         {
             self.visits[i].bookmark = details.depart(pane);
-            self.visits[i].hidden = pane.show_hidden();
         }
     }
     /// After the user turned hidden items on or off for the window, no visit keeps its own.
@@ -267,6 +268,20 @@ impl History {
         for visit in &mut self.visits {
             visit.hidden = false;
         }
+    }
+    /// The current visit now shows hidden items, to reach one of them.
+    pub fn reveal(&mut self) {
+        if let Some(i) = self.origin() {
+            self.visits[i].hidden = true;
+        }
+    }
+    /// Whether `pane` is at the current visit and that one shows hidden items.
+    pub fn reveals(&self, pane: &RealPaneListing) -> bool {
+        self.origin().is_some_and(|i| {
+            let visit = &self.visits[i];
+            visit.hidden
+                && pane.target_location().and_then(|l| l.as_folder()) == Some(&visit.folder)
+        })
     }
     pub fn hidden(&self, index: Option<usize>) -> bool {
         self.resuming.as_ref().map_or_else(
@@ -365,12 +380,13 @@ impl History {
                 id: self.last_id,
                 folder: request.folder,
                 bookmark: None,
-                hidden: pane.show_hidden(),
+                hidden: false,
             });
             self.visits.len() - 1
         };
         self.current = Some(index);
         self.visits[index].retired = false;
+        self.visits[index].hidden = pane.show_hidden();
         // Even an empty selection on a suspended stream has priority.
         request.streamed.or(self.visits[index].bookmark.take())
     }

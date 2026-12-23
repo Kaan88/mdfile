@@ -68,8 +68,9 @@ pub(super) struct CommandPalette {
     /// The row the user asked for that cannot run now: the best match of what they typed, or
     /// the row the highlight had. Enter must not run the row the highlight landed on instead.
     displaced: Option<u32>,
-    /// Whether Enter worked on the pane when the opener button was pressed.
-    armed_at_press: bool,
+    /// The key that closed the card or ended a press on its button. It does nothing more until
+    /// it is pressed again.
+    spent_key: Option<KeyName>,
     resume: Option<Resume>,
     /// The rows as they were when the card closed. Enter opens no file there until the user
     /// has touched them again.
@@ -109,7 +110,7 @@ impl Default for CommandPalette {
             retired_while_open: Vec::new(),
             rows: Vec::new(),
             displaced: None,
-            armed_at_press: false,
+            spent_key: None,
             resume: None,
             no_file: None,
             #[cfg(feature = "a11y")]
@@ -162,10 +163,11 @@ impl CommandPalette {
     fn list(&mut self, rows: Vec<Row>, restart: bool) {
         let mut kept = self.displaced.or(self.palette.selected_id());
         let needle = self.palette.needle();
+        let needle = needle.trim_end();
         let entries = if needle.is_empty() {
             browse(&rows, &self.recent)
         } else {
-            search(&rows, &needle)
+            search(&rows, needle)
         };
         if restart {
             self.palette.set_entries(Vec::new());
@@ -221,6 +223,11 @@ impl CommandPalette {
     #[cfg(test)]
     pub(crate) fn query(&self) -> &str {
         self.palette.query()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn labels(&self) -> Vec<String> {
+        self.rows.iter().map(|r| r.label.to_string()).collect()
     }
 
     #[cfg(test)]
@@ -401,7 +408,6 @@ impl MdfileApp {
             | CommandId::GridMedium
             | CommandId::GridLarge
             | CommandId::GridHuge
-            | CommandId::ToggleHidden
             | CommandId::SortNameAscending
             | CommandId::SortNameDescending
             | CommandId::SortNewest
@@ -439,6 +445,7 @@ impl MdfileApp {
             | CommandId::CloseOtherTabs
             | CommandId::CloseTabsToRight
             | CommandId::ToggleSidebar
+            | CommandId::ToggleHidden
             | CommandId::ResetWidths => false,
         }
     }
@@ -601,16 +608,8 @@ impl MdfileApp {
                     Err("select one folder")
                 }
             }
-            // The listing applies it once the scan is in.
-            CommandId::ToggleHidden => match self.pane.as_ref().map(|p| p.phase()) {
-                None => Err("no folder open"),
-                Some(
-                    PanePhase::Ready { .. }
-                    | PanePhase::Loading { .. }
-                    | PanePhase::Streaming { .. },
-                ) => Ok(()),
-                Some(_) => Err("folder unavailable"),
-            },
+            // A setting of the window. A folder that is loading applies it once it is in.
+            CommandId::ToggleHidden => Ok(()),
             CommandId::SortNameAscending
             | CommandId::SortNameDescending
             | CommandId::SortNewest
@@ -833,23 +832,32 @@ impl MdfileApp {
         cx.schedule_address(&self.address);
     }
 
+    /// What the user sees: the folder's own state, or the setting where no folder shows.
+    fn hidden_shown(&self) -> bool {
+        match &self.pane {
+            Some(pane) if !matches!(pane.phase(), PanePhase::Idle | PanePhase::Failed(_)) => {
+                pane.show_hidden()
+            }
+            _ => self.show_hidden,
+        }
+    }
+
     /// Hidden items are a setting of the window: every tab and every later folder follows.
     /// A folder that shows them only because the user went to a hidden item is turned off first.
     fn toggle_hidden(&mut self, cx: &mut impl InputHost) {
+        let next = !self.hidden_shown();
+        self.show_hidden = next;
         if let Some(pane) = &mut self.pane {
-            let next = !pane.show_hidden();
             pane.set_show_hidden(next, cx.now());
-            self.show_hidden = next;
-            self.hidden_set_in = Some(pane.generation());
-            self.history.forget_hidden(next);
-            if self.hidden_reveal.take().is_some() {
-                self.select_name = None;
-            }
-            self.select_parent_entry &= next;
-            self.hidden_changed_in_other_tabs(next);
-            self.schedule_listing(cx);
-            cx.request_redraw_all();
         }
+        self.history.forget_hidden(next);
+        if self.hidden_reveal.take().is_some() {
+            self.select_name = None;
+        }
+        self.select_parent_entry &= next;
+        self.hidden_changed_in_other_tabs(next);
+        self.schedule_listing(cx);
+        cx.request_redraw_all();
     }
 
     /// Runs a command that is available now.
@@ -1068,8 +1076,25 @@ impl MdfileApp {
             }
         }
 
+        // Wherever the focus went, the key that ended the card is not meant for it.
+        if let Event::Key(k) = event
+            && k.name.is_some()
+            && k.name == self.commands.spent_key
+        {
+            if k.repeat {
+                return true;
+            }
+            self.commands.spent_key = None;
+        }
+
         if self.commands.open {
-            return self.open_palette_input(cx, event);
+            let done = self.open_palette_input(cx, event);
+            if !self.commands.open
+                && let Event::Key(k) = event
+            {
+                self.commands.spent_key = k.name.clone();
+            }
+            return done;
         }
 
         // Geometry / focus / capture loss while closed: drop armed button state
@@ -1197,8 +1222,6 @@ impl MdfileApp {
                         None
                     };
                     if self.can_open_command_palette() {
-                        // Only the press on the button had disarmed it.
-                        self.details_disarmed = !self.commands.armed_at_press;
                         self.open_command_palette(cx, drained);
                     }
                 }
@@ -1217,6 +1240,9 @@ impl MdfileApp {
                 // Cancel the held press without leaking Enter/Esc/text/MenuKey underneath;
                 // Button::Left stays in `held` so its matching Release is still consumed.
                 self.commands.button_pressed = false;
+                if let Event::Key(k) = event {
+                    self.commands.spent_key = k.name.clone();
+                }
                 if let Some(r) = rect {
                     cx.request_redraw(r);
                 }
@@ -1363,6 +1389,16 @@ impl MdfileApp {
                 if !self.commands.palette.edit_menu_open() && self.commands.palette.cancel() {
                     cx.request_redraw_all();
                 }
+                // The highlight is on a row nobody chose: the first step down stops there.
+                if k.name == Some(KeyName::Down)
+                    && k.mods.none()
+                    && !menu_before
+                    && selected_before.is_some()
+                    && self.commands.displaced.take().is_some()
+                {
+                    cx.request_redraw_all();
+                    return true;
+                }
                 let outcome = match &k.name {
                     Some(name) => {
                         if let Some(gfx) = cx.gfx() {
@@ -1474,6 +1510,17 @@ impl MdfileApp {
                         }
                     }
                 };
+                // A press on a row chooses it, wherever it ends.
+                let palette = &self.commands.palette;
+                if *button == Button::Left
+                    && !menu_before
+                    && palette.list_rect().contains(*x, *y)
+                    && palette
+                        .selected_index()
+                        .is_some_and(|i| palette.row_rect(i).contains(*x, *y))
+                {
+                    self.commands.displaced = None;
+                }
                 self.apply_palette_outcome(cx, outcome, scroll_before, menu_before);
             }
             Event::Release { x, y, button } => {
@@ -1604,6 +1651,7 @@ impl MdfileApp {
             Action::Focus | Action::ScrollIntoView => {
                 let cancelled = self.commands.palette.cancel();
                 if self.commands.palette.select(index) {
+                    self.commands.displaced = None;
                     let size = cx.size();
                     self.commands
                         .palette
@@ -1622,6 +1670,7 @@ impl MdfileApp {
                 let scroll_before = self.commands.palette.scroll();
                 let menu_before = self.commands.palette.edit_menu_open();
                 if self.commands.palette.select(index) {
+                    self.commands.displaced = None;
                     let outcome = self
                         .commands
                         .palette
@@ -1685,8 +1734,6 @@ impl MdfileApp {
                 }
                 self.commands.record_held(*button);
                 cx.forget_click();
-                self.commands.armed_at_press = !self.details_disarmed;
-                self.details_disarmed = true;
                 self.details.disarm_file_click();
                 if *button == Button::Left && self.commands.button_painted == Some((w, r)) {
                     self.commands.button_pressed = true;

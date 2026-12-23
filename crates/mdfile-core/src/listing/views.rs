@@ -38,10 +38,10 @@ impl<R: FolderReader, W: FolderWatcher, C: Reachability> PaneListing<R, W, C> {
     pub fn view_pending(&self) -> bool {
         self.view_job.is_some()
             || self.view_retry.is_some()
-            || self
-                .active_read
-                .as_ref()
-                .is_some_and(|r| r.view != self.target_view)
+            // A background read can be the one that brings the new settings in.
+            || self.active_read.as_ref().is_some_and(|r| {
+                r.view != self.target_view || (r.background && r.view != self.committed_view)
+            })
     }
 
     /// A failed view keeps the committed rows. Reissue the setting to retry.
