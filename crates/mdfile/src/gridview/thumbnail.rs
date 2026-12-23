@@ -372,7 +372,7 @@ impl Controller {
             slot.charge = key.path.capacity();
             (slot.state, slot.seen) = match done {
                 Done::Image(image, id) => {
-                    // Grid fits into the requested device square. At cd17c64e
+                    // Grid fits into the requested device square. At 480d3c9b
                     // prepare_image reserves exactly 4 * rounded_w * rounded_h.
                     slot.charge += image.rgba.capacity() + key.square();
                     (State::Ready(Picture::new(image)), Some(id))

@@ -722,8 +722,9 @@ its four trade-offs (BRIEF, "Follow-up: file operation safety").
   verifying its payload was restored. Preserve creation and last-write times and report observed
   directory access-time drift. In S7 the shell path recycled every eligible fixture and its
   undelete verb restored each exact ticket, including the same-basename pairs in reverse order.
-  The toolkit's `recycle` feature uses the `trash` crate, archived on 2026-12-13; F3 replaces it
-  on Windows. [S7 deletion and restore](spikes/s7-bin-pins.md#deletion-and-restore)
+  The toolkit's `recycle` feature no longer uses the archived `trash` crate (toolkit #423, at pin
+  `480d3c9b`): on Windows it makes the same recycle-only shell call itself. It has no durable
+  ticket, helper process or quota check, so F3 still brings its own. [S7 deletion and restore](spikes/s7-bin-pins.md#deletion-and-restore)
 - **Bin policy and recovery.** On a worker, resolve policy and estimate occupancy once per
   volume; treat both as estimates. Budget the batch, refresh the quota check before committing
   changes and use the explicit permanent-delete confirmation in §3.8 when there is no bin. Test
@@ -950,6 +951,11 @@ released). The grid workers catch decoder panics; move to a fixed release when i
 Developed on a toolkit branch that mdfile pins, and merged when mdfile has used it, as the
 roadmap's rule asks.
 
+**At pin `480d3c9b` (2026-12-23)** the toolkit has none of F3, F5, F7, L8, L9 and several windows
+(W1b). Its `docs/ROADMAP.md` leaves them to this plan: mdfile builds them, and a finished piece may
+move there as a pull request. Only L8's switch for winit's drop target is built. Item 13's CS3, CS10
+and CS11 are still planned in the toolkit.
+
 | # | Item | Row | Where | Needed by |
 |---|---|---|---|---|
 | 1 | Breadcrumb bar with path completion | L6 (#395 merged; completion in mdfile) | T | M1 |
@@ -962,7 +968,7 @@ roadmap's rule asks.
 | 8 | Tree view | new | A first, T when stable | M2 |
 | 9 | Shell icons as pixels: per-file (exe, lnk, ico) and, for the option, by extension with an atlas; shell thumbnails. Called in the helper process | F5 (open) | T | M5 |
 | 10 | Window place and moves from the host | W12 (done in the toolkit, `window_state`) | T | M2 |
-| 11 | File operations with undo: parallel `CopyFile2`, the Recycle Bin through `IFileOperation` (replacing `trash` on Windows), exact durable tickets, per-volume policy and recovery. [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | F3 (open, XL) | T | M3 |
+| 11 | File operations with undo: parallel `CopyFile2`, the Recycle Bin through `IFileOperation` (the toolkit's own call has no tickets), exact durable tickets, per-volume policy and recovery. [S7 bin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) | F3 (open, XL) | T | M3 |
 | 12 | Files on the clipboard (`CF_HDROP`, preferred drop effect) | L9 (open) | T | M3 |
 | 13 | Confirm dialog and text prompt models; relative time; Insert key | CS11, CS10, CS3 (open) | T | M3 |
 | 14 | Shell context menu core for several items. Bind and query, read the menu as a tree with icons and lazy submenus, invoke by command ID scoped to the menu session, and forward messages for the native fallback. [S4 F7 follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) | F7 (deferred → wanted) | T. Helper supervision, pipe and merged presentation are A | M5 |
@@ -1175,6 +1181,11 @@ Sizes: S about a week of focused agent work with review, M two to three, L more.
 | **M4** | **Search** (L; the `mdindex` work can start alongside M1) | Search box, scopes, chips, results and Ctrl+P on the walk first (no service); then the crates out of Sprawl; the optional demand-start service with MFT, compact mapped snapshots and bounded USN replay, the pipe, install/remove from Settings and Sprawl moved onto the shared crates | Whole-drive search by walking, 50 ms warm and 2 s saved-index first reply targets, no UAC after install and SCM PID 0 after idle exit in default mode | Fresh-walk comparison including 24-hour replay, genuine journal reset or wrap, committed-cursor resume, quarantined-reference retry at zero lag, hard links, removable drive swap, deliberate memory refusal, a one-shot minimum-privilege diagnostic and keystroke-to-first-row timings against Everything. [S5 run 3](spikes/s5-index.md#third-phase-b-run-on-2026-12-14) · [S5 replay follow-up](spikes/s5-index.md#journal-failure-follow-up) |
 | **M5** | **The shell** (L) | The helper; the merged context menu with the native popup as fallback; Properties and Open with; embedded icons for programs, shortcuts and .ico files; the "System icons" option; shell thumbnails; OLE drag and drop both ways; Quick access sync; `shell:` paths | mdfile works with other programs as Explorer does and stays lean doing it | Drag matrix (Explorer, desktop, a browser, an editor, a mail client), modal repaint regression, 7-Zip submenu, merge and popup checks, stalled and killed helper, command-window lifetime, helper memory through reuse and pin classification and reread. Repeat builds and submenu fills with real installed extensions. With Properties open, force a build or submenu timeout in the helper that owns the window. Verify that Properties stays open, the old menu commands are disabled, and Retry uses a fresh helper. [S3 modal recovery](spikes/s3-ole.md#modal-redraw-refinements-2026-12-14) · [S4 menu follow-ups](spikes/s4-menu.md#open-questions-and-plan-proposals) · [S7 pin follow-ups](spikes/s7-bin-pins.md#proposed-planmd-changes) |
 | **M6** | **Explorer replacement = 1.0** (M→L overall, including M or about 3 weeks for mdfile's window integration) | Integrate W1b after the L (4–5 weeks) toolkit branch and its Windows checks, started alongside M4 or M5. One shared queue and history, the shared Win+E and pinned taskbar Explorer button setting (new tab / new window), default-handler switch with test and restore, shell-window registration, installer and updater, accessibility pass and two weeks as the owner's default with a log of misrouted opens | The role in the brief | Cross-window queue and undo, handover after closing the receiving window, and later-open failure and recovery. With mdfile open, exercise Win+E and the pinned taskbar Explorer button separately under both choices of their shared setting. Their matching launch fields were observed only on build 26100.1742 under worker-reported input attribution. Keep explicit New window, `--open` and `--select` as separate cases. The M6 acceptance rows below cover the other Windows builds, automatic handoff with zero native Explorer windows, cold selection, revocation, uninstall and moved-exe recovery. [S1 results](spikes/s1-handler-keys.md) · [S2 results](spikes/s2-show-in-folder.md) · [S6 sizing and acceptance](spikes/s6-windows.md#size-and-implementation-order) |
+
+**M2 on 2026-12-23.** In `main`: tabs with lazy restore, Grid with thumbnails for local folders, the
+Tree view, the palette, Home on a new tab, the status bar and both themes. Open: the folder tree in
+the sidebar, the key editor, rename and new folder (they need M3's engine wired to the window), and
+the milestone's acceptance walk.
 
 **Where to cut if it runs long:** optional verify-by-hash for ordinary copies (never the checks before a move deletes its source) and the per-file conflict table can follow M3;
 indexed network shares can follow M4; Quick access sync can fall back to imported pins;

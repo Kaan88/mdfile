@@ -111,16 +111,24 @@ fn refusal(reject: ExpandReject, limits: TreeLimits) -> Option<String> {
 }
 
 impl<F: BranchFactory> TreeRuntime<F> {
-    /// Rows may still come without the user: some folder waits for its first
-    /// answer or for its server, or the pane itself does.
-    fn waiting_for_rows(&self) -> bool {
+    /// Rows may still come: some folder waits for its first answer or for its
+    /// server, or the pane itself does. A server that did not answer is waited
+    /// for too, although only F5 asks it again.
+    pub(super) fn waiting_for_rows(&self) -> bool {
+        use mdfile_core::listing::ListingErrorKind::{TimedOut, Unreachable};
         self.root
             .as_ref()
             .is_some_and(|root| root.phase != RootPhase::Ready)
-            || self.branches.values().any(|slot| {
-                let branch = slot.projection_branch();
-                matches!(branch, Branch::Loading)
-                    || matches!(branch, Branch::Failed(_)) && slot.read_due().is_some()
+            || self.branches.values().any(|slot| match &slot.state {
+                BranchState::Queued => true,
+                BranchState::BindingMismatch => false,
+                BranchState::Live { pane, .. } => match pane.phase() {
+                    PanePhase::Ready { .. } => false,
+                    PanePhase::Failed(error) => {
+                        pane.read_due().is_some() || matches!(error.kind, TimedOut | Unreachable)
+                    }
+                    _ => true,
+                },
             })
     }
 

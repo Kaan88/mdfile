@@ -8,10 +8,10 @@ use mdfile_core::listing::real::{
     HeldReads, RealFolderReader, real_pane_listing, real_pane_listing_held,
 };
 use mdfile_core::listing::{FolderReader, PanePhase, ReadHandle, ReaderEvent, WatchStatus};
-use mdfile_core::location::{FolderPath, Location, PathRoot};
+use mdfile_core::location::{FolderPath, PathRoot};
 use mdfile_core::net::{
-    CancelIoOutcome, MappedDriveTable, NetConfig, NetServices, OpKind, ServerKey, SyncIoCanceller,
-    ThreadIoCancel,
+    CancelIoOutcome, DriveClassifier, DriveRemote, MappedDriveTable, NetConfig, NetServices,
+    OpKind, ServerKey, SyncIoCanceller, ThreadIoCancel,
 };
 use mdshared_app::dirlist::{BatchOptions, Kind};
 use std::path::PathBuf;
@@ -229,40 +229,92 @@ fn remote_classified_drive_streams_via_net_worker_and_releases_permits() {
     }
 }
 
-/// Stops the worker before its first file access.
-struct Gate(Mutex<std::sync::mpsc::Receiver<()>>);
+/// Holds a worker that is about to give its permit back: its cancel handle is
+/// dropped then, outside the signal's lock, so cancelling never waits for it.
+struct Gate {
+    held: std::sync::mpsc::Sender<()>,
+    open: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+struct GateHandle {
+    held: std::sync::mpsc::Sender<()>,
+    open: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+}
 
 impl SyncIoCanceller for Gate {
     fn capture_current_thread(&self) -> Option<Box<dyn ThreadIoCancel>> {
-        let _ = self.0.lock().unwrap().recv();
-        None
+        Some(Box::new(GateHandle {
+            held: self.held.clone(),
+            open: Arc::clone(&self.open),
+        }))
+    }
+}
+
+impl ThreadIoCancel for GateHandle {
+    fn cancel_synchronous_io(&self) -> CancelIoOutcome {
+        CancelIoOutcome::NotPending
+    }
+}
+
+impl Drop for GateHandle {
+    fn drop(&mut self) {
+        let _ = self.held.send(());
+        let _ = self.open.lock().unwrap().recv();
+    }
+}
+
+/// Every folder is on one share, so no real server is asked.
+struct OneShare;
+
+impl DriveClassifier for OneShare {
+    fn classify_drive(&self, _: char) -> DriveRemote {
+        DriveRemote::MappedUnc {
+            server: "test-nas".into(),
+        }
+    }
+
+    fn server_key_for_folder(&self, _: &FolderPath) -> Option<ServerKey> {
+        Some(ServerKey::unc("test-nas"))
     }
 }
 
 #[test]
 fn a_cancelled_share_read_counts_for_its_owner_until_the_worker_ends() {
+    const SOON: Duration = Duration::from_secs(10);
+    let dir = std::env::temp_dir().join(format!("mdfile-held-read-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
     let (open, gate) = std::sync::mpsc::channel();
+    let (held, holds) = std::sync::mpsc::channel();
     let (woken, wakes) = std::sync::mpsc::channel();
-    let net = NetServices::with_canceller(Arc::new(Gate(Mutex::new(gate))));
+    let gate = Gate {
+        held,
+        open: Arc::new(Mutex::new(gate)),
+    };
+    let net = NetServices::new(NetConfig::default(), Arc::new(OneShare), Arc::new(gate));
     let server = ServerKey::unc("test-nas");
-    let share = Location::folder(FolderPath::new(PathRoot::unc("Test-NAS", "share"), vec![]));
+    let share = parse_address(dir.to_str().unwrap(), None, &NoEnv).unwrap();
     let (tree, other) = (HeldReads::default(), HeldReads::default());
     let mut pane = real_pane_listing_held(&net, tree.clone(), move || {
         let _ = woken.send(());
     });
     pane.navigate(share, Instant::now());
     let read = pane.active_read_id().unwrap();
+    holds.recv_timeout(SOON).expect("the worker is at the gate");
     assert_eq!(tree.reads(&server), [read]);
+    assert_eq!(net.limiter().abandoned_ops(&server), 0);
     drop(pane);
-    // Cancelled, so it reads nothing, but the worker is still there.
+    // Cancelled, but the worker is still there.
     assert_eq!(tree.reads(&server), [read]);
     assert_eq!(net.limiter().abandoned_ops(&server), 1);
     assert_eq!(tree.reads(&ServerKey::unc("else")), []);
     assert_eq!(other.reads(&server), []);
+    // The next wake is the one that says the permit is free.
+    while wakes.try_recv().is_ok() {}
     open.send(()).unwrap();
-    wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+    wakes.recv_timeout(SOON).unwrap();
     assert_eq!(tree.reads(&server), []);
     assert_eq!(net.limiter().in_flight_ops(&server), 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[derive(Clone, Default)]
