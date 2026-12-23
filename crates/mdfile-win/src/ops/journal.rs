@@ -20,7 +20,8 @@
 //!
 //! Recovery and undo take the same kind of handle on a journal they did not write
 //! ([`Fs::journal_claim`]) and keep it until this `WinFs` is dropped, so a journal is
-//! deleted or archived only after that.
+//! deleted or archived only after that. A claimed journal can be appended to: it gets one
+//! more line, saying who took over.
 //!
 //! Like the fake, journal line bytes are prepared and checksummed by the
 //! caller; this module stores them verbatim. Names are UTF-16 and converted
@@ -31,16 +32,18 @@
 //! temp_dir`, per-test directories with the pid in the name, removed at the
 //! end with failures tolerated). Nothing outside a fixture is touched.
 
+use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use mdfile_core::ops::JournalLine;
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE,
     GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, OPEN_EXISTING,
-    ReadFile, WriteFile,
+    CREATE_NEW, CreateFileW, FILE_END, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers,
+    OPEN_EXISTING, ReadFile, SetFilePointerEx, WriteFile,
 };
 
 use super::WinFs;
@@ -133,47 +136,24 @@ impl WinFs {
                 _ => io_error_from_win32(code),
             });
         }
+        let guard = HandleGuard(handle);
+        // What is appended goes behind what the earlier run wrote.
+        // SAFETY: a live file handle; the new position is not asked for.
+        if unsafe { SetFilePointerEx(handle, 0, std::ptr::null_mut(), FILE_END) } == 0 {
+            return Err(io_error_from_last_error());
+        }
+        std::mem::forget(guard);
         self.claimed
             .insert(path.to_path_buf(), super::JournalFile { handle });
         Ok(())
     }
 
     pub(super) fn journal_append_impl(&mut self, path: &Path, line: &[u8]) -> io::Result<()> {
-        let handle = journal_handle(self, path)?;
-        let length = u32::try_from(line.len())
-            .map_err(|_| io::Error::other("journal line longer than u32::MAX"))?;
-        let mut written: u32 = 0;
-        // SAFETY: a synchronous (non-overlapped) handle; the buffer is passed
-        // with its own length; the out-count is a valid u32.
-        if unsafe {
-            WriteFile(
-                handle,
-                line.as_ptr(),
-                length,
-                &mut written,
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io_error_from_last_error());
-        }
-        if written != length {
-            // The engine treats a partial journal write as a stop-everything
-            // fault; never report success for bytes that did not land.
-            return Err(io::Error::other("short journal write"));
-        }
-        Ok(())
+        append_to(journal_handle(self, path)?, line)
     }
 
     pub(super) fn journal_flush_impl(&mut self, path: &Path) -> io::Result<()> {
-        let handle = journal_handle(self, path)?;
-        // The checked flush is a §5.4 pin: the result is never ignored, and a
-        // failed flush stops destructive work at the engine's level.
-        // SAFETY: the handle is an open, writable file handle.
-        if unsafe { FlushFileBuffers(handle) } == 0 {
-            return Err(io_error_from_last_error());
-        }
-        Ok(())
+        flush_journal(journal_handle(self, path)?)
     }
 
     pub(super) fn journal_read_impl(&mut self, path: &Path) -> io::Result<Vec<Vec<u8>>> {
@@ -227,11 +207,68 @@ impl WinFs {
     }
 }
 
-/// The stored exclusive handle for an open journal; `journal not open`
-/// otherwise (the fake's wording for the same situation).
+/// Write the line a copy asked for on its way ([`CopyProgress::journal_line`]). The copy's
+/// callback cannot reach the whole [`WinFs`], only the journals this process writes.
+///
+/// [`CopyProgress::journal_line`]: mdfile_core::ops::CopyProgress::journal_line
+pub(super) fn write_from_copy(
+    journals: &BTreeMap<PathBuf, super::JournalFile>,
+    line: &JournalLine,
+) -> io::Result<()> {
+    let handle = journals
+        .get(&line.path)
+        .ok_or_else(|| io::Error::other("journal not open"))?
+        .handle;
+    append_to(handle, &line.bytes)?;
+    if line.flush {
+        flush_journal(handle)?;
+    }
+    Ok(())
+}
+
+/// Append one line at the end of an open journal.
+fn append_to(handle: HANDLE, line: &[u8]) -> io::Result<()> {
+    let length = u32::try_from(line.len())
+        .map_err(|_| io::Error::other("journal line longer than u32::MAX"))?;
+    let mut written: u32 = 0;
+    // SAFETY: a synchronous (non-overlapped) handle; the buffer is passed
+    // with its own length; the out-count is a valid u32.
+    if unsafe {
+        WriteFile(
+            handle,
+            line.as_ptr(),
+            length,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io_error_from_last_error());
+    }
+    if written != length {
+        // The engine treats a partial journal write as a stop-everything
+        // fault; never report success for bytes that did not land.
+        return Err(io::Error::other("short journal write"));
+    }
+    Ok(())
+}
+
+fn flush_journal(handle: HANDLE) -> io::Result<()> {
+    // The checked flush is a §5.4 pin: the result is never ignored, and a
+    // failed flush stops destructive work at the engine's level.
+    // SAFETY: the handle is an open, writable file handle.
+    if unsafe { FlushFileBuffers(handle) } == 0 {
+        return Err(io_error_from_last_error());
+    }
+    Ok(())
+}
+
+/// The stored exclusive handle for a journal this process opened or claimed; `journal not
+/// open` otherwise (the fake's wording for the same situation).
 fn journal_handle(fs: &WinFs, path: &Path) -> io::Result<HANDLE> {
     fs.journals
         .get(path)
+        .or_else(|| fs.claimed.get(path))
         .map(|journal| journal.handle)
         .ok_or_else(|| io::Error::other("journal not open"))
 }
@@ -264,8 +301,7 @@ fn split_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdfile_core::ops::Fs;
-    use std::path::PathBuf; // the tests drive WinFs through the trait surface
+    use mdfile_core::ops::Fs; // the tests drive WinFs through the trait surface
 
     /// A fresh fixture directory, cleared of any previous run's leftovers.
     fn fixture(name: &str) -> PathBuf {
@@ -312,6 +348,32 @@ mod tests {
             ],
             "each line keeps its trailing newline, as the fake does"
         );
+        cleanup(&dir);
+    }
+
+    /// Who took a journal over is added to it by the one that did.
+    #[test]
+    fn a_claimed_journal_takes_lines_at_its_end() {
+        let dir = fixture("journal_claimed");
+        let journal = dir.join("job.journal");
+        let mut run = WinFs::new();
+        run.journal_open(&journal).expect("open");
+        run.journal_append(&journal, b"the run\n").expect("append");
+        drop(run);
+        let mut recovery = WinFs::new();
+        recovery
+            .journal_append(&journal, b"too early\n")
+            .expect_err("only what is claimed is written to");
+        recovery.journal_claim(&journal).expect("claim");
+        recovery
+            .journal_append(&journal, b"the recovery\n")
+            .expect("append");
+        recovery.journal_flush(&journal).expect("flush");
+        assert_eq!(
+            std::fs::read_to_string(&journal).expect("read"),
+            "the run\nthe recovery\n"
+        );
+        drop(recovery);
         cleanup(&dir);
     }
 

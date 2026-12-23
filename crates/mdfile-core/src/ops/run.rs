@@ -4,12 +4,16 @@
 //!
 //! # Flush discipline (PLAN §5.4, review §5)
 //!
-//! The plan is written and flushed before anything runs. Ordinary copy
-//! completions are batched (BATCH_LINES / BATCH_MILLIS); every other record is
-//! written durably at its own boundary, and no destructive step runs before
-//! its `DeleteIntent` line is flushed. A journal write or flush failure fails
-//! the writer, and the runner stops at the next boundary — nothing
-//! destructive runs on a dead journal.
+//! The plan is written and flushed before anything runs. Every line reaches the
+//! journal file at once, so a killed process loses none. What ordinary copies say
+//! is pushed to the device in batches (BATCH_LINES / BATCH_MILLIS), so a power cut
+//! can take the newest of it; every other record is flushed at its own boundary, and
+//! no destructive step runs before its `DeleteIntent` line is flushed. A journal write
+//! or flush failure fails the writer, and the runner stops at the next boundary —
+//! nothing destructive runs on a dead journal.
+//!
+//! Which file a copy writes to is journalled while the copy starts, before its content:
+//! a cut in the middle leaves a file the journal can name.
 //!
 //! # Execution-time revalidation (review §6)
 //!
@@ -34,6 +38,9 @@
 //! Verification itself also compares what content cannot show, attributes and the
 //! modified date ([`metadata_kept`]): a destination that dropped one keeps the
 //! move from finishing instead of losing it quietly.
+//!
+//! The source is held against changes for the whole of its verified copy
+//! ([`Fs::hold_to_read`]). Where that hold is refused, the file is not moved.
 //!
 //! # Cancellation
 //!
@@ -64,15 +71,17 @@
 //! (later M3 slice), no replace flow (a `Replace` decision is refused), and
 //! the time-based batch flush is inert within one `execute` call because the
 //! caller supplies a single `Instant` — the job queue drives time in a later
-//! slice. The source is not held during the copy itself; the verified
-//! fingerprint comparison at the deletion boundary detects changes in that
-//! window, and holding the source across the whole copy is the real
-//! adapter's job (review §1's full shape).
+//! slice.
+//!
+//! Verification reads the copy back through the system, after flushing it, and the
+//! answer may come from the cache rather than the device. It proves that the right
+//! bytes were written and flushed, not that the medium will return them.
 
 use super::fs::{
-    Attrs, CopyProgress, FileIdentity, FileInfo, Flow, Fs, Hold, Times, metadata_kept,
+    Attrs, CREATION_DATE_LOST, ContentFingerprint, CopyProgress, FileIdentity, FileInfo, Flow, Fs,
+    Hold, JournalLine, Times, creation_date_lost, metadata_kept, same_time,
 };
-use super::journal::{JournalWriter, Record};
+use super::journal::{JournalWriter, Record, hand_over};
 use super::plan::{
     Conflict, ConflictChoice, Decisions, Loss, Plan, PlanError, Planner, Refusal, Request, Step,
 };
@@ -200,15 +209,19 @@ pub struct VerifiedCopy {
 }
 
 impl VerifiedCopy {
-    /// Read right after the content comparison.
+    /// The file as it is now. Always taken before its content is read: a change from then on
+    /// shows, whatever the reading made of it.
     pub(super) fn read(fs: &mut dyn Fs, path: &Path) -> io::Result<VerifiedCopy> {
-        let info = fs.stat(path)?;
-        Ok(VerifiedCopy {
+        Ok(VerifiedCopy::of(path, &fs.stat(path)?))
+    }
+
+    fn of(path: &Path, info: &FileInfo) -> VerifiedCopy {
+        VerifiedCopy {
             path: path.to_path_buf(),
             identity: info.identity,
             size: info.size,
             modified: info.times.modified,
-        })
+        }
     }
 
     /// Hold the copy, proven to be the one that was verified.
@@ -232,6 +245,12 @@ pub struct Engine<'a> {
     /// Set by [`Engine::resume`]: a folder found at a planned name is then most likely
     /// the crashed run's own.
     resuming: bool,
+    /// Folders that a resume knows not to be: another one has taken the place of the one
+    /// the crashed run recorded.
+    not_ours: BTreeSet<PathBuf>,
+    /// Folders this job made, or most likely did. Only those take planned dates: those of
+    /// the last folder that went into it, after everything that did.
+    made: BTreeSet<PathBuf>,
 }
 
 impl<'a> Engine<'a> {
@@ -239,6 +258,8 @@ impl<'a> Engine<'a> {
         Engine {
             fs,
             resuming: false,
+            not_ours: BTreeSet::new(),
+            made: BTreeSet::new(),
         }
     }
 
@@ -259,6 +280,8 @@ impl<'a> Engine<'a> {
     ) -> Result<Outcome, RunError> {
         let mut steps: Vec<(usize, Step)> = plan.steps.iter().cloned().enumerate().collect();
         let mut outcome = Outcome::default();
+        self.resuming = false;
+        self.made.clear();
         // Step positions that must never run: a `DeleteSource` whose paired copy failed
         // or was skipped, and the dates of a folder this run did not make after all.
         let mut dropped_deletions = BTreeSet::new();
@@ -273,6 +296,10 @@ impl<'a> Engine<'a> {
         // the copy exists, but recovery could never prove it ours.
         let mut unflushed_copies: Vec<PathBuf> = Vec::new();
 
+        // The names that are taken and both files kept: recovery must not mistake the
+        // owner's file for this job's work.
+        let mut taken: Vec<Record> = Vec::new();
+
         // The ask is answered before anything runs (PLAN §3.8); conflicts
         // without a decision skip, the safe default.
         for conflict in &plan.conflicts {
@@ -284,7 +311,10 @@ impl<'a> Engine<'a> {
                     return Err(RunError::ReplaceUnsupported(conflict.destination.clone()));
                 }
                 ConflictChoice::Skip => prune_skipped(&mut steps, conflict, &mut outcome),
-                ConflictChoice::KeepBoth => {}
+                ConflictChoice::KeepBoth => taken.push(Record::NameTaken {
+                    path: conflict.destination.to_string_lossy().to_string(),
+                    identity: conflict.existing_identity,
+                }),
             }
         }
 
@@ -302,16 +332,15 @@ impl<'a> Engine<'a> {
             })
             .collect();
         outcome.losses = plan.losses.clone();
-        let mut journal = JournalWriter::create(
-            self.fs,
-            journal_path,
-            plan.kind,
-            &left_out_records(&outcome),
-            &planned,
-        )
-        .map_err(journal_error)?;
+        let mut preface = left_out_records(&outcome);
+        preface.append(&mut taken);
+        let mut journal =
+            JournalWriter::create(self.fs, journal_path, plan.kind, &preface, &planned)
+                .map_err(journal_error)?;
 
+        let mut failures = FailureLog::default();
         for position in 0..steps.len() {
+            failures.record(self.fs, &mut journal, &outcome, now);
             if dropped_deletions.contains(&position) {
                 continue;
             }
@@ -336,6 +365,7 @@ impl<'a> Engine<'a> {
                 );
             }
             let (index, step) = steps[position].clone();
+            failures.begin(index);
             match &step {
                 Step::CreateDir {
                     path,
@@ -491,6 +521,7 @@ impl<'a> Engine<'a> {
             }
         }
 
+        failures.record(self.fs, &mut journal, &outcome, now);
         finish_run(self.fs, &mut journal, outcome, &mut unflushed_copies)
     }
 
@@ -568,12 +599,12 @@ enum ResumeAction {
     /// A copy the crashed journal recorded done, with the live evidence
     /// re-proven at decision time: resume re-records it into the fresh
     /// journal so the next reconciliation sees why the step counts as done.
-    /// `identity` is the live file's, carried over only where the crashed journal
-    /// recorded the same one, so undo keeps its ownership proof.
+    /// `ours` is false for a survivor the crashed journal had only accepted, and for a
+    /// file that has the content and not the identity it recorded: undo leaves those.
     RecordedCopy {
         size: u64,
         fingerprint: Vec<u8>,
-        identity: Option<FileIdentity>,
+        ours: bool,
     },
 }
 
@@ -643,6 +674,8 @@ impl<'a> Engine<'a> {
             ));
         }
         self.resuming = true;
+        self.not_ours.clear();
+        self.made.clear();
         let kind = reconciliation.kind;
         let mut outcome = Outcome {
             refused: reconciliation.refused.clone(),
@@ -682,21 +715,36 @@ impl<'a> Engine<'a> {
                     // create — `AlreadyExists` merges silently, and the folder is
                     // nobody's to remove.
                     (StepState::Completed, StepVerdict::Completed) => {
-                        if found.merged == Some(false) {
-                            dropped_deletions.extend(dir_times_position(&steps, path));
+                        if found.merged == Some(false) && !self.made.contains(path) {
+                            dropped_deletions.extend(dir_times_position(&steps, position, path));
                         }
-                        // The folder exists; children revalidate against it.
                         match self.fs.stat(path) {
-                            Ok(info) => match info.identity {
-                                Some(identity) => {
-                                    created_dirs.insert(path.clone(), Some(identity));
-                                    ResumeAction::Recorded
+                            // Its children would land wherever the link leads.
+                            Ok(info) if !info.is_dir() || info.is_link_or_placeholder() => {
+                                ResumeAction::KeepReported {
+                                    path: path.clone(),
+                                    reason: "something else took the folder's name".to_string(),
+                                    uncertain: false,
                                 }
-                                // The volume cannot answer for identities:
-                                // re-run the step and let the ordinary path
-                                // report whatever it finds.
-                                None => ResumeAction::Run,
-                            },
+                            }
+                            // Another folder is here now. What goes into it still does.
+                            Ok(info)
+                                if found.created.flatten().is_some_and(|made| {
+                                    info.identity.is_some_and(|actual| actual != made)
+                                }) =>
+                            {
+                                self.not_ours.insert(path.clone());
+                                ResumeAction::Run
+                            }
+                            // The folder exists; children revalidate against it. A
+                            // volume without identities has none to give.
+                            Ok(info) => {
+                                created_dirs.insert(path.clone(), info.identity);
+                                if found.merged != Some(false) {
+                                    self.made.insert(path.clone());
+                                }
+                                ResumeAction::Recorded
+                            }
                             // Vanished since reconciliation: create it again.
                             Err(_) => ResumeAction::Run,
                         }
@@ -731,9 +779,7 @@ impl<'a> Engine<'a> {
                                 ResumeAction::RecordedCopy {
                                     size: info.size,
                                     fingerprint,
-                                    identity: found
-                                        .dest_identity
-                                        .filter(|recorded| info.identity == Some(*recorded)),
+                                    ours: !found.accepted && info.identity == found.dest_identity,
                                 }
                             }
                             // Gone since reconciliation: copy it again.
@@ -894,6 +940,11 @@ impl<'a> Engine<'a> {
                     _ => ResumeAction::Run,
                 },
             };
+            if let (Step::CreateDir { path, .. }, ResumeAction::KeepReported { .. }) =
+                (step, &action)
+            {
+                dropped_deletions.extend(dir_times_position(&steps, position, path));
+            }
             actions.push(action);
         }
 
@@ -902,28 +953,40 @@ impl<'a> Engine<'a> {
         // are re-journalled first, in journal order, keeping the convention
         // that a `Retargeted` line precedes any record at the fresh name.
         let planned: Vec<Step> = reconciliation.plan.clone();
-        let mut journal = JournalWriter::create(
-            self.fs,
-            journal_path,
-            kind,
-            &left_out_records(&outcome),
-            &planned,
-        )
-        .map_err(journal_error)?;
-        for (step, from, to) in &reconciliation.retargets {
-            if let Err(error) = journal.write_now(
-                self.fs,
-                &Record::Retargeted {
-                    step: *step,
-                    from: from.clone(),
-                    to: to.clone(),
-                },
-            ) {
-                return Err(RunError::Journal(format!("journal: {error}")));
-            }
+        let mut preface = vec![Record::Continues {
+            journal: reconciliation.journal_path.to_string_lossy().to_string(),
+        }];
+        preface.append(&mut left_out_records(&outcome));
+        preface.extend(
+            reconciliation
+                .taken
+                .iter()
+                .map(|(path, identity)| Record::NameTaken {
+                    path: path.to_string_lossy().to_string(),
+                    identity: *identity,
+                }),
+        );
+        self.fs
+            .journal_claim(&reconciliation.journal_path)
+            .map_err(journal_error)?;
+        let mut journal = JournalWriter::create(self.fs, journal_path, kind, &preface, &planned)
+            .map_err(journal_error)?;
+        // Everything the crashed journal knew goes in before anything runs, and only then
+        // does that one hand over. Until it has, it is the one that counts.
+        let unverified = self
+            .carry_over(reconciliation, &steps, &actions, &mut journal, now)
+            .and_then(|unverified| journal.flush(self.fs).map(|()| unverified))
+            .map_err(journal_error)?;
+        hand_over(self.fs, &reconciliation.journal_path, journal_path, false)
+            .map_err(journal_error)?;
+        for (position, reason) in unverified {
+            fail_item(&mut outcome, steps[position].1.primary_path(), &reason);
+            drop_paired_delete(&steps, position, &mut dropped_deletions);
         }
 
+        let mut failures = FailureLog::default();
         for position in 0..steps.len() {
+            failures.record(self.fs, &mut journal, &outcome, now);
             if dropped_deletions.contains(&position) {
                 continue;
             }
@@ -944,118 +1007,25 @@ impl<'a> Engine<'a> {
                 );
             }
             let (index, step) = steps[position].clone();
+            failures.begin(index);
             match (&actions[position], &step) {
-                // A step the crashed journal recorded done: re-record its
-                // completion evidence into the fresh journal, so this
-                // journal describes the whole job's state and the next
-                // reconciliation (and undo) sees why the step counts as
-                // done, not just what this run added.
-                (
-                    ResumeAction::RecordedCopy {
-                        size,
-                        fingerprint,
-                        identity,
-                    },
-                    Step::CopyFile { verify, .. },
-                ) => {
-                    if let Some(identity) = identity
-                        && let Err(error) = journal.append(
-                            self.fs,
-                            Record::DestIdentity {
-                                step: index,
-                                identity: *identity,
-                            },
-                            now,
-                        )
-                    {
-                        fail_journal(&mut outcome, step.primary_path(), error);
-                    }
-                    if let Err(error) = journal.append(
-                        self.fs,
-                        Record::Copied {
-                            step: index,
-                            size: *size,
-                            fingerprint: fingerprint.clone(),
-                        },
-                        now,
-                    ) {
-                        fail_journal(&mut outcome, step.primary_path(), error);
-                    } else {
-                        // The re-recorded completion sits in the writer's
-                        // pending buffer like any copy's: a flush failure
-                        // must turn it uncertain in the partial outcome,
-                        // exactly as execute's copies do.
-                        unflushed_copies.push(step.primary_path().to_path_buf());
-                    }
-                    // A move's copy counts as done only with its Verified
-                    // proof, and the next reconciliation reads this journal
-                    // by the same rule the crashed one wrote.
-                    if *verify {
-                        // The crashed run may have died before the flush its own
-                        // `Verified` line followed.
-                        if let Err(error) = self.fs.flush(step.primary_path()) {
-                            fail_item(
-                                &mut outcome,
-                                step.primary_path(),
-                                &format!("the copy could not be flushed: {error}"),
-                            );
-                            drop_paired_delete(&steps, position, &mut dropped_deletions);
-                        } else if let Err(error) =
-                            journal.append(self.fs, Record::Verified { step: index }, now)
-                        {
-                            fail_journal(&mut outcome, step.primary_path(), error);
-                        }
-                    }
-                }
-                (ResumeAction::Recorded, Step::Rename { from, to, .. }) => {
-                    if let Err(error) = journal.write_now(
-                        self.fs,
-                        &Record::Renamed {
-                            step: index,
-                            from: from.to_string_lossy().to_string(),
-                            to: to.to_string_lossy().to_string(),
-                        },
-                    ) {
-                        fail_journal(&mut outcome, to, error);
-                    }
-                }
+                // Recorded done by the crashed journal and carried over.
+                (ResumeAction::RecordedCopy { .. }, _)
+                | (
+                    ResumeAction::Recorded,
+                    Step::Rename { .. }
+                    | Step::CreateDir { .. }
+                    | Step::RemoveDirIfEmpty { .. }
+                    | Step::DeleteSource { .. },
+                ) => {}
                 (ResumeAction::LeaveOut, _) => {
                     if let StepVerdict::LeftOut { reason } = &reconciliation.steps[position].verdict
                         && !matches!(step, Step::DeleteSource { .. })
                     {
-                        let path = step.primary_path();
-                        if let Err(error) = journal.write_now(
-                            self.fs,
-                            &Record::LeftOut {
-                                step: Some(index),
-                                path: path.to_string_lossy().to_string(),
-                                reason: reason.clone(),
-                                by_choice: true,
-                            },
-                        ) {
-                            fail_journal(&mut outcome, path, error);
-                        }
                         outcome.skipped.push(Skipped {
-                            path: path.to_path_buf(),
+                            path: step.primary_path().to_path_buf(),
                             reason: reason.clone(),
                         });
-                    }
-                }
-                (ResumeAction::Recorded, Step::CreateDir { path, .. }) => {
-                    let folder = path.to_string_lossy().to_string();
-                    let record = match reconciliation.steps[position].merged {
-                        Some(in_doubt) => Record::FolderMerged {
-                            step: index,
-                            path: folder,
-                            in_doubt,
-                        },
-                        None => Record::FolderCreated {
-                            step: index,
-                            path: folder,
-                        },
-                    };
-                    if let Err(error) = journal.append(self.fs, record, now) {
-                        fail_journal(&mut outcome, path, error);
                     }
                 }
                 // Copies this resume made or redid moved the folder's date again.
@@ -1068,46 +1038,6 @@ impl<'a> Engine<'a> {
                         journal.append(self.fs, Record::DirTimesApplied { step: index }, now)
                     {
                         fail_journal(&mut outcome, step.primary_path(), error);
-                    }
-                }
-                (ResumeAction::Recorded, Step::RemoveDirIfEmpty { path, times, attrs }) => {
-                    // The folder is gone. Its planned dates and attributes are
-                    // recorded again so undo of THIS journal can recreate it as it
-                    // was, also when the crash took the crashed run's own line.
-                    if let Err(error) = journal.append(
-                        self.fs,
-                        Record::DirRemoved {
-                            step: index,
-                            path: path.to_string_lossy().to_string(),
-                            times: *times,
-                            attrs: *attrs,
-                        },
-                        now,
-                    ) {
-                        fail_journal(&mut outcome, path, error);
-                    }
-                }
-                (ResumeAction::Recorded, Step::DeleteSource { source, .. }) => {
-                    // The intent and its proof: without them the next
-                    // reconciliation sees a gone source and no permission,
-                    // and asks.
-                    if let Some(intent) = reconciliation.delete_intents.get(&index)
-                        && let Err(error) = journal.write_now(
-                            self.fs,
-                            &Record::DeleteIntent {
-                                step: index,
-                                source: intent.source.to_string_lossy().to_string(),
-                                identity: intent.identity,
-                                fingerprint: intent.fingerprint.clone(),
-                            },
-                        )
-                    {
-                        fail_journal(&mut outcome, source, error);
-                    }
-                    if let Err(error) =
-                        journal.write_now(self.fs, &Record::SourceDeleted { step: index })
-                    {
-                        fail_journal(&mut outcome, source, error);
                     }
                 }
                 (
@@ -1271,6 +1201,7 @@ impl<'a> Engine<'a> {
                         &mut verified_sources,
                         &mut journal,
                         &mut outcome,
+                        now,
                     );
                 }
                 (
@@ -1454,7 +1385,154 @@ impl<'a> Engine<'a> {
                 unflushed_copies.clear();
             }
         }
+        failures.record(self.fs, &mut journal, &outcome, now);
         finish_run(self.fs, &mut journal, outcome, &mut unflushed_copies)
+    }
+
+    /// Put everything the crashed journal recorded into the one that goes on from it, so
+    /// that it describes the whole job, and the next reconciliation or undo sees why a
+    /// step counts as done. What comes back are the copies whose flush failed, by position.
+    fn carry_over(
+        &mut self,
+        reconciliation: &Reconciliation,
+        steps: &[(usize, Step)],
+        actions: &[ResumeAction],
+        journal: &mut JournalWriter,
+        now: Instant,
+    ) -> io::Result<Vec<(usize, String)>> {
+        let mut unverified = Vec::new();
+        for (step, from, to) in &reconciliation.retargets {
+            let record = Record::Retargeted {
+                step: *step,
+                from: from.clone(),
+                to: to.clone(),
+            };
+            journal.append(self.fs, record, now)?;
+        }
+        for (position, (index, step)) in steps.iter().enumerate() {
+            let step_index = *index;
+            let found = &reconciliation.steps[position];
+            let text = |path: &Path| path.to_string_lossy().to_string();
+            let mut records = Vec::new();
+            match (&actions[position], step) {
+                (
+                    ResumeAction::RecordedCopy {
+                        size,
+                        fingerprint,
+                        ours,
+                    },
+                    Step::CopyFile {
+                        destination,
+                        verify,
+                        ..
+                    },
+                ) => {
+                    let (size, fingerprint) = (*size, fingerprint.clone());
+                    if *ours {
+                        records.extend(found.dest_identity.map(|identity| Record::DestIdentity {
+                            step: step_index,
+                            identity,
+                        }));
+                        records.push(Record::Copied {
+                            step: step_index,
+                            size,
+                            fingerprint,
+                        });
+                    } else {
+                        records.push(Record::Accepted {
+                            step: step_index,
+                            size,
+                            fingerprint,
+                        });
+                    }
+                    // A move's copy counts as done only with its `Verified` proof. The
+                    // crashed run may have died before the flush its own line followed.
+                    if *verify {
+                        match self.fs.flush(destination) {
+                            Ok(()) => records.push(Record::Verified { step: step_index }),
+                            Err(error) => unverified.push((
+                                position,
+                                format!("the copy could not be flushed: {error}"),
+                            )),
+                        }
+                    }
+                }
+                (ResumeAction::Recorded, Step::Rename { from, to, .. }) => {
+                    records.push(Record::Renamed {
+                        step: step_index,
+                        from: text(from),
+                        to: text(to),
+                    });
+                }
+                (ResumeAction::Recorded, Step::CreateDir { path, .. }) => {
+                    records.push(match found.merged {
+                        Some(in_doubt) => Record::FolderMerged {
+                            step: step_index,
+                            path: text(path),
+                            in_doubt,
+                        },
+                        None => Record::FolderCreated {
+                            step: step_index,
+                            path: text(path),
+                            identity: found.created.flatten(),
+                        },
+                    });
+                }
+                // The folder is gone. Its planned dates and attributes are
+                // recorded again so undo of THIS journal can recreate it as it
+                // was, also when the crash took the crashed run's own line.
+                (ResumeAction::Recorded, Step::RemoveDirIfEmpty { path, times, attrs }) => {
+                    records.push(Record::DirRemoved {
+                        step: step_index,
+                        path: text(path),
+                        times: *times,
+                        attrs: *attrs,
+                    });
+                }
+                (ResumeAction::LeaveOut, _) => {
+                    if let StepVerdict::LeftOut { reason } = &found.verdict
+                        && !matches!(step, Step::DeleteSource { .. })
+                    {
+                        records.push(Record::LeftOut {
+                            step: Some(step_index),
+                            path: text(step.primary_path()),
+                            reason: reason.clone(),
+                            by_choice: true,
+                        });
+                    }
+                }
+                // Whose the unfinished file is, should this run be cut too.
+                (_, Step::CopyFile { .. }) => {
+                    records.extend(found.dest_identity.map(|identity| Record::DestIdentity {
+                        step: step_index,
+                        identity,
+                    }));
+                }
+                (action, Step::DeleteSource { .. }) => {
+                    // The permission with its proof: without it the next reconciliation
+                    // sees a gone source that nobody was to delete, and asks.
+                    records.extend(
+                        reconciliation
+                            .delete_intents
+                            .get(&step_index)
+                            .map(|intent| Record::DeleteIntent {
+                                step: step_index,
+                                source: text(&intent.source),
+                                identity: intent.identity,
+                                fingerprint: intent.fingerprint.clone(),
+                            }),
+                    );
+                    if matches!(action, ResumeAction::Recorded) {
+                        records.push(Record::SourceDeleted { step: step_index });
+                    }
+                }
+                _ => {}
+            }
+            for record in records {
+                journal.append(self.fs, record, now)?;
+            }
+        }
+        Ok(unverified)
     }
 
     /// Prove the destination is still mdfile's own partial (identity under a
@@ -1552,7 +1630,7 @@ impl<'a> Engine<'a> {
 
     /// Record an accepted complete survivor: the destination's content
     /// matched the source at reconciliation, so the fresh journal carries the
-    /// copy as done — with the fingerprint undo uses to prove ownership —
+    /// step as done, though not as a copy of ours,
     /// and a move re-proves its source before finishing the deletion.
     #[allow(clippy::too_many_arguments)]
     fn accept_survivor_copy(
@@ -1569,6 +1647,7 @@ impl<'a> Engine<'a> {
         verified_sources: &mut BTreeMap<usize, VerifiedSource>,
         journal: &mut JournalWriter,
         outcome: &mut Outcome,
+        now: Instant,
     ) {
         // The copy may stand only in memory: it reaches the disk before anything calls
         // it verified.
@@ -1611,6 +1690,11 @@ impl<'a> Engine<'a> {
             drop_paired_delete(steps, position, dropped_deletions);
             return;
         }
+        // The run may have been cut before it dated the copy.
+        let lost = match self.fs.stat(source) {
+            Ok(source) => creation_date_lost(&source, &info).into_iter().collect(),
+            Err(_) => Vec::new(),
+        };
         // A survivor whose source can still answer must still match it:
         // re-check BEFORE the fresh journal records the acceptance, so a
         // declined survivor is never described as the job's output.
@@ -1628,28 +1712,22 @@ impl<'a> Engine<'a> {
             });
             return;
         }
-        // The identity undo and a later recovery prove ownership against, read
-        // from the file whose content was just matched.
-        let identity_line = match info.identity {
-            Some(identity) => journal.write_now(
-                self.fs,
-                &Record::DestIdentity {
-                    step: index,
-                    identity,
-                },
-            ),
-            None => Ok(()),
-        };
-        if let Err(error) = identity_line.and_then(|()| {
-            journal.write_now(
-                self.fs,
-                &Record::Copied {
-                    step: index,
-                    size: info.size,
-                    fingerprint: fingerprint.0.clone(),
-                },
-            )
-        }) {
+        // Its content is all that is known of it. The owner may have put it there as well
+        // as the crashed run, so nothing is said of whose it is, and undo leaves it.
+        let recorded = self
+            .record_losses(destination, lost, journal, outcome, now)
+            .and_then(|()| {
+                journal.append(
+                    self.fs,
+                    Record::Accepted {
+                        step: index,
+                        size: info.size,
+                        fingerprint: fingerprint.0.clone(),
+                    },
+                    now,
+                )
+            });
+        if let Err(error) = recorded {
             fail_journal(outcome, destination, error);
             drop_paired_delete(steps, position, dropped_deletions);
             return;
@@ -1706,21 +1784,15 @@ impl<'a> Engine<'a> {
             drop_paired_delete(steps, position, dropped_deletions);
             return;
         }
-        let copy = match self
-            .metadata_landed(source, destination)
-            .and_then(|()| read_copy(self.fs, destination))
-        {
-            Ok(copy) => copy,
-            Err(reason) => {
-                outcome.failed.push(Failed {
-                    path: source.to_path_buf(),
-                    reason,
-                });
-                outcome.sources_left.push(source.to_path_buf());
-                drop_paired_delete(steps, position, dropped_deletions);
-                return;
-            }
-        };
+        if let Err(reason) = self.metadata_landed(source, destination) {
+            outcome.failed.push(Failed {
+                path: source.to_path_buf(),
+                reason,
+            });
+            outcome.sources_left.push(source.to_path_buf());
+            drop_paired_delete(steps, position, dropped_deletions);
+            return;
+        }
         if let Err(error) = journal.write_now(self.fs, &Record::Verified { step: index }) {
             fail_journal(outcome, destination, error);
             drop_paired_delete(steps, position, dropped_deletions);
@@ -1732,7 +1804,7 @@ impl<'a> Engine<'a> {
                 VerifiedSource {
                     identity: source_info.identity,
                     fingerprint: source_digest.0,
-                    kept_in: Some(copy),
+                    kept_in: Some(VerifiedCopy::of(destination, &info)),
                 },
             );
         }
@@ -1837,6 +1909,13 @@ impl<'a> Engine<'a> {
             });
             return None;
         }
+        let copy = match read_copy(self.fs, destination) {
+            Ok(copy) => copy,
+            Err(reason) => {
+                fail_item(outcome, source, &reason);
+                return None;
+            }
+        };
         let copy_digest = match self.fs.fingerprint(destination) {
             Ok(digest) => digest,
             Err(error) => {
@@ -1854,19 +1933,10 @@ impl<'a> Engine<'a> {
             });
             return None;
         }
-        let copy = match self
-            .metadata_landed(source, destination)
-            .and_then(|()| read_copy(self.fs, destination))
-        {
-            Ok(copy) => copy,
-            Err(reason) => {
-                outcome.failed.push(Failed {
-                    path: source.to_path_buf(),
-                    reason,
-                });
-                return None;
-            }
-        };
+        if let Err(reason) = self.metadata_landed(source, destination) {
+            fail_item(outcome, source, &reason);
+            return None;
+        }
         Some(VerifiedSource {
             identity: source_info.identity,
             fingerprint: source_digest.0,
@@ -2029,13 +2099,49 @@ impl<'a> Engine<'a> {
         outcome: &mut Outcome,
         now: Instant,
     ) {
+        let made = self.make_dir(
+            index,
+            path,
+            parent_identity,
+            kind,
+            decisions,
+            steps,
+            position,
+            created_dirs,
+            journal,
+            outcome,
+            now,
+        );
+        if !made && let Step::CreateDir { path, .. } = &steps[position].1 {
+            // The planned dates and attributes are for a folder of this job's own.
+            dropped.extend(dir_times_position(steps, position, path));
+        }
+    }
+
+    /// [`Self::run_create_dir`]'s work. Whether the folder is this job's own now, or
+    /// most likely is.
+    #[allow(clippy::too_many_arguments)]
+    fn make_dir(
+        &mut self,
+        index: usize,
+        path: &Path,
+        parent_identity: Option<FileIdentity>,
+        kind: super::OpKind,
+        decisions: &Decisions,
+        steps: &mut [(usize, Step)],
+        position: usize,
+        created_dirs: &mut BTreeMap<PathBuf, Option<FileIdentity>>,
+        journal: &mut JournalWriter,
+        outcome: &mut Outcome,
+        now: Instant,
+    ) -> bool {
         // Revalidate the parent (review §6).
         if let Err(reason) = self.check_dest_parent(path.parent(), parent_identity, created_dirs) {
             outcome.failed.push(Failed {
                 path: path.to_path_buf(),
                 reason,
             });
-            return;
+            return false;
         }
         // A new folder that is asked for by name but taken: the decision
         // applies at the moment it is carried out (PLAN §3.8).
@@ -2046,68 +2152,55 @@ impl<'a> Engine<'a> {
             ) {
                 Ok(Some(new_path)) => path = new_path,
                 Ok(None) => {}
-                Err(()) => return,
+                Err(()) => return false,
             }
         }
         match self.fs.create_dir(&path) {
             Ok(identity) => {
-                // The engine remembers its own folders, so children created
-                // under them can revalidate their parent later (review §6).
-                created_dirs.insert(path.clone(), identity);
-                if let Err(error) = journal.append(
-                    self.fs,
-                    Record::FolderCreated {
-                        step: index,
-                        path: path.to_string_lossy().to_string(),
-                    },
-                    now,
-                ) {
-                    // The directory exists but its record is not durable:
-                    // stop destructive work (PLAN §5.4). The failed writer
-                    // makes every later boundary fail the same way.
-                    outcome.failed.push(Failed {
-                        path: path.to_path_buf(),
-                        reason: format!("journal: {error}"),
-                    });
-                } else {
-                    outcome.created_dirs += 1;
-                }
+                self.record_created_dir(index, path, identity, created_dirs, journal, outcome, now);
+                true
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 let existing = self.fs.stat(&path).ok();
-                let existing_is_dir = existing.as_ref().is_some_and(FileInfo::is_dir);
                 // Planning refuses a destination that is a link; this one took the
                 // name since. Merging would write wherever it points.
                 if kind != super::OpKind::NewFolder
-                    && existing.is_some_and(|info| info.is_dir() && info.is_link_or_placeholder())
+                    && existing
+                        .as_ref()
+                        .is_some_and(|info| info.is_dir() && info.is_link_or_placeholder())
                 {
                     fail_item(
                         outcome,
                         &path,
                         "a link took the folder's name during the operation",
                     );
-                    return;
+                    return false;
                 }
                 // A copy or move merging into an existing folder is not a
                 // new folder; anything else at the planned name goes through
                 // the decision, whatever kind asked for the folder (H2).
-                if existing_is_dir && kind != super::OpKind::NewFolder {
+                if let Some(existing) = existing.filter(FileInfo::is_dir)
+                    && kind != super::OpKind::NewFolder
+                {
                     // Silent merge (PLAN §3.8: folders merge without a
                     // question unless a file and a folder share a name).
+                    // A folder that appeared since planning is someone else's and
+                    // keeps its dates. When resuming, one is more likely the crashed run's
+                    // own, its line lost, and takes the planned ones.
+                    let own = self.made.contains(&path);
+                    let in_doubt = !own
+                        && self.resuming
+                        && !self.not_ours.contains(&path)
+                        && !created_dirs.contains_key(&path)
+                        && dir_times_position(steps, position, &path).is_some();
+                    if in_doubt {
+                        self.made.insert(path.clone());
+                    }
                     // The plan's children revalidate their parent against
                     // the folder the plan meant to create: the merged one
                     // is the baseline from here on, identity as it stands
                     // right now.
-                    if let Ok(info) = self.fs.stat(&path) {
-                        created_dirs.insert(path.clone(), info.identity);
-                    }
-                    // A folder that appeared since planning is someone else's and
-                    // keeps its dates. When resuming it is more likely the crashed
-                    // run's own, its line lost, and takes the planned ones.
-                    let in_doubt = self.resuming && dir_times_position(steps, &path).is_some();
-                    if !self.resuming {
-                        dropped.extend(dir_times_position(steps, &path));
-                    }
+                    created_dirs.insert(path.clone(), existing.identity);
                     if let Err(error) = journal.append(
                         self.fs,
                         Record::FolderMerged {
@@ -2119,48 +2212,69 @@ impl<'a> Engine<'a> {
                     ) {
                         fail_journal(outcome, &path, error);
                     }
-                } else {
-                    match self.resolve_taken_destination(
-                        &path, decisions, steps, position, journal, index, outcome,
-                    ) {
-                        Ok(Some(new_path)) => {
-                            if let Ok(new_identity) = self.fs.create_dir(&new_path) {
-                                created_dirs.insert(new_path.clone(), new_identity);
-                                if let Err(error) = journal.append(
-                                    self.fs,
-                                    Record::FolderCreated {
-                                        step: index,
-                                        path: new_path.to_string_lossy().to_string(),
-                                    },
-                                    now,
-                                ) {
-                                    outcome.failed.push(Failed {
-                                        path: new_path,
-                                        reason: format!("journal: {error}"),
-                                    });
-                                } else {
-                                    outcome.created_dirs += 1;
-                                }
-                            } else {
-                                outcome.failed.push(Failed {
-                                    path: new_path,
-                                    reason: "the keep-both name was taken during the operation"
-                                        .to_string(),
-                                });
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(()) => {}
+                    return own || in_doubt;
+                }
+                let Ok(Some(new_path)) = self.resolve_taken_destination(
+                    &path, decisions, steps, position, journal, index, outcome,
+                ) else {
+                    return false;
+                };
+                match self.fs.create_dir(&new_path) {
+                    Ok(identity) => {
+                        self.record_created_dir(
+                            index,
+                            new_path,
+                            identity,
+                            created_dirs,
+                            journal,
+                            outcome,
+                            now,
+                        );
+                        true
+                    }
+                    Err(_) => {
+                        fail_item(
+                            outcome,
+                            &new_path,
+                            "the keep-both name was taken during the operation",
+                        );
+                        false
                     }
                 }
             }
             Err(error) => {
-                outcome.failed.push(Failed {
-                    path: path.to_path_buf(),
-                    reason: error.to_string(),
-                });
+                fail_item(outcome, &path, &error.to_string());
+                false
             }
         }
+    }
+
+    /// The engine remembers its own folders, so children created under them can
+    /// revalidate their parent later (review §6), and says so in the journal.
+    #[allow(clippy::too_many_arguments)]
+    fn record_created_dir(
+        &mut self,
+        index: usize,
+        path: PathBuf,
+        identity: Option<FileIdentity>,
+        created_dirs: &mut BTreeMap<PathBuf, Option<FileIdentity>>,
+        journal: &mut JournalWriter,
+        outcome: &mut Outcome,
+        now: Instant,
+    ) {
+        let record = Record::FolderCreated {
+            step: index,
+            path: path.to_string_lossy().to_string(),
+            identity,
+        };
+        match journal.append(self.fs, record, now) {
+            Ok(()) => outcome.created_dirs += 1,
+            // The directory exists but its record is not durable: the failed writer
+            // makes every later boundary fail the same way (PLAN §5.4).
+            Err(error) => fail_journal(outcome, &path, error),
+        }
+        self.made.insert(path.clone());
+        created_dirs.insert(path, identity);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2192,7 +2306,7 @@ impl<'a> Engine<'a> {
             drop_paired_delete(steps, position, dropped_deletions);
             return;
         }
-        let verified_source_identity = match self.fs.stat(source) {
+        let source_info = match self.fs.stat(source) {
             Err(_) => {
                 fail_item(
                     outcome,
@@ -2210,7 +2324,7 @@ impl<'a> Engine<'a> {
                     drop_paired_delete(steps, position, dropped_deletions);
                     return;
                 }
-                info.identity
+                info
             }
         };
 
@@ -2239,234 +2353,296 @@ impl<'a> Engine<'a> {
             }
         }
 
-        if matches!(&steps[position].1, Step::CopyFile { size, .. } if *size >= LONG_COPY_BYTES)
-            && let Err(error) = journal.flush(self.fs)
-        {
+        let long =
+            matches!(&steps[position].1, Step::CopyFile { size, .. } if *size >= LONG_COPY_BYTES);
+        if long && let Err(error) = journal.flush(self.fs) {
             fail_journal(outcome, &destination, error);
             drop_paired_delete(steps, position, dropped_deletions);
             return;
         }
 
-        let mut progress = RunProgress::new(control);
-        let copy_result = self.fs.copy_file(source, &destination, &mut progress);
-        // The destination identity came from the destination handle when the
-        // first stream started; it is journalled as soon as the engine can
-        // touch the journal again.
-        if let Some(identity) = progress.destination_identity
-            && let Err(error) = journal.append(
-                self.fs,
-                Record::DestIdentity {
-                    step: index,
-                    identity,
-                },
-                now,
-            )
-        {
-            // The copy call has already run: the destination may hold a
-            // complete file whose identity was never journalled. It stays,
-            // uncertain and reported, and the paired deletion is dropped.
-            if self.fs.stat(&destination).is_ok() {
-                outcome.uncertain.push(destination.clone());
-                let _ = journal.write_now(
-                    self.fs,
-                    &Record::UncertainFile {
-                        step: index,
-                        path: destination.to_string_lossy().to_string(),
-                    },
-                );
+        // A source is held from here until its copy is verified: what is confirmed at the
+        // end is then what was there all along. One that another program is writing to
+        // can't be, and is not moved.
+        let source_hold = if verify {
+            match self.fs.hold_to_read(source) {
+                Ok(hold) => Some(hold),
+                Err(error) => {
+                    fail_item(
+                        outcome,
+                        source,
+                        &format!("it could not be held while it is copied, so it stays: {error}"),
+                    );
+                    outcome.sources_left.push(source.to_path_buf());
+                    drop_paired_delete(steps, position, dropped_deletions);
+                    return;
+                }
             }
-            fail_journal(outcome, &destination, error);
-            drop_paired_delete(steps, position, dropped_deletions);
-            return;
+        } else {
+            None
+        };
+        let held_another = source_hold
+            .as_ref()
+            .is_some_and(|hold| hold.identity != source_info.identity);
+        let copied = if held_another {
+            fail_item(outcome, &destination, "the source changed since planning");
+            None
+        } else {
+            self.copy_and_prove(
+                index,
+                source,
+                &source_info,
+                &destination,
+                verify,
+                long,
+                unflushed_copies,
+                journal,
+                outcome,
+                now,
+                control,
+            )
+        };
+        if let Some(hold) = source_hold {
+            self.fs.release_hold(hold);
+        }
+        match copied {
+            Some(verified) => {
+                if let Some(delete_position) = paired_delete_position(steps, position)
+                    && let Some(verified) = verified
+                {
+                    verified_sources.insert(delete_position, verified);
+                }
+            }
+            None => drop_paired_delete(steps, position, dropped_deletions),
+        }
+    }
+
+    /// Copy one file, prove what arrived and journal it. `None` when that failed, which is
+    /// reported by then; a verified copy comes with what the deletion of its source needs.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_and_prove(
+        &mut self,
+        index: usize,
+        source: &Path,
+        source_info: &FileInfo,
+        destination: &Path,
+        verify: bool,
+        long: bool,
+        unflushed_copies: &mut Vec<PathBuf>,
+        journal: &mut JournalWriter,
+        outcome: &mut Outcome,
+        now: Instant,
+        control: &mut dyn JobControl,
+    ) -> Option<Option<VerifiedSource>> {
+        let mut progress = RunProgress::new(control, journal, index, long, now);
+        let copy_result = self.fs.copy_file(source, destination, &mut progress);
+        let RunProgress {
+            destination_identity: written,
+            journal_error,
+            copied,
+            cancelled_seen,
+            lost,
+            ..
+        } = progress;
+        if let Some(error) = journal_error {
+            // The copy was called off before it held anything. What stands there all the
+            // same is not provably ours.
+            if self.fs.stat(destination).is_ok() {
+                outcome.uncertain.push(destination.to_path_buf());
+            }
+            fail_journal(outcome, destination, error);
+            return None;
         }
         match copy_result {
             Ok(()) => {}
-            Err(_error) if progress.cancelled_seen => {
+            Err(_error) if cancelled_seen => {
                 // A cancel, including one that arrived on the last callback:
                 // the implementation deleted the partial file, but the engine
                 // stats instead of assuming — BEFORE journalling, so a dead
                 // journal cannot skip the survivor check (review §4).
-                let survivor = self.fs.stat(&destination).is_ok();
-                if survivor {
-                    outcome.uncertain.push(destination.clone());
-                }
+                let survivor = self.fs.stat(destination).is_ok();
                 if let Err(error) = journal.write_now(self.fs, &Record::Cancelled { step: index }) {
-                    fail_journal(outcome, &destination, error);
-                } else if survivor {
-                    let _ = journal.write_now(
-                        self.fs,
-                        &Record::UncertainFile {
-                            step: index,
-                            path: destination.to_string_lossy().to_string(),
-                        },
-                    );
+                    fail_journal(outcome, destination, error);
+                }
+                if survivor {
+                    self.journal_uncertain(index, destination, journal, outcome);
                 }
                 outcome.cancelled = true;
-                drop_paired_delete(steps, position, dropped_deletions);
-                return;
+                return None;
             }
             Err(error) => {
                 // A plain failure: an incomplete real-name file stays for the
                 // owner to see (the owner's 2026-12-20 safety decision). A name that
                 // was already taken is another file's, not a partial.
-                if error.kind() != io::ErrorKind::AlreadyExists
-                    && self.fs.stat(&destination).is_ok()
+                if error.kind() != io::ErrorKind::AlreadyExists && self.fs.stat(destination).is_ok()
                 {
-                    outcome.uncertain.push(destination.clone());
+                    outcome.uncertain.push(destination.to_path_buf());
                 }
-                outcome.failed.push(Failed {
-                    path: destination.clone(),
-                    reason: error.to_string(),
-                });
-                drop_paired_delete(steps, position, dropped_deletions);
-                return;
+                fail_item(outcome, destination, &error.to_string());
+                return None;
             }
         }
 
-        // The completion record comes first; slice 1 records a fingerprint
-        // for every copy so undo can prove ownership (the cost is a known
-        // measurement TODO, PLAN §5.4).
-        let fingerprint = match self.fs.fingerprint(&destination) {
-            Ok(fingerprint) => fingerprint,
-            Err(error) => {
-                // The copy is there but cannot be proven ours: it stays,
-                // uncertain and reported (review §4), never deleted on
-                // metadata alone.
-                outcome.uncertain.push(destination.clone());
-                let _ = journal.write_now(
-                    self.fs,
-                    &Record::UncertainFile {
-                        step: index,
-                        path: destination.to_string_lossy().to_string(),
-                    },
-                );
-                outcome.failed.push(Failed {
-                    path: destination.clone(),
-                    reason: format!("the copy could not be read back: {error}"),
-                });
-                drop_paired_delete(steps, position, dropped_deletions);
-                return;
+        // The copy is there. What it holds is recorded only once it is shown to be what
+        // was copied, or undo would take a later edit for mdfile's work (review §4).
+        let proven = match self.prove_copy(source, source_info, destination, written, verify, lost)
+        {
+            Ok(proven) => proven,
+            Err(reason) => {
+                self.journal_uncertain(index, destination, journal, outcome);
+                fail_item(outcome, destination, &reason);
+                if verify {
+                    outcome.sources_left.push(source.to_path_buf());
+                }
+                return None;
             }
         };
-        if let Err(error) = journal.append(
-            self.fs,
-            Record::Copied {
-                step: index,
-                size: progress.copied,
-                fingerprint: fingerprint.0.clone(),
-            },
-            now,
-        ) {
+        // What it lost comes first: a crash in between must not hide it.
+        let recorded = self
+            .record_losses(destination, proven.lost, journal, outcome, now)
+            .and_then(|()| match (written, proven.info.identity) {
+                (None, Some(identity)) => journal.append(
+                    self.fs,
+                    Record::DestIdentity {
+                        step: index,
+                        identity,
+                    },
+                    now,
+                ),
+                _ => Ok(()),
+            })
+            .and_then(|()| {
+                journal.append(
+                    self.fs,
+                    Record::Copied {
+                        step: index,
+                        size: copied,
+                        fingerprint: proven.fingerprint.0.clone(),
+                    },
+                    now,
+                )
+            });
+        if let Err(error) = recorded {
             // The copy is there but its completion line is not: the file
             // stays, uncertain and reported, never deleted on metadata alone
             // (review §4).
-            outcome.uncertain.push(destination.clone());
-            let _ = journal.write_now(
-                self.fs,
-                &Record::UncertainFile {
-                    step: index,
-                    path: destination.to_string_lossy().to_string(),
-                },
-            );
-            outcome.failed.push(Failed {
-                path: destination.clone(),
-                reason: format!("journal: {error}"),
-            });
-            drop_paired_delete(steps, position, dropped_deletions);
-            return;
+            outcome.uncertain.push(destination.to_path_buf());
+            fail_journal(outcome, destination, error);
+            return None;
         }
         outcome.copied += 1;
-        unflushed_copies.push(destination.clone());
-        for reason in std::mem::take(&mut progress.lost) {
+        unflushed_copies.push(destination.to_path_buf());
+        if !verify {
+            return Some(None);
+        }
+
+        // A move's copy is flushed before anything may delete its source (review §5's
+        // order: copy completed → destination flushed and verified → permission
+        // recorded). The verified identity and content are carried to the deletion,
+        // which must prove it is deleting exactly this file (gate 10).
+        let verified = self
+            .fs
+            .flush(destination)
+            .map_err(|error| format!("the copy could not be flushed: {error}"))
+            .and_then(|()| self.metadata_landed(source, destination));
+        if let Err(reason) = verified {
+            fail_item(outcome, destination, &reason);
+            outcome.sources_left.push(source.to_path_buf());
+            return None;
+        }
+        if let Err(error) = journal.append(self.fs, Record::Verified { step: index }, now) {
+            fail_journal(outcome, destination, error);
+            return None;
+        }
+        Some(Some(VerifiedSource {
+            identity: source_info.identity,
+            fingerprint: proven.fingerprint.0,
+            kept_in: Some(VerifiedCopy::of(destination, &proven.info)),
+        }))
+    }
+
+    /// Look at a copy that has just landed and show that it holds what was copied. For a
+    /// move that is its source's content, compared. A plain copy is spared reading the
+    /// source again when nobody has touched it since: held still, it is the file that was
+    /// written, with its source's modified date, which any edit moves.
+    fn prove_copy(
+        &mut self,
+        source: &Path,
+        source_info: &FileInfo,
+        destination: &Path,
+        written: Option<FileIdentity>,
+        verify: bool,
+        mut lost: Vec<String>,
+    ) -> Result<ProvenCopy, String> {
+        let hold = self.fs.hold_to_read(destination).ok();
+        let looked = self.fs.stat(destination).and_then(|info| {
+            self.fs
+                .fingerprint(destination)
+                .map(|content| (info, content))
+        });
+        let held = hold.is_some();
+        if let Some(hold) = hold {
+            self.fs.release_hold(hold);
+        }
+        let (info, fingerprint) =
+            looked.map_err(|error| format!("the copy could not be read back: {error}"))?;
+        if written.is_some() && info.identity != written {
+            return Err("another file took the copy's name".to_string());
+        }
+        // The copy did not get to say which file it is, though the volume knows.
+        let unnamed = info.identity != written;
+        // FAT rounds dates, and only volumes like it have no identities.
+        let same_date = info.times.modified == source_info.times.modified
+            || info.identity.is_none()
+                && same_time(info.times.modified, source_info.times.modified);
+        if verify || !held || !same_date || unnamed {
+            let original = self
+                .fs
+                .fingerprint(source)
+                .map_err(|error| format!("the copy could not be confirmed: {error}"))?;
+            if original != fingerprint {
+                return Err("the copy does not match its source".to_string());
+            }
+            if !verify && !same_time(info.times.modified, source_info.times.modified) {
+                lost.push("the copy did not keep the modified date".to_string());
+            }
+        }
+        note_creation_date(&mut lost, source_info, &info);
+        Ok(ProvenCopy {
+            info,
+            fingerprint,
+            lost,
+        })
+    }
+
+    /// Journal what a copy could not keep, and report it.
+    fn record_losses(
+        &mut self,
+        path: &Path,
+        lost: Vec<String>,
+        journal: &mut JournalWriter,
+        outcome: &mut Outcome,
+        now: Instant,
+    ) -> io::Result<()> {
+        for reason in lost {
             let loss = Loss {
-                path: destination.clone(),
+                path: path.to_path_buf(),
                 reason,
             };
             if outcome.losses.contains(&loss) {
                 continue;
             }
-            if let Err(error) = journal.write_now(
+            journal.append(
                 self.fs,
-                &Record::Lost {
+                Record::Lost {
                     path: loss.path.to_string_lossy().to_string(),
                     reason: loss.reason.clone(),
                 },
-            ) {
-                fail_journal(outcome, &destination, error);
-                drop_paired_delete(steps, position, dropped_deletions);
-                return;
-            }
+                now,
+            )?;
             outcome.losses.push(loss);
         }
-
-        // A move's copy is flushed and confirmed against the source before
-        // anything may delete that source (review §5's order: copy completed
-        // → destination flushed and verified → permission recorded). The
-        // verified identity and content are carried to the deletion, which
-        // must prove it is deleting exactly this file (gate 10).
-        if verify {
-            if let Err(error) = self.fs.flush(&destination) {
-                outcome.failed.push(Failed {
-                    path: destination.clone(),
-                    reason: format!("the copy could not be flushed: {error}"),
-                });
-                outcome.sources_left.push(source.to_path_buf());
-                drop_paired_delete(steps, position, dropped_deletions);
-                return;
-            }
-            let source_digest = self.fs.fingerprint(source);
-            match source_digest {
-                Ok(source_digest) if source_digest == fingerprint => {
-                    let copy = match self
-                        .metadata_landed(source, &destination)
-                        .and_then(|()| read_copy(self.fs, &destination))
-                    {
-                        Ok(copy) => copy,
-                        Err(reason) => {
-                            outcome.failed.push(Failed {
-                                path: destination.clone(),
-                                reason,
-                            });
-                            outcome.sources_left.push(source.to_path_buf());
-                            drop_paired_delete(steps, position, dropped_deletions);
-                            return;
-                        }
-                    };
-                    if let Err(error) =
-                        journal.append(self.fs, Record::Verified { step: index }, now)
-                    {
-                        fail_journal(outcome, &destination, error);
-                        return;
-                    }
-                    if let Some(delete_position) = paired_delete_position(steps, position) {
-                        verified_sources.insert(
-                            delete_position,
-                            VerifiedSource {
-                                identity: verified_source_identity,
-                                fingerprint: source_digest.0,
-                                kept_in: Some(copy),
-                            },
-                        );
-                    }
-                }
-                Ok(_) => {
-                    outcome.failed.push(Failed {
-                        path: destination.clone(),
-                        reason: "the copy did not match the source".to_string(),
-                    });
-                    outcome.sources_left.push(source.to_path_buf());
-                    drop_paired_delete(steps, position, dropped_deletions);
-                }
-                Err(error) => {
-                    outcome.failed.push(Failed {
-                        path: destination.clone(),
-                        reason: format!("the copy could not be confirmed: {error}"),
-                    });
-                    outcome.sources_left.push(source.to_path_buf());
-                    drop_paired_delete(steps, position, dropped_deletions);
-                }
-            }
-        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2613,6 +2789,14 @@ pub(super) fn verify_metadata(fs: &mut dyn Fs, source: &Path, copy: &Path) -> Re
     metadata_kept(&source_info, &copy_info)
 }
 
+/// Add a creation date that did not arrive to what a copy lost, unless the copy itself has
+/// said so and why. Shared with undo.
+pub(super) fn note_creation_date(lost: &mut Vec<String>, source: &FileInfo, copy: &FileInfo) {
+    if !lost.iter().any(|what| what.starts_with(CREATION_DATE_LOST)) {
+        lost.extend(creation_date_lost(source, copy));
+    }
+}
+
 /// [`VerifiedCopy::read`], with the failure in words.
 pub(super) fn read_copy(fs: &mut dyn Fs, path: &Path) -> Result<VerifiedCopy, String> {
     VerifiedCopy::read(fs, path)
@@ -2750,23 +2934,50 @@ fn delete_held_source(
     Ok(true)
 }
 
-/// The engine's copy progress: counts bytes, captures the destination identity
-/// the first stream carries, and delegates the flow decision. It never
-/// allocates, formats or journals inside a callback (PLAN §5.4); the engine
-/// journals after the copy call returns.
-struct RunProgress<'c> {
-    control: &'c mut dyn JobControl,
-    destination_identity: Option<FileIdentity>,
-    copied: u64,
-    cancelled_seen: bool,
+/// What [`Engine::prove_copy`] found.
+struct ProvenCopy {
+    /// As it was just before its content was read.
+    info: FileInfo,
+    fingerprint: ContentFingerprint,
+    /// What the copy could not keep.
     lost: Vec<String>,
 }
 
+/// The engine's copy progress: counts bytes, supplies the journal line that says whose the
+/// destination is, and delegates the flow decision. Counting neither allocates nor formats
+/// nor touches a disk (PLAN §5.4). The one line is written before the first byte is.
+/// Shared with undo.
+pub(super) struct RunProgress<'c> {
+    control: &'c mut dyn JobControl,
+    journal: &'c mut JournalWriter,
+    step: usize,
+    /// Whether the line goes to the device at once: for a file that takes a while.
+    flush: bool,
+    now: Instant,
+    destination_identity: Option<FileIdentity>,
+    /// The line could not be written: the copy is called off.
+    pub(super) journal_error: Option<io::Error>,
+    copied: u64,
+    cancelled_seen: bool,
+    pub(super) lost: Vec<String>,
+}
+
 impl<'c> RunProgress<'c> {
-    fn new(control: &'c mut dyn JobControl) -> Self {
+    pub(super) fn new(
+        control: &'c mut dyn JobControl,
+        journal: &'c mut JournalWriter,
+        step: usize,
+        flush: bool,
+        now: Instant,
+    ) -> Self {
         RunProgress {
             control,
+            journal,
+            step,
+            flush,
+            now,
             destination_identity: None,
+            journal_error: None,
             copied: 0,
             cancelled_seen: false,
             lost: Vec::new(),
@@ -2779,6 +2990,19 @@ impl CopyProgress for RunProgress<'_> {
         self.destination_identity = Some(identity);
     }
 
+    fn journal_line(&mut self) -> Option<JournalLine> {
+        let record = Record::DestIdentity {
+            step: self.step,
+            identity: self.destination_identity?,
+        };
+        self.journal.line_for_copy(&record, self.flush, self.now)
+    }
+
+    fn journal_written(&mut self, result: io::Result<()>) {
+        self.journal.line_written(self.flush, &result);
+        self.journal_error = result.err();
+    }
+
     fn progress(&mut self, copied: u64, _total: u64) {
         self.copied = copied;
     }
@@ -2788,11 +3012,52 @@ impl CopyProgress for RunProgress<'_> {
     }
 
     fn flow(&mut self) -> Flow {
+        if self.journal_error.is_some() {
+            return Flow::Cancel;
+        }
         let flow = self.control.flow();
         if flow == Flow::Cancel {
             self.cancelled_seen = true;
         }
         flow
+    }
+}
+
+/// Puts an [`Record::ItemFailed`] in the journal for every step that failed.
+#[derive(Default)]
+struct FailureLog {
+    step: usize,
+    /// How many failures the outcome had when the step began.
+    before: usize,
+}
+
+impl FailureLog {
+    fn begin(&mut self, step: usize) {
+        self.step = step;
+    }
+
+    fn record(
+        &mut self,
+        fs: &mut dyn Fs,
+        journal: &mut JournalWriter,
+        outcome: &Outcome,
+        now: Instant,
+    ) {
+        if outcome.failed.len() > self.before
+            && !journal.failed()
+            && let Some(failed) = outcome.failed.last()
+        {
+            // A failure to write marks the writer, and the run stops on that.
+            let _ = journal.append(
+                fs,
+                Record::ItemFailed {
+                    step: self.step,
+                    reason: failed.reason.clone(),
+                },
+                now,
+            );
+        }
+        self.before = outcome.failed.len();
     }
 }
 
@@ -2839,12 +3104,13 @@ fn paired_delete_position(steps: &[(usize, Step)], position: usize) -> Option<us
     None
 }
 
-/// The step that dates the folder at `path`: planned only for a folder the plan is to
-/// make.
-fn dir_times_position(steps: &[(usize, Step)], path: &Path) -> Option<usize> {
-    steps.iter().position(
+/// The step that dates the folder made at `position`: planned only for a folder the plan is
+/// to make. Two selected folders can have one name, and each has a step of its own.
+fn dir_times_position(steps: &[(usize, Step)], position: usize, path: &Path) -> Option<usize> {
+    let after = steps.iter().skip(position).position(
         |(_, step)| matches!(step, Step::ApplyDirTimes { path: dated, .. } if dated == path),
-    )
+    )?;
+    Some(position + after)
 }
 
 /// Drop the paired `DeleteSource` that follows a failed or skipped copy, so a

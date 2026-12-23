@@ -531,9 +531,13 @@ fn a_resumed_journal_keeps_each_copys_identity() {
     let mut probe = fixture_copy();
     do_run(&mut probe, &request, &skip_decisions(), &journal(1)).expect("the clean run");
     let mut proven = 0;
-    for k in 1..=probe.calls() {
+    let cuts = [FakeFs::crash_at, FakeFs::kill_at];
+    for (cut, k) in cuts
+        .into_iter()
+        .flat_map(|cut| (1..=probe.calls()).map(move |k| (cut, k)))
+    {
         let mut fake = fixture_copy();
-        fake.crash_at(k);
+        cut(&mut fake, k);
         let _ = do_run(&mut fake, &request, &skip_decisions(), &journal(1));
         fake.disarm();
         // As if the buffers had reached the disk: the copies stand whole.
@@ -545,12 +549,10 @@ fn a_resumed_journal_keeps_each_copys_identity() {
         let Ok(reconciliation) = reconcile(&mut fake, &journal(1)) else {
             continue;
         };
-        let accounted = reconciliation.steps.iter().any(|found| {
-            matches!(
-                found.verdict,
-                StepVerdict::Completed | StepVerdict::CompleteSurvivor
-            )
-        });
+        let accounted = reconciliation
+            .steps
+            .iter()
+            .any(|found| found.verdict == StepVerdict::Completed);
         let outcome = Engine::new(&mut fake)
             .resume(
                 &reconciliation,
@@ -568,9 +570,12 @@ fn a_resumed_journal_keeps_each_copys_identity() {
                 Record::DestIdentity { step: s, identity } if *s == step => Some(*identity),
                 _ => None,
             });
-            assert_eq!(
-                recorded,
-                info_of(&fake.tree(), path).identity,
+            // A file it only accepted is nobody's in particular.
+            let accepted = records.iter().any(
+                |entry| matches!(&entry.record, Record::Accepted { step: s, .. } if *s == step),
+            );
+            assert!(
+                accepted || recorded == info_of(&fake.tree(), path).identity,
                 "k={k}: {path}"
             );
         }
@@ -587,5 +592,5 @@ fn a_resumed_journal_keeps_each_copys_identity() {
         );
         assert_eq!(contents_at(&fake, "C:/dst/f1.txt"), b"alpha");
     }
-    assert!(proven > 1, "recorded and accepted copies were both swept");
+    assert!(proven > 3, "recorded copies were swept: {proven}");
 }

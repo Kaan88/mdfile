@@ -221,10 +221,24 @@ impl FileInfo {
 /// two-second steps.
 pub const TIME_TOLERANCE_SECS: u64 = 2;
 
+/// Whether two dates are the same to every volume.
+pub fn same_time(one: i64, other: i64) -> bool {
+    one.abs_diff(other) <= TIME_TOLERANCE_SECS
+}
+
+/// What to say of a copy with a creation date of its own. No move is held back for it:
+/// some volumes store no such date, and the report names it.
+pub fn creation_date_lost(source: &FileInfo, copy: &FileInfo) -> Option<String> {
+    (!same_time(source.times.created, copy.times.created)).then(|| CREATION_DATE_LOST.to_string())
+}
+
+/// How every report of a lost creation date begins, an implementation's own included.
+pub const CREATION_DATE_LOST: &str = "the copy did not keep its creation date";
+
 /// Whether a verified copy kept what a content comparison cannot see. A move
 /// checks this before its source may go: "nothing is discarded silently during a
-/// move" (PLAN §5.4). Creation time is not compared, because some volumes do not
-/// store one.
+/// move" (PLAN §5.4). The creation date is not among it; see
+/// [`creation_date_lost`].
 pub fn metadata_kept(source: &FileInfo, copy: &FileInfo) -> Result<(), String> {
     for (attr, name) in [
         (Attrs::READONLY, "read-only"),
@@ -238,7 +252,7 @@ pub fn metadata_kept(source: &FileInfo, copy: &FileInfo) -> Result<(), String> {
     if source.attrs.contains(Attrs::ENCRYPTED) && !copy.attrs.contains(Attrs::ENCRYPTED) {
         return Err("the copy is not encrypted and its source is".to_string());
     }
-    if source.times.modified.abs_diff(copy.times.modified) > TIME_TOLERANCE_SECS {
+    if !same_time(source.times.modified, copy.times.modified) {
         return Err("the copy did not keep the modified date".to_string());
     }
     Ok(())
@@ -286,11 +300,29 @@ pub enum Flow {
     Cancel,
 }
 
+/// A journal line to write from inside a copy; see [`CopyProgress::journal_line`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalLine {
+    /// The journal, open in the same [`Fs`].
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+    /// Push the journal to the device as well ([`Fs::journal_flush`]).
+    pub flush: bool,
+}
+
 /// What the implementation reports during one file copy. The engine's reporter
 /// records the destination identity the first stream carries — that identity comes
 /// from the destination handle, taken when the first stream starts (PLAN §5.4).
 pub trait CopyProgress {
     fn destination_identity(&mut self, _identity: FileIdentity) {}
+    /// Asked for once, right after [`Self::destination_identity`] and before any content
+    /// is written: the line that says whose the destination is. The implementation
+    /// appends it to the journal there and then, so that a process that dies in the middle
+    /// of the file has said so, and answers with [`Self::journal_written`].
+    fn journal_line(&mut self) -> Option<JournalLine> {
+        None
+    }
+    fn journal_written(&mut self, _result: io::Result<()>) {}
     /// Bytes of the primary stream copied so far. The chunk callback in the real
     /// adapter does no allocation, formatting, journal write or UI message.
     fn progress(&mut self, _copied: u64, _total: u64) {}
@@ -370,6 +402,12 @@ pub trait Fs {
     /// read only. The hold lasts until [`Fs::remove_via`] or the end of the job.
     fn hold(&mut self, path: &Path) -> io::Result<Hold>;
 
+    /// Open the file and hold it against modification and deletion while it is copied or
+    /// verified. Everybody may go on reading it, and so may this `Fs`. It ends with
+    /// [`Fs::release_hold`], and nothing is deleted through it: [`Fs::hold`] fails while it
+    /// stands. Errors when another program has the file open to write or delete it.
+    fn hold_to_read(&mut self, path: &Path) -> io::Result<Hold>;
+
     /// Delete the file the hold references, by identity, not by name: a different
     /// file that took the name in the meantime stays (PLAN §5.4). Errors when the
     /// held file is already gone.
@@ -404,7 +442,7 @@ pub trait Fs {
     /// Take exclusive ownership of an existing journal before recovering or undoing
     /// it, for as long as this `Fs` lives. Errors with `ResourceBusy` while another
     /// process owns it: that job is still running. A journal this `Fs` already owns
-    /// is simply its own.
+    /// is simply its own. What is claimed can be appended to.
     fn journal_claim(&mut self, path: &Path) -> io::Result<()>;
 
     /// Append one prepared, checksummed line to the journal. The bytes reach the

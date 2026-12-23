@@ -21,7 +21,8 @@
 //! - The destination's identity is reported BEFORE any progress report (the
 //!   §5.4 pin): the `COPYFILE2_CALLBACK_STREAM_STARTED` message carries the
 //!   destination handle `CopyFile2` opened, and its `FileIdInfo` answer goes
-//!   to `destination_identity` first. If that query fails, nothing is
+//!   to `destination_identity` first, and the journal line about it is written in that
+//!   same callback. If that query fails, nothing is
 //!   reported: the engine journals no `DestIdentity` and recovery treats the
 //!   copy as unestablishable — honest.
 //! - [`Flow::Cancel`](mdfile_core::ops::Flow::Cancel) returns
@@ -49,7 +50,8 @@
 //!   explicit, never hidden.
 //! - Creation time is copied after `CopyFile2`, through a handle of its own. A failure
 //!   is reported as a loss ([`CopyProgress::lost`](mdfile_core::ops::CopyProgress::lost))
-//!   and does not hold a move back: some volumes store no such date.
+//!   and does not hold a move back: some volumes store no such date. The engine reads the
+//!   date back as well, for a server that ignores it and says nothing.
 //! - A sparse or compressed file arrives at its full size, and an EFS file is refused
 //!   where the destination cannot encrypt; neither expansion is reported.
 //! - A cross-volume rename is refused with a plain error (`io::Error::other`);
@@ -71,9 +73,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use super::WinFs;
+use super::journal::write_from_copy;
 use super::reads::{
-    HandleGuard, attribute_tag, identity_of_handle, io_error_from_win32, link_refused,
-    named_stream_names, open_query_handle, refuse_followed_link, to_wide, wide_with_suffix,
+    HandleGuard, basic_info, identity_of_handle, io_error_from_win32, link_refused,
+    named_stream_names, open_query_handle, refuse_followed_link, refuse_link, to_wide,
+    wide_with_suffix,
 };
 use mdfile_core::ops::{Attrs, CopyProgress, FileIdentity, Flow, Hold, Times};
 use windows_sys::Win32::Foundation::{
@@ -93,8 +97,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo,
-    FileDispositionInfoEx, FileRenameInfo, FlushFileBuffers, GetFileInformationByHandleEx,
-    OPEN_EXISTING, ReOpenFile, SetFileInformationByHandle, SetFileTime,
+    FileDispositionInfoEx, FileRenameInfo, FlushFileBuffers, OPEN_EXISTING, ReOpenFile,
+    SetFileInformationByHandle, SetFileTime,
 };
 use windows_sys::Win32::System::WindowsProgramming::COPY_FILE_FAIL_IF_EXISTS;
 
@@ -163,24 +167,6 @@ fn io_error_from_hresult(hr: i32) -> io::Error {
 fn unix_seconds_to_filetime_ticks(secs: i64) -> i64 {
     let ticks = (i128::from(secs) + UNIX_EPOCH_PRECEDES_WINDOWS_EPOCH_SECS) * TICKS_PER_SECOND;
     ticks.clamp(0, i128::from(i64::MAX)) as i64
-}
-
-/// An open handle's times and attributes.
-fn basic_info(handle: HANDLE) -> io::Result<FILE_BASIC_INFO> {
-    let mut basic: FILE_BASIC_INFO = unsafe { core::mem::zeroed() };
-    // SAFETY: `basic` is a valid out-buffer of exactly the documented size.
-    if unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileBasicInfo,
-            core::ptr::addr_of_mut!(basic).cast::<c_void>(),
-            core::mem::size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    } == 0
-    {
-        return Err(io_error_from_last_error_write());
-    }
-    Ok(basic)
 }
 
 /// Set times and attributes; a zero field stays as it is.
@@ -388,6 +374,8 @@ struct CopyContext<'a> {
     source_swapped: bool,
     /// The destination, once its handle has answered.
     destination: Option<FileIdentity>,
+    /// Where the line that names the destination goes.
+    journals: &'a std::collections::BTreeMap<std::path::PathBuf, super::JournalFile>,
 }
 
 /// The `CopyFile2` progress routine. Panic guard: a panic in the sink must
@@ -453,8 +441,15 @@ fn dispatch_copy2_message(
             if !destination.is_null()
                 && let Some(identity) = identity_of_handle(destination)
             {
-                context.destination = Some(identity);
+                let first = context.destination.replace(identity).is_none();
                 context.progress.destination_identity(identity);
+                // Before the first byte: a process that dies in the middle of the file
+                // has said whose it is. This message comes again for a named stream,
+                // whose handle belongs to the same file.
+                if first && let Some(line) = context.progress.journal_line() {
+                    let written = write_from_copy(context.journals, &line);
+                    context.progress.journal_written(written);
+                }
             }
         }
         // This SDK header has no COPYFILE2_CALLBACK_STREAM_PROGRESS message;
@@ -499,9 +494,7 @@ fn keep_creation_time(
         FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
         FILE_FLAG_OPEN_REPARSE_POINT,
     )?;
-    if attribute_tag(copy.0)?.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(link_refused());
-    }
+    refuse_link(copy.0)?;
     if identity_of_handle(copy.0) != written {
         return Err(io::Error::other("another file took the copy's name"));
     }
@@ -600,9 +593,7 @@ impl WinFs {
         // The name itself, held open for its attributes: a link is refused here, and
         // the copy below must open this very file.
         let named = HandleGuard(open_query_handle(source)?);
-        if attribute_tag(named.0)?.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(link_refused());
-        }
+        refuse_link(named.0)?;
         let source_name = to_wide(source);
         let destination_name = to_wide(destination);
         let mut context = CopyContext {
@@ -611,6 +602,7 @@ impl WinFs {
             expected_source: identity_of_handle(named.0),
             source_swapped: false,
             destination: None,
+            journals: &self.journals,
         };
         let parameters = COPYFILE2_EXTENDED_PARAMETERS {
             dwSize: core::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
@@ -718,9 +710,7 @@ impl WinFs {
                     FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
                     FILE_FLAG_OPEN_REPARSE_POINT,
                 )?;
-                if attribute_tag(attributes.0)?.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    return Err(link_refused());
-                }
+                refuse_link(attributes.0)?;
                 let Some(lifted) = ReadOnlyLifted::from(&attributes)? else {
                     return Err(error); // denied for another reason
                 };
@@ -748,14 +738,25 @@ impl WinFs {
     /// the hold: where the volume gives files no identity, what is read and deleted
     /// under it is still this one file.
     pub(super) fn hold_impl(&mut self, path: &Path) -> io::Result<Hold> {
+        self.hold_with(path, GENERIC_READ | DELETE)
+    }
+
+    /// `Fs::hold_to_read`'s body: the same without the right to delete, so that
+    /// everything that opens the file to read it still can, `CopyFile2` included, whether or
+    /// not it shares deletion.
+    pub(super) fn hold_to_read_impl(&mut self, path: &Path) -> io::Result<Hold> {
+        self.hold_with(path, GENERIC_READ)
+    }
+
+    fn hold_with(&mut self, path: &Path, access: u32) -> io::Result<Hold> {
         let name = to_wide(path);
         // SAFETY: null-terminated UTF-16 buffer outliving the call.
-        // GENERIC_READ | DELETE with FILE_SHARE_READ only is the hold's whole
-        // point: no writer and no deleter while it stands.
+        // FILE_SHARE_READ only is the hold's whole point: no writer and no deleter
+        // while it stands.
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                GENERIC_READ | DELETE,
+                access,
                 FILE_SHARE_READ,
                 core::ptr::null(),
                 OPEN_EXISTING,
@@ -854,7 +855,7 @@ impl WinFs {
 
 /// Refuse a link or a file where a directory of our own is expected.
 fn require_directory(handle: HANDLE) -> io::Result<()> {
-    let attributes = attribute_tag(handle)?.FileAttributes;
+    let attributes = basic_info(handle)?.FileAttributes;
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(link_refused());
     }
@@ -1285,6 +1286,100 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"held content");
         fs.release_hold(hold);
         try_open_for_write(&file).expect("writable again after release");
+    }
+
+    /// The engine copies and hashes a source while it holds it.
+    #[test]
+    fn a_file_held_to_read_is_copied_and_not_changed() {
+        let fixture = Fixture::new("hold_to_read");
+        let (source, copy) = (fixture.path().join("a.txt"), fixture.path().join("b.txt"));
+        std::fs::write(&source, b"held").expect("the source");
+        let mut fs = WinFs::new();
+        let hold = fs.hold_to_read(&source).expect("the hold");
+        assert_eq!(hold.identity, Some(identity_at_path(&source)));
+        fs.copy_file(&source, &copy, &mut Recorder::default())
+            .expect("the copy opens the held file");
+        assert_eq!(
+            fs.fingerprint(&source).expect("the source reads"),
+            fs.fingerprint(&copy).expect("the copy reads")
+        );
+        assert_eq!(try_open_for_write(&source), Err(ERROR_SHARING_VIOLATION));
+        std::fs::remove_file(&source).expect_err("nobody deletes it");
+        fs.hold(&source).expect_err("nor does the engine, yet");
+        fs.release_hold(hold);
+        assert_eq!(try_open_for_write(&source), Ok(()));
+
+        // One that is being written to is not held.
+        let writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .expect("another program");
+        fs.hold_to_read(&source).expect_err("it is in use");
+        drop(writer);
+        let hold = fs.hold_to_read(&source).expect("it is free again");
+        fs.release_hold(hold);
+    }
+
+    /// The line that names the destination is in the journal before the first byte is
+    /// copied.
+    #[test]
+    fn a_copy_writes_its_journal_line_first() {
+        struct Named {
+            journal: PathBuf,
+            flush: bool,
+            events: Vec<&'static str>,
+        }
+        impl CopyProgress for Named {
+            fn destination_identity(&mut self, _identity: FileIdentity) {
+                self.events.push("identity");
+            }
+            fn journal_line(&mut self) -> Option<mdfile_core::ops::JournalLine> {
+                self.events.push("line");
+                Some(mdfile_core::ops::JournalLine {
+                    path: self.journal.clone(),
+                    bytes: b"whose it is\n".to_vec(),
+                    flush: self.flush,
+                })
+            }
+            fn journal_written(&mut self, result: io::Result<()>) {
+                self.events
+                    .push(if result.is_ok() { "written" } else { "failed" });
+            }
+            fn progress(&mut self, _copied: u64, _total: u64) {
+                self.events.push("progress");
+            }
+        }
+        let fixture = Fixture::new("journal_line");
+        let source = fixture.path().join("a.txt");
+        std::fs::write(&source, b"content").expect("the source");
+        std::fs::write(fixture.path().join("a.txt:more"), b"stream").expect("a stream");
+        let journal = fixture.path().join("job.journal");
+        let mut fs = WinFs::new();
+        fs.journal_open(&journal).expect("the journal");
+        for (flush, name) in [(false, "b.txt"), (true, "c.txt")] {
+            let mut named = Named {
+                journal: journal.clone(),
+                flush,
+                events: Vec::new(),
+            };
+            fs.copy_file(&source, &fixture.path().join(name), &mut named)
+                .expect("the copy");
+            assert_eq!(named.events[..3], ["identity", "line", "written"]);
+            let lines = named.events.iter().filter(|event| **event == "line");
+            assert_eq!(lines.count(), 1, "{:?}", named.events);
+        }
+        assert_eq!(
+            fs.journal_read(&journal).expect("it reads"),
+            vec![b"whose it is\n".to_vec(); 2]
+        );
+        let mut named = Named {
+            journal: fixture.path().join("no.journal"),
+            flush: false,
+            events: Vec::new(),
+        };
+        fs.copy_file(&source, &fixture.path().join("d.txt"), &mut named)
+            .expect("the engine decides what a failed line means");
+        assert!(named.events.contains(&"failed"));
     }
 
     #[test]

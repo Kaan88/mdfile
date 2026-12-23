@@ -132,8 +132,19 @@ fn crashed_world(
     decisions: &Decisions,
     k: usize,
 ) -> FakeFs {
+    cut_world(fixture, request, decisions, FakeFs::crash_at, k)
+}
+
+/// [`crashed_world`], cut the way `cut` arms.
+fn cut_world(
+    fixture: fn() -> FakeFs,
+    request: &Request,
+    decisions: &Decisions,
+    cut: fn(&mut FakeFs, usize),
+    k: usize,
+) -> FakeFs {
     let mut fake = fixture();
-    fake.crash_at(k);
+    cut(&mut fake, k);
     let _ = do_run(&mut fake, request, decisions, &journal(1));
     fake.disarm();
     fake
@@ -141,7 +152,8 @@ fn crashed_world(
 
 /// The first crash point whose crashed world satisfies `planted`, swept
 /// deterministically over the probe's call count (plus the sweeps' margin
-/// of two). Panics when no point produces the wanted world.
+/// of two), power cuts first and then deaths of the process, which leave the journal's
+/// last lines. Panics when no point produces the wanted world.
 fn find_crash_world(
     name: &str,
     fixture: fn() -> FakeFs,
@@ -151,11 +163,12 @@ fn find_crash_world(
     planted: &dyn Fn(&mut FakeFs) -> bool,
 ) -> (usize, FakeFs) {
     let last = total_calls + 2;
-    for k in 1..=last {
-        let fake = crashed_world(fixture, request, decisions, k);
-        let mut fake = fake;
-        if planted(&mut fake) {
-            return (k, fake);
+    for cut in [FakeFs::crash_at, FakeFs::kill_at] {
+        for k in 1..=last {
+            let mut fake = cut_world(fixture, request, decisions, cut, k);
+            if planted(&mut fake) {
+                return (k, fake);
+            }
         }
     }
     panic!("{name}: no crash point in 1..={last} produced the planted world");
@@ -520,9 +533,13 @@ fn what_changed_after_a_crash_is_never_consumed() {
     ];
     for (name, planted_at, plant) in plants {
         let (mut asked, mut reached) = (0, 0);
-        for k in 1..=probe.calls() {
+        let cuts = [FakeFs::crash_at, FakeFs::kill_at];
+        for (cut, k) in cuts
+            .into_iter()
+            .flat_map(|cut| (1..=probe.calls()).map(move |k| (cut, k)))
+        {
             let context = format!("{name} k={k}");
-            let mut fake = crashed_world(fixture_move_cross, &request, &decisions, k);
+            let mut fake = cut_world(fixture_move_cross, &request, &decisions, cut, k);
             if fake.contents(Path::new(planted_at)).is_none() {
                 continue;
             }
@@ -699,8 +716,8 @@ fn resume_is_idempotent() {
     assert_eq!(fake.holds_active(), 0, "{context}: no hold survives");
 }
 
-/// The crashed journal is part of the record: a successful resume never
-/// deletes or rewrites it, and reconciling it again is read-only.
+/// The crashed journal is part of the record: a resume never deletes it or changes a line
+/// of it. It adds who has taken over, and nobody goes on from the old one after that.
 #[test]
 fn crashed_journal_is_retained() {
     let name = "crashed_journal_is_retained";
@@ -721,6 +738,7 @@ fn crashed_journal_is_retained() {
     let mut fake = crashed_world(fixture_move_cross, &request, &decisions, k);
     let reconciliation = reconcile(&mut fake, &journal(1))
         .unwrap_or_else(|error| panic!("{context}: reconcile failed: {error:?}"));
+    let lines_before = fake.journal_read(&journal(1)).expect("it reads");
     let outcome = {
         let mut engine = Engine::new(&mut fake);
         let mut progress = ResumeProgress;
@@ -745,29 +763,37 @@ fn crashed_journal_is_retained() {
         fake.journal_durable_line_count(&journal(1)) > 0,
         "{context}: the crashed journal keeps its durable lines"
     );
+    let lines_after = fake.journal_read(&journal(1)).expect("it reads");
+    assert_eq!(
+        lines_after[..lines_before.len()],
+        lines_before,
+        "{context}: the crashed journal keeps every line"
+    );
     assert!(
-        !journal_records(&mut fake, &journal(1)).is_empty(),
-        "{context}: the crashed journal still reads"
+        matches!(
+            &journal_records(&mut fake, &journal(1))
+                .last()
+                .expect("records")
+                .record,
+            Record::TakenOver { undo: false, .. }
+        ),
+        "{context}: and says who took over"
     );
 
     // Reconciling it again touches nothing — not even the journal volume.
     let tree_before = fake.tree();
-    let again = reconcile(&mut fake, &journal(1))
-        .unwrap_or_else(|error| panic!("{context}: the second reconcile failed: {error:?}"));
+    assert_eq!(
+        reconcile(&mut fake, &journal(1)).unwrap_err(),
+        RecoverError::TakenOver {
+            by: journal(2),
+            undo: false
+        },
+        "{context}"
+    );
     assert_eq!(
         fake.tree(),
         tree_before,
         "{context}: reconcile must not modify anything, anywhere"
-    );
-    assert_eq!(
-        again.kind,
-        OpKind::Move,
-        "{context}: the second reconcile reads the same header"
-    );
-    assert_eq!(
-        again.steps.len(),
-        2,
-        "{context}: the second reconcile covers every planned step"
     );
 }
 
@@ -775,11 +801,11 @@ fn crashed_journal_is_retained() {
 
 /// A destination whose completion line was lost in the crash but whose
 /// content matches the source: accepting it finishes the job without a
-/// second copy, and undo over the fresh journal removes exactly the
-/// survivor.
+/// second copy. The owner may have put it there as well, so undo over the fresh
+/// journal leaves it and says so.
 #[test]
-fn survivor_accepted_and_undoable() {
-    let name = "survivor_accepted_and_undoable";
+fn an_accepted_survivor_is_nobodys_to_undo() {
+    let name = "an_accepted_survivor_is_nobodys_to_undo";
     let request = copy_req(&["C:/src/f1.txt"], "C:/dst");
     let decisions = skip_decisions();
     let clean = snapshot_clean(
@@ -855,19 +881,21 @@ fn survivor_accepted_and_undoable() {
 
     let undo_outcome = undo::undo(&mut fake, &journal(2), &journal(3), t0())
         .expect("{context}: undo runs over the fresh journal");
-    assert_eq!(
-        undo_outcome.restored, 1,
-        "{context}: undo removes exactly the accepted survivor: {:?}",
-        undo_outcome
+    assert!(
+        undo_outcome.restored == 0 && !undo_outcome.completed,
+        "{context}: {undo_outcome:?}"
     );
     assert!(
-        fake.contents(Path::new(destination)).is_none(),
-        "{context}: the survivor is gone after undo"
+        undo_outcome
+            .kept_reasons()
+            .iter()
+            .any(|(path, _)| norm(&path.to_string_lossy()) == destination),
+        "{context}: the file is named: {undo_outcome:?}"
     );
     assert_eq!(
-        without_working_dates(&comparable(&fake), &[]),
-        without_working_dates(&clean.before, &[]),
-        "{context}: undo returns the tree to its pre-job shape"
+        comparable(&fake),
+        clean.tree,
+        "{context}: undo leaves what the run only accepted"
     );
     assert_eq!(fake.holds_active(), 0, "{context}: no hold survives");
 }
@@ -979,7 +1007,7 @@ fn foreign_occupant_is_never_touched() {
         &decisions,
         clean.total_calls,
         &|fake| {
-            fake.journal_durable_line_count(&journal(1)) == 3
+            journal_records(fake, &journal(1)).len() == 3
                 && fake.contents(Path::new(destination)).is_some()
         },
     );

@@ -13,7 +13,7 @@
 //! What this slice covers: plan → ask (decisions) → run for Copy, Move
 //! (same-volume renames and the verified cross-volume flow), Rename (case-only
 //! included) and New folder, with undo running the journal backwards. Every
-//! transition is journalled; ordinary copy completions are batched; nothing
+//! transition is journalled; what ordinary copies say is flushed in batches; nothing
 //! destructive runs before the journal is flushed; a journal failure stops
 //! destructive work.
 //!
@@ -39,7 +39,8 @@ mod tests;
 pub use fake::FakeFs;
 pub use fs::{
     Attrs, ContentFingerprint, CopyProgress, DirEntry, FAT32, FileIdentity, FileInfo, Flow, Fs,
-    Hold, NTFS, OPAQUE_SHARE, Reparse, SMB_SHARE, Times, VolumeCaps, VolumeId, VolumeInfo,
+    Hold, JournalLine, NTFS, OPAQUE_SHARE, Reparse, SMB_SHARE, Times, VolumeCaps, VolumeId,
+    VolumeInfo,
 };
 pub use journal::{BATCH_LINES, BATCH_MILLIS, FORMAT_VERSION, Record, read_journal};
 pub use plan::{

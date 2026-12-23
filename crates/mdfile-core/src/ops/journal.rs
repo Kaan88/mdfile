@@ -3,9 +3,10 @@
 //!
 //! The journal records **transitions, not just completions** (review §5): the plan,
 //! each destination's identity, completed copies, verification, the permission to
-//! delete a source, and the deletion itself. Ordinary copy completions are batched
-//! (start from 64–256 lines or 100–250 ms); everything else is flushed at its own
-//! boundary, and no destructive step runs before the journal is flushed.
+//! delete a source, and the deletion itself. Every line reaches the file at once. What
+//! ordinary copies say is pushed to the device in batches (start from 64–256 lines or
+//! 100–250 ms); everything else is flushed at its own boundary, and no destructive step
+//! runs before the journal is flushed.
 //!
 //! Line format, one per `\n`-terminated line:
 //!
@@ -14,8 +15,10 @@
 //! ```
 //!
 //! A torn tail (a crash mid-append) fails its checksum, and the parse stops there:
-//! recovery accepts only valid records. Same-process reads see appended but
-//! unflushed lines; a crash loses those with everything else volatile.
+//! recovery accepts only valid records, numbered without a gap. The one line read behind a
+//! torn tail is [`Record::TakenOver`], which only ever stops recovery. Reads see appended
+//! but unflushed lines, whether or not the process that wrote them still lives; a power
+//! cut loses those with everything else volatile.
 //!
 //! Known gap, recorded honestly: names are stored as UTF-8 text. Windows names with
 //! unpaired surrogates cannot round-trip UTF-8, so the planner refuses such
@@ -23,7 +26,7 @@
 //! (unusual UTF-16 names) widens this in a later M3 slice.
 
 use super::OpKind;
-use super::fs::{FileIdentity, Fs, VolumeId};
+use super::fs::{FileIdentity, Fs, JournalLine, VolumeId};
 use std::io;
 use std::path::Path;
 use std::time::Instant;
@@ -46,7 +49,7 @@ pub enum Record {
     /// sources with their identities, and the sizes; nothing here is a result.
     Plan { steps: Vec<super::plan::Step> },
     /// A destination's identity, taken from the destination handle when the
-    /// first stream started.
+    /// first stream started. Batched for small files.
     DestIdentity { step: usize, identity: FileIdentity },
     /// One file finished copying. Batched.
     Copied {
@@ -84,7 +87,12 @@ pub enum Record {
         to: String,
     },
     /// A planned directory exists after `create_dir`.
-    FolderCreated { step: usize, path: String },
+    FolderCreated {
+        step: usize,
+        path: String,
+        /// `None` where the volume has none.
+        identity: Option<FileIdentity>,
+    },
     /// The planned directory was there already; what the operation puts in it joins
     /// what it held. It is not the operation's to remove or to date. `in_doubt`: a
     /// resumed run found it where the plan was to make one, so the interrupted run may
@@ -104,6 +112,29 @@ pub enum Record {
         /// Skipped by the owner's decision, not refused by mdfile.
         by_choice: bool,
     },
+    /// Written ahead of the plan: `path` was taken when the job was planned, by
+    /// `identity`, and both files are to be kept. What stands there is the owner's, and a
+    /// step that still has this destination has not begun.
+    NameTaken {
+        path: String,
+        identity: Option<FileIdentity>,
+    },
+    /// A file found whole at a step's destination, taken as this step's result because
+    /// the owner said so. Nothing shows who made it, so undo leaves it.
+    Accepted {
+        step: usize,
+        size: u64,
+        fingerprint: Vec<u8>,
+    },
+    /// Written ahead of the plan of a journal that goes on where `journal` was cut. It
+    /// counts from the moment that one says it was [taken over](Record::TakenOver).
+    Continues { journal: String },
+    /// Written ahead of everything an undo does: this is no job to go on with, it takes
+    /// back what `journal` says was done.
+    Undoes { journal: String },
+    /// The last word of a journal that something else has taken over: the job was gone on
+    /// with in `by`, or undone there. It is found behind a torn tail too.
+    TakenOver { by: String, undo: bool },
     /// Something a finished copy could not keep.
     Lost { path: String, reason: String },
     /// A directory's times and attributes were applied after its contents.
@@ -129,10 +160,20 @@ pub enum Record {
 }
 
 impl Record {
-    /// Records the writer must not batch, because a later invariant or a
-    /// destructive boundary reads up to them.
+    /// Records whose loss costs a question and never a file: they reach the journal at
+    /// once, and the device with the next flush. Everything destructive flushes first.
     fn batchable(&self) -> bool {
-        matches!(self, Record::Copied { .. } | Record::FolderMerged { .. })
+        matches!(
+            self,
+            Record::DestIdentity { .. }
+                | Record::Copied { .. }
+                | Record::Accepted { .. }
+                | Record::Verified { .. }
+                | Record::FolderMerged { .. }
+                | Record::DirTimesApplied { .. }
+                | Record::Lost { .. }
+                | Record::ItemFailed { .. }
+        )
     }
 
     fn kind_tag(&self) -> &'static str {
@@ -149,6 +190,11 @@ impl Record {
             Record::FolderCreated { .. } => "F",
             Record::FolderMerged { .. } => "M",
             Record::LeftOut { .. } => "L",
+            Record::NameTaken { .. } => "N",
+            Record::Accepted { .. } => "A",
+            Record::Continues { .. } => "J",
+            Record::Undoes { .. } => "B",
+            Record::TakenOver { .. } => "W",
             Record::Lost { .. } => "S",
             Record::DirTimesApplied { .. } => "T",
             Record::DirRemoved { .. } => "E",
@@ -236,6 +282,11 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
             step,
             size,
             fingerprint,
+        }
+        | Record::Accepted {
+            step,
+            size,
+            fingerprint,
         } => {
             body.push_str(&format!(
                 "{{\"step\":{},\"size\":{},\"fp\":\"{}\"}}",
@@ -257,7 +308,7 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
                 "{{\"step\":{},\"source\":{},\"identity\":{},\"fp\":\"{}\"}}",
                 step,
                 json_string(source),
-                identity.map_or_else(|| "null".to_string(), identity_json),
+                optional_identity(*identity),
                 hex(fingerprint)
             ));
         }
@@ -313,12 +364,30 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
                 in_doubt
             ));
         }
-        Record::FolderCreated { step, path } => {
+        Record::FolderCreated {
+            step,
+            path,
+            identity,
+        } => {
             body.push_str(&format!(
-                "{{\"step\":{},\"path\":{}}}",
+                "{{\"step\":{},\"path\":{},\"identity\":{}}}",
                 step,
-                json_string(path)
+                json_string(path),
+                optional_identity(*identity)
             ));
+        }
+        Record::NameTaken { path, identity } => {
+            body.push_str(&format!(
+                "{{\"path\":{},\"identity\":{}}}",
+                json_string(path),
+                optional_identity(*identity)
+            ));
+        }
+        Record::Continues { journal } | Record::Undoes { journal } => {
+            body.push_str(&format!("{{\"journal\":{}}}", json_string(journal)));
+        }
+        Record::TakenOver { by, undo } => {
+            body.push_str(&format!("{{\"by\":{},\"undo\":{}}}", json_string(by), undo));
         }
         Record::DirTimesApplied { step } => {
             body.push_str(&format!("{{\"step\":{}}}", step));
@@ -360,6 +429,10 @@ fn serialize(record: &Record) -> Result<String, NameNotRepresentable> {
         }
     }
     Ok(body)
+}
+
+fn optional_identity(identity: Option<FileIdentity>) -> String {
+    identity.map_or_else(|| "null".to_string(), identity_json)
 }
 
 fn identity_json(identity: FileIdentity) -> String {
@@ -417,7 +490,12 @@ pub fn parse_lines_checked(lines: &[Vec<u8>]) -> (Vec<JournalEntry>, JournalEnd)
             break;
         };
         match parse_line(text) {
-            Ok(entry) => out.push(entry),
+            // A line that is missing in between is as bad as one that is cut off.
+            Ok(entry) if entry.seq == out.len() as u64 + 1 => out.push(entry),
+            Ok(_) => {
+                end = JournalEnd::TornTail;
+                break;
+            }
             Err(ParseStop::Torn) => {
                 end = JournalEnd::TornTail;
                 break;
@@ -555,6 +633,14 @@ fn field_identity(payload: &str, key: &str) -> Option<FileIdentity> {
     })
 }
 
+/// An identity that may be `null`.
+fn field_optional_identity(payload: &str, key: &str) -> Option<Option<FileIdentity>> {
+    match field_raw(payload, key)?.as_str() {
+        "null" => Some(None),
+        _ => field_identity(payload, key).map(Some),
+    }
+}
+
 fn field_raw(payload: &str, key: &str) -> Option<String> {
     let marker = format!("\"{}\":", key);
     let start = payload.find(&marker)? + marker.len();
@@ -622,10 +708,7 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
         "D" => Some(Record::DeleteIntent {
             step: field_usize(payload, "step")?,
             source: field_str(payload, "source")?,
-            identity: match field_raw(payload, "identity")?.as_str() {
-                "null" => None,
-                _ => Some(field_identity(payload, "identity")?),
-            },
+            identity: field_optional_identity(payload, "identity")?,
             fingerprint: unhex(&field_str(payload, "fp")?)?,
         }),
         "X" => Some(Record::SourceDeleted {
@@ -644,6 +727,26 @@ fn parse_payload(kind: &str, payload: &str) -> Option<Record> {
         "F" => Some(Record::FolderCreated {
             step: field_usize(payload, "step")?,
             path: field_str(payload, "path")?,
+            identity: field_optional_identity(payload, "identity")?,
+        }),
+        "N" => Some(Record::NameTaken {
+            path: field_str(payload, "path")?,
+            identity: field_optional_identity(payload, "identity")?,
+        }),
+        "A" => Some(Record::Accepted {
+            step: field_usize(payload, "step")?,
+            size: field_u64(payload, "size")?,
+            fingerprint: unhex(&field_str(payload, "fp")?)?,
+        }),
+        "J" => Some(Record::Continues {
+            journal: field_str(payload, "journal")?,
+        }),
+        "B" => Some(Record::Undoes {
+            journal: field_str(payload, "journal")?,
+        }),
+        "W" => Some(Record::TakenOver {
+            by: field_str(payload, "by")?,
+            undo: field_bool(payload, "undo")?,
         }),
         "M" => Some(Record::FolderMerged {
             step: field_usize(payload, "step")?,
@@ -741,15 +844,17 @@ fn split_top_level(text: &str) -> Vec<String> {
     out
 }
 
-/// Writes records as checksummed lines through [`Fs`], batching ordinary copy
-/// completions and flushing at destructive boundaries.
+/// Writes records as checksummed lines through [`Fs`]. A line reaches the file at once, so
+/// that a process that dies has said all it did. Pushing it to the device is what costs,
+/// and [batchable](Record::batchable) lines share that, up to the next destructive step.
 pub struct JournalWriter {
     path: std::path::PathBuf,
     next_seq: u64,
-    pending: Vec<Vec<u8>>,
-    oldest_pending: Option<Instant>,
+    /// Lines written since the last flush.
+    unflushed: usize,
+    oldest_unflushed: Option<Instant>,
     failed: bool,
-    /// The failure hit the batch itself, so what it described never became durable.
+    /// The failure hit the batch itself, so what it described may not be durable.
     batch_failed: bool,
 }
 
@@ -769,14 +874,14 @@ impl JournalWriter {
         let mut writer = JournalWriter {
             path: path.to_path_buf(),
             next_seq: 1,
-            pending: Vec::new(),
-            oldest_pending: None,
+            unflushed: 0,
+            oldest_unflushed: None,
             failed: false,
             batch_failed: false,
         };
-        writer.write_now(fs, &Record::Header { kind })?;
+        writer.write_line(fs, &Record::Header { kind })?;
         for record in preface {
-            writer.write_now(fs, record)?;
+            writer.write_line(fs, record)?;
         }
         writer.write_now(
             fs,
@@ -784,29 +889,21 @@ impl JournalWriter {
                 steps: steps.to_vec(),
             },
         )?;
-        writer.flush(fs)?;
         Ok(writer)
     }
 
-    /// Append a record. Copy completions may sit in the write buffer until the
-    /// batch is due; everything else flushes the pending batch first.
+    /// Append a record. A batchable one waits for the device until the batch is due or
+    /// something destructive comes; every other one is durable when this returns.
     pub fn append(&mut self, fs: &mut dyn Fs, record: Record, now: Instant) -> io::Result<()> {
-        if self.failed {
-            return Err(io::Error::other("journal previously failed"));
+        if !record.batchable() {
+            return self.write_now(fs, &record);
         }
-        if record.batchable() {
-            let line = self.prepare(&record)?;
-            self.pending.push(line);
-            if self.oldest_pending.is_none() {
-                self.oldest_pending = Some(now);
-            }
-            if self.pending.len() >= BATCH_LINES {
-                self.flush(fs)?;
-            }
-            return Ok(());
+        self.write_line(fs, &record)?;
+        self.oldest_unflushed.get_or_insert(now);
+        if self.unflushed >= BATCH_LINES {
+            self.flush(fs)?;
         }
-        self.flush(fs)?;
-        self.write_now(fs, &record)
+        Ok(())
     }
 
     /// True once a journal write or flush has failed: the runner checks this
@@ -815,95 +912,160 @@ impl JournalWriter {
         self.failed
     }
 
-    /// How many batched records sit unflushed. A runner uses this to tell
-    /// whether the copies it recorded since the last successful flush are
-    /// durable: when a flush fails, everything still pending is.
+    /// How many lines a power cut would still take.
     pub fn pending_len(&self) -> usize {
-        self.pending.len()
+        self.unflushed
     }
 
     /// Whether completions recorded since the last good flush are lost to a crash. A
     /// later line that failed on its own leaves the batch before it durable.
     pub fn batch_undurable(&self) -> bool {
-        self.batch_failed || !self.pending.is_empty()
+        self.batch_failed
     }
 
-    /// Flush the pending batch if BATCH_LINES or BATCH_MILLIS says it is due.
+    /// Flush the batch if BATCH_LINES or BATCH_MILLIS says it is due.
     pub fn flush_if_due(&mut self, fs: &mut dyn Fs, now: Instant) -> io::Result<()> {
-        let due = match self.oldest_pending {
-            Some(oldest) => {
-                self.pending.len() >= BATCH_LINES
-                    || now.duration_since(oldest).as_millis() >= u128::from(BATCH_MILLIS)
-            }
-            None => false,
-        };
+        let due = self.unflushed >= BATCH_LINES
+            || self.oldest_unflushed.is_some_and(|oldest| {
+                now.duration_since(oldest).as_millis() >= u128::from(BATCH_MILLIS)
+            });
         if due {
             self.flush(fs)?;
         }
         Ok(())
     }
 
-    /// Push every pending line to the device. A failure marks the writer
+    /// Push every written line to the device. A failure marks the writer
     /// failed: every later boundary refuses, so a lost line never silently
     /// reappears (PLAN §5.4: a journal failure stops destructive work).
     pub fn flush(&mut self, fs: &mut dyn Fs) -> io::Result<()> {
-        if self.pending.is_empty() {
+        if self.unflushed == 0 {
             return Ok(());
-        }
-        self.oldest_pending = None;
-        let mut lines = std::mem::take(&mut self.pending);
-        for (offset, line) in lines.iter().enumerate() {
-            if let Err(error) = fs.journal_append(&self.path, line) {
-                // The un-written lines (this one included) go back to the
-                // pending buffer: the copies they describe are already on
-                // disk, and the journal must keep describing what was done
-                // even through a failed flush (PLAN §5.4).
-                self.pending = lines.split_off(offset);
-                self.failed = true;
-                self.batch_failed = true;
-                return Err(error);
-            }
         }
         if let Err(error) = fs.journal_flush(&self.path) {
             self.failed = true;
             self.batch_failed = true;
             return Err(error);
         }
+        self.all_durable();
         Ok(())
     }
 
-    /// The destructive boundary: flush the batch, write one line now, flush it.
-    /// A failure here stops destructive work; callers check the result.
+    fn all_durable(&mut self) {
+        self.unflushed = 0;
+        self.oldest_unflushed = None;
+    }
+
+    /// The destructive boundary: write one line and push it, with everything before it,
+    /// to the device. A failure here stops destructive work; callers check the result.
     pub fn write_now(&mut self, fs: &mut dyn Fs, record: &Record) -> io::Result<()> {
+        self.write_line(fs, record)?;
+        self.flush(fs)
+    }
+
+    /// Append one line to the file.
+    fn write_line(&mut self, fs: &mut dyn Fs, record: &Record) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::other("journal previously failed"));
         }
-        self.flush(fs)?;
         let line = self.prepare(record)?;
         if let Err(error) = fs.journal_append(&self.path, &line) {
             self.failed = true;
+            // The lines before this one are in the file: they may still be saved.
+            self.batch_failed = self.unflushed > 0 && fs.journal_flush(&self.path).is_err();
             return Err(error);
         }
-        if let Err(error) = fs.journal_flush(&self.path) {
-            self.failed = true;
-            return Err(error);
-        }
+        self.unflushed += 1;
         Ok(())
     }
 
-    fn prepare(&mut self, record: &Record) -> io::Result<Vec<u8>> {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        let kind = record.kind_tag();
-        let payload = serialize(record).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "journal cannot record a non-UTF-8 name losslessly",
-            )
-        })?;
-        let sum = checksum(seq, kind, &payload);
-        Ok(format!("MDFILE1 {} {:016x} {} {}\n", seq, sum, kind, payload).into_bytes())
+    /// The line for `record`, to be written from inside a copy, where the writer cannot
+    /// reach the [`Fs`]. [`Self::line_written`] has to follow. `None` once the journal
+    /// has failed.
+    pub(super) fn line_for_copy(
+        &mut self,
+        record: &Record,
+        flush: bool,
+        now: Instant,
+    ) -> Option<JournalLine> {
+        if self.failed {
+            return None;
+        }
+        let bytes = self.prepare(record).ok()?;
+        self.oldest_unflushed.get_or_insert(now);
+        Some(JournalLine {
+            path: self.path.clone(),
+            bytes,
+            flush,
+        })
     }
+
+    /// How writing [`Self::line_for_copy`] went.
+    pub(super) fn line_written(&mut self, flushed: bool, result: &io::Result<()>) {
+        match result {
+            Ok(()) if flushed => self.all_durable(),
+            Ok(()) => self.unflushed += 1,
+            Err(_) => {
+                self.failed = true;
+                self.batch_failed = self.unflushed > 0;
+            }
+        }
+    }
+
+    fn prepare(&mut self, record: &Record) -> io::Result<Vec<u8>> {
+        let line = line_of(self.next_seq, record)?;
+        self.next_seq += 1;
+        Ok(line)
+    }
+}
+
+fn line_of(seq: u64, record: &Record) -> io::Result<Vec<u8>> {
+    let kind = record.kind_tag();
+    let payload = serialize(record).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "journal cannot record a non-UTF-8 name losslessly",
+        )
+    })?;
+    let sum = checksum(seq, kind, &payload);
+    Ok(format!("MDFILE1 {} {:016x} {} {}\n", seq, sum, kind, payload).into_bytes())
+}
+
+/// Say in the journal at `path`, which this [`Fs`] has claimed, that `by` has taken it
+/// over. Durable when this returns.
+pub(super) fn hand_over(fs: &mut dyn Fs, path: &Path, by: &Path, undo: bool) -> io::Result<()> {
+    let (entries, end) = read_journal_checked(fs, path)?;
+    let by = by.to_str().map(str::to_string).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "journal cannot record a non-UTF-8 name losslessly",
+        )
+    })?;
+    if end != JournalEnd::Complete {
+        // End the line the crash cut off, or this one would be part of it.
+        fs.journal_append(path, b"\n")?;
+    }
+    let line = line_of(entries.len() as u64 + 1, &Record::TakenOver { by, undo })?;
+    fs.journal_append(path, &line)?;
+    fs.journal_flush(path)
+}
+
+/// Every [`Record::TakenOver`] in the journal at `path` as `(by, undo)`, oldest first,
+/// also behind a torn tail.
+pub(super) fn takeovers(
+    fs: &mut dyn Fs,
+    path: &Path,
+) -> io::Result<Vec<(std::path::PathBuf, bool)>> {
+    Ok(fs
+        .journal_read(path)?
+        .iter()
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .filter_map(|line| parse_line(line).ok())
+        .filter_map(|entry| match entry.record {
+            Record::TakenOver { by, undo } => Some((by.into(), undo)),
+            _ => None,
+        })
+        .collect())
 }
 
 /// Read a journal back and parse its valid prefix, reporting why it stopped.

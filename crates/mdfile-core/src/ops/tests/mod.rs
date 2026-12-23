@@ -370,7 +370,9 @@ fn journal_records(fake: &mut FakeFs, path: &Path) -> Vec<journal::JournalEntry>
 
 /// Whether an interrupted run left a file or folder whose origin nothing can prove:
 /// something other than its source's whole content stands at a planned name, and the
-/// journal never got to say that mdfile began it. Only then may recovery ask. Read
+/// journal never got to say that mdfile began it. Only then may recovery ask. A name that
+/// was taken before a step's turn, by the owner or by an earlier step, puts nothing of that
+/// step in doubt. Read
 /// from the journal and the disk, not from what recovery says.
 fn left_unproven(fake: &mut FakeFs, journal_path: &Path) -> bool {
     let records = journal_records(fake, journal_path);
@@ -379,8 +381,12 @@ fn left_unproven(fake: &mut FakeFs, journal_path: &Path) -> bool {
     };
     let mut accounted = std::collections::BTreeSet::new();
     let mut new_folder = false;
+    let mut taken = std::collections::BTreeSet::new();
     for entry in &records {
         match &entry.record {
+            Record::NameTaken { path, .. } => {
+                taken.insert(PathBuf::from(path));
+            }
             Record::Header { kind } => new_folder = *kind == OpKind::NewFolder,
             Record::Retargeted { step, from, to } => {
                 for planned in steps.iter_mut().skip(*step) {
@@ -404,9 +410,15 @@ fn left_unproven(fake: &mut FakeFs, journal_path: &Path) -> bool {
                     source,
                     destination,
                     ..
-                } => fake
-                    .contents(destination)
-                    .is_some_and(|found| fake.contents(source) != Some(found)),
+                } => {
+                    !taken.contains(destination)
+                        && !steps[..index].iter().any(|earlier| {
+                            matches!(earlier, Step::CopyFile { destination: name, .. } if name == destination)
+                        })
+                        && fake
+                            .contents(destination)
+                            .is_some_and(|found| fake.contents(source) != Some(found))
+                }
                 Step::CreateDir { path, .. } => {
                     new_folder && fake.tree().iter().any(|info| Path::new(&info.path) == path)
                 }
@@ -467,7 +479,9 @@ fn assert_journal_describes_outcome(
             .find(|record| {
                 !matches!(
                     record,
-                    Record::LeftOut { step: None, .. } | Record::Lost { .. }
+                    Record::LeftOut { step: None, .. }
+                        | Record::Lost { .. }
+                        | Record::NameTaken { .. }
                 )
             }) {
             Some(Record::Plan { steps }) => steps.clone(),
@@ -1594,7 +1608,7 @@ fn without_identities_only_plain_copies_run() {
 
         let mut engine = Engine::new(&mut fake);
         assert_eq!(
-            engine.plan(&copy_req(&["N:/remote.txt"], "N:")),
+            engine.plan(&copy_req(&["N:/remote.txt"], "N:/")),
             Err(PlanError::SourceIsDestination(PathBuf::from(
                 "N:/remote.txt"
             )))
@@ -1874,6 +1888,7 @@ fn torn_journal_still_undoes_precisely() {
     );
 }
 
+pub mod evidence;
 pub mod interrupted;
 pub mod links_and_metadata;
 pub mod mutations;

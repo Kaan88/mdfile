@@ -256,6 +256,10 @@ impl Fs for FaultFs<'_> {
         self.guarded(|inner| inner.hold(path))
     }
 
+    fn hold_to_read(&mut self, path: &Path) -> io::Result<Hold> {
+        self.guarded(|inner| inner.hold_to_read(path))
+    }
+
     fn remove_via(&mut self, hold: &Hold) -> io::Result<()> {
         self.remove_via_calls.push(self.calls + 1);
         self.guarded(|inner| inner.remove_via(hold))
@@ -313,8 +317,8 @@ mod tests {
     use super::*;
     use mdfile_core::ops::journal::JournalEntry;
     use mdfile_core::ops::{
-        ConflictChoice, Decisions, Engine, FakeFs, ItemOutcome, NTFS, OpKind, Outcome, Record,
-        Request, RunError, Step, UndoError, VolumeId, read_journal, run::RunAll, undo,
+        ConflictChoice, Decisions, Engine, FakeFs, ItemOutcome, JournalLine, NTFS, OpKind, Outcome,
+        Record, Request, RunError, Step, UndoError, VolumeId, read_journal, run::RunAll, undo,
     };
     use std::collections::BTreeMap;
     use std::time::Instant;
@@ -410,6 +414,12 @@ mod tests {
         fn destination_identity(&mut self, identity: FileIdentity) {
             self.0.destination_identity(other_volume(identity));
         }
+        fn journal_line(&mut self) -> Option<JournalLine> {
+            self.0.journal_line()
+        }
+        fn journal_written(&mut self, result: io::Result<()>) {
+            self.0.journal_written(result);
+        }
         fn progress(&mut self, copied: u64, total: u64) {
             self.0.progress(copied, total);
         }
@@ -485,6 +495,13 @@ mod tests {
         }
         fn hold(&mut self, path: &Path) -> io::Result<Hold> {
             let mut hold = self.inner.hold(path)?;
+            if self.is_apart(path) {
+                hold.identity = hold.identity.map(other_volume);
+            }
+            Ok(hold)
+        }
+        fn hold_to_read(&mut self, path: &Path) -> io::Result<Hold> {
+            let mut hold = self.inner.hold_to_read(path)?;
             if self.is_apart(path) {
                 hold.identity = hold.identity.map(other_volume);
             }
@@ -1460,7 +1477,7 @@ mod tests {
     }
 
     /// The wrapper's crash composes with the fake's torn-tail leg: crash at
-    /// the last call, arm the torn tail, and the raw lines differ from the
+    /// the last call, tear the tail, and the raw lines differ from the
     /// intact read exactly by the truncated last line, which `read_journal`'s
     /// checksum parse then drops.
     #[test]
@@ -1475,16 +1492,12 @@ mod tests {
         // The borrow ends here; the inner fs is read below.
         fake.crash();
         fake.disarm(); // the fresh process reads what is left
-        fake.crash_torn_journal();
         let journal = Path::new(&scenario.journal_path);
-        let torn = fake.journal_read(journal).expect("the torn journal reads");
-        let torn_records = read_journal(&mut fake, journal).expect("the torn journal parses");
-        // A second crash is idempotent on the collapsed content and clears
-        // the torn flag, so the next read is the intact one.
-        fake.crash();
-        fake.disarm();
         let full = fake.journal_read(journal).expect("the full journal reads");
         let full_records = read_journal(&mut fake, journal).expect("the full journal parses");
+        fake.crash_torn_journal();
+        let torn = fake.journal_read(journal).expect("the torn journal reads");
+        let torn_records = read_journal(&mut fake, journal).expect("the torn journal parses");
         assert_eq!(
             torn.len(),
             full.len(),
@@ -2026,12 +2039,12 @@ mod tests {
             let on_stick = stick.path.join("pack");
             let listed = fs.read_dir(&on_stick).expect("the listing");
             assert_eq!(listed.len(), 2, "{listed:?}");
-            let has_identities = fs.stat(&on_stick).expect("the folder").identity.is_some();
-            assert!(
-                listed
-                    .iter()
-                    .all(|entry| entry.info.identity.is_some() == has_identities)
+            assert_eq!(
+                fs.stat(&on_stick).expect("the folder").identity,
+                None,
+                "{FAT_VOLUME} must name a folder on a FAT32 or exFAT volume"
             );
+            assert!(listed.iter().all(|entry| entry.info.identity.is_none()));
 
             let back = local.path.join("back");
             std::fs::create_dir(&back).expect("a folder");
@@ -2042,26 +2055,78 @@ mod tests {
                 "inner/two.txt"
             );
 
-            if !has_identities {
-                let outcome = run(
-                    &mut fs,
-                    Request::Move {
-                        sources: vec![on_stick.clone()],
-                        destination_dir: back.clone(),
-                    },
-                    3,
-                );
-                assert_eq!(outcome.refused.len(), 1, "{outcome:?}");
-                let hold = fs.hold(&on_stick.join("one.txt")).expect("a hold");
-                assert_eq!(hold.identity, None);
-                std::fs::write(on_stick.join("one.txt"), b"x").expect_err("held");
-                fs.release_hold(hold);
-            }
+            let outcome = run(
+                &mut fs,
+                Request::Move {
+                    sources: vec![on_stick.clone()],
+                    destination_dir: back.clone(),
+                },
+                3,
+            );
+            assert_eq!(outcome.refused.len(), 1, "{outcome:?}");
+            let hold = fs.hold(&on_stick.join("one.txt")).expect("a hold");
+            assert_eq!(hold.identity, None);
+            std::fs::write(on_stick.join("one.txt"), b"x").expect_err("held");
+            fs.release_hold(hold);
 
             let undone =
                 undo(&mut fs, &journal(1), &journal(4), Instant::now()).expect("the undo runs");
             assert!(undone.completed, "{undone:?}");
             assert!(!on_stick.exists());
+        }
+
+        /// An ordinary folder moves onto FAT, its sources go only then, and undo brings it
+        /// back with its dates and attributes.
+        #[test]
+        fn a_folder_moves_onto_fat_and_back() {
+            let Some(volume) = std::env::var_os(FAT_VOLUME) else {
+                eprintln!("skipping the move onto FAT: {FAT_VOLUME} is not set");
+                return;
+            };
+            let local = Root::temp("onto_fat");
+            let stick = Root::new(Path::new(&volume), "onto_fat");
+            let source = local.path.join("pack");
+            std::fs::create_dir_all(source.join("inner")).expect("the folders");
+            for (file, attributes) in [
+                ("one.txt", 0),
+                ("inner/two.txt", FILE_ATTRIBUTE_READONLY),
+                ("inner/three.txt", FILE_ATTRIBUTE_HIDDEN),
+            ] {
+                std::fs::write(source.join(file), file).expect("a file");
+                settle(&source.join(file), 1_600_000_000, attributes);
+            }
+            settle(&source.join("inner"), 1_600_100_000, FILE_ATTRIBUTE_HIDDEN);
+            settle(&source, 1_600_200_000, 0);
+            let mut fs = WinFs::new();
+            let before = tree_of(&mut fs, &string_of(&source));
+            let journal = |n: usize| local.path.join(format!("{n}.journal"));
+
+            let outcome = Engine::new(&mut fs)
+                .execute_request(
+                    &Request::Move {
+                        sources: vec![source.clone()],
+                        destination_dir: stick.path.clone(),
+                    },
+                    &skip_decisions(),
+                    &journal(1),
+                    Instant::now(),
+                    &mut RunAll,
+                )
+                .expect("the move runs");
+            assert!(outcome.completed, "{outcome:?}");
+            assert!(!source.exists());
+            let moved = stick.path.join("pack");
+            for file in ["one.txt", "inner/two.txt", "inner/three.txt"] {
+                assert_eq!(
+                    std::fs::read_to_string(moved.join(file)).expect("the moved file"),
+                    file
+                );
+            }
+            let undone =
+                undo(&mut fs, &journal(1), &journal(2), Instant::now()).expect("the undo runs");
+            assert!(undone.completed, "{undone:?}");
+            assert!(!moved.exists());
+            assert_eq!(tree_of(&mut fs, &string_of(&source)), before);
         }
 
         /// Gates 9 and 10 on the disk: whatever call the change lands behind, a source

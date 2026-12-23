@@ -44,6 +44,28 @@ pub(super) fn fixture_same_names() -> FakeFs {
     fake
 }
 
+/// Two folders called `x`, each with a file of its own and one name in common.
+fn fixture_same_folders() -> FakeFs {
+    let mut fake = fixture_move_cross();
+    for (path, content) in [
+        ("C:/a/x/1.txt", "one"),
+        ("C:/a/x/both.txt", "both of a"),
+        ("C:/b/x/2.txt", "two"),
+        ("C:/b/x/both.txt", "both of b"),
+    ] {
+        fake.write_file(path, content.as_bytes().to_vec());
+    }
+    fake.set_attrs("C:/b/x", Attrs::HIDDEN);
+    fake
+}
+
+/// A file has the name of the folder that is to come.
+fn fixture_file_for_folder() -> FakeFs {
+    let mut fake = fixture_move_cross();
+    fake.write_file("D:/dst/sub", b"a file called sub".to_vec());
+    fake
+}
+
 fn scenarios() -> Vec<Scenario> {
     let mixed = ["C:/src/f1.txt", "C:/src/f2.txt", "C:/src/sub"];
     let twins = ["C:/src/f1.txt", "C:/src2/f1.txt", "C:/src/f2.txt"];
@@ -106,6 +128,36 @@ fn scenarios() -> Vec<Scenario> {
             "move, one name twice, both kept",
             fixture_same_names,
             move_req(&twins, "D:/dst"),
+            keep_both(),
+        ),
+        scenario(
+            "copy, one name three times, all kept",
+            fixture_taken_names,
+            copy_req(&twins, "D:/dst"),
+            keep_both(),
+        ),
+        scenario(
+            "copy, a file in a folder's place, both kept",
+            fixture_file_for_folder,
+            copy_req(&["C:/src/sub", "C:/src/f1.txt"], "D:/dst"),
+            keep_both(),
+        ),
+        scenario(
+            "move, a file in a folder's place, both kept",
+            fixture_file_for_folder,
+            move_req(&["C:/src/sub", "C:/src/f1.txt"], "D:/dst"),
+            keep_both(),
+        ),
+        scenario(
+            "copy, two folders of one name",
+            fixture_same_folders,
+            copy_req(&["C:/a/x", "C:/b/x"], "D:/dst"),
+            keep_both(),
+        ),
+        scenario(
+            "move, two folders of one name",
+            fixture_same_folders,
+            move_req(&["C:/a/x", "C:/b/x"], "D:/dst"),
             keep_both(),
         ),
         scenario(

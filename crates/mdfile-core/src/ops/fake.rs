@@ -57,7 +57,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::fs::{
     Attrs, ContentFingerprint, CopyProgress, DirEntry, FileIdentity, FileInfo, Flow, Fs, Hold,
-    Reparse, Times, VolumeCaps, VolumeId, VolumeInfo,
+    JournalLine, Reparse, Times, VolumeCaps, VolumeId, VolumeInfo,
 };
 
 /// The chunk size of one copy progress step, exactly as the spec fixes it.
@@ -148,12 +148,16 @@ struct Held {
     /// The entry the hold was opened through: deleting through a handle takes that
     /// name away, not another hard link's.
     key: String,
+    /// Opened by [`Fs::hold_to_read`]: nobody gets to delete the file meanwhile.
+    to_read: bool,
 }
 
 /// One journal store: the per-path state behind the journal trait calls.
 #[derive(Clone, Debug, Default)]
 struct JournalStore {
     locked: bool,
+    /// Taken over from an earlier run by [`Fs::journal_claim`].
+    claimed: bool,
     /// Another process owns it; see [`FakeFs::journal_owned_elsewhere`].
     elsewhere: bool,
     pending: Vec<Vec<u8>>,
@@ -211,6 +215,13 @@ pub struct FakeFs {
     /// The modified date the next change gets; see the module documentation.
     clock: i64,
     calls: usize,
+    journal_flushes: usize,
+    /// See [`FakeFs::fail_copy_line`].
+    fail_copy_line: bool,
+    /// See [`FakeFs::leave_copies_unnamed`].
+    copies_unnamed: bool,
+    /// See [`FakeFs::open_elsewhere`].
+    open_elsewhere: BTreeSet<String>,
     /// The call numbers at which `remove_via` ran, so tests can locate the
     /// destructive boundary of a run.
     remove_via_calls: Vec<usize>,
@@ -228,12 +239,12 @@ pub struct FakeFs {
     lost_on_copy: BTreeMap<String, Attrs>,
     /// See [`FakeFs::report_loss_on_copy`].
     loss_on_copy: BTreeMap<String, String>,
+    /// See [`FakeFs::lose_creation_on_copy`].
+    created_anew: BTreeSet<String>,
     /// See [`FakeFs::set_approximate_name`].
     approximate: BTreeSet<String>,
     /// Set while a call armed with [`FakeFs::kill_mid_copy_at`] runs.
     cut_copy: bool,
-    /// Armed by [`FakeFs::crash_torn_journal`]; see [`Fs::journal_read`].
-    torn_tail: bool,
     next_volume_id: u64,
 }
 
@@ -258,9 +269,13 @@ impl FakeFs {
             blocked_writes: Vec::new(),
             arm: None,
             mutation: None,
-            torn_tail: false,
             lost_on_copy: BTreeMap::new(),
             loss_on_copy: BTreeMap::new(),
+            created_anew: BTreeSet::new(),
+            journal_flushes: 0,
+            fail_copy_line: false,
+            copies_unnamed: false,
+            open_elsewhere: BTreeSet::new(),
             approximate: BTreeSet::new(),
             cut_copy: false,
             crashed: false,
@@ -414,6 +429,14 @@ impl FakeFs {
         node.reparse = Some(reparse);
         node.link_target = Some(fixture_norm(target));
     }
+    /// Exchange the folder at `path`, with all it holds, for a junction to `target`.
+    pub fn link_over(&mut self, path: &str, target: &str) {
+        self.reidentity_dir(path);
+        let key = self.fixture_key(path);
+        let node = self.nodes.get_mut(&key).expect("fake fixture: vanished");
+        node.reparse = Some(Reparse::Junction);
+        node.link_target = Some(fixture_norm(target));
+    }
     /// Give `path` a second name, `link`: another hard link to the same file.
     /// The fake stores the entries apart, so later writes to one do not show in the
     /// other; the engine only ever sees that both carry one identity.
@@ -434,10 +457,19 @@ impl FakeFs {
         self.loss_on_copy
             .insert(fixture_norm(root), what.to_string());
     }
+    /// Make copies onto the volume at `root` arrive with a creation date of their own
+    /// and nobody saying so, as a share does that ignores the date it is given.
+    pub fn lose_creation_on_copy(&mut self, root: &str) {
+        self.created_anew.insert(fixture_norm(root));
+    }
     /// Make `read_dir` say that `path`'s real name only resembles the one it gives.
     pub fn set_approximate_name(&mut self, path: &str) {
         let key = self.fixture_key(path);
         self.approximate.insert(key);
+    }
+    /// Make copies end without having said which file they wrote to.
+    pub fn leave_copies_unnamed(&mut self) {
+        self.copies_unnamed = true;
     }
     /// Let another, living process own the journal at `path`.
     pub fn journal_owned_elsewhere(&mut self, path: &str, owned: bool) {
@@ -470,7 +502,21 @@ impl FakeFs {
         let streams = node.streams.clone();
         node.durable_streams = Some(streams);
     }
+    /// Let another program have the file at `path` open for writing: it can be read and
+    /// not held.
+    pub fn open_elsewhere(&mut self, path: &str, open: bool) {
+        let key = self.fixture_key(path);
+        if open {
+            self.open_elsewhere.insert(key);
+        } else {
+            self.open_elsewhere.remove(&key);
+        }
+    }
     // ---- fault injection ----
+    /// Make the next copy fail to write its journal line.
+    pub fn fail_copy_line(&mut self) {
+        self.fail_copy_line = true;
+    }
     /// Arm a one-shot failure at trait call `call`: that call then fails with
     /// `io::Error::other(...)` before mutating anything; arming replaces it.
     pub fn fail_at(&mut self, call: usize) {
@@ -484,6 +530,7 @@ impl FakeFs {
             Some(store) => {
                 store.pending.clear();
                 store.locked = false;
+                store.claimed = false;
             }
             None => panic!("fake fixture: no journal at {path:?}"),
         }
@@ -595,13 +642,13 @@ impl FakeFs {
     pub fn kill(&mut self) {
         for store in self.journals.values_mut() {
             store.locked = false;
+            store.claimed = false;
         }
         self.holds.clear();
         self.crashed = true;
     }
-    /// Model power loss; see the module documentation for the full model. A
-    /// fresh crash starts with an intact journal tail; re-arm a torn tail with
-    /// [`FakeFs::crash_torn_journal`] afterwards.
+    /// Model power loss; see the module documentation for the full model. The journal's
+    /// tail is intact unless [`FakeFs::crash_torn_journal`] follows.
     pub fn crash(&mut self) {
         for node in self.nodes.values_mut() {
             if node.is_dir {
@@ -624,24 +671,30 @@ impl FakeFs {
         for store in self.journals.values_mut() {
             store.pending.clear();
             store.locked = false;
+            store.claimed = false;
         }
         self.holds.clear();
-        self.torn_tail = false;
         // The process is dead from here on: every later call fails at the
         // door (see [`FakeFs::crashed`]). A crash that let the engine keep
         // journalling and deleting would model a power cut nobody had.
         self.crashed = true;
     }
-    /// Arm the torn-tail flag: [`Fs::journal_read`] then truncates the last
-    /// durable line to half its bytes in the returned data (the store keeps
-    /// the full line, so repeated reads stay stable). Call after a crash.
+    /// Cut the last line of every journal to half its bytes. Call after a crash.
     pub fn crash_torn_journal(&mut self) {
-        self.torn_tail = true;
+        for store in self.journals.values_mut() {
+            if let Some(last) = store.pending.last_mut().or(store.durable.last_mut()) {
+                last.truncate(last.len() / 2);
+            }
+        }
     }
     // ---- introspection for the invariant suite ----
     /// How many counted [`Fs`] trait calls have been made so far.
     pub fn calls(&self) -> usize {
         self.calls
+    }
+    /// How often a journal was pushed to the device.
+    pub fn journal_flushes(&self) -> usize {
+        self.journal_flushes
     }
     /// How many durable lines the journal at `path` holds (0 when none exists).
     pub fn journal_durable_line_count(&self, path: &Path) -> usize {
@@ -885,7 +938,7 @@ impl FakeFs {
     fn journal_store_mut(&mut self, path: &Path) -> io::Result<&mut JournalStore> {
         let key = normalize(path).ok_or_else(not_found)?;
         match self.journals.get_mut(&key) {
-            Some(store) if store.locked => Ok(store),
+            Some(store) if store.locked || store.claimed => Ok(store),
             _ => Err(io::Error::other("journal not open")),
         }
     }
@@ -987,6 +1040,19 @@ impl FakeFs {
         self.touch(&parent_key);
         Ok(visible_identity(identity, self.caps_of_key(&parent_key)))
     }
+    /// The journal line a copy writes on its way; part of the copy's own call.
+    fn write_from_copy(&mut self, line: &JournalLine) -> io::Result<()> {
+        if std::mem::take(&mut self.fail_copy_line) {
+            return Err(io::Error::other(
+                "injected failure of a copy's journal line",
+            ));
+        }
+        self.journal_append_impl(&line.path, &line.bytes)?;
+        if line.flush {
+            self.journal_flush_impl(&line.path)?;
+        }
+        Ok(())
+    }
     fn copy_file_impl(
         &mut self,
         source: &Path,
@@ -1003,7 +1069,7 @@ impl FakeFs {
         }
         let content = src.content.clone();
         let streams = src.streams.clone();
-        let (times, attrs) = (src.times, src.attrs);
+        let (mut times, attrs) = (src.times, src.attrs);
         let (parent_key, name) = self.resolve_parent(destination).ok_or_else(not_found)?;
         if !self.nodes.get(&parent_key).is_some_and(|n| n.is_dir) {
             return Err(not_found());
@@ -1018,6 +1084,9 @@ impl FakeFs {
                 .copied()
                 .unwrap_or_default(),
         );
+        if self.created_anew.contains(&dest_root) {
+            times.created = self.tick();
+        }
         let identity = self.alloc_identity(&dest_root);
         let dest_key = format!("{parent_key}/{name}");
         self.nodes.insert(
@@ -1028,8 +1097,14 @@ impl FakeFs {
         // The destination identity comes from the destination handle when the
         // first stream starts (PLAN §5.4): report it before any progress step.
         // Where the volume has no identities to compare, there is none to report.
-        if let Some(identity) = visible_identity(identity, self.caps_of_key(&dest_key)) {
+        if let Some(identity) = visible_identity(identity, self.caps_of_key(&dest_key))
+            && !self.copies_unnamed
+        {
             progress.destination_identity(identity);
+            if let Some(line) = progress.journal_line() {
+                let written = self.write_from_copy(&line);
+                progress.journal_written(written);
+            }
         }
         let total = content.len() as u64;
         let mut cancelled = false;
@@ -1125,17 +1200,27 @@ impl FakeFs {
         node.durable_streams = Some(node.streams.clone());
         Ok(())
     }
-    fn hold_impl(&mut self, path: &Path) -> io::Result<Hold> {
+    fn hold_impl(&mut self, path: &Path, to_read: bool) -> io::Result<Hold> {
         let key = self.resolve(path).ok_or_else(not_found)?;
         let node = &self.nodes[&key];
         if node.reparse.is_some() {
             return Err(io::Error::other("a link is never held"));
         }
         let identity = node.identity;
+        // Neither kind lets the other in: one may delete, and one forbids that.
+        let in_the_way = |held: &Held| held.identity == identity && held.to_read != to_read;
+        if self.open_elsewhere.contains(&key) || self.holds.iter().any(in_the_way) {
+            return Err(io::Error::other("the file is in use"));
+        }
         let shown = visible_identity(identity, self.caps_of_key(&key));
         let id = self.next_hold;
         self.next_hold += 1;
-        self.holds.push(Held { id, identity, key });
+        self.holds.push(Held {
+            id,
+            identity,
+            key,
+            to_read,
+        });
         Ok(Hold {
             identity: shown,
             id,
@@ -1143,7 +1228,11 @@ impl FakeFs {
     }
     fn remove_via_impl(&mut self, hold: &Hold) -> io::Result<()> {
         self.remove_via_calls.push(self.calls);
-        let Some(at) = self.holds.iter().position(|h| h.id == hold.id) else {
+        let Some(at) = self
+            .holds
+            .iter()
+            .position(|h| h.id == hold.id && !h.to_read)
+        else {
             return Err(not_found());
         };
         // Find the inode by identity: an entry retargeted to another inode stays
@@ -1231,10 +1320,13 @@ impl FakeFs {
     }
     fn journal_claim_impl(&mut self, path: &Path) -> io::Result<()> {
         let key = normalize(path).ok_or_else(not_found)?;
-        match self.journals.get(&key) {
+        match self.journals.get_mut(&key) {
             None => Err(not_found()),
             Some(store) if store.elsewhere => Err(journal_busy()),
-            Some(_) => Ok(()),
+            Some(store) => {
+                store.claimed = true;
+                Ok(())
+            }
         }
     }
     fn set_dir_info_impl(&mut self, path: &Path, times: Times, attrs: Attrs) -> io::Result<()> {
@@ -1272,6 +1364,7 @@ impl FakeFs {
     fn journal_flush_impl(&mut self, path: &Path) -> io::Result<()> {
         let store = self.journal_store_mut(path)?;
         store.durable.append(&mut store.pending);
+        self.journal_flushes += 1;
         Ok(())
     }
     fn journal_read_impl(&mut self, path: &Path) -> io::Result<Vec<Vec<u8>>> {
@@ -1280,12 +1373,6 @@ impl FakeFs {
             return Err(not_found());
         };
         let mut lines = store.durable.clone();
-        if self.torn_tail
-            && let Some(last) = lines.last_mut()
-        {
-            let half = last.len() / 2;
-            last.truncate(half);
-        }
         // A same-process read sees the unflushed pending lines too.
         lines.extend(store.pending.iter().cloned());
         Ok(lines)
@@ -1326,7 +1413,10 @@ impl Fs for FakeFs {
         self.guarded(|fs| fs.flush_impl(path))
     }
     fn hold(&mut self, path: &Path) -> io::Result<Hold> {
-        self.guarded(|fs| fs.hold_impl(path))
+        self.guarded(|fs| fs.hold_impl(path, false))
+    }
+    fn hold_to_read(&mut self, path: &Path) -> io::Result<Hold> {
+        self.guarded(|fs| fs.hold_impl(path, true))
     }
     fn remove_via(&mut self, hold: &Hold) -> io::Result<()> {
         self.guarded(|fs| fs.remove_via_impl(hold))

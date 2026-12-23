@@ -69,8 +69,16 @@ fn an_edited_copy_survives_recovery_whatever_the_journal_got_to_say() {
             assert_eq!(contents_at(&fake, "C:/dst/f1.txt"), EDIT, "k={k}");
             assert!(!outcome.completed && named(&outcome, "C:/dst/f1.txt"));
 
-            // The old journal, taken up a second time.
-            let report = reconcile(&mut fake, &journal(1)).expect("it reconciles again");
+            // The job, taken up a second time: from the newer journal, which the old one
+            // names.
+            assert_eq!(
+                reconcile(&mut fake, &journal(1)).unwrap_err(),
+                RecoverError::TakenOver {
+                    by: journal(2),
+                    undo: false
+                }
+            );
+            let report = reconcile(&mut fake, &journal(2)).expect("it reconciles");
             resume_with(&mut fake, &report, 3);
             assert_eq!(contents_at(&fake, "C:/dst/f1.txt"), EDIT, "k={k}");
         });
@@ -289,7 +297,7 @@ fn a_file_too_large_for_the_volume_is_refused() {
         ..FAT32
     };
     fake.mount("E:", tiny, 1_000_000);
-    let request = copy_req(&["C:/src/f1.txt", "C:/src/f2.txt"], "E:");
+    let request = copy_req(&["C:/src/f1.txt", "C:/src/f2.txt"], "E:/");
     let plan = Engine::new(&mut fake).plan(&request).expect("it plans");
     assert_eq!(plan.refused.len(), 1);
     assert_eq!(plan.refused[0].refusal, Refusal::TooLargeForVolume);

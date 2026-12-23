@@ -197,21 +197,8 @@ impl WinFs {
             return Err(io_error_from_last_error());
         }
 
-        let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
-        // SAFETY: as above, for FILE_BASIC_INFO.
-        if unsafe {
-            GetFileInformationByHandleEx(
-                handle,
-                FileBasicInfo,
-                std::ptr::addr_of_mut!(basic).cast(),
-                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(io_error_from_last_error());
-        }
-
-        let tag = attribute_tag(handle)?;
+        let basic = basic_info(handle)?;
+        let tag = reparse_tag(handle, basic.FileAttributes)?;
 
         let mut attrs = attrs_from_windows(basic.FileAttributes);
         if standard.Directory != 0 {
@@ -234,7 +221,7 @@ impl WinFs {
                 modified: filetime_to_unix_seconds(basic.LastWriteTime),
             },
             attrs,
-            reparse: reparse_from_windows(basic.FileAttributes, tag.ReparseTag),
+            reparse: reparse_from_windows(basic.FileAttributes, tag),
         })
     }
 
@@ -261,9 +248,7 @@ impl WinFs {
             return Err(io_error_from_last_error());
         }
         let _guard = HandleGuard(handle);
-        if attribute_tag(handle)?.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(link_refused());
-        }
+        refuse_link(handle)?;
 
         // The children's volume serial comes from the SAME handle: one query
         // for the whole listing (review §11 — metadata in the same call as
@@ -718,8 +703,31 @@ fn open_followed_handle(path: &Path) -> io::Result<HANDLE> {
     }
 }
 
-/// An open handle's attributes and reparse tag.
-pub(super) fn attribute_tag(handle: HANDLE) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
+/// An open handle's times and attributes, which every volume can tell.
+pub(super) fn basic_info(handle: HANDLE) -> io::Result<FILE_BASIC_INFO> {
+    let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `basic` is a valid out-buffer of exactly the documented size.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            std::ptr::addr_of_mut!(basic).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io_error_from_last_error());
+    }
+    Ok(basic)
+}
+
+/// What kind of reparse point an open handle with these `attributes` is; 0 for none. FAT
+/// has no such thing and answers the question with an error, so only a reparse point is
+/// asked.
+fn reparse_tag(handle: HANDLE, attributes: u32) -> io::Result<u32> {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(0);
+    }
     let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
     // SAFETY: `tag` is a valid out-buffer of exactly the documented size.
     if unsafe {
@@ -733,7 +741,15 @@ pub(super) fn attribute_tag(handle: HANDLE) -> io::Result<FILE_ATTRIBUTE_TAG_INF
     {
         return Err(io_error_from_last_error());
     }
-    Ok(tag)
+    Ok(tag.ReparseTag)
+}
+
+/// Refuse an open handle that is a link's own.
+pub(super) fn refuse_link(handle: HANDLE) -> io::Result<()> {
+    if basic_info(handle)?.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(link_refused());
+    }
+    Ok(())
 }
 
 /// What every call that must not act through a link answers for one.
@@ -746,9 +762,7 @@ pub(super) fn link_refused() -> io::Error {
 /// already refused links; this catches one that took the name since.
 pub(super) fn refuse_followed_link(path: &Path, handle: HANDLE) -> io::Result<()> {
     let named = HandleGuard(open_query_handle(path)?);
-    if attribute_tag(named.0)?.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(link_refused());
-    }
+    refuse_link(named.0)?;
     match (identity_of_handle(named.0), identity_of_handle(handle)) {
         (Some(named), Some(opened)) if named != opened => Err(io::Error::other(
             "another file took the name while it was being opened",

@@ -181,6 +181,9 @@ impl mdfile_core::ops::Fs for WinFs {
     fn hold(&mut self, path: &std::path::Path) -> std::io::Result<mdfile_core::ops::Hold> {
         self.hold_impl(path)
     }
+    fn hold_to_read(&mut self, path: &std::path::Path) -> std::io::Result<mdfile_core::ops::Hold> {
+        self.hold_to_read_impl(path)
+    }
     fn remove_via(&mut self, hold: &mdfile_core::ops::Hold) -> std::io::Result<()> {
         self.remove_via_impl(hold)
     }

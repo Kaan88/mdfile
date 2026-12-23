@@ -467,6 +467,8 @@ pub struct RefusedItem {
 pub struct Conflict {
     pub destination: PathBuf,
     pub source: PathBuf,
+    /// What has the name, where the volume can say.
+    pub existing_identity: Option<FileIdentity>,
     pub existing_size: u64,
     pub existing_is_dir: bool,
     pub incoming_size: u64,
@@ -698,6 +700,7 @@ impl<'a> Planner<'a> {
             conflicts.push(Conflict {
                 destination: target.clone(),
                 source: path.to_path_buf(),
+                existing_identity: existing.identity,
                 existing_size: existing.size,
                 existing_is_dir: existing.is_dir(),
                 incoming_size: info.size,
@@ -781,6 +784,7 @@ impl<'a> Planner<'a> {
             conflicts.push(Conflict {
                 destination: target.clone(),
                 source: target.clone(),
+                existing_identity: existing.identity,
                 existing_size: existing.size,
                 existing_is_dir: existing.is_dir(),
                 incoming_size: 0,
@@ -1048,6 +1052,23 @@ impl<'a> Planner<'a> {
                 reason: "this folder's own alternate streams are not copied".to_string(),
             });
         }
+        // The setting only decides how files made in the folder are stored, so losing it
+        // holds nothing back.
+        for (setting, name) in [
+            (Attrs::ENCRYPTED, "encrypted"),
+            (Attrs::COMPRESSED, "compressed"),
+        ] {
+            if source_info.attrs.contains(setting)
+                && !existing_target
+                    .as_ref()
+                    .is_some_and(|existing| existing.attrs.contains(setting))
+            {
+                losses.push(Loss {
+                    path: source_dir.to_path_buf(),
+                    reason: format!("this folder is {name} and its copy will not be"),
+                });
+            }
+        }
         // A folder target taken by a file is the one folder question folders
         // can hit; folders otherwise merge without a question (PLAN §3.8).
         // The steps are planned regardless: a Skip decision prunes them in
@@ -1059,6 +1080,7 @@ impl<'a> Planner<'a> {
             conflicts.push(Conflict {
                 destination: target_dir.to_path_buf(),
                 source: source_dir.to_path_buf(),
+                existing_identity: existing.identity,
                 existing_size: existing.size,
                 existing_is_dir: false,
                 incoming_size: source_info.size,
@@ -1405,6 +1427,7 @@ fn record_conflict_if_taken(
         conflicts.push(Conflict {
             destination: target.to_path_buf(),
             source: source.to_path_buf(),
+            existing_identity: existing.identity,
             existing_size: existing.size,
             existing_is_dir: existing.is_dir(),
             incoming_size,
@@ -1414,9 +1437,30 @@ fn record_conflict_if_taken(
     Ok(())
 }
 
+/// Names that mean a device to Windows in every folder, with any extension.
+fn names_a_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.trim_end_matches(' ').to_uppercase();
+    let numbered = |prefix| {
+        stem.strip_prefix(prefix).is_some_and(|number| {
+            let mut number = number.chars();
+            matches!(
+                (number.next(), number.next()),
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
+            )
+        })
+    };
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT")
+}
+
 /// A name the owner typed becomes exactly one entry in the folder it was typed for.
 fn check_new_name(name: &str) -> Result<(), PlanError> {
     let allowed = !name.is_empty()
+        && !names_a_device(name)
         && !name.ends_with([' ', '.'])
         && !name
             .chars()
