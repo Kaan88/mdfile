@@ -478,7 +478,13 @@ pub enum PlanError {
     DestinationNotADirectory(PathBuf),
     SourceIsDestination(PathBuf),
     NameTooLong(PathBuf),
-    NotEnoughSpace { needed: u64, free: u64 },
+    /// A new name that is not one plain name: it would reach another folder, a
+    /// stream of another file, or a name other programs cannot open.
+    NameNotAllowed(String),
+    NotEnoughSpace {
+        needed: u64,
+        free: u64,
+    },
     ReplaceUnsupported(PathBuf),
     NameNotRepresentable(PathBuf),
     EmptySources,
@@ -507,6 +513,9 @@ impl core::fmt::Display for PlanError {
                 MAX_NAME_CHARS,
                 path.display()
             ),
+            PlanError::NameNotAllowed(name) => {
+                write!(f, "Windows does not allow the name \"{name}\"")
+            }
             PlanError::NotEnoughSpace { needed, free } => {
                 write!(f, "not enough space: need {needed} bytes, {free} free")
             }
@@ -634,6 +643,7 @@ impl<'a> Planner<'a> {
         if old_name == new_name {
             return Err(PlanError::RenameNameUnchanged);
         }
+        check_new_name(new_name)?;
         let target = dir.join(new_name);
         if !is_lossless_path(&target) {
             return Err(PlanError::NameNotRepresentable(target));
@@ -730,6 +740,7 @@ impl<'a> Planner<'a> {
         if name_units(name) > MAX_NAME_CHARS {
             return Err(PlanError::NameTooLong(parent.to_path_buf()));
         }
+        check_new_name(name)?;
         let target = parent.join(name);
         if !is_lossless_path(&target) {
             return Err(PlanError::NameNotRepresentable(target));
@@ -1382,6 +1393,20 @@ fn existing_identity_of(fs: &mut dyn Fs, path: &Path) -> Result<Option<FileIdent
         Ok(info) => Ok(info.identity),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// A name the owner typed becomes exactly one entry in the folder it was typed for.
+fn check_new_name(name: &str) -> Result<(), PlanError> {
+    let allowed = !name.is_empty()
+        && !name.ends_with([' ', '.'])
+        && !name
+            .chars()
+            .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'));
+    if allowed {
+        Ok(())
+    } else {
+        Err(PlanError::NameNotAllowed(name.to_string()))
     }
 }
 

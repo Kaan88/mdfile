@@ -360,6 +360,44 @@ fn a_case_only_rename_is_known_by_the_entry_not_by_ascii() {
 }
 
 #[test]
+fn a_typed_name_stays_one_name_in_its_folder() {
+    for name in [
+        "",
+        ".",
+        "..",
+        "sub/x",
+        "sub\\x",
+        "C:x",
+        "f1.txt:note",
+        "a*",
+        "a?",
+        "a\"",
+        "a ",
+        "a.",
+        "a\u{1}",
+    ] {
+        let mut fake = fixture_move_same();
+        let mut engine = Engine::new(&mut fake);
+        for request in [
+            Request::Rename {
+                path: PathBuf::from("C:/src/f1.txt"),
+                new_name: name.to_string(),
+            },
+            Request::NewFolder {
+                parent: PathBuf::from("C:/dst"),
+                name: name.to_string(),
+            },
+        ] {
+            assert_eq!(
+                engine.plan(&request),
+                Err(PlanError::NameNotAllowed(name.to_string())),
+                "{name:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn hard_links_inside_a_folder_are_files_of_their_own() {
     let fixture = || {
         let mut fake = fixture_move_cross();
